@@ -237,7 +237,11 @@ suite_profiles:
   "157": datapath
   "158": datapath
   "159": nightly
-  # 10, 134 and 159 start a minikube node, 72 an LXC container, 75 a libvirt
+  "160": nightly
+  "161": datapath
+  "162": datapath
+  "163": datapath
+  # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130 and 131 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
   # 38-47, 50, 107, 108 and 139 need the attacker or backend VM.
@@ -396,29 +400,29 @@ coverage:
 
   - kind: ebpf_program
     feature: cgroup-attribution
-    suites: ["67", "perf/07"]
+    suites: ["161", "67", "perf/07"]
     topology: none
     kernel_min: "6.18"
     profile: datapath
-    notes: "Socket hooks naming the cgroup and the process behind a connection; loaded on its defaults in 67, connect() cost with and without it measured in perf/07"
+    notes: "Socket hooks naming the cgroup and the process behind a connection. 161 places the same client in two cgroups created after the agent started and reads each TCP connection and UDP datagram back from /api/v1/conntrack/connections with the inode of its own cgroup as workload.cgroup and its pid; loaded on its defaults in 67, connect() cost with and without it measured in perf/07"
 
   - kind: ebpf_program
     feature: cgroup-connect-redirect
-    suites: []
+    suites: ["163"]
     elsewhere: ["ebpfsentinel-enterprise/27"]
     topology: none
     kernel_min: "6.18"
-    profile: manual
-    notes: "Steers the TCP connections of selected cgroups to a local listener at connect4/connect6. The listener and the selection are the enterprise TLS interception's, so the suite lives in that repository: ebpfsentinel-enterprise/tests/integration/suites/27-enterprise-tls-redirect.bats asserts a process in the selected cgroup is answered by the agent's listener while one outside it reaches the server"
+    profile: datapath
+    notes: "Steers the TCP connections of selected cgroups to a local listener at connect4/connect6. 163 reads where a connect lands at the server it dialled: on a lane claiming connect-redirect (one running a build that arms it, EBPFSENTINEL_AGENT_BIN) the selected cgroup's marker never reaches the server while the bystander's does; on every other lane the community agent never attaches it and both reach it. ebpfsentinel-enterprise/tests/integration/suites/27-enterprise-tls-redirect.bats proves the same landing by the certificate the listener hands back"
 
   - kind: ebpf_program
     feature: cgroup-clusterip
-    suites: []
+    suites: ["160"]
     elsewhere: ["ebpfsentinel-operator/coexistence/03"]
-    topology: none
+    topology: k8s
     kernel_min: "6.18"
-    profile: manual
-    notes: "Resolves the Service cluster addresses of opted-in pods at connect4/connect6 and answers with the cluster address at getpeername and recvmsg. Asserted beside Cilium and Calico by the operator's coexistence suite 03-clusterip.bats on kind, which reads the translated counter for the labelled pod and none for its bystander; no lane here provisions a cluster with Services"
+    profile: nightly
+    notes: "Resolves the Service cluster addresses of opted-in pods at connect4/connect6 and answers with the cluster address at getpeername and recvmsg. 160 installs the OSS chart on a minikube node with clusterIp naming one pod by label and a Service kube-proxy is told to leave alone (service.kubernetes.io/service-proxy-name): the opted-in client lands on the backend through the cluster address and a Service port other than the backend's while translated rises, and a bystander dialling the same address reaches nothing. The operator's coexistence suite 03-clusterip.bats asserts it beside Cilium and Calico on kind"
 
   - kind: ebpf_program
     feature: lsm-exec-network
@@ -462,12 +466,12 @@ coverage:
 
   - kind: ebpf_program
     feature: lsm-tamper-guard
-    suites: []
+    suites: ["162"]
     elsewhere: ["ebpfsentinel-enterprise/62"]
     topology: none
     kernel_min: "6.18"
-    profile: manual
-    notes: "Refuses the signals, ptrace and writes that would end or alter a protected agent. Armed only by the enterprise tamper protection, so the suite lives there: ebpfsentinel-enterprise/tests/integration/suites/62-enterprise-signed-stop.bats asserts a kill is refused while armed and a signed stop ends the agent. Needs the BPF LSM active at boot (lsm=bpf)"
+    profile: datapath
+    notes: "Refuses the signals, ptrace and writes that would end or alter a protected agent. 162 asserts the refusal from the refused side on a lane claiming tamper-guard (one running a build that arms it, EBPFSENTINEL_AGENT_BIN, with its signed stop as EBPFSENTINEL_AGENT_STOP_HOOK): SIGTERM and SIGKILL from root fail with EPERM and the agent keeps answering, opening its /proc/<pid>/mem fails with EPERM, and the signal is alerted as tamper-signal-refused under tamper_protection; every other lane asserts the community agent reports it unarmed. ebpfsentinel-enterprise/tests/integration/suites/62-enterprise-signed-stop.bats asserts a signed stop ends the agent. Needs the BPF LSM active at boot (lsm=bpf)"
 
   - kind: ebpf_program
     feature: tracepoint-drop-reason

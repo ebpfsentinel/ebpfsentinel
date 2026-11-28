@@ -39,6 +39,22 @@ EBPF_HOST_IP="${EBPF_HOST_IP:-10.200.0.1}"
 EBPF_NS_IP="${EBPF_NS_IP:-10.200.0.2}"
 EBPF_SUBNET="${EBPF_SUBNET:-24}"
 
+# The agent build the datapath suites drive, its warden and its eBPF objects.
+# Each defaults to the community build under target/; a lane that runs the
+# same suites against another build of the agent names that build's files
+# here and changes nothing else. See tests/integration/README.md.
+EBPFSENTINEL_AGENT_BIN="${EBPFSENTINEL_AGENT_BIN:-${PROJECT_ROOT}/target/release/ebpfsentinel-agent}"
+EBPFSENTINEL_WARDEN_BIN="${EBPFSENTINEL_WARDEN_BIN:-$(dirname "$EBPFSENTINEL_AGENT_BIN")/warden}"
+EBPFSENTINEL_EBPF_DIR="${EBPFSENTINEL_EBPF_DIR:-${PROJECT_ROOT}/target/bpfel-unknown-none/release}"
+# A YAML file appended to every configuration prepare_ebpf_config writes, with
+# the same placeholders substituted: the keys a build reads beyond the
+# community ones (its licence, a block it arms). Empty by default.
+EBPFSENTINEL_CONFIG_OVERLAY="${EBPFSENTINEL_CONFIG_OVERLAY:-}"
+# An executable stop_ebpf_agent runs, with the agent's API base URL as its
+# argument, before it signals the agent: the way a build that refuses signals
+# is asked to stop. Empty by default.
+EBPFSENTINEL_AGENT_STOP_HOOK="${EBPFSENTINEL_AGENT_STOP_HOOK:-}"
+
 # Docker image for fallback agent launch
 EBPF_DOCKER_IMAGE="${EBPF_DOCKER_IMAGE:-ebpfsentinel:latest}"
 
@@ -93,8 +109,8 @@ require_tool() {
 
 # _has_local_ebpf - returns 0 if local binary + eBPF programs exist
 _has_local_ebpf() {
-    local ebpf_dir="${PROJECT_ROOT}/target/bpfel-unknown-none/release"
-    [ -x "${PROJECT_ROOT}/target/release/ebpfsentinel-agent" ] && \
+    local ebpf_dir="${EBPFSENTINEL_EBPF_DIR}"
+    [ -x "${EBPFSENTINEL_AGENT_BIN}" ] && \
     [ -d "$ebpf_dir" ] && \
     [ -f "${ebpf_dir}/xdp-firewall" ]
 }
@@ -348,8 +364,8 @@ start_ebpf_agent() {
     # ── Strategy 1: local binary with local eBPF programs ──
     if [ "${FORCE_DOCKER:-false}" != "true" ] && _has_local_ebpf; then
         EBPF_AGENT_VIA_DOCKER="false"
-        export AGENT_BIN="${PROJECT_ROOT}/target/release/ebpfsentinel-agent"
-        export EBPF_PROGRAM_DIR="${PROJECT_ROOT}/target/bpfel-unknown-none/release"
+        export AGENT_BIN="${EBPFSENTINEL_AGENT_BIN}"
+        export EBPF_PROGRAM_DIR="${EBPFSENTINEL_EBPF_DIR}"
         echo "  [strategy] Using local binary: $AGENT_BIN" >&2
 
         # eBPF loads EXCLUSIVELY through a BPF token (a user-namespace feature),
@@ -359,8 +375,7 @@ start_ebpf_agent() {
         # / K8s) does. Run the agent alone and it cannot reach a warden, so it
         # starts in API-only mode (no eBPF). The agent needs unprivileged user
         # namespaces; enable them in the (root, throwaway) VM.
-        local warden
-        warden="$(dirname "$AGENT_BIN")/warden"
+        local warden="${EBPFSENTINEL_WARDEN_BIN}"
         sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
 
         # Launch in a new session via setsid so the processes survive bats tearing
@@ -530,6 +545,9 @@ stop_ebpf_agent() {
         # The container is gone, but the mirrored log stays on disk.
         archive_agent_log "docker"
     else
+        if [ -n "${EBPFSENTINEL_AGENT_STOP_HOOK}" ] && [ -f "$AGENT_PID_FILE" ]; then
+            "${EBPFSENTINEL_AGENT_STOP_HOOK}" "${BASE_URL}" >/dev/null 2>&1 || true
+        fi
         stop_agent 2>/dev/null || true
         # Stop the warden broker started alongside the local-binary agent.
         if [ -f "${AGENT_PID_FILE}.warden" ]; then
@@ -575,7 +593,7 @@ prepare_ebpf_config() {
     local output="${2:-/tmp/ebpfsentinel-test-ebpf-$$.yaml}"
 
     local data_dir="${DATA_DIR:-/tmp/ebpfsentinel-test-data-$$}"
-    local ebpf_dir="${EBPF_PROGRAM_DIR:-${PROJECT_ROOT}/target/bpfel-unknown-none/release}"
+    local ebpf_dir="${EBPF_PROGRAM_DIR:-${EBPFSENTINEL_EBPF_DIR}}"
 
     mkdir -p "$data_dir"
 
@@ -591,6 +609,13 @@ prepare_ebpf_config() {
         -e "s|__HOST_IP__|${host_ip}|g" \
         -e "s|__NS_IP__|${ns_ip}|g" \
         "$fixture" > "$output"
+    if [ -n "${EBPFSENTINEL_CONFIG_OVERLAY}" ]; then
+        printf '\n' >> "$output"
+        sed -e "s|__INTERFACE__|${EBPF_VETH_HOST}|g" \
+            -e "s|__DATA_DIR__|${data_dir}|g" \
+            -e "s|__EBPF_DIR__|${ebpf_dir}|g" \
+            "${EBPFSENTINEL_CONFIG_OVERLAY}" >> "$output"
+    fi
 
     # The agent rejects world-readable config files (they may carry secrets):
     # "config file ... is world-readable (mode 100644)". The default umask

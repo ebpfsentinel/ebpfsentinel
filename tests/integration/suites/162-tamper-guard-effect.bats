@@ -1,0 +1,141 @@
+#!/usr/bin/env bats
+# 162-tamper-guard-effect.bats - what the tamper guard refuses, read from
+# the side of the task it refuses.
+#
+# The suite asserts, where the agent under test arms the guard:
+#
+#   * SIGTERM and SIGKILL sent to the agent by root fail with EPERM, and
+#     the agent is still answering afterwards.
+#   * Opening the agent's /proc/<pid>/mem, an attach-mode access, fails with
+#     EPERM.
+#   * The refused signal is alerted under component tamper_protection with
+#     rule id tamper-signal-refused.
+#
+# The community agent never arms the guard: arming belongs
+# to a build that also brings the signed stop that ends a guarded agent.
+# A lane running such a build (EBPFSENTINEL_AGENT_BIN) claims
+# `tamper-guard`, hands the arming keys through EBPFSENTINEL_CONFIG_OVERLAY
+# and the signed stop through EBPFSENTINEL_AGENT_STOP_HOOK. Every other lane
+# asserts the guard is reported unarmed, so a build that arms it on a lane
+# that does not claim it fails here instead of skipping.
+#
+# Requires: root, kernel >= 6.18, the BPF LSM, jq, python3, ss. Local lane.
+
+load '../lib/helpers'
+load '../lib/ebpf_helpers'
+
+setup_file() {
+    require_root
+    require_kernel 6 18
+    require_tool jq
+    require_tool python3
+    require_tool ss
+
+    export PROJECT_ROOT
+    PROJECT_ROOT="$(find_project_root)"
+    require_ebpf_env
+
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        env_skip "suite 162 signals the agent from beside it (local lane only)"
+    fi
+
+    export DATA_DIR="/tmp/ebpfsentinel-test-data-tamper-$$"
+    mkdir -p "$DATA_DIR"
+
+    stop_ebpf_agent 2>/dev/null || true
+    destroy_test_netns 2>/dev/null || true
+    create_test_netns
+
+    PREPARED_CONFIG="$(prepare_ebpf_config "${FIXTURE_DIR}/config-ebpf-identity-across-hosts.yaml")"
+    export PREPARED_CONFIG
+    start_ebpf_agent "${PREPARED_CONFIG}"
+    wait_for_ebpf_loaded 30 || {
+        stop_ebpf_agent 2>/dev/null || true
+        { echo "eBPF programs not loaded (degraded mode)" >&2; return 1; }
+    }
+
+    # The task serving the API is the agent the guard protects; the
+    # processes that launched it are not.
+    export GUARDED_PID
+    GUARDED_PID="$(ss -Htlnp "sport = :${AGENT_HTTP_PORT}" 2>/dev/null \
+        | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+    [ -n "$GUARDED_PID" ] || { echo "no process holds the API port" >&2; return 1; }
+}
+
+teardown_file() {
+    stop_ebpf_agent 2>/dev/null || true
+    destroy_test_netns 2>/dev/null || true
+    rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-tamper-$$}"
+    rm -f "${PREPARED_CONFIG:-}"
+}
+
+# ── Helpers (suite-local) ───────────────────────────────────────────
+
+# _guard_armed - the agent's own word on the guard, true or false.
+_guard_armed() {
+    api_get /api/v1/ebpf/status |
+        jq -r '[.programs[] | select((.name | gsub("_"; "-")) == "lsm-tamper-guard") | .loaded][0] // false'
+}
+
+# _errno_of <action> <pid> - the errno the attempt failed with, 0 when it
+# went through. Actions: signal-<n>, open-mem.
+_errno_of() {
+    python3 - "$1" "$2" <<'PY'
+import os, sys
+action, pid = sys.argv[1], int(sys.argv[2])
+try:
+    if action.startswith("signal-"):
+        os.kill(pid, int(action.split("-", 1)[1]))
+    elif action == "open-mem":
+        os.close(os.open(f"/proc/{pid}/mem", os.O_RDONLY))
+    print(0)
+except OSError as e:
+    print(e.errno)
+PY
+}
+
+# _require_armed - skip where the lane does not claim the guard; where it
+# does, the guard needs the BPF LSM at boot.
+_require_armed() {
+    lane_claims tamper-guard \
+        || lane_skip tamper-guard "the agent under test does not arm the tamper guard"
+    grep -qw bpf /sys/kernel/security/lsm 2>/dev/null \
+        || lane_skip bpf-lsm "the BPF LSM is not active on this host (lsm=bpf at boot)"
+}
+
+# ── Tests ───────────────────────────────────────────────────────────
+
+@test "a lane that does not claim the guard runs an agent that leaves it unarmed" {
+    if lane_claims tamper-guard; then
+        env_skip "this lane claims the tamper guard; the refusals below are its assertions"
+    fi
+    [ "$(_guard_armed)" = "false" ]
+}
+
+@test "SIGTERM from root is refused with EPERM and the agent keeps answering" {
+    _require_armed
+    [ "$(_guard_armed)" = "true" ]
+    [ "$(_errno_of signal-15 "$GUARDED_PID")" = "1" ]
+    sleep 1
+    kill -0 "$GUARDED_PID"
+    api_get /healthz >/dev/null
+}
+
+@test "SIGKILL from root is refused with EPERM" {
+    _require_armed
+    [ "$(_errno_of signal-9 "$GUARDED_PID")" = "1" ]
+    sleep 1
+    kill -0 "$GUARDED_PID"
+}
+
+@test "opening the agent's memory is refused with EPERM" {
+    _require_armed
+    [ "$(_errno_of open-mem "$GUARDED_PID")" = "1" ]
+}
+
+@test "the refused signal is alerted under tamper_protection" {
+    _require_armed
+    local alert
+    alert="$(wait_for_alert '[.[] | select(.component == "tamper_protection" and .rule_id == "tamper-signal-refused")] | first // empty' 30)"
+    [ -n "$alert" ]
+}
