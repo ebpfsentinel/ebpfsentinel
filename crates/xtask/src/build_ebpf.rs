@@ -70,11 +70,9 @@ const KFUNC_EXPORTS: &[&str] = &[
     "bpf_sock_ops_enable_tx_tstamp",
     "bpf_strcmp",
     "bpf_xdp_ct_lookup",
-    "bpf_xdp_get_xfrm_state",
     "bpf_xdp_metadata_rx_hash",
     "bpf_xdp_metadata_rx_timestamp",
     "bpf_xdp_metadata_rx_vlan_tag",
-    "bpf_xdp_xfrm_state_release",
 ];
 
 // Global functions defined by the eBPF programs. The kernel verifies a function

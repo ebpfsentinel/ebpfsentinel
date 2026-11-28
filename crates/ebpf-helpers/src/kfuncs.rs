@@ -24,8 +24,6 @@
 //! | `bpf_skb_set_fou_encap`         | 6.4    | `int(*)(struct __sk_buff *skb, struct bpf_fou_encap *encap, int type) __ksym;`                                                                   |
 //! | `bpf_dynptr_size`               | 6.5    | `u32(*)(const struct bpf_dynptr *p) __ksym;`                                                                                                     |
 //! | `bpf_xdp_metadata_rx_vlan_tag`  | 6.8    | `int(*)(const struct xdp_md *ctx, __be16 *vlan_proto, u16 *vlan_tci) __ksym;`                                                                    |
-//! | `bpf_xdp_get_xfrm_state`        | 6.8    | `struct xfrm_state *(*)(struct xdp_md *ctx, struct bpf_xfrm_state_opts *opts, u32 opts__sz) __ksym;`                                             |
-//! | `bpf_xdp_xfrm_state_release`    | 6.8    | `void(*)(struct xfrm_state *x) __ksym;`                                                                                                          |
 //! | `bpf_copy_from_user_task_str`   | 6.15   | `int(*)(void *dst, u32 dst__sz, const void __user *unsafe_ptr__ign, struct task_struct *tsk, u64 flags) __ksym;`                                 |
 //! | `bpf_cast_to_kern_ctx`          | 6.2    | `void *(*)(void *obj) __ksym;`                                                                                                                   |
 //! | `bpf_sock_ops_enable_tx_tstamp` | 6.15   | `int(*)(struct bpf_sock_ops_kern *skops, u64 flags) __ksym;`                                                                                     |
@@ -37,7 +35,7 @@
 //! | `bpf_strcmp`                    | 6.17   | `int(*)(const char *s1__ign, const char *s2__ign) __ksym;`                                                                                       |
 //!
 //! Kfuncs annotated with `KF_ACQUIRE | KF_RET_NULL` (notably
-//! `bpf_xdp_get_xfrm_state`) must pair every successful call with a
+//! `bpf_xdp_ct_lookup`) must pair every successful call with a
 //! release kfunc on every program path, or the verifier will reject
 //! the program with a reference leak error. The safe wrappers in this
 //! module enforce the pairing via `Drop`-like helper closures.
@@ -64,11 +62,6 @@ pub struct file {
 
 #[repr(C)]
 pub struct cgroup {
-    _unused: [u8; 0],
-}
-
-#[repr(C)]
-pub struct xfrm_state {
     _unused: [u8; 0],
 }
 
@@ -304,21 +297,6 @@ impl BpfCtOpts {
     }
 }
 
-/// Options struct passed to `bpf_xdp_get_xfrm_state` - stable layout
-/// from kernel 6.8 `include/uapi/linux/bpf.h` (`bpf_xfrm_state_opts`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct bpf_xfrm_state_opts {
-    pub error: i32,
-    pub netns_id: i32,
-    pub mark: u32,
-    pub daddr: [u8; 16],
-    pub spi: u32,
-    pub proto: u8,
-    pub family: u16,
-    pub reserved: u8,
-}
-
 // ── kfunc extern declarations ─────────────────────────────────────
 //
 // These are only emitted for the BPF target so the host build does
@@ -350,19 +328,6 @@ unsafe extern "C" {
     /// `-EOPNOTSUPP` when the driver lacks hardware timestamping.
     pub fn bpf_xdp_metadata_rx_timestamp(ctx: *const core::ffi::c_void, timestamp: *mut u64)
     -> i32;
-
-    /// Look up the `xfrm_state` matching the packet. Kernel 6.8.
-    /// `KF_ACQUIRE | KF_RET_NULL` - pair with
-    /// [`bpf_xdp_xfrm_state_release`].
-    pub fn bpf_xdp_get_xfrm_state(
-        ctx: *mut core::ffi::c_void,
-        opts: *mut bpf_xfrm_state_opts,
-        opts_sz: u32,
-    ) -> *mut xfrm_state;
-
-    /// Release the `xfrm_state*` acquired via
-    /// [`bpf_xdp_get_xfrm_state`].
-    pub fn bpf_xdp_xfrm_state_release(x: *mut xfrm_state);
 
     /// Move the first `len` bytes of a frame larger than one buffer into
     /// its first buffer. Kernel 6.18. Returns `0` on success, `-EINVAL`
@@ -554,8 +519,6 @@ unsafe extern "C" {
 #[cfg(not(target_arch = "bpf"))]
 #[allow(clippy::missing_safety_doc)]
 pub mod host_stubs {
-    use super::{bpf_xfrm_state_opts, xfrm_state};
-
     /// `-ENOTSUP` hardcoded (95 on Linux) so the host build does not
     /// drag in a `libc` dependency.
     const ENOTSUP_NEG: i32 = -95;
@@ -672,16 +635,6 @@ pub mod host_stubs {
         }
         0
     }
-
-    pub unsafe fn bpf_xdp_get_xfrm_state(
-        _ctx: *mut core::ffi::c_void,
-        _opts: *mut bpf_xfrm_state_opts,
-        _opts_sz: u32,
-    ) -> *mut xfrm_state {
-        core::ptr::null_mut()
-    }
-
-    pub unsafe fn bpf_xdp_xfrm_state_release(_x: *mut xfrm_state) {}
 
     // ── Kernel 6.4/6.5 dynptr stubs ──
 
@@ -1144,41 +1097,6 @@ pub unsafe fn sock_ops_enable_tx_tstamp(kern: *mut core::ffi::c_void) -> Result<
     if rc == 0 { Ok(()) } else { Err(rc) }
 }
 
-/// Look up the `xfrm_state` for the packet and hand it to `f`; the
-/// state is released automatically when `f` returns.
-///
-/// # Safety
-/// `ctx` must point to a live `xdp_md`.
-#[inline(always)]
-pub unsafe fn with_xdp_xfrm_state<F, R>(
-    ctx: *mut core::ffi::c_void,
-    opts: &mut bpf_xfrm_state_opts,
-    f: F,
-) -> Option<R>
-where
-    F: FnOnce(*mut xfrm_state) -> R,
-{
-    #[allow(clippy::cast_possible_truncation)]
-    let opts_sz = core::mem::size_of::<bpf_xfrm_state_opts>() as u32;
-    #[cfg(target_arch = "bpf")]
-    let x = unsafe { bpf_xdp_get_xfrm_state(ctx, opts as *mut _, opts_sz) };
-    #[cfg(not(target_arch = "bpf"))]
-    let x = unsafe { host_stubs::bpf_xdp_get_xfrm_state(ctx, opts as *mut _, opts_sz) };
-    if x.is_null() {
-        return None;
-    }
-    let result = f(x);
-    #[cfg(target_arch = "bpf")]
-    unsafe {
-        bpf_xdp_xfrm_state_release(x);
-    }
-    #[cfg(not(target_arch = "bpf"))]
-    unsafe {
-        host_stubs::bpf_xdp_xfrm_state_release(x);
-    }
-    Some(result)
-}
-
 // ── Dynptr safe wrappers ─────────────────────────────────────────
 //
 // A `bpf_dynptr` is a kernel-managed opaque stack object that must
@@ -1608,17 +1526,6 @@ pub unsafe fn skb_set_fou_encap(
 #[cfg(all(test, not(target_arch = "bpf")))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn xfrm_state_opts_layout_is_stable() {
-        // Size check guards against accidental drift when bumping the
-        // struct fields. Kernel 6.8 `bpf_xfrm_state_opts` adds
-        // trailing padding to align to 4 bytes; Rust reproduces the
-        // same 40-byte layout. If this ever diverges from the kernel
-        // BTF type, the bpf verifier rejects the program at load
-        // time with `invalid func unknown#…`.
-        assert_eq!(core::mem::size_of::<bpf_xfrm_state_opts>(), 40);
-    }
 
     #[test]
     fn host_stub_vlan_returns_none() {

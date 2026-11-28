@@ -47,8 +47,8 @@ use ebpf_common::{
     },
 };
 use ebpf_helpers::kfuncs::{
-    BpfCtOpts, CtTuple, bpf_xfrm_state_opts, kill_flow_via_xdp_ct, with_xdp_ct_lookup,
-    with_xdp_xfrm_state, xdp_frame_size, xdp_rx_hash, xdp_rx_timestamp, xdp_rx_vlan_tag,
+    BpfCtOpts, CtTuple, kill_flow_via_xdp_ct, with_xdp_ct_lookup, xdp_frame_size, xdp_rx_hash,
+    xdp_rx_timestamp, xdp_rx_vlan_tag,
 };
 use ebpf_helpers::net::{
     ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, IPV6_HDR_LEN, IcmpHdr, Ipv6Hdr, PROTO_ICMPV6, PROTO_TCP,
@@ -901,7 +901,7 @@ unsafe extern "C" fn scan_rule_v6(index: u32, ctx: *mut c_void) -> i64 {
 pub fn xdp_firewall(ctx: XdpContext) -> u32 {
     // Capture the trusted XDP context pointer by value in the entry frame,
     // where `ctx` is owned (guaranteed `PTR_TO_CTX` with the trusted flag).
-    // The `KF_TRUSTED_ARGS` kfuncs (conntrack, xfrm, dynptr, RX-metadata)
+    // The `KF_TRUSTED_ARGS` kfuncs (conntrack, dynptr, RX-metadata)
     // require that trusted ctx as arg#0. Reloading the pointer from a
     // `&XdpContext` inside an outlined subprogram keeps `PTR_TO_CTX` (so
     // helpers and context field reads still work) but drops the trusted
@@ -1323,32 +1323,6 @@ fn process_firewall_v4(
         }
         _ => (0u16, 0u16),
     };
-
-    // ESP/AH IPsec detection via bpf_xdp_get_xfrm_state kfunc.
-    // When the packet is ESP (proto 50) or AH (proto 51), parse the
-    // SPI from the L4 header and look up the xfrm_state in the SAD.
-    // A successful lookup means the packet is IPsec-protected.
-    if protocol == IpProto::Esp || protocol == IpProto::Ah {
-        if let Ok(spi_ptr) = unsafe { ptr_at::<u32>(ctx, l4_offset) } {
-            let spi = u32::from_be(unsafe { *spi_ptr });
-            let mut opts = bpf_xfrm_state_opts {
-                error: 0,
-                netns_id: 0,
-                mark: 0,
-                daddr: [0u8; 16],
-                spi,
-                proto: protocol as u8,
-                family: 2, // AF_INET
-                reserved: 0,
-            };
-            // Write dst IP into daddr (first 4 bytes, network order).
-            let dst_be = unsafe { (*ipv4hdr).dst_addr };
-            opts.daddr[..4].copy_from_slice(&dst_be);
-            let _ipsec_hit = unsafe { with_xdp_xfrm_state(ctx_raw, &mut opts, |_xs| true) };
-            // TODO(future): surface _ipsec_hit via PacketEvent or
-            // firewall rule matcher for IPsec-aware allow/deny.
-        }
-    }
 
     let src_addr = [src_ip, 0, 0, 0];
     let dst_addr = [dst_ip, 0, 0, 0];
@@ -2467,10 +2441,6 @@ fn process_firewall_v6(
     let vtcfl = u32::from_be(unsafe { (*ipv6hdr)._vtcfl });
     let traffic_class = ((vtcfl >> 20) & 0xFF) as u8;
     let dscp = traffic_class >> 2;
-
-    // NOTE: IPsec/XFRM state detection (bpf_skb_get_xfrm_state) requires TC
-    // classifier context. The IPv6 extension header parser already handles ESP
-    // (proto 50) as a terminal header - see the skip_ipv6_ext_headers fix.
 
     // Skip IPv6 extension headers to find the actual L4 protocol.
     let (next_hdr, l4_offset) =
