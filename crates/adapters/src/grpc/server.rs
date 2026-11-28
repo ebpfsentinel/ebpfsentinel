@@ -7,6 +7,7 @@ use infrastructure::config::PqMode;
 
 use domain::alert::entity::Alert;
 use ports::secondary::auth_provider::AuthProvider;
+use ports::secondary::metrics_port::MetricsPort;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio_rustls::TlsAcceptor;
@@ -124,8 +125,11 @@ fn apply_keepalive(stream: &TcpStream, keepalive: Duration) {
 /// When `tls_config` is `Some`, the server terminates TLS (NFR9).
 /// When `auth_provider` is `Some`, the `AlertStreamService` is wrapped with
 /// a JWT interceptor. Health service is always unauthenticated.
+/// `metrics` counts the alerts a subscriber missed by falling behind.
+#[allow(clippy::too_many_arguments)] // each is one setting of the listener
 pub async fn run_grpc_server(
     alert_tx: broadcast::Sender<Alert>,
+    metrics: Arc<dyn MetricsPort>,
     bind_address: &str,
     port: u16,
     auth_provider: Option<Arc<dyn AuthProvider>>,
@@ -142,7 +146,7 @@ pub async fn run_grpc_server(
         .await;
 
     // Alert streaming service
-    let alert_service = AlertStreamServiceImpl::new(alert_tx);
+    let alert_service = AlertStreamServiceImpl::new(alert_tx, metrics);
 
     let mut builder = Server::builder()
         .timeout(Duration::from_secs(30))

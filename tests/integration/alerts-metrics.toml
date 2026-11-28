@@ -16,8 +16,8 @@ reason = "raised only by the enterprise ML engine through Alert::from_ml_anomaly
 [component."share_writes"]
 suites = ["85"]
 
-[component."tamper_protection"]
-reason = "armed only by enterprise tamper protection; the OSS agent never refuses a tamper attempt on its own"
+[metric."alerts_grpc_missed"]
+reason = "counted only when a gRPC alert-stream subscriber reads slower than the broadcast channel fills; no lane holds a client back on demand, and the alert stream service's unit test drives a lagging subscriber through the registry"
 
 [metric."audit_failures"]
 reason = "counted only when the redb audit store or the log sink refuses a write, an I/O error or a full disk; no lane breaks the disk under a running agent"

@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Held to the agent's floor and to the published releases
         run: python3 tests/integration/scripts/check-kernel-matrix.py --online
 
@@ -58,7 +58,7 @@ jobs:
     runs-on: [self-hosted, linux, vagrant]
     timeout-minutes: 1440
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run the matrix
         env:
@@ -77,7 +77,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kernel-matrix
           path: ${{ runner.temp }}/kernel-matrix
@@ -98,7 +98,7 @@ jobs:
     timeout-minutes: 240
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run the preview tier
         run: bash tests/integration/scripts/run-kernel-matrix.sh --tiers preview --out "$RUNNER_TEMP/kernel-preview"
@@ -109,7 +109,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kernel-preview
           path: ${{ runner.temp }}/kernel-preview

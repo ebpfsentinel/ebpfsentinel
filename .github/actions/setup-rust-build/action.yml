@@ -18,10 +18,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       if: inputs.toolchain-components == ''
 
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       if: inputs.toolchain-components != ''
       with:
         components: ${{ inputs.toolchain-components }}
@@ -46,16 +46,16 @@ runs:
 
     # @master rather than @nightly: the alias tags install their own channel,
     # and what this needs is the dated one the step above read.
-    - uses: dtolnay/rust-toolchain@master
+    - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       if: inputs.install-nightly == 'true'
       with:
         toolchain: ${{ steps.ebpf-toolchain.outputs.channel }}
         components: rust-src
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       if: inputs.cache-shared-key == ''
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       if: inputs.cache-shared-key != ''
       with:
         shared-key: ${{ inputs.cache-shared-key }}

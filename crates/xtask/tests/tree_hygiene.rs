@@ -642,3 +642,117 @@ fn a_shell_test_of_the_running_kernel_is_held_to_the_floor() {
         None
     );
 }
+
+/// Every workflow and composite action under `.github`, read from disk so a
+/// file not yet committed is held to the rule too.
+fn workflow_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            workflow_files(&path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "yml" || e == "yaml")
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// The reference a `uses:` line names when it is a third-party action not
+/// pinned to a commit.
+///
+/// A `./` path resolves to the calling commit, and our own reusable workflows
+/// are called by their `v<major>` tag because the signing identity is that
+/// tag; everything else names a 40-hex commit.
+fn unpinned_action(line: &str) -> Option<&str> {
+    let rest = line
+        .trim_start()
+        .trim_start_matches('-')
+        .trim_start()
+        .strip_prefix("uses:")?;
+    let reference = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c| c == '"' || c == '\'');
+    if reference.starts_with("./") {
+        return None;
+    }
+    let Some((name, version)) = reference.split_once('@') else {
+        return Some(reference);
+    };
+    let pinned = version.len() == 40
+        && version
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let our_tag = name.starts_with("ebpfsentinel/")
+        && version
+            .strip_prefix('v')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (!(pinned || our_tag)).then_some(reference)
+}
+
+#[test]
+fn the_pin_reading_tells_a_commit_from_a_tag() {
+    let sha = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+    assert_eq!(
+        unpinned_action(&format!("      - uses: actions/checkout@{sha} # v7.0.1")),
+        None
+    );
+    assert_eq!(
+        unpinned_action("      - uses: actions/checkout@v7"),
+        Some("actions/checkout@v7")
+    );
+    assert_eq!(
+        unpinned_action("        uses: dtolnay/rust-toolchain@stable"),
+        Some("dtolnay/rust-toolchain@stable")
+    );
+    assert_eq!(
+        unpinned_action("      - uses: ./.github/actions/stamp-version"),
+        None
+    );
+    let ours = "    uses: ebpfsentinel/ebpfsentinel-release/.github/workflows/sign-image.yml@v1";
+    assert_eq!(unpinned_action(ours), None);
+    assert_eq!(unpinned_action("      # uses: actions/checkout@v7"), None);
+}
+
+#[test]
+fn third_party_actions_are_pinned_to_a_commit() {
+    let root = workspace_root();
+    let github = root.join(".github");
+    let mut files = Vec::new();
+    workflow_files(&github, &mut files);
+    assert!(
+        !files.is_empty(),
+        "the scan found no workflow under {}, so it was asserting nothing",
+        github.display()
+    );
+
+    let mut offences: Vec<String> = Vec::new();
+    for path in &files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for (number, line) in text.lines().enumerate() {
+            if let Some(reference) = unpinned_action(line) {
+                offences.push(format!(
+                    "{}:{}: {reference}",
+                    path.strip_prefix(&root).unwrap_or(path).display(),
+                    number + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        offences.is_empty(),
+        "a third-party action is pinned to a 40-hex commit with its tag in a \
+         comment (`owner/repo@<sha> # vX.Y.Z`), since a tag can be moved under \
+         the workflow that names it:\n{}",
+        offences.join("\n")
+    );
+}

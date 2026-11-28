@@ -26,9 +26,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       # The one place the eBPF nightly date is written is the toolchain file
       # beside the programs. Reading it here keeps a runner from building the
@@ -48,7 +48,7 @@ jobs:
 
       # @master rather than @nightly: the alias tags install their own channel,
       # and what this needs is the dated one the step above read.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.ebpf-toolchain.outputs.channel }}
           components: rust-src
@@ -57,7 +57,7 @@ jobs:
       # target dir now, and a clean build of the whole set takes a couple of
       # minutes - not worth carrying a cache keyed on a single program's lock
       # file, which would go stale for the other fifteen.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: .
 
@@ -183,7 +183,7 @@ jobs:
           fi
           sudo env EBPFSENTINEL_EBPF_DIR="$EBPFSENTINEL_EBPF_DIR" "$binary" --nocapture --test-threads=1
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ebpf-programs
           # The build stages every program here, so the artifact carries the

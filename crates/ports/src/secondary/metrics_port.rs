@@ -273,6 +273,10 @@ pub trait AlertMetrics: Send + Sync {
     /// Called by the SSE handler on connect / disconnect to keep the
     /// `ebpfsentinel_alerts_sse_subscribers` gauge accurate.
     fn set_alerts_sse_subscribers(&self, _count: i64) {}
+
+    /// Add the alerts a gRPC alert-stream subscriber missed because it read
+    /// slower than the broadcast channel filled, which ends its stream.
+    fn record_grpc_alerts_missed(&self, _count: u64) {}
 }
 
 // ── IPS metrics ────────────────────────────────────────────────────

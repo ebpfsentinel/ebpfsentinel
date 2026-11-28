@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
 use domain::alert::entity::Alert;
 use domain::common::entity::Severity;
+use ports::secondary::metrics_port::MetricsPort;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tonic::{Request, Response, Status};
 
 use crate::grpc::proto;
@@ -178,14 +182,29 @@ fn parse_min_severity(s: &str) -> u8 {
 ///
 /// Subscribes to a broadcast channel of domain `Alert`s and streams
 /// them to connected clients with optional severity/component filtering.
+///
+/// A subscriber that reads slower than the channel fills loses the alerts
+/// the channel overwrote. Those are counted, and the stream ends with
+/// `DATA_LOSS` saying how many, so the client knows to subscribe again and
+/// backfill from `GET /api/v1/alerts` rather than carry on with a hole it
+/// cannot see.
 pub struct AlertStreamServiceImpl {
     alert_tx: broadcast::Sender<Alert>,
+    metrics: Arc<dyn MetricsPort>,
 }
 
 impl AlertStreamServiceImpl {
-    pub fn new(alert_tx: broadcast::Sender<Alert>) -> Self {
-        Self { alert_tx }
+    pub fn new(alert_tx: broadcast::Sender<Alert>, metrics: Arc<dyn MetricsPort>) -> Self {
+        Self { alert_tx, metrics }
     }
+}
+
+/// The status a lagging subscriber's stream ends with.
+fn missed_alerts_status(missed: u64) -> Status {
+    Status::data_loss(format!(
+        "this subscriber fell behind the alert stream and missed {missed} alerts; \
+         subscribe again and backfill from GET /api/v1/alerts"
+    ))
 }
 
 #[tonic::async_trait]
@@ -226,6 +245,7 @@ impl AlertStreamService for AlertStreamServiceImpl {
 
         let rx = self.alert_tx.subscribe();
         let stream = BroadcastStream::new(rx);
+        let metrics = Arc::clone(&self.metrics);
 
         let output = tokio_stream::StreamExt::filter_map(stream, move |result| {
             match result {
@@ -256,9 +276,13 @@ impl AlertStreamService for AlertStreamServiceImpl {
                     }
                     Some(Ok(alert_to_event(&alert)))
                 }
-                Err(_) => {
-                    // Lagged - skip missed messages silently
-                    None
+                Err(BroadcastStreamRecvError::Lagged(missed)) => {
+                    // tonic ends a server stream on its first error item and
+                    // sends the status as the trailers, so this is the last
+                    // thing the client reads.
+                    metrics.record_grpc_alerts_missed(missed);
+                    tracing::warn!(missed, "gRPC alert-stream subscriber fell behind");
+                    Some(Err(missed_alerts_status(missed)))
                 }
             }
         });
@@ -270,8 +294,16 @@ impl AlertStreamService for AlertStreamServiceImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::AgentMetrics;
     use domain::common::entity::{DomainMode, RuleId};
     use tokio_stream::StreamExt;
+
+    fn service(tx: &broadcast::Sender<Alert>) -> (AlertStreamServiceImpl, Arc<AgentMetrics>) {
+        let metrics = Arc::new(AgentMetrics::new());
+        let svc =
+            AlertStreamServiceImpl::new(tx.clone(), Arc::clone(&metrics) as Arc<dyn MetricsPort>);
+        (svc, metrics)
+    }
 
     fn make_alert(component: &str, severity: Severity, rule_id: &str) -> Alert {
         Alert {
@@ -555,7 +587,7 @@ mod tests {
     #[tokio::test]
     async fn stream_alerts_receives_broadcast() {
         let (tx, _rx) = broadcast::channel::<Alert>(16);
-        let svc = AlertStreamServiceImpl::new(tx.clone());
+        let (svc, _metrics) = service(&tx);
 
         let request = Request::new(proto::StreamAlertsRequest {
             min_severity: String::new(),
@@ -579,7 +611,7 @@ mod tests {
     #[tokio::test]
     async fn stream_filters_by_severity() {
         let (tx, _rx) = broadcast::channel::<Alert>(16);
-        let svc = AlertStreamServiceImpl::new(tx.clone());
+        let (svc, _metrics) = service(&tx);
 
         let request = Request::new(proto::StreamAlertsRequest {
             min_severity: "high".to_string(),
@@ -605,7 +637,7 @@ mod tests {
     #[tokio::test]
     async fn stream_filters_by_component() {
         let (tx, _rx) = broadcast::channel::<Alert>(16);
-        let svc = AlertStreamServiceImpl::new(tx.clone());
+        let (svc, _metrics) = service(&tx);
 
         let request = Request::new(proto::StreamAlertsRequest {
             min_severity: String::new(),
@@ -627,5 +659,37 @@ mod tests {
         let event = stream.next().await.unwrap().unwrap();
         assert_eq!(event.component, "dlp");
         assert_eq!(event.rule_id, "dlp-001");
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_that_falls_behind_is_counted_and_told() {
+        let (tx, _rx) = broadcast::channel::<Alert>(2);
+        let (svc, metrics) = service(&tx);
+
+        let request = Request::new(proto::StreamAlertsRequest {
+            min_severity: String::new(),
+            component: String::new(),
+            mitre_tactic: String::new(),
+            mitre_technique_id: String::new(),
+        });
+        let response = svc.stream_alerts(request).await.unwrap();
+        let mut stream = response.into_inner();
+
+        // Five alerts into a channel of two before the subscriber reads:
+        // the first three are overwritten.
+        for n in 0..5 {
+            tx.send(make_alert("ids", Severity::High, &format!("ids-{n}")))
+                .unwrap();
+        }
+
+        let status = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DataLoss);
+        assert!(status.message().contains("missed 3 alerts"));
+
+        let encoded = metrics.encode();
+        assert!(
+            encoded.contains("\nebpfsentinel_alerts_grpc_missed_total 3\n"),
+            "the missed alerts were not counted:\n{encoded}"
+        );
     }
 }

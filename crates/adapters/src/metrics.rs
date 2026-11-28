@@ -475,6 +475,8 @@ pub struct AgentMetrics {
     /// Live SSE alert-stream subscriber count. Set by handler on
     /// connect / disconnect.
     pub alerts_sse_subscribers: Gauge,
+    /// Alerts gRPC alert-stream subscribers missed by falling behind.
+    pub alerts_grpc_missed_total: Counter,
     pub ips_blacklist_size: Gauge,
     pub ips_blocks_total: Counter,
     /// Auto-response enforcements applied, by the policy that matched.
@@ -854,6 +856,13 @@ impl AgentMetrics {
             "alerts_sse_subscribers",
             "Current number of SSE alert-stream subscribers",
             alerts_sse_subscribers.clone(),
+        );
+
+        let alerts_grpc_missed_total = Counter::default();
+        registry.register(
+            "alerts_grpc_missed",
+            "Alerts gRPC alert-stream subscribers missed by falling behind",
+            alerts_grpc_missed_total.clone(),
         );
 
         let ips_blacklist_size = Gauge::default();
@@ -1516,6 +1525,7 @@ impl AgentMetrics {
             zone_packets_total,
             alert_sender_circuit_state,
             alerts_sse_subscribers,
+            alerts_grpc_missed_total,
             ips_blacklist_size,
             ips_blocks_total,
             auto_responses_total,
@@ -2079,6 +2089,10 @@ impl AlertMetrics for AgentMetrics {
 
     fn set_alerts_sse_subscribers(&self, count: i64) {
         self.alerts_sse_subscribers.set(count);
+    }
+
+    fn record_grpc_alerts_missed(&self, count: u64) {
+        self.alerts_grpc_missed_total.inc_by(count);
     }
 }
 
@@ -3264,6 +3278,7 @@ mod tests {
         ("alerts_dropped", "counter"),
         ("alerts_export_failures", "counter"),
         ("alerts_exported", "counter"),
+        ("alerts_grpc_missed", "counter"),
         ("alerts_sse_subscribers", "gauge"),
         ("audit_events", "counter"),
         ("audit_failures", "counter"),

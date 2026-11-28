@@ -2156,6 +2156,7 @@ pub async fn run(
     let grpc_port = config.agent.grpc_port;
     let grpc_bind = config.agent.bind_address.clone();
     let grpc_stream_tx = alert_stream_tx.clone();
+    let grpc_metrics = Arc::clone(&metrics) as Arc<dyn MetricsPort>;
     let grpc_shutdown = cancel_token.clone();
     let grpc_tls = if config.agent.tls.enabled {
         let cert_pem = std::fs::read(&config.agent.tls.cert_path)?;
@@ -2173,6 +2174,7 @@ pub async fn run(
     let grpc_handle = tokio::spawn(async move {
         if let Err(e) = run_grpc_server(
             grpc_stream_tx,
+            grpc_metrics,
             &grpc_bind,
             grpc_port,
             grpc_auth,
@@ -5406,8 +5408,8 @@ fn is_safe_probe_target(target: &str) -> bool {
 /// - `BPF_TOKEN_CREATE` + `BPF_F_TOKEN_FD` (6.9) - container-aware
 ///   least-privilege loading
 /// - `bpf_task_get_cgroup1` kfunc (6.8) - cgroup1 inode enrichment
-/// - `bpf_xdp_metadata_rx_vlan_tag` / `bpf_xdp_get_xfrm_state` /
-///   `bpf_iter_css_task` kfuncs (6.7 / 6.8)
+/// - `bpf_xdp_metadata_rx_vlan_tag` / `bpf_iter_css_task` kfuncs
+///   (6.7 / 6.8)
 /// - netfilter conntrack lookup / alloc / NAT delegation kfuncs
 ///   (5.18 / 6.0 / 6.1) consumed via `ebpf_helpers::kfuncs`
 /// - dynptr skb / xdp slice helpers (6.4 / 6.5)
