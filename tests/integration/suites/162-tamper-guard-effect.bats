@@ -7,7 +7,10 @@
 #   * SIGTERM and SIGKILL sent to the agent by root fail with EPERM, and
 #     the agent is still answering afterwards.
 #   * Opening the agent's /proc/<pid>/mem, an attach-mode access, fails with
-#     EPERM.
+#     EACCES, and the refusal is alerted under rule id tamper-trace-refused.
+#     The open never answers EPERM: mm_access folds ptrace_may_access, a
+#     boolean, into -EACCES, so the alert is what names the guard as the
+#     refuser rather than another check on the way.
 #   * The refused signal is alerted under component tamper_protection with
 #     rule id tamper-signal-refused.
 #
@@ -128,9 +131,12 @@ _require_armed() {
     kill -0 "$GUARDED_PID"
 }
 
-@test "opening the agent's memory is refused with EPERM" {
+@test "opening the agent's memory is refused with EACCES and alerted as a trace" {
     _require_armed
-    [ "$(_errno_of open-mem "$GUARDED_PID")" = "1" ]
+    [ "$(_errno_of open-mem "$GUARDED_PID")" = "13" ]
+    local alert
+    alert="$(wait_for_alert '[.[] | select(.component == "tamper_protection" and .rule_id == "tamper-trace-refused")] | first // empty' 30)"
+    [ -n "$alert" ]
 }
 
 @test "the refused signal is alerted under tamper_protection" {

@@ -82,6 +82,13 @@ PY
         { echo "eBPF programs not loaded (degraded mode)" >&2; return 1; }
     }
     mkdir -p "/sys/fs/cgroup/${SELECTED}" "/sys/fs/cgroup/${BYSTANDER}"
+    # A lane arming the redirect selects the cgroup by a selector the agent
+    # re-resolves every second; the cgroups exist only from here, so the
+    # first connect waits two of those periods rather than racing the next
+    # resolution.
+    if lane_claims connect-redirect; then
+        sleep 3
+    fi
 }
 
 teardown_file() {
