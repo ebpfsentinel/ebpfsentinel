@@ -10,6 +10,13 @@ metadata:
     {{- . | nindent 4 }}
   {{- end }}
 data:
+  {{- if .Values.daemonset.bgpDaemon.repository }}
+  # What the BIRD sidecar starts on: no session and no route, until the agent
+  # pushes the configuration loadbalancer.announce.bgp describes.
+  bird.conf: |
+    log stderr all;
+    protocol device {}
+  {{- end }}
   config.yaml: |
     {{- if .Values.configOverride }}
     {{ .Values.configOverride | nindent 4 }}

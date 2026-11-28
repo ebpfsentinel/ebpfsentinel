@@ -159,6 +159,23 @@ services:
         source: /etc/machine-id
         target: /etc/machine-id
         read_only: true
+      # On a hypervisor host, the records that name its guests: uncomment the
+      # lines of the hypervisor this host runs. Proxmox keeps a file per CT
+      # and per VM, libvirt a status file per running domain, Incus answers
+      # on its socket. The agent reads them as uid 65534: a file or socket
+      # that uid may not open, directly or through a group named in
+      # `group_add`, is read as absent.
+      # - /etc/pve/lxc:/etc/pve/lxc:ro
+      # - /etc/pve/qemu-server:/etc/pve/qemu-server:ro
+      # - /run/libvirt/qemu:/run/libvirt/qemu:ro
+      # - /var/lib/incus/unix.socket:/var/lib/incus/unix.socket:ro
+      # BGP announcement of the VIPs (`loadbalancer.announce.bgp`): the agent
+      # writes BIRD's configuration into this directory and drives it over
+      # the control socket there. BIRD runs on the host as
+      # `bird -f -c <base> -s /run/bird/bird.ctl -u 65534 -g 65534`, the
+      # directory owned by 65534, so the socket is one the agent may dial
+      # and the file one BIRD may read.
+      # - /run/bird:/run/bird
       # A container's /sys is read-only: the delegated bpffs is mounted here.
       - type: tmpfs
         target: /sys/fs/bpf

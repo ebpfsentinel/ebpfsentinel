@@ -296,6 +296,22 @@ daemonset:
     # a node that has no /etc/machine-id, where the mount would keep the pod
     # from starting; the identifier is then random and lives with the state.
     machineId: true
+  # -- BGP announcement of the VIPs (`loadbalancer.announce.bgp` in
+  # `configOverride`). The agent speaks no BGP: it writes the whole
+  # configuration of a BIRD 2 daemon run beside it and drives it over its
+  # control socket. With `repository` set, the pod runs that daemon as a
+  # sidecar sharing `/run/bird` with the agent, started on a base
+  # configuration with no session and dropping to the agent's uid, so the
+  # socket is one the agent may dial and the file it writes one BIRD may read.
+  # No BIRD image is published under this project's name: name the one your
+  # estate trusts. Empty runs none.
+  bgpDaemon:
+    # -- BIRD 2 image repository; empty runs no daemon
+    repository: ""
+    # -- BIRD image tag
+    tag: ""
+    # -- BIRD image pull policy
+    pullPolicy: IfNotPresent
   # -- Extra volume mounts (e.g., GeoIP database, TLS certs)
   extraVolumeMounts: []
   # -- Extra volumes

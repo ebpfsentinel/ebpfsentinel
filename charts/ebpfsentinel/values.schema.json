@@ -127,6 +127,15 @@
         "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
         "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "extraEnv": { "type": "array" },
+        "bgpDaemon": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+          }
+        },
         "extraVolumeMounts": { "type": "array" },
         "extraVolumes": { "type": "array" },
         "extraContainers": { "type": "array" },

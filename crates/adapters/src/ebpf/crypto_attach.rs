@@ -27,19 +27,57 @@ use super::kfunc_attach;
 use super::loader::EbpfLoader;
 use super::map_store::MapStore;
 
-/// Directories a host keeps its shared libraries in, read when no running
-/// process maps a crypto library yet, so the first process that does is
-/// counted from its first call.
+/// Directories a host keeps its shared libraries in, relative to the host's
+/// root, read when no running process maps a crypto library yet, so the
+/// first process that does is counted from its first call.
 const SYSTEM_LIBRARY_DIRS: &[&str] = &[
-    "/usr/lib/x86_64-linux-gnu",
-    "/usr/lib/aarch64-linux-gnu",
-    "/lib/x86_64-linux-gnu",
-    "/lib/aarch64-linux-gnu",
-    "/usr/lib64",
-    "/lib64",
-    "/usr/lib",
-    "/lib",
+    "usr/lib/x86_64-linux-gnu",
+    "usr/lib/aarch64-linux-gnu",
+    "lib/x86_64-linux-gnu",
+    "lib/aarch64-linux-gnu",
+    "usr/lib64",
+    "lib64",
+    "usr/lib",
+    "lib",
 ];
+
+/// The roots the host's library directories are read under. The first is
+/// the host's root as its first process sees it, through the procfs the
+/// agent reads: in a container that is the mounted host procfs, so the
+/// host's libraries are read and never the image's own. Where that procfs
+/// is the agent's own, the agent runs on the host and its root is the
+/// host's, read directly too, since an agent without the right to follow
+/// another process's root can still read its own.
+fn host_library_roots(proc_root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![proc_root.join("1").join("root")];
+    if proc_root == Path::new("/proc") {
+        roots.push(PathBuf::from("/"));
+    }
+    roots
+}
+
+/// The crypto library files the host keeps in its library directories,
+/// under each root of [`host_library_roots`].
+fn host_library_files(proc_root: &Path, markers: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in host_library_roots(proc_root) {
+        for dir in SYSTEM_LIBRARY_DIRS {
+            let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if markers.iter().any(|m| name.starts_with(m)) {
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    out
+}
 
 /// What the agent can say about the crypto call counter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -242,7 +280,8 @@ impl CryptoAttacher {
     }
 
     /// Library files to consider: those running processes map, opened
-    /// through each process's root, then the host's library directories.
+    /// through each process's root, then the host's library directories,
+    /// opened through the host's root.
     fn candidates(&self) -> Vec<(AttachPath, std::fs::Metadata)> {
         let markers = library_markers();
         let mut out = Vec::new();
@@ -271,22 +310,9 @@ impl CryptoAttacher {
                 }
             }
         }
-        for dir in SYSTEM_LIBRARY_DIRS {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if !markers.iter().any(|m| name.starts_with(m)) {
-                    continue;
-                }
-                let path = entry.path();
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    out.push((attach_name(&path, &path), meta));
-                }
+        for path in host_library_files(&self.proc_root, &markers) {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                out.push((attach_name(&path, &path), meta));
             }
         }
         out
@@ -391,6 +417,31 @@ mod tests {
         // new; 13 is new.
         assert_eq!(deltas_between(&last, &now), vec![(10, 4), (12, 2), (13, 4)]);
         assert!(deltas_between(&now, &now).is_empty());
+    }
+
+    #[test]
+    fn the_host_libraries_are_read_through_the_host_procfs() {
+        let proc = tempfile::tempdir().expect("tempdir");
+        let host_lib = proc.path().join("1/root/usr/lib/x86_64-linux-gnu");
+        std::fs::create_dir_all(&host_lib).expect("host library directory");
+        std::fs::write(host_lib.join("libcrypto.so.3"), b"").expect("libcrypto");
+        std::fs::write(host_lib.join("libssl.so.3"), b"").expect("libssl");
+        let found = host_library_files(proc.path(), &library_markers());
+        assert_eq!(found, vec![host_lib.join("libcrypto.so.3")]);
+        // A mounted host procfs stands for the host alone: the agent's own
+        // root is not read beside it.
+        assert_eq!(
+            host_library_roots(proc.path()),
+            vec![proc.path().join("1/root")]
+        );
+    }
+
+    #[test]
+    fn an_agent_on_the_host_also_reads_its_own_root() {
+        assert_eq!(
+            host_library_roots(Path::new("/proc")),
+            vec![PathBuf::from("/proc/1/root"), PathBuf::from("/")]
+        );
     }
 
     #[test]

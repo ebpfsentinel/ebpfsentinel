@@ -340,9 +340,56 @@ spec:
               mountPath: /etc/machine-id
               readOnly: true
             {{- end }}
+            {{- if .Values.daemonset.bgpDaemon.repository }}
+            - name: bird
+              # BIRD's control socket and the configuration the agent writes
+              # for it, at the defaults of loadbalancer.announce.bgp.
+              mountPath: /run/bird
+            {{- end }}
             {{- with .Values.daemonset.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+        {{- with .Values.daemonset.bgpDaemon }}
+        {{- if .repository }}
+        - name: bird
+          image: {{ printf "%s:%s" .repository (required "daemonset.bgpDaemon.tag is required with a repository" .tag) | quote }}
+          imagePullPolicy: {{ .pullPolicy }}
+          # Starts on the base configuration (no session, no route) and drops
+          # to the agent's uid once it holds its listening port, which makes
+          # the socket one the agent may dial and the file the agent writes
+          # one it may read. The agent replaces the configuration on its first
+          # push.
+          command: ["bird"]
+          args:
+            - "-f"
+            - "-c"
+            - "/etc/ebpfsentinel/bird.conf"
+            - "-s"
+            - "/run/bird/bird.ctl"
+            - "-u"
+            - "65534"
+            - "-g"
+            - "65534"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: false
+            runAsUser: 0
+            capabilities:
+              drop: ["ALL"]
+              # What BIRD keeps to bind port 179, open its sessions and
+              # drop to the agent's uid.
+              add: ["NET_BIND_SERVICE", "NET_ADMIN", "NET_RAW", "NET_BROADCAST", "SETUID", "SETGID", "CHOWN", "FOWNER"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ebpfsentinel
+              readOnly: true
+            - name: bird
+              mountPath: /run/bird
+        {{- end }}
+        {{- end }}
         {{- with .Values.daemonset.extraContainers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -406,6 +453,12 @@ spec:
             # Secret volumes land root-owned; the pod's fsGroup 65534 is what
             # the agent reads them through, as with the 0640 configMap.
             defaultMode: 0440
+        {{- end }}
+        {{- if .Values.daemonset.bgpDaemon.repository }}
+        - name: bird
+          # Shared by the agent and the BIRD sidecar; the pod's own, since the
+          # daemon runs beside the agent and nowhere else.
+          emptyDir: {}
         {{- end }}
         {{- if .Values.daemonset.state.machineId }}
         - name: machine-id

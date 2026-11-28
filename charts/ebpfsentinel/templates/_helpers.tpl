@@ -132,6 +132,9 @@ value that produced it.
 - daemonset.securityContext.appArmorProfile.type=Unconfined, which {{ $level }} forbids.
 {{- end }}
 - hostPath volumes are mounted (/sys/fs/bpf, /sys/kernel/debug, /sys/fs/cgroup, /proc, the state directory{{ if .Values.daemonset.tailoredSeccomp.enabled }}, the kubelet's seccomp directory{{ end }} and /etc/machine-id), and {{ $level }} admits no hostPath volume. The programs, the pinned maps and the host procfs are all read through them.
+{{- if .Values.daemonset.bgpDaemon.repository }}
+- daemonset.bgpDaemon.repository runs the BIRD sidecar with NET_ADMIN, NET_RAW, NET_BROADCAST, SETUID, SETGID, CHOWN and FOWNER, which {{ $level }} forbids{{ if eq $level "baseline" }} for the first three{{ end }}. BIRD opens its BGP sessions with them.
+{{- end }}
 {{- if .Values.daemonset.hostNetwork }}
 - the agent declares ports {{ .Values.agent.httpPort }}, {{ .Values.agent.grpcPort }} and {{ .Values.agent.metricsPort }}, and with daemonset.hostNetwork=true those are host ports, which {{ $level }} forbids.
 {{- end }}
@@ -142,6 +145,9 @@ value that produced it.
 {{- end }}
 {{- if eq (int .Values.daemonset.warden.securityContext.runAsUser) 0 }}
 - daemonset.warden.securityContext.runAsUser=0, which restricted forbids.
+{{- end }}
+{{- if .Values.daemonset.bgpDaemon.repository }}
+- daemonset.bgpDaemon.repository runs the BIRD sidecar as uid 0 before it drops to the agent's, which restricted forbids.
 {{- end }}
 {{- end -}}
 {{- end }}
