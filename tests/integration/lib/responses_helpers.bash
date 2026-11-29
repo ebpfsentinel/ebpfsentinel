@@ -87,13 +87,18 @@ response_present() {
 
 # revoke_response <id>
 #
-# DELETE /api/v1/responses/{id}. Returns non-zero on HTTP failure.
+# DELETE /api/v1/responses/{id}. Echoes the revoked action the agent answers
+# with; returns non-zero on HTTP failure.
 revoke_response() {
     local id="${1:?usage: revoke_response <id>}"
-    api_delete "/api/v1/responses/${id}" >/dev/null || return 1
+    local resp
+    resp="$(api_delete "/api/v1/responses/${id}")" || return 1
     _load_http_status
     case "${HTTP_STATUS:-0}" in
-        200 | 202 | 204) return 0 ;;
+        200 | 202 | 204)
+            echo "${resp}"
+            return 0
+            ;;
         *)
             echo "revoke_response: HTTP ${HTTP_STATUS}" >&2
             return 1

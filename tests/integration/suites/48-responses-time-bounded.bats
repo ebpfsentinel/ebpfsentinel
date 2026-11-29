@@ -127,8 +127,17 @@ teardown_file() {
     }
     [ "$(response_present "${id}")" = "1" ]
 
-    revoke_response "${id}" || {
+    local revoked
+    revoked="$(revoke_response "${id}")" || {
         echo "revoke_response failed for ${id} (HTTP ${HTTP_STATUS:-?})" >&2
+        return 1
+    }
+    # The answer is the action as it now stands: this one, marked revoked.
+    echo "${revoked}" | jq -e --arg id "${id}" '
+        .id == $id and .target == "198.51.100.44" and .action_type == "block_ip"
+        and .revoked == true
+    ' >/dev/null || {
+        echo "revoke of ${id} answered ${revoked}" >&2
         return 1
     }
 
