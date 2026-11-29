@@ -47,6 +47,13 @@ setup_file() {
     if [ "$(id -u)" -eq 0 ]; then
         mk_force=(--force)
     fi
+    # The DaemonSet pulls ${AGENT_IMAGE} with imagePullPolicy:IfNotPresent, so
+    # the image must be inside the cluster (otherwise ImagePullBackOff). It is
+    # built on the host and pushed by scripts/push-docker-image.sh, never built
+    # here: a Rust build in the VM fills the root filesystem minikube shares.
+    docker image inspect "$AGENT_IMAGE" &>/dev/null \
+        || env_skip "agent image not pushed - run scripts/push-docker-image.sh"
+
     if ! minikube status --format='{{.Host}}' 2>/dev/null | grep -q "Running"; then
         reclaim_docker_residue
         if ! minikube start --driver=docker --cpus=2 --memory=2048 "${mk_force[@]}"; then
@@ -64,24 +71,7 @@ setup_file() {
         fi
     fi
 
-    # Ensure the agent image exists, then load it into minikube. The DaemonSet
-    # pulls ${AGENT_IMAGE} with imagePullPolicy:IfNotPresent, so the image
-    # must be present inside the cluster (otherwise ImagePullBackOff). Build it
-    # from source if it is missing - staging the pre-built eBPF objects into
-    # ebpf-out/ first (the Dockerfile COPYs that dir) so the in-cluster agent
-    # can actually load its datapath and reach readiness.
-    if ! docker image inspect "$AGENT_IMAGE" &>/dev/null 2>&1; then
-        echo "# Staging eBPF programs for Docker build..." >&3
-        stage_ebpf_objects "$PROJECT_ROOT" \
-            || env_skip "no eBPF objects available to build the agent image"
-        echo "# Building ${AGENT_IMAGE}..." >&3
-        docker build -f "${PROJECT_ROOT}/Dockerfile.agent" -t "$AGENT_IMAGE" "${PROJECT_ROOT}" || {
-            echo "# Docker build failed - tests will be skipped" >&3
-        }
-    fi
-    if docker image inspect "$AGENT_IMAGE" &>/dev/null 2>&1; then
-        minikube image load "$AGENT_IMAGE"
-    fi
+    minikube image load "$AGENT_IMAGE"
 
     # Wait for namespace to be fully deleted if still terminating
     local ns_wait=0

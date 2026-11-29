@@ -462,10 +462,12 @@ stage_ebpf_objects() {
     return 0
 }
 
-# Give back the disk the lane's own Docker builds took, so a suite that needs
-# room to stand a cluster up is not defeated by the one that ran before it. The
-# build cache is the whole of it: a full lane leaves a couple of gigabytes of
-# layers nothing references, on a VM with a 31G rootfs, and a rootfs over ninety
+# Give back the disk Docker residue takes, so a suite that needs room to stand
+# a cluster up is not defeated by the one that ran before it. No suite builds
+# an image in the VM any more (scripts/push-docker-image.sh builds on the host
+# and loads the result), but a load that replaces a tag leaves the old layers
+# dangling, and a build cache from an older checkout can still be there: a few
+# gigabytes nothing references, on a VM with a 31G rootfs, and a rootfs over ninety
 # percent full does not announce itself - kubelet refuses to place a pod under
 # disk pressure, so minikube waits out its timeout on an apiserver that never
 # appears and the suite reads that as a host with no Kubernetes on it. Only the

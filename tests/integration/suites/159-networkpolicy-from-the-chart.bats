@@ -125,6 +125,14 @@ setup_file() {
     if [ "$(id -u)" -eq 0 ]; then
         mk_force=(--force)
     fi
+    # Both images are built on the host and pushed by
+    # scripts/push-docker-image.sh, never built here: a Rust build in the VM
+    # fills the root filesystem minikube shares.
+    docker image inspect "$AGENT_IMAGE" &>/dev/null \
+        || env_skip "agent image not pushed - run scripts/push-docker-image.sh"
+    docker image inspect "$WARDEN_IMAGE" &>/dev/null \
+        || env_skip "warden image not pushed - run scripts/push-docker-image.sh"
+
     # A profile of its own, so the CNI is the one chosen here and not the one
     # a cluster left by another suite was started with. A profile left by an
     # earlier run of this suite is deleted rather than trusted.
@@ -134,17 +142,6 @@ setup_file() {
         --cpus=2 --memory=2048 "${mk_force[@]}" \
         || env_skip "minikube cluster could not start on this host"
 
-    if ! docker image inspect "$AGENT_IMAGE" &>/dev/null; then
-        echo "# Staging eBPF programs for the agent image..." >&3
-        stage_ebpf_objects "$PROJECT_ROOT" \
-            || env_skip "no eBPF objects available to build the agent image"
-        echo "# Building ${AGENT_IMAGE}..." >&3
-        docker build -f "${PROJECT_ROOT}/Dockerfile.agent" -t "$AGENT_IMAGE" "$PROJECT_ROOT"
-    fi
-    if ! docker image inspect "$WARDEN_IMAGE" &>/dev/null; then
-        echo "# Building ${WARDEN_IMAGE}..." >&3
-        docker build -f "${PROJECT_ROOT}/Dockerfile.warden" -t "$WARDEN_IMAGE" "$PROJECT_ROOT"
-    fi
     docker image inspect "$AGNHOST_IMAGE" &>/dev/null || docker pull "$AGNHOST_IMAGE"
     minikube -p "$PROFILE" image load "$AGENT_IMAGE"
     minikube -p "$PROFILE" image load "$WARDEN_IMAGE"
