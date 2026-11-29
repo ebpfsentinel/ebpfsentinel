@@ -784,7 +784,7 @@ pub enum ResponsesCommand {
         /// TTL duration (e.g. 1h, 30m, 3600s)
         #[arg(long)]
         ttl: String,
-        /// Rate limit in pps, required on `throttle_ip` (IPv4 targets only)
+        /// Rate limit in pps, required on `throttle_ip`
         #[arg(long)]
         rate_pps: Option<u64>,
     },

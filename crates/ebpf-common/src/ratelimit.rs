@@ -74,17 +74,35 @@ pub struct RateLimitKey {
     pub src_ip: u32,
 }
 
-/// Key for the `RATELIMIT_CONFIG_V6` and `RATELIMIT_BUCKETS_V6` `HashMap`s (IPv6).
+/// Key for the `RATELIMIT_CONFIG_V6` `HashMap` (one IPv6 source host) and for
+/// the `RL_BUCKETS` bucket map, which holds both families.
 ///
 /// Tenant-scoped: see [`RateLimitKey`] for the `tenant_id == 0` global-fallback
-/// contract. Key `{ tenant_id: 0, src_addr: [0; 4] }` is the global default config.
+/// contract. The section defaults are not here: they live in the IPv4 map
+/// under `{ tenant_id, src_ip: 0 }` and serve both families. In the bucket map
+/// an IPv4 source is written in its IPv4-mapped form (`::ffff:a.b.c.d`, see
+/// [`RateLimitKeyV6::v4_mapped`]), so each source of either family has a
+/// bucket of its own under its full address.
 /// Size: 20 bytes (aligned to 4 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitKeyV6 {
     /// Tenant identifier (0 = global/floating, applies when no tenant entry).
     pub tenant_id: u32,
+    /// The source address as four words, each read from four header bytes in
+    /// network order.
     pub src_addr: [u32; 4],
+}
+
+impl RateLimitKeyV6 {
+    /// The bucket key of an IPv4 source: its IPv4-mapped IPv6 address.
+    #[inline]
+    pub const fn v4_mapped(tenant_id: u32, src_ip: u32) -> Self {
+        Self {
+            tenant_id,
+            src_addr: [0, 0, 0x0000_ffff, src_ip],
+        }
+    }
 }
 
 /// Token bucket state for a source IP.
@@ -345,6 +363,20 @@ mod tests {
     #[test]
     fn ratelimit_key_v6_size() {
         assert_eq!(mem::size_of::<RateLimitKeyV6>(), 20);
+    }
+
+    #[test]
+    fn an_ipv4_bucket_key_is_the_mapped_address() {
+        let key = RateLimitKeyV6::v4_mapped(4, 0x0A00_0003);
+        assert_eq!(key.tenant_id, 4);
+        assert_eq!(key.src_addr, [0, 0, 0x0000_ffff, 0x0A00_0003]);
+        assert_ne!(
+            key,
+            RateLimitKeyV6 {
+                tenant_id: 4,
+                src_addr: [0, 0, 0, 0x0A00_0003],
+            }
+        );
     }
 
     #[test]

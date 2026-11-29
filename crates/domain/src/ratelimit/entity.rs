@@ -5,7 +5,7 @@ use crate::firewall::entity::IpCidr;
 use ebpf_common::ratelimit::{
     ALGO_FIXED_WINDOW, ALGO_LEAKY_BUCKET, ALGO_SLIDING_WINDOW, ALGO_TOKEN_BUCKET,
     RATELIMIT_ACTION_DROP, RATELIMIT_ACTION_PASS, RateLimitConfig as EbpfConfig,
-    RateLimitKey as EbpfKey,
+    RateLimitKey as EbpfKey, RateLimitKeyV6 as EbpfKeyV6,
 };
 
 use super::error::RateLimitError;
@@ -39,8 +39,8 @@ pub enum RateLimitAlgorithm {
 
 /// A rate limit policy: one source host, one bucket.
 ///
-/// The eBPF config map is keyed by the source address, so a policy names
-/// exactly one host. Everything the policies do not name falls back to the
+/// The eBPF config maps are keyed by the source address, one map per
+/// address family, so a policy names exactly one host, IPv4 or IPv6. Everything the policies do not name falls back to the
 /// section defaults, which give every unnamed source its own bucket. Whole
 /// countries are covered by [`CountryTierConfig`], which resolves to CIDRs
 /// and matches with an LPM trie.
@@ -53,8 +53,9 @@ pub struct RateLimitPolicy {
     pub burst: u64,
     /// Action when rate is exceeded.
     pub action: RateLimitAction,
-    /// Source host this policy limits. Must be an IPv4 `/32`: the config map
-    /// is an exact-match hash on a 32-bit address, so nothing else can match.
+    /// Source host this policy limits: an IPv4 `/32` or an IPv6 `/128`. The
+    /// config maps are exact-match hashes on one address, so a prefix cannot
+    /// match.
     pub src_ip: IpCidr,
     pub enabled: bool,
     /// Rate limiting algorithm to use.
@@ -69,6 +70,34 @@ pub struct RateLimitPolicy {
     /// falls back to the global entry for traffic it resolves elsewhere.
     #[serde(default)]
     pub tenant_id: u32,
+}
+
+/// The key a policy is written under: the IPv4 config map or the IPv6 one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitMapKey {
+    V4(EbpfKey),
+    V6(EbpfKeyV6),
+}
+
+impl RateLimitMapKey {
+    /// The tenant the key is scoped to.
+    pub fn tenant_id(&self) -> u32 {
+        match self {
+            Self::V4(k) => k.tenant_id,
+            Self::V6(k) => k.tenant_id,
+        }
+    }
+}
+
+/// An IPv6 address as the data plane reads it off the header: four 32-bit
+/// words, each from four bytes in network order.
+pub fn ipv6_words(addr: [u8; 16]) -> [u32; 4] {
+    [
+        u32::from_be_bytes([addr[0], addr[1], addr[2], addr[3]]),
+        u32::from_be_bytes([addr[4], addr[5], addr[6], addr[7]]),
+        u32::from_be_bytes([addr[8], addr[9], addr[10], addr[11]]),
+        u32::from_be_bytes([addr[12], addr[13], addr[14], addr[15]]),
+    ]
 }
 
 impl RateLimitPolicy {
@@ -98,25 +127,35 @@ impl RateLimitPolicy {
                     ));
                 }
             }
-            IpCidr::V6 { .. } => {
-                return Err(RateLimitError::InvalidPolicy(
-                    "the per-source config map holds IPv4 addresses only".to_string(),
-                ));
+            IpCidr::V6 { addr, prefix_len } => {
+                if prefix_len != 128 {
+                    return Err(RateLimitError::InvalidPolicy(format!(
+                        "source must be a single host, got a /{prefix_len} prefix",
+                    )));
+                }
+                if addr == [0; 16] {
+                    return Err(RateLimitError::InvalidPolicy(
+                        "source :: is the unspecified address, no packet carries it".to_string(),
+                    ));
+                }
             }
         }
 
         Ok(())
     }
 
-    /// Convert to an eBPF map key: the source host this policy limits.
-    pub fn to_ebpf_key(&self) -> EbpfKey {
-        let src_ip = match self.src_ip {
-            IpCidr::V4 { addr, .. } => addr,
-            IpCidr::V6 { .. } => 0,
-        };
-        EbpfKey {
-            tenant_id: self.tenant_id,
-            src_ip,
+    /// Convert to the key of the config map of the policy's address family:
+    /// the source host this policy limits.
+    pub fn to_ebpf_key(&self) -> RateLimitMapKey {
+        match self.src_ip {
+            IpCidr::V4 { addr, .. } => RateLimitMapKey::V4(EbpfKey {
+                tenant_id: self.tenant_id,
+                src_ip: addr,
+            }),
+            IpCidr::V6 { addr, .. } => RateLimitMapKey::V6(EbpfKeyV6 {
+                tenant_id: self.tenant_id,
+                src_addr: ipv6_words(addr),
+            }),
         }
     }
 
@@ -306,15 +345,52 @@ mod tests {
         assert!(policy.validate().is_err());
     }
 
-    /// The config map key is a 32-bit address; an IPv6 source cannot be one.
+    /// An IPv6 host is a key of the IPv6 config map; a prefix or the
+    /// unspecified address is not.
     #[test]
-    fn validate_rejects_ipv6() {
+    fn validate_accepts_an_ipv6_host_and_nothing_wider() {
+        let mut host = [0u8; 16];
+        host[0] = 0xfd;
+        host[15] = 1;
         let mut policy = make_policy("rl-001", 1000, 2000);
+        policy.src_ip = IpNetwork::V6 {
+            addr: host,
+            prefix_len: 128,
+        };
+        assert!(policy.validate().is_ok());
+
+        policy.src_ip = IpNetwork::V6 {
+            addr: host,
+            prefix_len: 64,
+        };
+        assert!(policy.validate().is_err());
+
         policy.src_ip = IpNetwork::V6 {
             addr: [0; 16],
             prefix_len: 128,
         };
         assert!(policy.validate().is_err());
+    }
+
+    /// The IPv6 key holds the address in the words the data plane builds
+    /// from the header, so the two meet on the same entry.
+    #[test]
+    fn to_ebpf_key_of_an_ipv6_host_is_the_header_words() {
+        let mut policy = make_policy("rl-v6", 1000, 2000);
+        policy.tenant_id = 3;
+        policy.src_ip = IpNetwork::V6 {
+            addr: [
+                0xfd, 0x00, 0x00, 0x59, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x00, 0x05,
+            ],
+            prefix_len: 128,
+        };
+        assert_eq!(
+            policy.to_ebpf_key(),
+            RateLimitMapKey::V6(EbpfKeyV6 {
+                tenant_id: 3,
+                src_addr: [0xfd00_0059, 0, 0, 5],
+            })
+        );
     }
 
     /// Key 0 is where the section defaults live; a policy claiming it would
@@ -336,16 +412,20 @@ mod tests {
             addr: 0xC0A8_0101,
             prefix_len: 32,
         };
-        let key = policy.to_ebpf_key();
-        assert_eq!(key.src_ip, 0xC0A8_0101);
-        assert_eq!(key.tenant_id, 0);
+        assert_eq!(
+            policy.to_ebpf_key(),
+            RateLimitMapKey::V4(EbpfKey {
+                tenant_id: 0,
+                src_ip: 0xC0A8_0101,
+            })
+        );
     }
 
     #[test]
     fn ebpf_key_and_config_carry_the_policy_tenant() {
         let mut policy = make_policy("rl-001", 1000, 2000);
         policy.tenant_id = 9;
-        assert_eq!(policy.to_ebpf_key().tenant_id, 9);
+        assert_eq!(policy.to_ebpf_key().tenant_id(), 9);
         assert_eq!(policy.to_ebpf_config().tenant_id, 9);
     }
 

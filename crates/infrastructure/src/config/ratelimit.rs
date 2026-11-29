@@ -80,7 +80,7 @@ impl Default for RateLimitSectionConfig {
 impl RateLimitSectionConfig {
     /// Validate every rule, and reject two rules naming the same source.
     ///
-    /// The config map holds one entry per source address, so a second rule on
+    /// The config maps hold one entry per source address, so a second rule on
     /// the same host would overwrite the first with nothing to show for it.
     /// Bounds on the bucket table capacity.
     pub(super) fn validate_capacity(&self) -> Result<(), ConfigError> {
@@ -96,15 +96,13 @@ impl RateLimitSectionConfig {
     }
 
     pub(super) fn validate_rules(&self) -> Result<(), ConfigError> {
-        let mut seen: HashMap<u32, &str> = HashMap::new();
+        let mut seen: HashMap<IpNetwork, &str> = HashMap::new();
 
         for (idx, rule) in self.rules.iter().enumerate() {
             rule.validate(idx)?;
 
-            let IpNetwork::V4 { addr, .. } = parse_cidr(&rule.src_ip)? else {
-                continue; // Rejected by the rule's own validation above.
-            };
-            if let Some(first) = seen.insert(addr, &rule.id) {
+            let source = parse_cidr(&rule.src_ip)?;
+            if let Some(first) = seen.insert(source, &rule.id) {
                 return Err(ConfigError::Validation {
                     field: format!("ratelimit.rules[{idx}].src_ip"),
                     message: format!(
@@ -215,11 +213,11 @@ impl CountryTierConfigYaml {
 
 /// A per-source override of the section defaults.
 ///
-/// One rule limits one source host: the eBPF config map is an exact-match
-/// hash on the packet's 32-bit source address. Sources no rule names get the
-/// section defaults, each with its own bucket. To limit a whole country, use
-/// `country_tiers`, which resolves country codes to CIDRs and matches them
-/// with an LPM trie.
+/// One rule limits one source host: the eBPF config maps are exact-match
+/// hashes on the packet's full source address, one per family. Sources no
+/// rule names get the section defaults, each with its own bucket. To limit a
+/// whole country, use `country_tiers`, which resolves country codes to CIDRs
+/// and matches them with an LPM trie.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitRuleConfig {
@@ -231,8 +229,8 @@ pub struct RateLimitRuleConfig {
     /// Maximum burst (bucket size).
     pub burst: u64,
 
-    /// Source host, as a bare address or a `/32`. Shorter prefixes and IPv6
-    /// are refused: the config map matches one exact address.
+    /// Source host: an IPv4 address or `/32`, or an IPv6 address or `/128`.
+    /// Shorter prefixes are refused: the config maps match one exact address.
     pub src_ip: String,
 
     /// Action on limit exceeded: "drop" or "pass".
@@ -360,12 +358,12 @@ fn parse_ratelimit_action(s: &str) -> Result<RateLimitAction, ()> {
 
 /// Validate a rule's source address.
 ///
-/// The config map is an exact-match hash on a 32-bit source address, so a
-/// prefix shorter than `/32` would be narrowed to its network address and an
-/// IPv6 source has no key at all. `0.0.0.0` is the entry the section defaults
-/// own; a rule claiming it would silently replace them for every source no
-/// other rule names. All three are refused here with the reason rather than
-/// accepted and then quietly misapplied.
+/// The config maps are exact-match hashes on one source address, one map per
+/// family, so a prefix shorter than `/32` or `/128` would be narrowed to its
+/// network address. `0.0.0.0` is the entry the section defaults own; a rule
+/// claiming it would silently replace them for every source no other rule
+/// names, and `::` is an address no packet carries. All are refused here with
+/// the reason rather than accepted and then quietly misapplied.
 fn validate_source_host(field: String, value: &str) -> Result<(), ConfigError> {
     match parse_cidr(value).map_err(|e| ConfigError::InvalidCidr {
         value: value.to_string(),
@@ -389,11 +387,25 @@ fn validate_source_host(field: String, value: &str) -> Result<(), ConfigError> {
                  cover a range"
             ),
         }),
-        IpNetwork::V6 { .. } => Err(ConfigError::Validation {
+        IpNetwork::V6 {
+            addr,
+            prefix_len: 128,
+        } if addr == [0; 16] => Err(ConfigError::Validation {
             field,
-            message: "IPv6 sources cannot be enforced: the per-source config map is keyed by a \
-                      32-bit IPv4 address. Use country_tiers, which carries an IPv6 trie"
+            message: ":: is the unspecified address, no packet carries it as a source; \
+                      change ratelimit.default_rate and default_burst to limit every source"
                 .to_string(),
+        }),
+        IpNetwork::V6 {
+            prefix_len: 128, ..
+        } => Ok(()),
+        IpNetwork::V6 { prefix_len, .. } => Err(ConfigError::Validation {
+            field,
+            message: format!(
+                "prefix /{prefix_len} cannot be enforced: a rule limits one exact source \
+                 address, so only a single host (or /128) is accepted. Use country_tiers to \
+                 cover a range"
+            ),
         }),
     }
 }
@@ -513,6 +525,42 @@ algorithm: token_bucket
         assert!(err.to_string().contains("single host"));
     }
 
+    /// An IPv6 host is keyed in the IPv6 config map; a prefix or `::` is not.
+    #[test]
+    fn validate_accepts_an_ipv6_host_and_refuses_a_v6_prefix() {
+        let mut rule = valid_rule();
+        rule.src_ip = "fd00:59::5".to_string();
+        rule.validate(0).unwrap();
+        rule.src_ip = "fd00:59::5/128".to_string();
+        rule.validate(0).unwrap();
+
+        rule.src_ip = "fd00:59::/64".to_string();
+        let err = rule.validate(0).unwrap_err();
+        assert!(err.to_string().contains("single host"));
+
+        rule.src_ip = "::".to_string();
+        let err = rule.validate(0).unwrap_err();
+        assert!(err.to_string().contains("unspecified"));
+    }
+
+    /// Two rules naming one IPv6 host would share one entry.
+    #[test]
+    fn validate_rules_rejects_a_duplicate_ipv6_source() {
+        let mut first = valid_rule();
+        first.id = "first".to_string();
+        first.src_ip = "fd00:59::5".to_string();
+        let mut second = valid_rule();
+        second.id = "second".to_string();
+        second.src_ip = "fd00:59::5/128".to_string();
+
+        let section = RateLimitSectionConfig {
+            rules: vec![first, second],
+            ..RateLimitSectionConfig::default()
+        };
+        let err = section.validate_rules().unwrap_err();
+        assert!(err.to_string().contains("already limited by rule 'first'"));
+    }
+
     /// Key 0 belongs to the section defaults.
     #[test]
     fn validate_default_entry_source_error() {
@@ -562,7 +610,7 @@ tenant_id: 5
 
         let policy = rule.to_domain_policy(&HashMap::new()).unwrap();
         assert_eq!(policy.tenant_id, 5);
-        assert_eq!(policy.to_ebpf_key().tenant_id, 5);
+        assert_eq!(policy.to_ebpf_key().tenant_id(), 5);
     }
 
     #[test]

@@ -103,23 +103,14 @@ impl AutoResponseHandler {
     /// its removal. Unlike a blacklist entry the rate limiter holds no expiry
     /// of its own, so the caller's TTL has to be honoured here.
     ///
-    /// The rate limiter's config map is keyed by a 32-bit source address, so
-    /// an IPv6 source is refused by the policy's own validation and reported
-    /// to the caller. Blacklisting is the response that covers IPv6.
+    /// The bucket is keyed by the source host itself, an IPv4 `/32` or an
+    /// IPv6 `/128`, so both families are throttled the same way.
     async fn throttle(
         &self,
         src_ip: IpAddr,
         policy: &domain::response::entity::SimpleResponsePolicy,
         ttl: Duration,
     ) -> Result<(), String> {
-        if src_ip.is_ipv6() {
-            return Err(
-                "the rate limiter matches IPv4 sources; contain an IPv6 source with a block \
-                 policy instead"
-                    .to_string(),
-            );
-        }
-
         // A bucket the size of one second of traffic: a burst above the rate
         // is metered rather than waved through on the first packet. A policy
         // that states no rate leaves this at zero, which the policy's own
@@ -2631,11 +2622,10 @@ mod tests {
         assert_eq!(rl.read().await.policies().len(), 0);
     }
 
-    /// The rate limiter's config map is keyed by a 32-bit address, so an IPv6
-    /// source has no bucket to install and the throttle reports the failure
-    /// instead of writing one somewhere else.
+    /// An IPv6 source gets its own `/128` bucket, the same shape an IPv4
+    /// source gets at `/32`.
     #[tokio::test]
-    async fn a_throttle_installs_nothing_for_an_ipv6_source() {
+    async fn a_throttle_installs_a_host_bucket_for_an_ipv6_source() {
         let metrics = Arc::new(TestMetrics::new());
         let (ips, rl) = make_auto_response_services(&metrics);
         let mut pipeline = make_pipeline(vec![make_route("all", Severity::Low)], metrics)
@@ -2653,7 +2643,19 @@ mod tests {
         alert.src_addr = [0x2001_0DB8, 0, 0, 1];
         pipeline.process_alert(&alert).await;
 
-        assert_eq!(rl.read().await.policies().len(), 0);
+        let policies = rl.read().await.policies().to_vec();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(
+            policies[0].src_ip,
+            IpCidr::V6 {
+                addr: "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+                prefix_len: 128,
+            }
+        );
+        assert_eq!(policies[0].rate, 500);
     }
 
     #[tokio::test]

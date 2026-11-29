@@ -28,7 +28,7 @@ pub enum FirewallAction {
 // ── IP Network ──────────────────────────────────────────────────────
 
 /// IP address with CIDR prefix for subnet matching (IPv4 or IPv6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IpNetwork {
     /// IPv4 address as host-byte-order u32, prefix 0-32.
     V4 { addr: u32, prefix_len: u8 },

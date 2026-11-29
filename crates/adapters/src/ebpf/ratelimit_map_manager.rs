@@ -1,18 +1,22 @@
 use crate::ebpf::map_store::MapStore;
 use aya::maps::{HashMap, MapData};
 use domain::common::error::DomainError;
-use domain::ratelimit::entity::RateLimitPolicy;
-use ebpf_common::ratelimit::{ALGO_TOKEN_BUCKET, RateLimitConfig, RateLimitKey};
+use domain::ratelimit::entity::{RateLimitMapKey, RateLimitPolicy};
+use ebpf_common::ratelimit::{ALGO_TOKEN_BUCKET, RateLimitConfig, RateLimitKey, RateLimitKeyV6};
 use ports::secondary::ratelimit_map_port::RateLimitMapPort;
 use tracing::info;
 
-/// Manages the `RATELIMIT_CONFIG` eBPF `HashMap`.
+/// Manages the `RATELIMIT_CONFIG` and `RATELIMIT_CONFIG_V6` eBPF `HashMap`s.
 ///
-/// Provides typed wrappers around the raw eBPF map for loading and
-/// clearing rate limit configurations. The `RL_BUCKETS` map
-/// (`LruPerCpuHashMap`) is managed by the kernel; userspace only pushes config.
+/// Provides typed wrappers around the raw eBPF maps for loading and
+/// clearing rate limit configurations: an IPv4 source is keyed in the first,
+/// an IPv6 source by its full address in the second. The section defaults
+/// live in the IPv4 map under source 0 and serve both families. The bucket
+/// maps (`RL_BUCKETS`, `RL_BUCKETS_V6`) are managed by the kernel; userspace
+/// only pushes config.
 pub struct RateLimitMapManager {
     config_map: HashMap<MapData, RateLimitKey, RateLimitConfig>,
+    config_map_v6: HashMap<MapData, RateLimitKeyV6, RateLimitConfig>,
 }
 
 impl RateLimitMapManager {
@@ -23,8 +27,15 @@ impl RateLimitMapManager {
             .take_map("RATELIMIT_CONFIG")
             .ok_or_else(|| anyhow::anyhow!("map 'RATELIMIT_CONFIG' not found in eBPF object"))?;
         let config_map = HashMap::try_from(map)?;
-        info!("RATELIMIT_CONFIG map acquired");
-        Ok(Self { config_map })
+        let map_v6 = ebpf
+            .take_map("RATELIMIT_CONFIG_V6")
+            .ok_or_else(|| anyhow::anyhow!("map 'RATELIMIT_CONFIG_V6' not found in eBPF object"))?;
+        let config_map_v6 = HashMap::try_from(map_v6)?;
+        info!("RATELIMIT_CONFIG and RATELIMIT_CONFIG_V6 maps acquired");
+        Ok(Self {
+            config_map,
+            config_map_v6,
+        })
     }
 
     /// Load rate limit policies into the eBPF config map.
@@ -45,11 +56,17 @@ impl RateLimitMapManager {
             if !policy.enabled {
                 continue;
             }
-            let key = policy.to_ebpf_key();
             let config = policy.to_ebpf_config();
-            self.config_map
-                .insert(&key, &config, 0)
-                .map_err(|e| anyhow::anyhow!("RATELIMIT_CONFIG insert failed: {e}"))?;
+            match policy.to_ebpf_key() {
+                RateLimitMapKey::V4(key) => self
+                    .config_map
+                    .insert(&key, &config, 0)
+                    .map_err(|e| anyhow::anyhow!("RATELIMIT_CONFIG insert failed: {e}"))?,
+                RateLimitMapKey::V6(key) => self
+                    .config_map_v6
+                    .insert(&key, &config, 0)
+                    .map_err(|e| anyhow::anyhow!("RATELIMIT_CONFIG_V6 insert failed: {e}"))?,
+            }
         }
 
         // Insert default config at key 0 (applies to unmatched source IPs)
@@ -75,7 +92,7 @@ impl RateLimitMapManager {
         Ok(())
     }
 
-    /// Remove all entries from the config map.
+    /// Remove all entries from both config maps.
     pub fn clear_config(&mut self) -> Result<(), anyhow::Error> {
         let keys: Vec<RateLimitKey> = self.config_map.keys().filter_map(Result::ok).collect();
         for key in &keys {
@@ -83,12 +100,20 @@ impl RateLimitMapManager {
                 .remove(key)
                 .map_err(|e| anyhow::anyhow!("RATELIMIT_CONFIG clear failed: {e}"))?;
         }
+        let keys_v6: Vec<RateLimitKeyV6> =
+            self.config_map_v6.keys().filter_map(Result::ok).collect();
+        for key in &keys_v6 {
+            self.config_map_v6
+                .remove(key)
+                .map_err(|e| anyhow::anyhow!("RATELIMIT_CONFIG_V6 clear failed: {e}"))?;
+        }
         Ok(())
     }
 
-    /// Return the number of config entries in the map.
+    /// Return the number of config entries across both maps.
     pub fn config_count(&self) -> usize {
         self.config_map.keys().filter_map(Result::ok).count()
+            + self.config_map_v6.keys().filter_map(Result::ok).count()
     }
 }
 

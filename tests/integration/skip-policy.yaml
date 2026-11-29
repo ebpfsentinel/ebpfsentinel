@@ -67,6 +67,9 @@ env:
   - "capture interface"
   - "kdig (knot-dnsutils) not available on attacker VM"
   - "no eBPF objects available to build the agent image"
+  - "agent image not pushed - run scripts/push-docker-image.sh"
+  - "warden image not pushed - run scripts/push-docker-image.sh"
+  - "warden image predates install-seccomp-profile - rerun scripts/push-docker-image.sh"
   - "agent VM lacks eth2 - NPTv6 needs the multi-NIC topology"
   - "the redirect client is a namespace on the agent: local lane only"
   - "no alert-producing test on this lane (v6 wire probe is local-lane only)"
@@ -186,6 +189,17 @@ env:
   - "no statically linked busybox to build the test image from"
   - "suite 93 starts its processes on the agent's host (local lane only)"
   - "suite 94 writes its files on the agent's host (local lane only)"
+  - "sent from the local namespace"
+  - "the flood is sent from the local namespace"
+  - "local lane: the namespace's TCP stack is the one set to send timestamps"
+  - "local lane: the namespace end carries the IPv6 address"
+  - "local lane: the redirect is driven from the namespace on the agent"
+  - "the IPv6 spread is read on the local lane"
+  # Suite 77 unloads nf_conntrack; a kernel without it as a module, or a host
+  # whose firewall rules hold it, has nothing the test can unload.
+  - "nf_conntrack is not available on this kernel"
+  - "nf_conntrack is built into this kernel"
+  - "nf_conntrack is held (iptables or Docker rules on this host)"
 
 
 masking:

@@ -8,6 +8,9 @@ trip through the kernel ring buffer. A response truncated anywhere on the way
 loses the tail addresses, which no amount of retrying hides.
 
 Usage: dns-stub-responder.py <bind-ip> <answer-count> <first-ipv4>
+
+The bind address decides the transport: an IPv6 address answers over IPv6,
+with the same A records.
 """
 
 import socket
@@ -50,7 +53,8 @@ def main() -> int:
     count = int(sys.argv[2])
     first_ip = sys.argv[3]
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    family = socket.AF_INET6 if ":" in bind_ip else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((bind_ip, 53))
 

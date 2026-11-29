@@ -1,8 +1,9 @@
 # config-ebpf-ipv6-sweep.yaml - IPv6 full-path sweep scenario fixture.
 #
 # Configures one IPv6-scoped rule per dataplane feature (firewall, IDS,
-# IPS auto-blacklist, ratelimit per-source) so the suite can assert each
-# loads, surfaces via REST, and survives a v4↔v6 mixed traffic burst.
+# IPS auto-blacklist, ratelimit per-source, NAT, QoS) so the suite can assert
+# each loads, surfaces via REST, acts on IPv6 traffic from the namespace, and
+# survives a v4↔v6 mixed traffic burst.
 # Conntrack + DNS observation are enabled so AAAA queries are accepted
 # by the parser surface (DNS captures only - no rule firing required).
 
@@ -20,8 +21,20 @@ agent:
 
 firewall:
   enabled: true
+  mode: block
   default_policy: pass
   rules:
+    # The one refusal of the file: a single host port, so nothing else the
+    # suite sends crosses it.
+    - id: fw-ipv6-deny-port
+      enabled: true
+      priority: 90
+      action: deny
+      protocol: tcp
+      dst_ip: "fd00:59::1/128"
+      dst_port:
+        start: 65512
+        end: 65512
     - id: fw-ipv6-cidr-allow
       enabled: true
       priority: 100
@@ -67,12 +80,11 @@ ips:
 ratelimit:
   enabled: true
   rules:
-    # The per-source config map is keyed by a 32-bit address, so a rule names
-    # one IPv4 host. IPv6 sources are covered by country_tiers, which carries
-    # the v6 trie; the suite asserts that boundary rather than assuming a v6
-    # rule the data plane could not key.
+    # One rule per family. The IPv4 rule names a host nothing in the suite
+    # sends from; the IPv6 rule names fd00:59::5, an address the suite adds to
+    # the namespace only to flood from it.
     #
-    # The host it names is deliberately a documentation address rather than the
+    # The IPv4 host is deliberately a documentation address rather than the
     # lane's own client. Nothing in this suite drives traffic through the rule -
     # the two ratelimit tests read the REST surface - but the rule is loaded into
     # the data plane all the same, and off the single-VM lane the client is the
@@ -87,9 +99,54 @@ ratelimit:
       action: drop
       algorithm: token_bucket
       enabled: true
+    - id: rl-v6-source
+      rate: 5
+      burst: 10
+      src_ip: "fd00:59::5"
+      action: drop
+      algorithm: token_bucket
+      enabled: true
 
 conntrack:
   enabled: true
+
+# Each rule names one host port or one namespace port the suite reserves for
+# it, so the transit and IDS probes never match one.
+nat:
+  enabled: true
+  dnat_rules:
+    - id: dnat-ipv6-redirect
+      type: redirect
+      translated_port: 65533
+      match_dst: "fd00:59::1/128"
+      match_dst_port: 65532
+      match_protocol: tcp
+  snat_rules:
+    - id: snat-ipv6-source
+      type: snat
+      translated_addr: "fd00:59::77"
+      match_dst: "fd00:59::2/128"
+      match_dst_port: 65524
+      match_protocol: udp
+
+# A pipe that loses every packet: a port classified into it never completes
+# a handshake.
+qos:
+  enabled: true
+  pipes:
+    - id: pipe-ipv6-lossy
+      bandwidth: "1gbps"
+      loss: 100.0
+      direction: both
+  queues:
+    - id: queue-ipv6-lossy
+      pipe_id: pipe-ipv6-lossy
+  classifiers:
+    - id: cls-ipv6-lossy
+      queue_id: queue-ipv6-lossy
+      match:
+        dst_port: 65525
+        protocol: tcp
 
 dns:
   enabled: true

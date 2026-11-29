@@ -3,12 +3,14 @@
 #
 # Two feeds (plaintext and CSV with a column mapping) are served from
 # TEST-NET-3 on a dummy interface. Both name the test namespace's address,
-# plus addresses of their own. Asserts:
+# plus addresses of their own; the plaintext one also names the namespace's
+# IPv6 address. Asserts:
 #
 #   * both feeds load, the CSV one through its column mapping
 #   * the address named by both feeds is held once
 #   * in block mode, traffic from that address is dropped by tc-threatintel,
 #     counted, and raised as a threatintel alert
+#   * the same holds for traffic from the namespace's listed IPv6 address
 #   * a reload keeps the agent answering and the indicators loaded
 #
 # Requires: root, kernel >= 6.18, bpftool, ncat, python3
@@ -19,6 +21,10 @@ load '../lib/ebpf_helpers'
 TI_SRV_IP="203.0.113.21"
 TI_SRV_IFACE="ebpfsent-ti0"
 TI_SRV_PORT=18889
+
+# The namespace's IPv6 address, listed by the plaintext feed, and the host's.
+TI_NS_V6="fd00:17::2"
+TI_HOST_V6="fd00:17::1"
 
 setup_file() {
     require_root
@@ -35,10 +41,13 @@ setup_file() {
     mkdir -p "$DATA_DIR/feeds"
 
     create_test_netns
+    ip addr add "${TI_HOST_V6}/64" dev "$EBPF_VETH_HOST" nodad 2>/dev/null || true
+    ip netns exec "$EBPF_TEST_NS" ip addr add "${TI_NS_V6}/64" dev "$EBPF_VETH_NS" nodad 2>/dev/null || true
 
     cat > "$DATA_DIR/feeds/plain.txt" <<FEED
 # suite plaintext feed
 ${EBPF_NS_IP}
+${TI_NS_V6}
 198.51.100.7
 198.51.100.8
 FEED
@@ -74,9 +83,9 @@ FEED
     # every "before" below is a counter and not a line not written yet.
     wait_for_ebpf_counters THREATINTEL_METRICS 30 || return 1
 
-    # Both feeds fetched: four distinct addresses across them, one named by both.
+    # Both feeds fetched: five distinct addresses across them, one named by both.
     for i in $(seq 1 30); do
-        [ "$(api_get /api/v1/threatintel/iocs | jq 'length' 2>/dev/null)" = "4" ] && break
+        [ "$(api_get /api/v1/threatintel/iocs | jq 'length' 2>/dev/null)" = "5" ] && break
         sleep 1
     done
 }
@@ -107,7 +116,7 @@ _ti_counter() {
     assert_contains "$output" "tc_threatintel"
 }
 
-@test "status reports block mode, two feeds and four indicators" {
+@test "status reports block mode, two feeds and five indicators" {
     local body
     body="$(api_get /api/v1/threatintel/status)"
     _load_http_status
@@ -115,7 +124,7 @@ _ti_counter() {
     assert_json_field "$body" '.enabled' 'true'
     assert_json_field "$body" '.mode' 'block'
     assert_json_field "$body" '.feed_count' '2'
-    assert_json_field "$body" '.ioc_count' '4'
+    assert_json_field "$body" '.ioc_count' '5'
 }
 
 @test "both feeds are listed with their format" {
@@ -151,7 +160,7 @@ _ti_counter() {
     body="$(api_get /api/v1/threatintel/iocs)"
     total="$(echo "$body" | jq 'length')"
     unique="$(echo "$body" | jq '[.[].ip] | unique | length')"
-    [ "$total" -eq 4 ] && [ "$unique" -eq 4 ] || {
+    [ "$total" -eq 5 ] && [ "$unique" -eq 5 ] || {
         echo "total=${total} unique=${unique}: $body" >&2
         return 1
     }
@@ -197,6 +206,41 @@ _ti_counter() {
     }
 }
 
+@test "traffic from a listed IPv6 address is dropped, counted and alerted" {
+    require_root
+
+    local dropped_before
+    dropped_before="$(_ti_counter dropped)"
+
+    ncat -6 -l "$TI_HOST_V6" 7124 --keep-open -e /bin/cat &>/dev/null 3>&- &
+    local listener=$!
+    sleep 0.3
+
+    local reply rc=0
+    reply="$(echo PING | ip netns exec "$EBPF_TEST_NS" \
+        timeout 4 ncat -6 -w 2 "$TI_HOST_V6" 7124 2>/dev/null)" || rc=$?
+    kill "$listener" 2>/dev/null || true
+    wait "$listener" 2>/dev/null || true
+
+    [ -z "$reply" ] || {
+        echo "a listed IPv6 address reached the listener (reply '${reply}')" >&2
+        return 1
+    }
+    local dropped_after
+    dropped_after="$(ebpf_counter_above THREATINTEL_METRICS dropped "$dropped_before")"
+    [ "$dropped_after" -gt "$dropped_before" ] || {
+        echo "tc-threatintel dropped nothing from ${TI_NS_V6} (before ${dropped_before}, after ${dropped_after}, ncat rc ${rc})" >&2
+        dump_ebpf_counters THREATINTEL_METRICS >&2
+        return 1
+    }
+    # fd00:17::2 is the words 0xfd000017, 0, 0, 2.
+    wait_for_alert '.[] | select(.component == "threatintel" and .is_ipv6 == true and .src_addr == [4244635671, 0, 0, 2]) | .id' 15 1 >/dev/null || {
+        echo "no threatintel alert names ${TI_NS_V6}" >&2
+        api_get /api/v1/alerts >&2
+        return 1
+    }
+}
+
 @test "a reload keeps the agent answering and the indicators loaded" {
     api_post /api/v1/config/reload '{}' --max-time 30
     _load_http_status
@@ -207,10 +251,10 @@ _ti_counter() {
     local i count=""
     for i in $(seq 1 15); do
         count="$(api_get /api/v1/threatintel/status | jq -r '.ioc_count' 2>/dev/null)" || count=""
-        [ "$count" = "4" ] && break
+        [ "$count" = "5" ] && break
         sleep 1
     done
-    [ "$count" = "4" ] || {
+    [ "$count" = "5" ] || {
         echo "indicators after reload: ${count}" >&2
         return 1
     }

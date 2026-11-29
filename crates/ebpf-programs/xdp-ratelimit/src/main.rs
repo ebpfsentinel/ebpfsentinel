@@ -47,7 +47,8 @@ use ebpf_common::{
         MAX_RL_TIERS, RATELIMIT_ACTION_PASS, RATELIMIT_METRIC_COUNT, RATELIMIT_METRIC_ERRORS,
         RATELIMIT_METRIC_EVENTS_DROPPED, RATELIMIT_METRIC_MTU_EXCEEDED, RATELIMIT_METRIC_PASSED,
         RATELIMIT_METRIC_THROTTLED, RATELIMIT_METRIC_THROTTLED_PASSED, RATELIMIT_METRIC_TOTAL_SEEN,
-        RateLimitBucketUnion, RateLimitConfig, RateLimitKey, RateLimitTierValue, RateLimitValue,
+        RateLimitBucketUnion, RateLimitConfig, RateLimitKey, RateLimitKeyV6, RateLimitTierValue,
+        RateLimitValue,
         SLIDING_WINDOW_NUM_SLOTS, SlidingWindowValue,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
@@ -125,9 +126,16 @@ struct IcmpHdr {
 
 // ── Maps ────────────────────────────────────────────────────────────
 
-/// Per-source-IP rate limit configuration. Key `{ src_ip: 0 }` = global default.
+/// Per-source-IP rate limit configuration. Key `{ src_ip: 0 }` = global default,
+/// which serves IPv6 sources too.
 #[btf_map]
 static RATELIMIT_CONFIG: HashMap<RateLimitKey, RateLimitConfig, 10240> = HashMap::new();
+
+/// Per-source rate limit configuration for IPv6 hosts, keyed by the full
+/// address. Holds no default: an IPv6 source no entry names falls back to the
+/// defaults in `RATELIMIT_CONFIG`.
+#[btf_map]
+static RATELIMIT_CONFIG_V6: HashMap<RateLimitKeyV6, RateLimitConfig, 10240> = HashMap::new();
 
 /// Consolidated per-source-IP bucket state for all algorithms.
 /// Per-CPU LRU eliminates cross-CPU contention; each CPU maintains
@@ -137,9 +145,11 @@ static RATELIMIT_CONFIG: HashMap<RateLimitKey, RateLimitConfig, 10240> = HashMap
 /// source is up to `configured_limit × online_CPUs`. Operators sizing limits
 /// against a multi-flow source must divide the intended rate by the CPU count.
 /// Replaces 4 separate per-algorithm maps with a single discriminated union.
+/// Keyed by the full source address of either family, an IPv4 source in its
+/// mapped form, so two sources never share a bucket.
 #[btf_map]
 static RL_BUCKETS: LruPerCpuHashMap<
-    RateLimitKey,
+    RateLimitKeyV6,
     RateLimitBucketUnion,
     { MAX_RL_BUCKET_ENTRIES as usize },
 > = LruPerCpuHashMap::new();
@@ -615,9 +625,9 @@ fn process_ratelimit_v4(
         && let Some(tier_cfg) = RL_TIER_CONFIG.get(tier_val.tier_id as u32)
         && tier_cfg.ns_per_token > 0
     {
-        let key = RateLimitKey { tenant_id, src_ip };
+        let bucket = RateLimitKeyV6::v4_mapped(tenant_id, src_ip);
         let now = unsafe { bpf_ktime_get_coarse_ns() };
-        let passed = dispatch_algorithm(traced, &key, tier_cfg, now);
+        let passed = dispatch_algorithm(traced, &bucket, tier_cfg, now);
         if passed {
             increment_metric(traced, METRIC_PASSED);
             return Ok(xdp_action::XDP_PASS);
@@ -650,6 +660,7 @@ fn process_ratelimit_v4(
     // ── Existing: generic rate limiting ────────────────────────────
     let key = RateLimitKey { tenant_id, src_ip };
     let config = lookup_config(traced, &key)?;
+    let bucket = RateLimitKeyV6::v4_mapped(tenant_id, src_ip);
 
     // Check interface group membership before applying rate limit.
     let iface_groups = get_iface_groups(ctx, gates);
@@ -659,7 +670,7 @@ fn process_ratelimit_v4(
     }
 
     let now = unsafe { bpf_ktime_get_coarse_ns() };
-    let passed = dispatch_algorithm(traced, &key, config, now);
+    let passed = dispatch_algorithm(traced, &bucket, config, now);
 
     if passed {
         increment_metric(traced, METRIC_PASSED);
@@ -711,7 +722,8 @@ fn process_ratelimit_v6(
     let (next_hdr, l4_offset) =
         skip_ipv6_ext_headers(ctx, l3_offset + IPV6_HDR_LEN, raw_next_hdr).ok_or(())?;
 
-    // Hash IPv6 src to u32 for rate limit bucket (avoids needing duplicate maps)
+    // Hash IPv6 src to u32 for the DDoS trackers below, which share the IPv4
+    // maps. The rate limit rules and buckets use the full address instead.
     let src_hash = hash_ipv6_src(&src_addr);
 
     // ── DDoS: ICMPv6 flood protection ──────────────────────────────
@@ -773,12 +785,12 @@ fn process_ratelimit_v6(
         && let Some(tier_cfg) = RL_TIER_CONFIG.get(tier_val.tier_id as u32)
         && tier_cfg.ns_per_token > 0
     {
-        let key = RateLimitKey {
+        let bucket = RateLimitKeyV6 {
             tenant_id,
-            src_ip: src_hash,
+            src_addr,
         };
         let now = unsafe { bpf_ktime_get_coarse_ns() };
-        let passed = dispatch_algorithm(traced, &key, tier_cfg, now);
+        let passed = dispatch_algorithm(traced, &bucket, tier_cfg, now);
         if passed {
             increment_metric(traced, METRIC_PASSED);
             return Ok(xdp_action::XDP_PASS);
@@ -807,11 +819,11 @@ fn process_ratelimit_v6(
     }
 
     // ── Existing: generic rate limiting ────────────────────────────
-    let key = RateLimitKey {
+    let bucket = RateLimitKeyV6 {
         tenant_id,
-        src_ip: src_hash,
+        src_addr,
     };
-    let config = lookup_config(traced, &key)?;
+    let config = lookup_config_v6(traced, &bucket)?;
 
     // Check interface group membership before applying rate limit.
     let iface_groups = get_iface_groups(ctx, gates);
@@ -821,7 +833,7 @@ fn process_ratelimit_v6(
     }
 
     let now = unsafe { bpf_ktime_get_coarse_ns() };
-    let passed = dispatch_algorithm(traced, &key, config, now);
+    let passed = dispatch_algorithm(traced, &bucket, config, now);
 
     if passed {
         increment_metric(traced, METRIC_PASSED);
@@ -905,11 +917,56 @@ fn lookup_config(traced: bool, key: &RateLimitKey) -> Result<&'static RateLimitC
     Ok(config)
 }
 
+/// Look up the rate limit config of an IPv6 source, with the same tenant
+/// contract as [`lookup_config`]: `(tenant, src)` and `(0, src)` in the IPv6
+/// map, keyed by the full address, then the tenant and global defaults, which
+/// live in the IPv4 map under source 0. A rule written for an IPv4 host is
+/// never matched by an IPv6 source.
+/// Returns Err(()) if no config is found (no rate limit → pass).
+#[inline(always)]
+fn lookup_config_v6(traced: bool, key: &RateLimitKeyV6) -> Result<&'static RateLimitConfig, ()> {
+    let tenant_default = RateLimitKey {
+        tenant_id: key.tenant_id,
+        src_ip: 0,
+    };
+    let global_host = RateLimitKeyV6 {
+        tenant_id: 0,
+        src_addr: key.src_addr,
+    };
+    let global_default = RateLimitKey {
+        tenant_id: 0,
+        src_ip: 0,
+    };
+    let mut found: Option<&'static RateLimitConfig> = unsafe { RATELIMIT_CONFIG_V6.get(key) };
+    if found.is_none() {
+        found = unsafe { RATELIMIT_CONFIG.get(&tenant_default) };
+    }
+    // With tenant 0 the global host entry is the exact key already tried.
+    if found.is_none() && key.tenant_id != 0 {
+        found = unsafe { RATELIMIT_CONFIG_V6.get(&global_host) };
+    }
+    if found.is_none() {
+        found = unsafe { RATELIMIT_CONFIG.get(&global_default) };
+    }
+    let Some(config) = found else {
+        increment_metric(traced, METRIC_PASSED);
+        return Err(());
+    };
+
+    // Disabled config (ns_per_token == 0) → pass
+    if config.ns_per_token == 0 {
+        increment_metric(traced, METRIC_PASSED);
+        return Err(());
+    }
+
+    Ok(config)
+}
+
 /// Dispatch to the appropriate rate limiting algorithm.
 #[inline(always)]
 fn dispatch_algorithm(
     traced: bool,
-    key: &RateLimitKey,
+    key: &RateLimitKeyV6,
     config: &RateLimitConfig,
     now: u64,
 ) -> bool {
@@ -2012,7 +2069,7 @@ fn emit_ddos_event(
 #[inline(always)]
 fn check_token_bucket(
     traced: bool,
-    key: &RateLimitKey,
+    key: &RateLimitKeyV6,
     config: &RateLimitConfig,
     now: u64,
 ) -> bool {
@@ -2080,7 +2137,7 @@ fn token_bucket_check(bucket: &mut RateLimitValue, config: &RateLimitConfig, now
 #[inline(always)]
 fn check_fixed_window(
     traced: bool,
-    key: &RateLimitKey,
+    key: &RateLimitKeyV6,
     config: &RateLimitConfig,
     now: u64,
 ) -> bool {
@@ -2135,7 +2192,7 @@ fn check_fixed_window(
 #[inline(always)]
 fn check_sliding_window(
     traced: bool,
-    key: &RateLimitKey,
+    key: &RateLimitKeyV6,
     config: &RateLimitConfig,
     now: u64,
 ) -> bool {
@@ -2260,7 +2317,7 @@ fn sliding_window_update(bucket: &mut SlidingWindowValue, now: u64) {
 #[inline(always)]
 fn check_leaky_bucket(
     traced: bool,
-    key: &RateLimitKey,
+    key: &RateLimitKeyV6,
     config: &RateLimitConfig,
     now: u64,
 ) -> bool {

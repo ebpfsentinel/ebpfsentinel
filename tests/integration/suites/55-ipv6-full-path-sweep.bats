@@ -12,7 +12,15 @@
 #       in the rules_loaded gauge reflects the IDS rule.
 #     * IPS - auto-blacklist surface accepts both v4 and v6 sources
 #       (blacklist endpoint is family-agnostic).
-#     * Ratelimit - per-IPv6 source rule loads + surfaces on REST.
+#     * Ratelimit - an IPv6 source rule is keyed by the full address: a
+#       flood from the host it names is dropped past its burst, and a flood
+#       from an address that folds onto the IPv4 rule's 32 bits is not; a
+#       throttle response on an IPv6 host holds it to the response's rate.
+#     * On the wire from the namespace: the firewall refuses the IPv6 port
+#       its deny rule names, a redirect moves an IPv6 port, a source
+#       translation rewrites an IPv6 source, a QoS classifier drops an IPv6
+#       port into a pipe that loses everything, and tc-dns caches an answer
+#       that came back over IPv6.
 #     * NAT - covered by suite 50 (NPTv6); here we re-assert the routing
 #       NAT REST surface is reachable when IPv6 prefixes are configured.
 #     * DNS - AAAA query observation: the DNS subsystem accepts AAAA on
@@ -24,6 +32,7 @@
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
+load '../lib/responses_helpers'
 load '../lib/nptv6_helpers'
 
 # IPv6 endpoints - link-local-ish ULA bound on the host + namespace.
@@ -194,24 +203,120 @@ teardown_file() {
     }
 }
 
-@test "ratelimit refuses an IPv6 source rather than keying it as zero" {
-    # The per-source map holds 32-bit addresses. Accepting a v6 source would
-    # collapse it to key 0 and limit traffic the caller never named, so the
-    # rule has to be refused at the edge instead of silently mis-keyed.
-    local body
-    body="$(api_post /api/v1/ratelimit/rules \
-        '{"id":"rl-v6-refused","rate":5,"burst":10,"src_ip":"fd00:59::1","action":"drop"}')" || true
-    _load_http_status
+# _rl_counter <action> - one xdp-ratelimit counter, 0 while it has no line.
+_rl_counter() {
+    local value
+    value="$(ebpf_counter RATELIMIT_METRICS "$1")"
+    echo "${value:-0}"
+}
 
-    [ "${HTTP_STATUS}" = "400" ] || {
-        echo "expected 400 for an IPv6 source, got ${HTTP_STATUS}" >&2
-        echo "${body}" >&2
-        api_delete /api/v1/ratelimit/rules/rl-v6-refused >/dev/null 2>&1 || true
+# _flood_v6_from <source> - 300 UDP datagrams to the host, back to back, from
+# an IPv6 address added to the namespace for the flood alone, so only a rate
+# limit rule naming that address can count them.
+_flood_v6_from() {
+    ip netns exec "${EBPF_TEST_NS}" \
+        ip -6 addr add "$1/${EBPF_V6_PREFIX_LEN}" dev "${EBPF_VETH_NS}" nodad 2>/dev/null || true
+    ip netns exec "${EBPF_TEST_NS}" python3 - "$1" "${EBPF_HOST_V6}" <<'PY' || true
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 0))
+for _ in range(300):
+    try:
+        s.sendto(b"RL-V6-FLOOD", (sys.argv[2], 65530))
+    except OSError:
+        pass
+PY
+}
+
+@test "ratelimit lists the IPv6 source rule under its full address" {
+    api_get /api/v1/ratelimit/rules | jq -e '
+        [(if type == "array" then . else (.rules // []) end)[]
+         | select(.id == "rl-v6-source" and .src_ip == "fd00:59::5/128")] | length == 1
+    ' >/dev/null || {
+        echo "rl-v6-source not listed with src_ip fd00:59::5/128" >&2
+        api_get /api/v1/ratelimit/rules >&2 || true
+        return 1
+    }
+}
+
+@test "an IPv6 source folding onto the IPv4 rule's address is not limited by it" {
+    require_tool python3
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        env_skip "the flood is sent from the local namespace"
+    fi
+    wait_for_ebpf_counters RATELIMIT_METRICS
+
+    # fd00:59::3d00:258 XORs its four words to 0xc0000201, which is
+    # 192.0.2.1, the host rl-v4-source limits to a burst of 10. Keyed by the
+    # full address, the source falls to the section defaults and passes.
+    local dropped_before passed_before passed_after
+    dropped_before="$(_rl_counter dropped)"
+    passed_before="$(_rl_counter passed)"
+    _flood_v6_from "fd00:59::3d00:258"
+    passed_after="$(ebpf_counter_above RATELIMIT_METRICS passed "$((passed_before + 299))")"
+
+    [ $((passed_after - passed_before)) -ge 300 ] || {
+        echo "the flood from fd00:59::3d00:258 was not seen passing (before ${passed_before}, after ${passed_after})" >&2
+        dump_ebpf_counters RATELIMIT_METRICS >&2
+        return 1
+    }
+    [ "$(_rl_counter dropped)" = "${dropped_before}" ] || {
+        echo "an IPv6 source was limited by the IPv4 rule its address folds onto" >&2
+        dump_ebpf_counters RATELIMIT_METRICS >&2
+        return 1
+    }
+}
+
+@test "an IPv6 flood from the source a rule names is dropped past its burst" {
+    require_tool python3
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        env_skip "the flood is sent from the local namespace"
+    fi
+    wait_for_ebpf_counters RATELIMIT_METRICS
+
+    local before after
+    before="$(_rl_counter dropped)"
+    _flood_v6_from "fd00:59::5"
+    after="$(ebpf_counter_above RATELIMIT_METRICS dropped "$((before + 200))")"
+
+    # Rate 5 and burst 10 let a dozen of 300 back-to-back datagrams through.
+    [ $((after - before)) -ge 200 ] || {
+        echo "rl-v6-source dropped $((after - before)) of 300 (before ${before}, after ${after})" >&2
+        dump_ebpf_counters RATELIMIT_METRICS >&2
         return 1
     }
 }
 
 # ── Mixed v4/v6 packet metrics ─────────────────────────────────────
+
+@test "a throttle response on an IPv6 host drops its flood past the rate" {
+    require_tool python3
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        env_skip "the flood is sent from the local namespace"
+    fi
+    wait_for_ebpf_counters RATELIMIT_METRICS
+
+    local id
+    id="$(create_response throttle_ip fd00:59::6 60s 5)"
+    [ -n "${id}" ] || {
+        echo "throttle_ip on fd00:59::6 was refused" >&2
+        return 1
+    }
+    sleep 1
+
+    local before after
+    before="$(_rl_counter dropped)"
+    _flood_v6_from "fd00:59::6"
+    after="$(ebpf_counter_above RATELIMIT_METRICS dropped "$((before + 200))")"
+    revoke_response "${id}" >/dev/null || true
+
+    # A bucket of five a second holds back nearly all of 300 back-to-back.
+    [ $((after - before)) -ge 200 ] || {
+        echo "the throttle on fd00:59::6 dropped $((after - before)) of 300 (before ${before}, after ${after})" >&2
+        dump_ebpf_counters RATELIMIT_METRICS >&2
+        return 1
+    }
+}
 
 @test "v4+v6 traffic increments the firewall packets counter without crashing" {
     require_tool ncat
@@ -441,6 +546,173 @@ teardown_file() {
     fi
 
     [ "${src_hits:-0}" -ge 1 ]
+}
+
+# ── Each program acting on IPv6 traffic from the namespace ─────────
+
+# _local_lane_only - the tests below send from the local namespace, which the
+# VM lanes do not have.
+_local_lane_only() {
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        env_skip "sent from the local namespace"
+    fi
+}
+
+# _v6_listen <port> <word> - a host listener on [fd00:59::1]:<port> that
+# writes <word> to whoever connects, for the length of one test.
+_v6_listen() {
+    timeout 30 ncat -6 -lk "${EBPF_HOST_V6}" "$1" -c "printf '$2\n'" >/dev/null 2>&1 3>&- &
+    local i
+    for i in $(seq 1 20); do
+        ss -Hltn "sport = :$1" | grep -q . && return 0
+        sleep 0.1
+    done
+}
+
+# _v6_stop_listeners - every listener _v6_listen started.
+_v6_stop_listeners() {
+    pkill -f "ncat -6 -lk ${EBPF_HOST_V6}" 2>/dev/null || true
+}
+
+# _v6_reads <port> <word> - the namespace reached [fd00:59::1]:<port> over
+# IPv6 and the listener that answered wrote <word>.
+_v6_reads() {
+    ip netns exec "${EBPF_TEST_NS}" timeout 3 ncat -6 --recv-only -w 2 "${EBPF_HOST_V6}" "$1" </dev/null 2>/dev/null \
+        | grep -q "$2"
+}
+
+@test "xdp-firewall refuses an IPv6 connection to the port its deny rule names" {
+    require_tool ncat
+    _local_lane_only
+    _v6_listen 65512 V6-ANSWER
+    _v6_listen 65513 V6-ANSWER
+
+    local refused=0 answered=0
+    _v6_reads 65512 V6-ANSWER || refused=1
+    _v6_reads 65513 V6-ANSWER && answered=1
+    _v6_stop_listeners
+
+    [ "${answered}" = "1" ] || {
+        echo "the namespace did not reach [${EBPF_HOST_V6}]:65513, which no rule names" >&2
+        return 1
+    }
+    [ "${refused}" = "1" ] || {
+        echo "fw-ipv6-deny-port let a connection to [${EBPF_HOST_V6}]:65512 through" >&2
+        dump_ebpf_counters FIREWALL_METRICS >&2
+        return 1
+    }
+}
+
+@test "tc-nat-ingress redirects an IPv6 connection to the port its rule translates to" {
+    require_tool ncat
+    _local_lane_only
+    # Nothing listens on 65532: an answer there comes from 65533 only once
+    # the redirect carried the connection to it and the reply back.
+    _v6_listen 65533 NAT-V6-TRANSLATED
+
+    local rc=0
+    _v6_reads 65532 NAT-V6-TRANSLATED || rc=1
+    _v6_stop_listeners
+
+    [ "${rc}" = "0" ] || {
+        echo "a connection to [${EBPF_HOST_V6}]:65532 was not carried to 65533 and back" >&2
+        dump_ebpf_counters NAT_METRICS >&2
+        return 1
+    }
+}
+
+@test "tc-nat-egress rewrites the source of an IPv6 datagram its rule matches" {
+    require_tool python3
+    _local_lane_only
+
+    local out="${DATA_DIR}/snat-v6-peer.out" pid
+    rm -f "${out}"
+    ip netns exec "${EBPF_TEST_NS}" python3 - "${EBPF_NS_V6}" 65524 "${out}" >/dev/null 2>&1 3>&- <<'PY' &
+import socket, sys
+host, port, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.settimeout(10)
+s.bind((host, port))
+_, peer = s.recvfrom(2048)
+with open(out, "w") as f:
+    f.write(peer[0])
+PY
+    pid=$!
+    sleep 1
+    python3 - "${EBPF_NS_V6}" 65524 <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+for _ in range(3):
+    s.sendto(b"SNAT-V6-DATAGRAM", (sys.argv[1], int(sys.argv[2])))
+    time.sleep(0.2)
+PY
+    wait "${pid}" || true
+
+    local peer
+    peer="$(cat "${out}" 2>/dev/null || true)"
+    [ "${peer}" = "fd00:59::77" ] || {
+        echo "the namespace read ${peer:-nothing} as the source on 65524, not fd00:59::77" >&2
+        dump_ebpf_counters NAT_METRICS >&2
+        return 1
+    }
+}
+
+@test "tc-qos sends an IPv6 connection to its classified port into the pipe" {
+    require_tool ncat
+    _local_lane_only
+    _v6_listen 65525 V6-ANSWER
+    _v6_listen 65526 V6-ANSWER
+
+    local shaped=0 unshaped=0
+    _v6_reads 65525 V6-ANSWER || shaped=1
+    _v6_reads 65526 V6-ANSWER && unshaped=1
+    _v6_stop_listeners
+
+    [ "${unshaped}" = "1" ] || {
+        echo "the namespace did not reach [${EBPF_HOST_V6}]:65526, which no classifier names" >&2
+        return 1
+    }
+    # The pipe loses every packet, so the handshake never completes.
+    [ "${shaped}" = "1" ] || {
+        echo "cls-ipv6-lossy left a connection to [${EBPF_HOST_V6}]:65525 unshaped" >&2
+        return 1
+    }
+}
+
+@test "tc-dns caches the answer of a DNS response carried over IPv6" {
+    require_tool dig
+    require_tool python3
+    _local_lane_only
+
+    # The resolver sits in the namespace, so its answer comes in on the link
+    # tc-dns watches, as from a remote resolver.
+    setsid ip netns exec "${EBPF_TEST_NS}" \
+        python3 "${PROJECT_ROOT}/tests/integration/scripts/dns-stub-responder.py" \
+        "${EBPF_NS_V6}" 1 203.0.113.66 \
+        < /dev/null > "${DATA_DIR}/stub-resolver-v6.log" 2>&1 3>&- &
+    local stub=$! i
+    for i in $(seq 1 20); do
+        ip netns exec "${EBPF_TEST_NS}" ss -Hlun "sport = :53" | grep -q . && break
+        sleep 0.1
+    done
+
+    local domain="over-v6.example.test" ips=""
+    dig +tries=1 +time=2 "@${EBPF_NS_V6}" "${domain}" A >/dev/null 2>&1 || true
+    for i in $(seq 1 20); do
+        ips="$(api_get "/api/v1/dns/cache?domain=${domain}" 2>/dev/null \
+            | grep -oE '203\.0\.113\.66' || true)"
+        [ -n "${ips}" ] && break
+        sleep 0.5
+    done
+    kill -9 "${stub}" 2>/dev/null || true
+    pkill -9 -f dns-stub-responder.py 2>/dev/null || true
+
+    [ -n "${ips}" ] || {
+        echo "no cache entry for ${domain} after an answer over IPv6" >&2
+        echo "cache API says: $(api_get "/api/v1/dns/cache?domain=${domain}")" >&2
+        cat "${DATA_DIR}/stub-resolver-v6.log" >&2 2>/dev/null || true
+        return 1
+    }
 }
 
 # ── MITRE coverage sweep ───────────────────────────────────────────

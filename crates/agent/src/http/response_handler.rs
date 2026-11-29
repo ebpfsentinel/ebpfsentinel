@@ -291,8 +291,8 @@ pub async fn revoke_response_action(
 ///
 /// A block goes to the IPS blacklist, which drops the source and expires the
 /// entry on its own clock. A throttle installs a per-source token bucket in
-/// the XDP rate limiter, whose map is keyed by a 32-bit address and holds no
-/// expiry of its own: the sweeper lifts it when the TTL elapses.
+/// the XDP rate limiter, keyed by the target host in either family, which
+/// holds no expiry of its own: the sweeper lifts it when the TTL elapses.
 async fn enforce(
     ips_service: &ArcSwap<IpsAppService>,
     ratelimit_service: &RwLock<RateLimitAppService>,
@@ -335,10 +335,15 @@ fn throttle_policy(action: &ResponseAction, target: IpAddr) -> Result<RateLimitP
             "throttle_ip needs rate_pps above zero: it is the bucket to install".to_string(),
         );
     }
-    let IpAddr::V4(v4) = target else {
-        return Err(format!(
-            "the rate limiter matches IPv4 sources; contain {target} with block_ip"
-        ));
+    let src_ip = match target {
+        IpAddr::V4(v4) => IpCidr::V4 {
+            addr: v4.to_bits(),
+            prefix_len: 32,
+        },
+        IpAddr::V6(v6) => IpCidr::V6 {
+            addr: v6.octets(),
+            prefix_len: 128,
+        },
     };
     Ok(RateLimitPolicy {
         id: RuleId(action.rule_id.clone()),
@@ -347,10 +352,7 @@ fn throttle_policy(action: &ResponseAction, target: IpAddr) -> Result<RateLimitP
         // throttle installs.
         burst: rate,
         action: RateLimitAction::Drop,
-        src_ip: IpCidr::V4 {
-            addr: v4.to_bits(),
-            prefix_len: 32,
-        },
+        src_ip,
         enabled: true,
         algorithm: RateLimitAlgorithm::TokenBucket,
         group_mask: 0,
@@ -651,14 +653,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_throttle_on_an_ipv6_target_installs_nothing() {
+    async fn a_throttle_on_an_ipv6_target_installs_a_host_bucket() {
         let (ips, rl) = services();
         let action = action(ResponseActionType::ThrottleIp, "2001:db8::1", Some(500));
 
-        let err = enforce(&ips, &rl, &action, "2001:db8::1".parse().unwrap())
+        enforce(&ips, &rl, &action, "2001:db8::1".parse().unwrap())
             .await
-            .unwrap_err();
-        assert!(format!("{err:?}").contains("IPv4"));
+            .unwrap();
+        let policies = rl.read().await.policies().to_vec();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(
+            policies[0].src_ip,
+            IpCidr::V6 {
+                addr: "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+                prefix_len: 128,
+            }
+        );
+
+        withdraw(&ips, &rl, &action).await;
         assert_eq!(rl.read().await.policies().len(), 0);
     }
 }

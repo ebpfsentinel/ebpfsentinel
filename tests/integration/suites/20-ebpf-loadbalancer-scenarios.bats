@@ -7,7 +7,8 @@
 # namespace reached through the host. Each datagram leaves from a socket of
 # its own, so each is a new flow the algorithm places; the backends count
 # what reaches each port. The path is one way, so no reply has to be
-# translated back, and the round trip is suite 139's.
+# translated back, and the round trip is suite 139's. One spread runs over
+# IPv6 end to end, client, service and backend.
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -476,6 +477,90 @@ _reached() {
     [ "$after" -ge $(( ${before:-0} + 25 )) ] || {
         echo "forwarded went from ${before:-0} to ${after}, 25 datagrams were rewritten" >&2
         dump_ebpf_counters LB_METRICS >&2
+        return 1
+    }
+}
+
+@test "an IPv6 service rewrites IPv6 datagrams to its IPv6 backend" {
+    require_root
+    require_tool python3
+    _spread_lane || env_skip "the IPv6 spread is read on the local lane"
+
+    # Dual stack on both links, and IPv6 forwarding on the host for the
+    # length of this test.
+    local fwd6
+    fwd6="$(sysctl -n net.ipv6.conf.all.forwarding)"
+    sysctl -qw net.ipv6.conf.all.forwarding=1
+    ip addr add fd00:20::1/64 dev "$EBPF_VETH_HOST" nodad 2>/dev/null || true
+    ip netns exec "$EBPF_TEST_NS" ip addr add fd00:20::2/64 dev "$EBPF_VETH_NS" nodad 2>/dev/null || true
+    ip addr add fd00:201::1/64 dev "$LB_BE_HOST_IF" nodad 2>/dev/null || true
+    ip netns exec "$LB_BE_NS" ip addr add fd00:201::2/64 dev "$LB_BE_NS_IF" nodad 2>/dev/null || true
+    ip netns exec "$LB_BE_NS" ip -6 route add default via fd00:201::1 2>/dev/null || true
+    # The next hop must be in the neighbour table before the first rewrite.
+    ping -6 -c1 -W2 fd00:201::2 >/dev/null 2>&1 || true
+
+    wait_for_ebpf_counters LB_METRICS
+    local before
+    before="$(ebpf_counter LB_METRICS forwarded)"
+    api_post /api/v1/lb/services \
+        '{"id":"lb-v6-001","name":"lb-v6-001","protocol":"udp","listen_port":19198,"algorithm":"round_robin","enabled":true,"backends":[{"id":"b6-9199","addr":"fd00:201::2","port":9199,"weight":1,"enabled":true}]}' \
+        >/dev/null
+    _load_http_status
+    local created="$HTTP_STATUS"
+    sleep 2
+
+    local out="${DATA_DIR}/spread-v6.txt" listener
+    ip netns exec "$LB_BE_NS" python3 -c '
+import socket, sys, time
+out, deadline = sys.argv[1], time.time() + 20
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind(("::", 9199))
+s.settimeout(0.5)
+with open(out, "w", buffering=1) as f:
+    while time.time() < deadline:
+        try:
+            s.recvfrom(64)
+        except OSError:
+            continue
+        f.write("9199\n")
+' "$out" 3>&- &
+    listener=$!
+    local i
+    for i in $(seq 1 20); do
+        ip netns exec "$LB_BE_NS" ss -Hlun "sport = :9199" | grep -q . && break
+        sleep 0.2
+    done
+    ip netns exec "$EBPF_TEST_NS" python3 -c '
+import socket
+for _ in range(25):
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s.sendto(b"x", ("fd00:20::1", 19198))
+    s.close()
+'
+    sleep 1
+    kill "$listener" 2>/dev/null || true
+    wait "$listener" 2>/dev/null || true
+    api_delete /api/v1/lb/services/lb-v6-001 >/dev/null 2>&1 || true
+
+    local after reached
+    after="$(ebpf_counter_above LB_METRICS forwarded "${before:-0}")"
+    reached="$(_reached "$out" 9199)"
+    ip netns exec "$LB_BE_NS" ip -6 route del default via fd00:201::1 2>/dev/null || true
+    ip addr del fd00:201::1/64 dev "$LB_BE_HOST_IF" 2>/dev/null || true
+    ip addr del fd00:20::1/64 dev "$EBPF_VETH_HOST" 2>/dev/null || true
+    sysctl -qw "net.ipv6.conf.all.forwarding=${fwd6}"
+
+    [ "$created" = "201" ] || {
+        echo "creating lb-v6-001 answered ${created}" >&2
+        return 1
+    }
+    [ "$after" -ge $(( ${before:-0} + 25 )) ] || {
+        echo "forwarded went from ${before:-0} to ${after}, 25 IPv6 datagrams were sent to the service" >&2
+        dump_ebpf_counters LB_METRICS >&2
+        return 1
+    }
+    [ "${reached:-0}" -ge 20 ] || {
+        echo "the IPv6 backend received ${reached:-0} of 25 datagrams" >&2
         return 1
     }
 }

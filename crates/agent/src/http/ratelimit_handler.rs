@@ -24,7 +24,7 @@ pub struct CreateRateLimitRuleRequest {
     pub id: String,
     pub rate: u64,
     pub burst: u64,
-    /// Source host to limit, as a bare address or a `/32`.
+    /// Source host to limit: an IPv4 address or `/32`, or an IPv6 address or `/128`.
     pub src_ip: String,
     #[serde(default = "default_action")]
     pub action: String,
@@ -404,6 +404,15 @@ mod tests {
     #[test]
     fn parse_create_request_rejects_a_prefix() {
         assert!(parse_request(request("10.0.0.0/8", "drop", "token_bucket")).is_err());
+    }
+
+    /// An IPv6 host is a rule of its own; an IPv6 prefix is refused like an
+    /// IPv4 one.
+    #[test]
+    fn parse_create_request_takes_an_ipv6_host() {
+        let policy = parse_request(request("fd00:59::5", "drop", "token_bucket")).unwrap();
+        assert_eq!(format_cidr(policy.src_ip), "fd00:59::5/128");
+        assert!(parse_request(request("fd00:59::/64", "drop", "token_bucket")).is_err());
     }
 
     #[test]
