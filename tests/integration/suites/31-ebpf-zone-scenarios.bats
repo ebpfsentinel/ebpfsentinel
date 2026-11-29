@@ -195,6 +195,10 @@ _zone_forward_setup() {
     ZONE_FWD_DST="10.231.0.5"
     ip link del "$ZONE_FWD_DEV" 2>/dev/null || true
     ip link add "$ZONE_FWD_DEV" type dummy
+    # The dummy's transmit counter is the verdict: with IPv6 on, the link
+    # sends its own router solicitations and MLD reports once up, and those
+    # are read as forwarded packets.
+    sysctl -qw "net.ipv6.conf.${ZONE_FWD_DEV}.disable_ipv6=1"
     ip link set "$ZONE_FWD_DEV" up
     ip route replace "$ZONE_FWD_NET" dev "$ZONE_FWD_DEV"
     ip neigh replace "$ZONE_FWD_DST" lladdr 02:00:00:00:31:05 dev "$ZONE_FWD_DEV" nud permanent
@@ -202,6 +206,12 @@ _zone_forward_setup() {
     sysctl -qw "net.ipv4.conf.${EBPF_VETH_HOST}.forwarding=1"
     sysctl -qw "net.ipv4.conf.${ZONE_FWD_DEV}.forwarding=1"
     ip netns exec "$EBPF_TEST_NS" ip route replace "$ZONE_FWD_NET" via "$EBPF_HOST_IP"
+    # A host running Docker or libvirt sets the FORWARD policy to DROP: let
+    # this lane's own forwarded traffic through netfilter, so only the zone
+    # verdict decides whether it leaves.
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -I FORWARD -i "$EBPF_VETH_HOST" -o "$ZONE_FWD_DEV" -j ACCEPT
+    fi
     api_post /api/v1/zones \
         "{\"name\":\"lab-forward\",\"interfaces\":[\"${ZONE_FWD_DEV}\"],\"default_policy\":\"allow\"}" >/dev/null
     _load_http_status
@@ -213,6 +223,9 @@ _zone_forward_teardown() {
     api_delete /api/v1/zones/lab-forward >/dev/null 2>&1 || true
     ip netns exec "$EBPF_TEST_NS" ip route del "${ZONE_FWD_NET:-10.231.0.0/24}" 2>/dev/null || true
     [ -n "${ZONE_FWD_SAVED:-}" ] && sysctl -qw "net.ipv4.conf.${EBPF_VETH_HOST}.forwarding=${ZONE_FWD_SAVED}"
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -D FORWARD -i "$EBPF_VETH_HOST" -o "${ZONE_FWD_DEV:-dz31fwd0}" -j ACCEPT 2>/dev/null || true
+    fi
     ip link del "${ZONE_FWD_DEV:-dz31fwd0}" 2>/dev/null || true
 }
 

@@ -458,8 +458,8 @@ PY
     # The program status says the responder is wanted and not running,
     # rather than leaving it out as if nothing had been asked.
     local status
-    status="$(get_metrics_value ebpfsentinel_ebpf_program_status '{program="xdp_vip_announcer"}')" || true
-    [ "$status" = "0" ] || { kill "$bird_pid" 2>/dev/null; echo "xdp_vip_announcer status: '${status}'" >&2; return 1; }
+    status="$(get_metrics_value ebpfsentinel_ebpf_program_status '{program="xdp-vip-announcer"}')" || true
+    [ "$status" = "0" ] || { kill "$bird_pid" 2>/dev/null; echo "xdp-vip-announcer status: '${status}'" >&2; return 1; }
 
     # Gratuitous ARP went out on takeover.
     wait_for_metric ebpfsentinel_lb_vip_takeovers_total 1 20 '{vip="web-vip"}' >/dev/null || {
