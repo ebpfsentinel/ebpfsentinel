@@ -74,6 +74,32 @@ pub struct MissingHelperEntry {
     pub detail: String,
 }
 
+/// A program the kernel took only with an optional kfunc call neutralized:
+/// it runs, on its fallback path, until a restart after the kfunc's module
+/// is loaded.
+#[derive(Serialize, ToSchema)]
+pub struct DegradedProgramEntry {
+    /// Program name as keyed in its object.
+    pub program: String,
+    /// The kfuncs whose calls answer `-EOPNOTSUPP`.
+    pub kfuncs: Vec<String>,
+    /// Whether the kernel BTF declares them; `false` usually means the
+    /// module registering them is not loaded.
+    pub declared: bool,
+    /// Why, in one sentence.
+    pub reason: String,
+}
+
+/// A configured rule that takes effect only in part because a program it
+/// runs in is degraded.
+#[derive(Serialize, ToSchema)]
+pub struct WeakenedRuleEntry {
+    /// The engine the rule belongs to, e.g. `nat`.
+    pub area: String,
+    /// The rule, what it loses and how to get it back.
+    pub detail: String,
+}
+
 /// One uprobe the DLP module currently holds a link for.
 #[derive(Serialize, ToSchema)]
 pub struct UprobeEntry {
@@ -196,6 +222,12 @@ pub struct KernelFeaturesResponse {
     /// host. A capability is active on evidence from this host, never because
     /// of the kernel's version.
     pub capabilities: Vec<CapabilityEntry>,
+    /// Every program whose last load neutralized an optional kfunc call.
+    /// Empty means every loaded program kept every call.
+    pub degraded_programs: Vec<DegradedProgramEntry>,
+    /// The configured rules those programs cannot apply in full, each
+    /// naming the rule and saying to restart after loading the module.
+    pub weakened_rules: Vec<WeakenedRuleEntry>,
 }
 
 /// One capability above the kernel floor, as this host answers it.
@@ -996,6 +1028,10 @@ fn kernel_features_body(report: Option<&adapters::ebpf::HelperReport>) -> Kernel
     // same response once one of them changes. The rebuild costs one read of
     // `osrelease` plus in-memory status reads, and issues no probe syscall.
     let capabilities = CapabilityEntry::all(&adapters::ebpf::capability_report::from_host());
+    let (degraded_programs, weakened_rules) = degraded_report(
+        &adapters::ebpf::degraded_kfuncs::programs(),
+        &adapters::ebpf::degraded_kfuncs::weakened(),
+    );
 
     let Some(report) = report else {
         return KernelFeaturesResponse {
@@ -1019,6 +1055,8 @@ fn kernel_features_body(report: Option<&adapters::ebpf::HelperReport>) -> Kernel
             file_kfuncs,
             kfunc_features,
             capabilities,
+            degraded_programs,
+            weakened_rules,
         };
     };
 
@@ -1072,7 +1110,35 @@ fn kernel_features_body(report: Option<&adapters::ebpf::HelperReport>) -> Kernel
         file_kfuncs,
         kfunc_features,
         capabilities,
+        degraded_programs,
+        weakened_rules,
     }
+}
+
+/// Restate the degraded programs and the rules they weaken as the endpoint
+/// publishes them.
+fn degraded_report(
+    programs: &[adapters::ebpf::kfunc_loader::DegradedProgram],
+    weakened: &[adapters::ebpf::degraded_kfuncs::WeakenedRule],
+) -> (Vec<DegradedProgramEntry>, Vec<WeakenedRuleEntry>) {
+    (
+        programs
+            .iter()
+            .map(|d| DegradedProgramEntry {
+                program: d.name.clone(),
+                kfuncs: d.kfuncs.clone(),
+                declared: d.declared,
+                reason: d.reason.clone(),
+            })
+            .collect(),
+        weakened
+            .iter()
+            .map(|w| WeakenedRuleEntry {
+                area: w.area.clone(),
+                detail: w.detail.clone(),
+            })
+            .collect(),
+    )
 }
 
 /// Restate a quarantine status as the endpoint publishes it.
@@ -1410,6 +1476,30 @@ mod tests {
         let ids = resp.programs.iter().find(|p| p.name == "tc-ids");
         assert!(ids.is_some());
         assert!(!ids.unwrap().loaded);
+    }
+
+    #[test]
+    fn a_degraded_program_and_its_weakened_rule_are_restated_as_published() {
+        let programs = [adapters::ebpf::kfunc_loader::DegradedProgram {
+            name: "tc_nat_egress".to_owned(),
+            kfuncs: vec!["bpf_skb_set_fou_encap".to_owned()],
+            declared: false,
+            reason: "the kernel BTF does not declare it".to_owned(),
+        }];
+        let weakened = [adapters::ebpf::degraded_kfuncs::WeakenedRule {
+            area: "nat".to_owned(),
+            detail: "NAT rule via-fou adds a FOU header".to_owned(),
+        }];
+        let (p, w) = degraded_report(&programs, &weakened);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].program, "tc_nat_egress");
+        assert_eq!(p[0].kfuncs, vec!["bpf_skb_set_fou_encap".to_owned()]);
+        assert!(!p[0].declared);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].area, "nat");
+        assert!(w[0].detail.contains("via-fou"));
+        let (p, w) = degraded_report(&[], &[]);
+        assert!(p.is_empty() && w.is_empty());
     }
 
     #[test]

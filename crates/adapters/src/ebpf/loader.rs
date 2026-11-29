@@ -72,6 +72,12 @@ impl EbpfLoader {
     /// `MapStore` the managers consume, programs into `kfunc_progs` where the
     /// raw-attach paths already pick them up.
     fn from_token_object(loaded: kfunc_loader::TokenLoadedObject) -> Self {
+        // What this load came to for each of its programs, kept beside the
+        // loader so the kernel-features endpoint can answer it later.
+        super::degraded_kfuncs::record_load(
+            loaded.programs.iter().map(|p| p.name.as_str()),
+            &loaded.degraded,
+        );
         let kfunc_progs = loaded
             .programs
             .into_iter()

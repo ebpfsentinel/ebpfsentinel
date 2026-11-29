@@ -373,6 +373,8 @@ use super::zone_handler;
         ops_handler::ProgramTypeSupport,
         ops_handler::HelperSupportEntry,
         ops_handler::MissingHelperEntry,
+        ops_handler::DegradedProgramEntry,
+        ops_handler::WeakenedRuleEntry,
         ops_handler::UprobeEntry,
         ops_handler::UprobeInventoryResponse,
         // DNS

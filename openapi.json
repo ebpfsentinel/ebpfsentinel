@@ -12151,7 +12151,7 @@
           },
           "src_ip": {
             "type": "string",
-            "description": "Source host to limit, as a bare address or a `/32`."
+            "description": "Source host to limit: an IPv4 address or `/32`, or an IPv6 address or `/128`."
           }
         },
         "additionalProperties": false
@@ -12527,6 +12527,37 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "DegradedProgramEntry": {
+        "type": "object",
+        "description": "A program the kernel took only with an optional kfunc call neutralized:\nit runs, on its fallback path, until a restart after the kfunc's module\nis loaded.",
+        "required": [
+          "program",
+          "kfuncs",
+          "declared",
+          "reason"
+        ],
+        "properties": {
+          "declared": {
+            "type": "boolean",
+            "description": "Whether the kernel BTF declares them; `false` usually means the\nmodule registering them is not loaded."
+          },
+          "kfuncs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The kfuncs whose calls answer `-EOPNOTSUPP`."
+          },
+          "program": {
+            "type": "string",
+            "description": "Program name as keyed in its object."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, in one sentence."
           }
         }
       },
@@ -15028,7 +15059,9 @@
           "preload",
           "file_kfuncs",
           "kfunc_features",
-          "capabilities"
+          "capabilities",
+          "degraded_programs",
+          "weakened_rules"
         ],
         "properties": {
           "attribution": {
@@ -15049,6 +15082,13 @@
               "$ref": "#/components/schemas/CapabilityEntry"
             },
             "description": "Every capability above the kernel floor, active or not, with why not\nand how to switch it on. The blocks above are the detail each probe\nor attach gives; this is the one answer an estate compares host by\nhost. A capability is active on evidence from this host, never because\nof the kernel's version."
+          },
+          "degraded_programs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DegradedProgramEntry"
+            },
+            "description": "Every program whose last load neutralized an optional kfunc call.\nEmpty means every loaded program kept every call."
           },
           "file_kfuncs": {
             "$ref": "#/components/schemas/FileKfuncReport",
@@ -15112,6 +15152,13 @@
           "self_protection": {
             "$ref": "#/components/schemas/SelfProtectionReport",
             "description": "Whether the kernel refuses every other task a writable descriptor to\nthe agent's maps and a descriptor to its links. A node without the\nBPF LSM says it is unprotected and why, rather than saying nothing."
+          },
+          "weakened_rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WeakenedRuleEntry"
+            },
+            "description": "The configured rules those programs cannot apply in full, each\nnaming the rule and saying to restart after loading the module."
           },
           "workload_firewall": {
             "$ref": "#/components/schemas/WorkloadFirewallReport",
@@ -15634,9 +15681,21 @@
           "interface",
           "is_speaker",
           "bindings_count",
+          "arp_responder",
           "vips"
         ],
         "properties": {
+          "arp_responder": {
+            "type": "boolean",
+            "description": "Whether the kernel ARP responder is loaded and answers ARP requests\nfor the VIPs while this node speaks."
+          },
+          "arp_responder_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the ARP responder is not running while a role is set (the\nfirewall is off, or the program did not load). Gratuitous ARP on\ntakeover and the BGP export run without it."
+          },
           "bindings_count": {
             "type": "integer",
             "description": "Number of self-owned bindings registered in the kernel\n`SELF_OWNED_BINDINGS` map.",
@@ -21167,6 +21226,24 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "WeakenedRuleEntry": {
+        "type": "object",
+        "description": "A configured rule that takes effect only in part because a program it\nruns in is degraded.",
+        "required": [
+          "area",
+          "detail"
+        ],
+        "properties": {
+          "area": {
+            "type": "string",
+            "description": "The engine the rule belongs to, e.g. `nat`."
+          },
+          "detail": {
+            "type": "string",
+            "description": "The rule, what it loses and how to get it back."
           }
         }
       },

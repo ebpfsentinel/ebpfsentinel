@@ -512,7 +512,7 @@ enum Reread {
 /// What [`perform_reload`] applies, by block. A block absent from this table
 /// is read once at start, and an edit to it waits for a restart.
 const REREAD: &[(&str, Reread)] = &[
-    ("firewall", Reread::All),
+    ("firewall", Reread::AllBut(&["network_executables"])),
     ("ids", Reread::All),
     ("ips", Reread::All),
     ("l7", Reread::All),
@@ -633,6 +633,7 @@ struct ConvertedConfig {
     dlp_patterns: Vec<domain::dlp::entity::DlpPattern>,
     dlp_mode: domain::common::entity::DomainMode,
     rl_policies: Vec<domain::ratelimit::entity::RateLimitPolicy>,
+    rl_country_tiers: Vec<domain::ratelimit::entity::CountryTierConfig>,
     ddos_policies: Vec<domain::ddos::entity::DdosPolicy>,
     dnat_rules: Vec<domain::nat::entity::NatRule>,
     snat_rules: Vec<domain::nat::entity::NatRule>,
@@ -711,6 +712,7 @@ fn convert_config(config: &AgentConfig) -> Result<ConvertedConfig, String> {
         dlp_patterns: refused(config.dlp_patterns(), "DLP patterns")?,
         dlp_mode: refused(config.dlp_mode(), "DLP mode")?,
         rl_policies: refused(config.ratelimit_policies(), "ratelimit policies")?,
+        rl_country_tiers: refused(config.ratelimit_country_tiers(), "ratelimit country tiers")?,
         ddos_policies: refused(config.ddos_policies(), "DDoS policies")?,
         dnat_rules: refused(config.nat_dnat_rules(), "NAT DNAT rules")?,
         snat_rules: refused(config.nat_snat_rules(), "NAT SNAT rules")?,
@@ -782,6 +784,7 @@ pub async fn apply_config_file_checked(
         dlp_patterns,
         dlp_mode,
         rl_policies,
+        rl_country_tiers,
         ddos_policies,
         dnat_rules,
         snat_rules,
@@ -839,6 +842,11 @@ pub async fn apply_config_file_checked(
         .await;
     reload_service
         .set_firewall_anti_lockout(crate::startup::firewall_anti_lockout(&config))
+        .await;
+    reload_service
+        .set_firewall_default_policy(crate::startup::firewall_policy_byte(
+            config.firewall.default_policy,
+        ))
         .await;
     if let Err(e) = reload_service
         .reload(rules, config.firewall.enabled, mode)
@@ -931,10 +939,12 @@ pub async fn apply_config_file_checked(
         tracing::warn!(error = %e, "ratelimit config reload failed at application level");
     }
 
-    // Phase 6a: Ratelimit country tiers reload
-    if let Ok(tiers) = config.ratelimit_country_tiers()
-        && !tiers.is_empty()
-        && let Err(e) = reload_service.reload_ratelimit_country_tiers(tiers).await
+    // Phase 6a: Ratelimit country tiers reload. An empty list is pushed
+    // too: it is what clears the tiers a file that removed them left in the
+    // kernel.
+    if let Err(e) = reload_service
+        .reload_ratelimit_country_tiers(rl_country_tiers)
+        .await
     {
         tracing::warn!(error = %e, "ratelimit country tiers reload failed");
     }
@@ -1015,6 +1025,9 @@ pub async fn apply_config_file_checked(
     {
         tracing::warn!(error = %e, "NAT config reload failed at application level");
     }
+    // The programs stay as they loaded, so a tunnel rule this reload added
+    // is weakened the same way one present at start-up was, and said so.
+    crate::startup::report_nat_tunnel_rules(&config.nat);
 
     // Phase 6e: Alias reload
     if let Err(e) = reload_service.reload_aliases(aliases).await {
@@ -1397,10 +1410,45 @@ mod tests {
     }
 
     /// Firewall map port that keeps only the last word on the per-source
-    /// ceilings.
+    /// ceilings and on the catch-all.
     #[derive(Clone, Default)]
     struct SourceLimitsMap {
         enforced: Arc<std::sync::Mutex<Option<bool>>>,
+        default_policy: Arc<std::sync::Mutex<Option<u8>>>,
+    }
+
+    /// Rate-limit tier tables that count how often they were emptied.
+    #[derive(Clone, Default)]
+    struct TierMap {
+        cleared: Arc<std::sync::Mutex<u32>>,
+    }
+
+    impl ports::secondary::ratelimit_lpm_port::RateLimitLpmPort for TierMap {
+        fn load_tier_cidrs_v4(
+            &mut self,
+            _entries: &[(u32, [u8; 4], u8)],
+        ) -> Result<(), domain::common::error::DomainError> {
+            Ok(())
+        }
+
+        fn load_tier_cidrs_v6(
+            &mut self,
+            _entries: &[(u32, [u8; 16], u8)],
+        ) -> Result<(), domain::common::error::DomainError> {
+            Ok(())
+        }
+
+        fn load_tier_configs(
+            &mut self,
+            _configs: &[(u8, ebpf_common::ratelimit::RateLimitConfig)],
+        ) -> Result<(), domain::common::error::DomainError> {
+            Ok(())
+        }
+
+        fn clear_tier_cidrs(&mut self) -> Result<(), domain::common::error::DomainError> {
+            *self.cleared.lock().unwrap() += 1;
+            Ok(())
+        }
     }
 
     mod source_limits_map {
@@ -1430,7 +1478,8 @@ mod tests {
                 Ok(placements(rules.len()))
             }
 
-            fn set_default_policy(&mut self, _policy: u8) -> Result<(), DomainError> {
+            fn set_default_policy(&mut self, policy: u8) -> Result<(), DomainError> {
+                *self.default_policy.lock().unwrap() = Some(policy);
                 Ok(())
             }
 
@@ -1491,5 +1540,223 @@ mod tests {
             Some(true),
             "a ceiling added by reload must be enforced without a restart"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reload_writes_the_catch_all_the_file_names() {
+        use ebpf_common::firewall::{DEFAULT_POLICY_DROP, DEFAULT_POLICY_PASS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.yaml");
+        std::fs::write(&path, "agent:\n  interfaces: [lo]\n").unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+
+        let mut config = AgentConfig::load(&path).unwrap();
+        config.audit.storage_path = dir.path().join("audit.redb").display().to_string();
+        let services = crate::runtime::build_services(&config).unwrap();
+        let map = SourceLimitsMap::default();
+        services
+            .firewall_svc
+            .write()
+            .await
+            .set_map_port(Box::new(map.clone()));
+        let reload_service = services.config_reload_service();
+
+        std::fs::write(
+            &path,
+            "agent:\n  interfaces: [lo]\nfirewall:\n  default_policy: drop\n",
+        )
+        .unwrap();
+        assert!(
+            apply_config_file(path.to_str().unwrap(), &reload_service, None)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            *map.default_policy.lock().unwrap(),
+            Some(DEFAULT_POLICY_DROP)
+        );
+        assert_eq!(
+            services.firewall_svc.read().await.default_policy(),
+            DEFAULT_POLICY_DROP,
+            "what the service reports and restores is the policy the file names"
+        );
+
+        std::fs::write(
+            &path,
+            "agent:\n  interfaces: [lo]\nfirewall:\n  default_policy: pass\n",
+        )
+        .unwrap();
+        assert!(
+            apply_config_file(path.to_str().unwrap(), &reload_service, None)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            *map.default_policy.lock().unwrap(),
+            Some(DEFAULT_POLICY_PASS)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_with_no_country_tier_empties_the_tier_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.yaml");
+        std::fs::write(&path, "agent:\n  interfaces: [lo]\n").unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+
+        let mut config = AgentConfig::load(&path).unwrap();
+        config.audit.storage_path = dir.path().join("audit.redb").display().to_string();
+        let services = crate::runtime::build_services(&config).unwrap();
+        let tiers = TierMap::default();
+        {
+            let mut svc = services.rl_svc.write().await;
+            svc.set_lpm_port(Box::new(tiers.clone()));
+            svc.set_alias_resolution(Arc::clone(&services.alias_resolver));
+        }
+        let reload_service = services.config_reload_service();
+
+        assert!(
+            apply_config_file(path.to_str().unwrap(), &reload_service, None)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            *tiers.cleared.lock().unwrap(),
+            1,
+            "a file with no tier leaves none in the kernel, whatever the last one held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_country_tier_the_agent_cannot_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.yaml");
+        std::fs::write(&path, "agent:\n  interfaces: [lo]\n").unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let mut config = AgentConfig::load(&path).unwrap();
+        config.audit.storage_path = dir.path().join("audit.redb").display().to_string();
+        let services = crate::runtime::build_services(&config).unwrap();
+        let reload_service = services.config_reload_service();
+
+        std::fs::write(
+            &path,
+            "agent:\n  interfaces: [lo]\nratelimit:\n  country_tiers:\n    - tier_id: 1\n      \
+             country_codes: [FR]\n      rate: 10\n      burst: 20\n      action: shout\n",
+        )
+        .unwrap();
+        let verdict =
+            apply_config_file_checked(path.to_str().unwrap(), &reload_service, None, |_| Ok(()))
+                .await;
+        let err = verdict.expect_err("an action the agent cannot read is not applied");
+        assert!(err.contains("country_tiers[0].action"), "{err}");
+    }
+
+    /// How the reload reads each key of the blocks [`REREAD`] says it reads
+    /// again: a fragment of the reload's own source that applies the key.
+    /// A key a block gains is listed here with what applies it, or named in
+    /// the block's `AllBut` list, or sized at start (`SIZED_MAPS`), so
+    /// `pending_restart` never stays silent about a key the reload skips.
+    const REREAD_APPLIED: &[(&str, &[(&str, &str)])] = &[
+        (
+            "firewall",
+            &[
+                ("enabled", "config.firewall.enabled"),
+                ("mode", "config.firewall_mode()"),
+                ("default_policy", "config.firewall.default_policy"),
+                ("rules", "config.firewall_rules()"),
+                ("aliases", "config.aliases()"),
+                ("anti_lockout", "firewall_anti_lockout(&config)"),
+                ("scrub", "sync_scrub(mgr.scrub.as_mut(), &config)"),
+                ("schedules", "config.firewall.schedules"),
+                ("workload_dns", ".workload_dns()"),
+                ("dns_clients", "config.dns_clients()"),
+            ],
+        ),
+        (
+            "ratelimit",
+            &[
+                ("enabled", "config.ratelimit.enabled"),
+                ("default_rate", "config.ratelimit.default_rate"),
+                ("default_burst", "config.ratelimit.default_burst"),
+                ("default_algorithm", "config.ratelimit.default_algorithm"),
+                ("rules", "config.ratelimit_policies()"),
+                ("country_tiers", "config.ratelimit_country_tiers()"),
+            ],
+        ),
+    ];
+
+    #[test]
+    fn every_key_a_reread_block_holds_is_applied_or_named_as_waiting() {
+        let source = include_str!("reload.rs");
+        let applying = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        let config = AgentConfig::from_yaml("agent:\n  interfaces: [eth0]\n").unwrap();
+        let blocks = serde_json::to_value(&config).unwrap();
+        let sized: Vec<&str> = adapters::ebpf::map_sizing::SIZED_MAPS
+            .iter()
+            .map(|(_, field)| *field)
+            .collect();
+
+        let mut unread = Vec::new();
+        for (block, applied) in REREAD_APPLIED {
+            let fixed: &[&str] = match REREAD.iter().find(|(name, _)| name == block) {
+                Some((_, Reread::All)) => &[],
+                Some((_, Reread::AllBut(fixed))) => fixed,
+                other => panic!(
+                    "{block} is gated as re-read whole, REREAD says {}",
+                    other.is_some()
+                ),
+            };
+            let keys = blocks[*block]
+                .as_object()
+                .unwrap_or_else(|| panic!("{block} is not a block of the configuration"));
+            for key in keys.keys() {
+                let dotted = format!("{block}.{key}");
+                if fixed.contains(&key.as_str()) || sized.contains(&dotted.as_str()) {
+                    continue;
+                }
+                match applied.iter().find(|(name, _)| name == key) {
+                    None => unread.push(format!("{dotted}: no line says what applies it")),
+                    Some((_, fragment)) if !applying.contains(fragment) => {
+                        unread.push(format!("{dotted}: the reload no longer reads `{fragment}`"));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (name, _) in *applied {
+                assert!(
+                    keys.contains_key(*name),
+                    "{block}.{name} is listed but not a key"
+                );
+            }
+        }
+        assert!(
+            unread.is_empty(),
+            "a reload reads these blocks again, yet skips, without naming as pending: {unread:#?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_executable_list_waits_for_a_restart_and_the_rest_of_the_block_does_not() {
+        let boot = AgentConfig::from_yaml("agent:\n  interfaces: [eth0]\n").unwrap();
+        let listed = AgentConfig::from_yaml(
+            "agent:\n  interfaces: [eth0]\nfirewall:\n  network_executables:\n    enabled: true\n    executables: [/bin/curl]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pending_restart(&boot, &listed),
+            vec!["firewall.network_executables".to_string()]
+        );
+        let dropping = AgentConfig::from_yaml(
+            "agent:\n  interfaces: [eth0]\nfirewall:\n  default_policy: drop\n",
+        )
+        .unwrap();
+        assert!(pending_restart(&boot, &dropping).is_empty());
     }
 }

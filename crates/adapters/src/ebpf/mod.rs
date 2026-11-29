@@ -14,6 +14,7 @@ pub mod connection_limits;
 pub mod conntrack_map_manager;
 pub mod crypto_attach;
 pub mod datapath_trace;
+pub mod degraded_kfuncs;
 pub mod dlp_attach;
 pub mod dlp_event_reader;
 pub mod dlp_record;
