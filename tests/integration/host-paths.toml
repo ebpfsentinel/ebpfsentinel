@@ -59,10 +59,10 @@ reason = "per network namespace, and the service runs in the host's (network_mod
 reason = "the container shares the host's user namespace, whose limit its procfs reads; read only to name the setting that refused a user namespace"
 
 [compose."/run/containerd/containerd.sock"]
-reason = "the agent never dials it; only the enterprise tenant watcher does, through its own deployment"
+reason = "the agent never dials it; only the enterprise tenant watcher does, and the enterprise chart and compose file mount it by default, held by gate enterprise/host-paths"
 
 [compose."/run/crio/crio.sock"]
-reason = "the agent never dials it; only the enterprise tenant watcher does, through its own deployment"
+reason = "the agent never dials it; only the enterprise tenant watcher does, and the enterprise chart and compose file mount it by default, held by gate enterprise/host-paths"
 
 [compose."/run/secrets"]
 reason = "a prefix a configured key path must sit under: compared, never opened; the operator mounts the file the key names"
@@ -170,10 +170,10 @@ reason = "per network namespace, and the service runs in the host's (network_mod
 reason = "the container shares the host's user namespace, whose limit its procfs reads; read only to name the setting that refused a user namespace"
 
 [chart."/run/containerd/containerd.sock"]
-reason = "the agent never dials it; only the enterprise tenant watcher does, through its own deployment"
+reason = "the agent never dials it; only the enterprise tenant watcher does, and the enterprise chart and compose file mount it by default, held by gate enterprise/host-paths"
 
 [chart."/run/crio/crio.sock"]
-reason = "the agent never dials it; only the enterprise tenant watcher does, through its own deployment"
+reason = "the agent never dials it; only the enterprise tenant watcher does, and the enterprise chart and compose file mount it by default, held by gate enterprise/host-paths"
 
 [chart."/run/libvirt/qemu"]
 reason = "guest enrichment is for a hypervisor host (Proxmox, libvirt, Incus), which is not a Kubernetes node"
@@ -237,3 +237,9 @@ reason = "a system root a file-integrity canary is refused under: compared, neve
 
 [chart."/var/run/docker.sock"]
 reason = "a Kubernetes node runs its pods through CRI; the chart names containers through the Kubernetes enricher, Docker and Podman are compose or package deployments"
+
+[chart."/run/bird/bird.ctl"]
+reason = "the BGP announcer is off by default; the BIRD sidecar and the shared /run/bird mount come with daemonset.bgpDaemon.repository, rendered then in both containers"
+
+[chart."/run/bird/ebpfsentinel.conf"]
+reason = "the BGP announcer is off by default; the BIRD sidecar and the shared /run/bird mount come with daemonset.bgpDaemon.repository, rendered then in both containers"

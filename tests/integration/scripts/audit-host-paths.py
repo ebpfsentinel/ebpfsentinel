@@ -11,7 +11,12 @@ of the agent and the warden, and for each one asks two deployments:
   `dist/compose.yaml`? A volume line commented out counts as offered (the
   operator uncomments it for a feature that is off by default) and is printed
   for a reader to judge;
-- chart: is it under a literal `mountPath` of `charts/ebpfsentinel/templates`?
+- chart: `charts/ebpfsentinel` rendered by `helm template` with its default
+  values, so a mount behind a value that defaults off (the BIRD sidecar's
+  /run/bird) does not count; a path is mounted when a container running a
+  binary that links the crate naming it has a `volumeMount` at or above it.
+  The warden crates are linked by both binaries, the others by the agent
+  alone, so their paths need a mount in the `agent` container.
 
 What neither deployment mounts carries a line in `tests/integration/host-paths.toml`, under
 `[compose."<path>"]` or `[chart."<path>"]`, with exactly one of `reason`
@@ -31,15 +36,28 @@ stderr and exit 1.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = Path(__file__).resolve().parents[1] / "host-paths.toml"
 CRATES = ["adapters", "infrastructure", "warden", "warden-proto", "warden-client", "agent"]
 COMPOSE = ROOT / "dist" / "compose.yaml"
-CHART = ROOT / "charts" / "ebpfsentinel" / "templates"
+CHART = ROOT / "charts" / "ebpfsentinel"
+# Containers running a binary that links the crate.
+CONTAINERS = {
+    "adapters": {"agent"},
+    "infrastructure": {"agent"},
+    "agent": {"agent"},
+    "warden": {"warden", "agent"},
+    "warden-proto": {"warden", "agent"},
+    "warden-client": {"warden", "agent"},
+}
 COMPOSE_SERVICES = {"agent", "warden"}
 FLOOR = 50
 
@@ -101,11 +119,25 @@ def compose_targets() -> tuple[set[str], set[str]]:
     return mounted, offered
 
 
-def chart_targets() -> set[str]:
-    targets: set[str] = set()
-    for file in sorted(CHART.glob("*.yaml")):
-        for m in re.finditer(r"mountPath:\s*\"?(/[^\s\"{}]+)", file.read_text()):
-            targets.add(m.group(1).rstrip("/") or "/")
+def chart_targets() -> dict[str, set[str]]:
+    """Container -> mount paths, as the chart renders with its default values."""
+    helm = shutil.which("helm")
+    if not helm:
+        fail(["host-paths: helm is not on PATH; the chart is read rendered, never as template text"])
+    rendered = subprocess.run(
+        [helm, "template", "host-paths", str(CHART)], check=False, capture_output=True, text=True
+    )
+    if rendered.returncode != 0:
+        fail([f"host-paths: helm template failed: {rendered.stderr.strip()}"])
+    targets: dict[str, set[str]] = {}
+    for doc in yaml.safe_load_all(rendered.stdout):
+        if not doc or doc.get("kind") != "DaemonSet":
+            continue
+        spec = doc["spec"]["template"]["spec"]
+        for container in (spec.get("initContainers") or []) + (spec.get("containers") or []):
+            mounts = targets.setdefault(container["name"], set())
+            for mount in container.get("volumeMounts") or []:
+                mounts.add(str(mount["mountPath"]).rstrip("/") or "/")
     return targets
 
 
@@ -127,12 +159,16 @@ def main() -> None:
 
     mounted, offered = compose_targets()
     chart = chart_targets()
-    if not mounted or not chart:
-        problems.append("host-paths: no volume read from compose or chart; the scanner no longer matches them")
+    if not mounted or not chart.get("agent") or not chart.get("warden"):
+        problems.append("host-paths: no volume read from compose or a chart container; the scanner no longer matches them")
+
+    def in_chart(path: str) -> bool:
+        containers = set().union(*(CONTAINERS[c] for c in paths[path]))
+        return any(under(path, chart.get(c, set())) for c in containers)
 
     scan = reasons = gaps = 0
     judged: list[str] = []
-    for kind, covered in (("compose", lambda p: under(p, mounted)), ("chart", lambda p: under(p, chart))):
+    for kind, covered in (("compose", lambda p: under(p, mounted)), ("chart", in_chart)):
         lines = manifest.get(kind, {})
         for path in sorted(set(lines) - set(paths)):
             problems.append(f"host-paths.toml: [{kind}.\"{path}\"] names a path no source reads any more")
