@@ -31,6 +31,12 @@ pub fn source_tag(feed: &str) -> String {
     format!("dns-feed:{feed}")
 }
 
+/// The blocklist feed a pattern source tag names, `None` for a tag no
+/// blocklist feed wrote (a threat intel indicator).
+pub fn feed_of_tag(tag: &str) -> Option<&str> {
+    tag.strip_prefix("dns-feed:")
+}
+
 /// Result of one refresh cycle over every configured feed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DnsFeedRefreshResult {

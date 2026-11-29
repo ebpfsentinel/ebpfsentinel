@@ -48,8 +48,20 @@ dlp:
 ratelimit:
   enabled: false
 
+# One STIX feed naming a single domain, served by the suite from a dummy
+# interface in TEST-NET-3 (the agent refuses a feed on loopback). The domain
+# reaches the DNS blocklist as a CTI indicator; nothing in the bundle is an
+# address, so no traffic the other tests send is matched.
 threatintel:
-  enabled: false
+  enabled: true
+  mode: alert
+  feeds:
+    - id: dns-reputation-cti
+      name: DNS reputation CTI
+      url: "http://203.0.113.21:18889/bundle-dns-reputation.json"
+      format: stix
+      refresh_interval_secs: 30
+      min_confidence: 0
 
 dns:
   enabled: true
@@ -62,15 +74,15 @@ dns:
     action: block
     inject_target: threatintel
     grace_period_secs: 300
-  # A domain answered by an address in a listed country takes the
-  # high-risk-country factor (weight 0.4), which clears this threshold on its
-  # own: one answer from 1.0.1.0/24 (CN in the test databases) makes the
-  # domain high risk and auto-blocks it. The IPS keeps its default alert
-  # mode, so the block is recorded and never installed in the datapath.
+  # The default threshold (0.8). A domain the CTI feed names scores past it
+  # on its first answer and is auto-blocked; a domain answered from a listed
+  # country (1.0.1.0/24 is CN in the test databases) takes the
+  # high-risk-country factor (weight 0.4) and stays below it. The IPS keeps
+  # its default alert mode, so the block is recorded and never installed in
+  # the datapath.
   reputation:
     enabled: true
     max_tracked_domains: 10000
-    auto_block_threshold: 0.3
     auto_block_enabled: true
     auto_block_ttl_secs: 300
     decay_half_life_hours: 24

@@ -260,6 +260,10 @@ pub struct BlocklistMatch {
     pub pattern: DomainPattern,
     pub action: BlocklistAction,
     pub inject_target: InjectTarget,
+    /// Where the matching pattern came from: `None` for the configuration
+    /// file, the feed's tag otherwise (`dns-feed:<name>` for a blocklist
+    /// feed, the threat intel source for a CTI indicator).
+    pub source: Option<String>,
 }
 
 /// Metadata attached to an IP injected from DNS blocklist resolution.

@@ -1,0 +1,16 @@
+{
+  "type": "bundle",
+  "id": "bundle--dns-reputation-001",
+  "objects": [
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--dns-reputation-1",
+      "pattern": "[domain-name:value = 'c2.reputation.example.test']",
+      "pattern_type": "stix",
+      "valid_from": "2024-06-01T00:00:00Z",
+      "confidence": 80,
+      "indicator_types": ["command-and-control"]
+    }
+  ]
+}

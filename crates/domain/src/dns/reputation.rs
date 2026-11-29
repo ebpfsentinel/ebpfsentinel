@@ -243,6 +243,111 @@ pub const SHORT_TTL_THRESHOLD: u64 = 60;
 /// Minimum resolutions before short-TTL factor is added.
 pub const SHORT_TTL_MIN_RESOLUTIONS: u64 = 3;
 
+/// Resolutions of one domain within [`FREQUENT_QUERIES_WINDOW_NS`] above
+/// which the domain earns the frequent-queries factor.
+pub const FREQUENT_QUERIES_PER_MIN: u64 = 100;
+
+/// Window the query rate is counted over: one minute.
+pub const FREQUENT_QUERIES_WINDOW_NS: u64 = 60 * 1_000_000_000;
+
+/// Domains whose resolution history is kept at once. A resolver answers far
+/// more names than a reputation table tracks, so the history is bounded on
+/// its own and forgets what it has not seen for a window when it fills.
+pub const RESOLUTION_HISTORY_CAPACITY: usize = 65_536;
+
+/// What the answers for one domain have said so far.
+#[derive(Debug, Clone, Copy)]
+struct Resolutions {
+    count: u64,
+    ttl_sum: u64,
+    window_start_ns: u64,
+    window_count: u64,
+}
+
+/// Reads the factors a domain earns from its own DNS answers: a
+/// machine-generated name (entropy), a fast-flux TTL, and a query rate.
+///
+/// Only a factor that holds is returned, so a benign domain never enters the
+/// reputation table on account of being resolved.
+pub struct ResolutionHistory {
+    entries: HashMap<String, Resolutions>,
+    capacity: usize,
+}
+
+impl Default for ResolutionHistory {
+    fn default() -> Self {
+        Self::new(RESOLUTION_HISTORY_CAPACITY)
+    }
+}
+
+impl ResolutionHistory {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Record one answer for `domain` with its TTL and return every factor
+    /// the domain's answers now earn.
+    pub fn observe(&mut self, domain: &str, ttl_secs: u64, now_ns: u64) -> Vec<ReputationFactor> {
+        let key = domain.to_lowercase();
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+            self.forget_idle(now_ns);
+        }
+        let seen = self.entries.entry(key).or_insert(Resolutions {
+            count: 0,
+            ttl_sum: 0,
+            window_start_ns: now_ns,
+            window_count: 0,
+        });
+        seen.count = seen.count.saturating_add(1);
+        seen.ttl_sum = seen.ttl_sum.saturating_add(ttl_secs);
+        if now_ns.saturating_sub(seen.window_start_ns) >= FREQUENT_QUERIES_WINDOW_NS {
+            seen.window_start_ns = now_ns;
+            seen.window_count = 0;
+        }
+        seen.window_count = seen.window_count.saturating_add(1);
+
+        let mut factors = Vec::new();
+        let entropy = domain_entropy(domain);
+        if entropy > HIGH_ENTROPY_THRESHOLD {
+            factors.push(ReputationFactor::HighEntropy { entropy });
+        }
+        let avg_ttl = seen.ttl_sum / seen.count;
+        if seen.count >= SHORT_TTL_MIN_RESOLUTIONS && avg_ttl < SHORT_TTL_THRESHOLD {
+            factors.push(ReputationFactor::ShortTtl { avg_ttl });
+        }
+        if seen.window_count > FREQUENT_QUERIES_PER_MIN {
+            #[allow(clippy::cast_precision_loss)]
+            let rate_per_min = seen.window_count as f64;
+            factors.push(ReputationFactor::FrequentQueries { rate_per_min });
+        }
+        factors
+    }
+
+    /// Number of domains whose history is held.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no history is held.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop every domain not answered within the last window; when every
+    /// domain is still active, start over rather than grow past the bound.
+    fn forget_idle(&mut self, now_ns: u64) {
+        self.entries.retain(|_, seen| {
+            now_ns.saturating_sub(seen.window_start_ns) < FREQUENT_QUERIES_WINDOW_NS
+        });
+        if self.entries.len() >= self.capacity {
+            self.entries.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +695,71 @@ mod tests {
         );
         assert!(engine.get("bad.com").is_some());
         assert!(engine.get("BAD.COM").is_some());
+    }
+
+    // ── Factors read off the answers ────────────────────────────────
+
+    fn kinds(factors: &[ReputationFactor]) -> Vec<&'static str> {
+        factors.iter().map(ReputationFactor::kind_key).collect()
+    }
+
+    #[test]
+    fn an_ordinary_name_with_a_normal_ttl_earns_nothing() {
+        let mut history = ResolutionHistory::default();
+        for i in 0..10 {
+            assert!(history.observe("example.com", 300, ts(i)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_machine_generated_name_earns_the_entropy_factor_on_its_first_answer() {
+        let mut history = ResolutionHistory::default();
+        let factors = history.observe("xk7qz9vbn2wmjp.com", 300, ts(0));
+        assert_eq!(kinds(&factors), vec!["entropy"]);
+    }
+
+    #[test]
+    fn a_short_ttl_counts_only_once_it_repeats() {
+        let mut history = ResolutionHistory::default();
+        for i in 0..SHORT_TTL_MIN_RESOLUTIONS - 1 {
+            assert!(history.observe("flux.example", 5, ts(i)).is_empty());
+        }
+        let factors = history.observe("flux.example", 5, ts(10));
+        assert_eq!(kinds(&factors), vec!["ttl"]);
+    }
+
+    #[test]
+    fn a_name_resolved_past_the_rate_earns_the_frequency_factor_within_one_window() {
+        let mut history = ResolutionHistory::default();
+        for _ in 0..FREQUENT_QUERIES_PER_MIN {
+            assert!(history.observe("busy.example", 300, ts(1)).is_empty());
+        }
+        let factors = history.observe("busy.example", 300, ts(2));
+        assert_eq!(kinds(&factors), vec!["freq"]);
+        // A new window starts the count again.
+        assert!(history.observe("busy.example", 300, ts(120)).is_empty());
+    }
+
+    #[test]
+    fn the_history_never_grows_past_its_bound() {
+        let mut history = ResolutionHistory::new(4);
+        for i in 0..20u64 {
+            history.observe(&format!("d{i}.example"), 300, ts(i * 100));
+            assert!(history.len() <= 4);
+        }
+    }
+
+    #[test]
+    fn every_factor_a_resolution_earns_reaches_the_score() {
+        let mut history = ResolutionHistory::default();
+        let mut engine = DomainReputationEngine::new(test_config());
+        let mut last = 0.0;
+        for i in 0..SHORT_TTL_MIN_RESOLUTIONS {
+            for factor in history.observe("xk7qz9vbn2wmjp.com", 5, ts(i)) {
+                last = engine.update("xk7qz9vbn2wmjp.com", factor, ts(i));
+            }
+        }
+        // entropy 0.3 and short TTL 0.2: 1 - 0.7 * 0.8
+        assert!((last - 0.44).abs() < 1e-9, "score {last}");
     }
 }

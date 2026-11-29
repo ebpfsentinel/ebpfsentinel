@@ -1388,7 +1388,7 @@ impl EventDispatcher {
             let l7_svc = self.l7_service.load();
             let l7_result = l7_svc.evaluate(header, &parsed);
             drop(l7_svc);
-            self.apply_l7_rule_result(header, protocol_label, l7_result);
+            self.apply_l7_rule_result(header, protocol_label, l7_host(&parsed), l7_result);
             self.notify_l7_observers(header, protocol_label, &parsed, payload.len());
         }
         true
@@ -1453,7 +1453,7 @@ impl EventDispatcher {
         let l7_result = l7_svc.evaluate(header, &parsed).or(extended_verdict);
         drop(l7_svc);
 
-        self.apply_l7_rule_result(header, protocol_label, l7_result);
+        self.apply_l7_rule_result(header, protocol_label, l7_host(&parsed), l7_result);
         self.notify_l7_observers(header, protocol_label, &parsed, payload.len());
     }
 
@@ -1638,9 +1638,18 @@ impl EventDispatcher {
         &self,
         header: &PacketEvent,
         protocol_label: &str,
+        host: Option<&str>,
         l7_result: Option<(FirewallAction, domain::common::entity::RuleId)>,
     ) {
         if let Some((action, rule_id)) = l7_result {
+            // A rule that refuses or records a request counts against the
+            // name the request was addressed to.
+            if action != FirewallAction::Allow
+                && let (Some(host), Some(blocklist)) = (host, self.dns_blocklist_svc.as_ref())
+            {
+                blocklist.on_l7_rule_match(host, &rule_id.0);
+            }
+
             let action_label = match action {
                 FirewallAction::Allow => "allow",
                 FirewallAction::Deny => "deny",
@@ -2385,6 +2394,16 @@ fn event_type_label(event_type: u8) -> &'static str {
 }
 
 use crate::addr_to_ip;
+
+/// The name an L7 request was addressed to: the HTTP host, or the server
+/// name a TLS client asked for.
+fn l7_host(parsed: &ParsedProtocol) -> Option<&str> {
+    match parsed {
+        ParsedProtocol::Http(req) => req.host.as_deref(),
+        ParsedProtocol::Tls(hello) => hello.sni.as_deref(),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {

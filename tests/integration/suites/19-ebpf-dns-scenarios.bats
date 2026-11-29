@@ -27,6 +27,25 @@ setup_file() {
         }
     done
 
+    # The CTI feed the fixture names, served before the agent starts so its
+    # first fetch finds the bundle. TEST-NET-3 on a dummy interface: the agent
+    # refuses a feed URL on loopback or a private range.
+    export CTI_SRV_IP="203.0.113.21"
+    export CTI_SRV_IFACE="ebpfsent-cti0"
+    ip link add "${CTI_SRV_IFACE}" type dummy 2>/dev/null || true
+    ip addr add "${CTI_SRV_IP}/32" dev "${CTI_SRV_IFACE}" 2>/dev/null || true
+    ip link set "${CTI_SRV_IFACE}" up 2>/dev/null || true
+    python3 -m http.server 18889 --bind "${CTI_SRV_IP}" \
+        --directory "${FIXTURE_DIR}/stix" \
+        > "${DATA_DIR}/cti-server.log" 2>&1 3>&- &
+    echo $! > "${DATA_DIR}/cti-server.pid"
+    local waited
+    for waited in $(seq 1 25); do
+        curl -sf --max-time 2 \
+            "http://${CTI_SRV_IP}:18889/bundle-dns-reputation.json" > /dev/null 2>&1 && break
+        sleep 0.2
+    done
+
     create_test_netns
 
     PREPARED_CONFIG="$(prepare_ebpf_config "${FIXTURE_DIR}/config-ebpf-dns.yaml")"
@@ -43,6 +62,10 @@ setup_file() {
 teardown_file() {
     _stop_stub_resolver
     stop_ebpf_agent 2>/dev/null || true
+    if [ -f "${DATA_DIR:-}/cti-server.pid" ]; then
+        kill -TERM "$(cat "${DATA_DIR}/cti-server.pid")" 2>/dev/null || true
+    fi
+    ip link del "${CTI_SRV_IFACE:-ebpfsent-cti0}" 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
     rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-dns-$$}"
     rm -f "${PREPARED_CONFIG:-}"
@@ -425,13 +448,12 @@ _dns_observed_metric() {
     }
 }
 
-@test "a domain answered from a high-risk country is scored high risk and auto-blocked" {
-    require_root
-    require_tool dig
-    require_tool python3
-
-    local domain="risky.reputation.example.test"
-    _start_stub_resolver 1 1.0.1.5
+# _resolve_through_stub DOMAIN IP - answer DOMAIN with IP from the stub
+# resolver and wait until the cache names it, so the reputation has seen the
+# answer before the caller reads it.
+_resolve_through_stub() {
+    local domain="$1" ip="$2"
+    _start_stub_resolver 1 "${ip}"
     dig +tries=1 +time=2 "@${EBPF_NS_IP}" "${domain}" A > /dev/null 2>&1 || true
 
     local i ips=""
@@ -442,19 +464,81 @@ _dns_observed_metric() {
     done
     _stop_stub_resolver
 
-    echo "${ips}" | grep -qx "1.0.1.5" || {
-        echo "the cache does not name 1.0.1.5 after ${domain}: ${ips}" >&2
+    echo "${ips}" | grep -qx "${ip}" || {
+        echo "the cache does not name ${ip} after ${domain}: ${ips}" >&2
+        return 1
+    }
+}
+
+# _reputation_of DOMAIN - the reputation entry the API reports for DOMAIN.
+_reputation_of() {
+    api_get "/api/v1/domains/reputation?domain=$1" 2>/dev/null
+}
+
+@test "a domain answered from a high-risk country takes the country factor and stays below the default threshold" {
+    require_root
+    require_tool dig
+    require_tool python3
+    require_tool jq
+
+    local domain="risky.reputation.example.test" body score
+    _resolve_through_stub "${domain}" 1.0.1.5
+
+    body="$(_reputation_of "${domain}")"
+    echo "${body}" | jq -e '.entries[0].factors | any(startswith("HighRiskCountry"))' \
+        > /dev/null || {
+        echo "no HighRiskCountry factor on ${domain}: ${body}" >&2
+        return 1
+    }
+    # 0.4 on its own, under the 0.8 the fixture leaves at its default.
+    score="$(echo "${body}" | jq -r '.entries[0].score')"
+    jq -en --argjson s "${score}" '$s < 0.8' > /dev/null || {
+        echo "${domain} scored ${score}, past the default threshold" >&2
+        return 1
+    }
+}
+
+@test "a domain a CTI feed names is scored past the default threshold and auto-blocked" {
+    require_root
+    require_tool dig
+    require_tool python3
+    require_tool jq
+
+    local domain="c2.reputation.example.test" i found=""
+    # The feed's domain reaches the DNS blocklist with the threat intel
+    # source: wait for it before resolving the name.
+    for i in $(seq 1 30); do
+        if api_get /api/v1/dns/blocklist 2>/dev/null | grep -q "${domain}"; then
+            found=1
+            break
+        fi
+        sleep 1
+    done
+    [ -n "${found}" ] || {
+        echo "the CTI feed's ${domain} never reached the DNS blocklist" >&2
+        cat "${DATA_DIR}/cti-server.log" >&2 || true
         return 1
     }
 
-    # The answer's country gives the domain a score past the threshold: the
-    # engine counts it high risk and blocks the address it resolved to.
-    wait_for_metric ebpfsentinel_domain_reputation_high_risk 1 10 >/dev/null || {
-        echo "no domain counted high risk after ${domain}" >&2
-        scrape_metrics | grep '^ebpfsentinel_domain_' >&2 || true
+    _resolve_through_stub "${domain}" 198.51.100.77
+
+    local body
+    body="$(_reputation_of "${domain}")"
+    echo "${body}" | jq -e '.entries[0].factors | any(startswith("CtiMatch"))' > /dev/null || {
+        echo "no CtiMatch factor on ${domain}: ${body}" >&2
         return 1
     }
-    wait_for_metric ebpfsentinel_domain_auto_blocked_total 1 10 >/dev/null || {
+    echo "${body}" | jq -e '.entries[0].score >= 0.8' > /dev/null || {
+        echo "${domain} did not reach the default threshold: ${body}" >&2
+        return 1
+    }
+    # The gauge counts the domains at or past the threshold: this one at least.
+    wait_for_metric ebpfsentinel_domain_reputation_high_risk 1 10 > /dev/null || {
+        echo "the high-risk gauge does not count ${domain}" >&2
+        scrape_metrics | grep '^ebpfsentinel_domain_reputation' >&2 || true
+        return 1
+    }
+    wait_for_metric ebpfsentinel_domain_auto_blocked_total 1 10 > /dev/null || {
         echo "no domain auto-blocked after ${domain}" >&2
         scrape_metrics | grep '^ebpfsentinel_domain_' >&2 || true
         return 1

@@ -50,6 +50,7 @@ impl DomainBlocklistEngine {
                     pattern: pattern.clone(),
                     action: self.action,
                     inject_target: self.inject_target,
+                    source: self.pattern_sources.get(i).cloned().flatten(),
                 });
             }
         }
