@@ -412,6 +412,20 @@ pub async fn build_workload_source(
 pub async fn build_workload_enrichers(
     config: &AgentConfig,
 ) -> Vec<Arc<dyn ports::secondary::metadata_enricher_port::MetadataEnricher>> {
+    workload_enrichers(config).await.0
+}
+
+/// The enrichers [`build_workload_enrichers`] returns, and the signal the pod
+/// cache sends each time a pod is labelled, relabelled or its namespace
+/// changes, when the agent runs in a cluster.
+pub async fn workload_enrichers(
+    config: &AgentConfig,
+) -> (
+    Vec<Arc<dyn ports::secondary::metadata_enricher_port::MetadataEnricher>>,
+    Option<tokio::sync::watch::Receiver<u64>>,
+) {
+    #[allow(unused_mut)] // assigned only in a build with the kubernetes feature
+    let mut changes = None;
     let mut enrichers: Vec<Arc<dyn ports::secondary::metadata_enricher_port::MetadataEnricher>> =
         Vec::new();
 
@@ -446,6 +460,7 @@ pub async fn build_workload_enrichers(
         && let Some(client) = adapters::container::try_build_client().await
     {
         let cache = Arc::new(adapters::container::PodCache::new());
+        changes = Some(cache.changes());
         let enricher = adapters::container::KubernetesEnricher::with_cache(Arc::clone(&cache));
         let metrics = enricher.metrics();
         let node_name = if config.container.kubernetes.node_name.is_empty() {
@@ -474,7 +489,7 @@ pub async fn build_workload_enrichers(
              naming a pod or a container matches nothing; cgroups and units still resolve"
         );
     }
-    enrichers
+    (enrichers, changes)
 }
 
 /// The Podman enricher, and what it means for the node.
@@ -1845,9 +1860,18 @@ pub async fn load_ebpf_programs(
                     metrics_readers.push(rdr);
                 }
                 if let Some(ti_mgr) = ti_mgr_opt {
+                    // The tables are shared before the manager moves into the
+                    // service, so the DNS blocklist writes the addresses it
+                    // resolves into the same maps.
+                    let ti_tables = ti_mgr.shared_tables();
                     let mut svc = (**services.ti_svc.load()).clone();
                     svc.set_map_port(Box::new(ti_mgr));
                     services.ti_svc.store(Arc::new(svc));
+                    if let Some(ref blocklist) = services.dns_blocklist_svc {
+                        blocklist.set_map_writer(Arc::new(
+                            adapters::ebpf::EbpfMapWriteAdapter::new(ti_tables),
+                        ));
+                    }
                 }
                 if let Some(cfg_mgr) = cfg_mgr_opt {
                     ebpf_map_holder
@@ -2610,8 +2634,14 @@ async fn process_table(
             .with_container_metrics(Arc::clone(&services.metrics)
                 as Arc<dyn ports::secondary::metrics_port::ContainerMetrics>);
     }
-    for enricher in build_workload_enrichers(config).await {
+    let (enrichers, changes) = workload_enrichers(config).await;
+    for enricher in enrichers {
         table = table.with_metadata_enricher(enricher);
+    }
+    // A pod is labelled, relabelled and its namespace changed while its
+    // processes run, and a selector naming labels must follow it.
+    if let Some(changes) = changes {
+        table = table.with_metadata_changes(changes);
     }
     if let Some(ref scope) = services.dlp_scope_svc
         && scope.needs_executables()
@@ -2730,6 +2760,9 @@ pub async fn start_workload_firewall(
                     )))
                     .with_executables(Arc::new(adapters::container::ProcExecutableResolver::new(
                         &proc_root,
+                    )))
+                    .with_cgroup_tree(Arc::new(adapters::container::CgroupfsResolver::new(
+                        &config.container.resolver.cgroup_root,
                     ))),
             );
             // The rules go in before the table starts naming tasks, so no
