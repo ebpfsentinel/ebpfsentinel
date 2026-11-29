@@ -712,6 +712,21 @@ impl FirewallAppService {
         self.engine.rules()
     }
 
+    /// The rules the configuration and the API gave the service, without the
+    /// ones it adds itself (anti-lockout, deny-all posture): under the
+    /// deny-all posture, the set it will put back when the posture lifts.
+    pub fn configured_rules(&self) -> Vec<FirewallRule> {
+        if self.deny_all.is_some() {
+            return self.staged_rules().to_vec();
+        }
+        self.engine
+            .rules()
+            .iter()
+            .filter(|r| !r.system)
+            .cloned()
+            .collect()
+    }
+
     /// Record the configured catch-all policy and push it to the datapath.
     ///
     /// Called once the map port is wired, because until then the byte the
@@ -1886,6 +1901,25 @@ mod tests {
                 .iter()
                 .all(|r| r.action != FirewallAction::Allow)
         );
+    }
+
+    #[test]
+    fn the_configured_rules_leave_out_the_ones_the_service_adds() {
+        let mut svc = make_service();
+        svc.set_anti_lockout(AntiLockoutSettings {
+            enabled: true,
+            interfaces: Vec::new(),
+            ports: vec![2222],
+        });
+        svc.reload_rules(vec![make_rule("fw-own", 10)]).unwrap();
+        assert!(svc.list_rules().iter().any(|r| r.system));
+        let ids: Vec<_> = svc.configured_rules().into_iter().map(|r| r.id.0).collect();
+        assert_eq!(ids, ["fw-own"]);
+
+        svc.enter_deny_all().unwrap();
+        svc.reload_rules(vec![make_rule("fw-kept", 20)]).unwrap();
+        let ids: Vec<_> = svc.configured_rules().into_iter().map(|r| r.id.0).collect();
+        assert_eq!(ids, ["fw-kept"], "the posture answers the set it puts back");
     }
 
     #[test]

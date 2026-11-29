@@ -194,6 +194,7 @@ dependencies = [
  "ebpfsentinel-domain",
  "futures-util",
  "ports",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",

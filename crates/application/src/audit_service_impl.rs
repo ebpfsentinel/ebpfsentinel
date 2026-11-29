@@ -248,6 +248,102 @@ impl AuditAppService {
             }
         }
     }
+
+    /// Record one history version per rule a change of the whole set added,
+    /// removed or changed, each with its snapshots. A rule whose snapshot is
+    /// the same on both sides gets no version.
+    pub fn record_rule_diff(
+        &self,
+        component: AuditComponent,
+        actor: ChangeActor,
+        before: &[RuleSnapshot],
+        after: &[RuleSnapshot],
+    ) {
+        for change in rule_diff(before, after) {
+            self.record_rule_change(
+                component,
+                change.action,
+                actor,
+                &change.rule_id,
+                change.before,
+                change.after,
+            );
+        }
+    }
+}
+
+/// A rule as its history keeps it: its id and the rule serialised to JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSnapshot {
+    pub rule_id: String,
+    pub json: String,
+}
+
+/// Snapshot every rule of a set, keyed by the id `id` reads off it. A rule
+/// that does not serialise is left out rather than recorded empty.
+pub fn rule_snapshots<T: serde::Serialize>(
+    rules: &[T],
+    id: impl Fn(&T) -> &str,
+) -> Vec<RuleSnapshot> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            serde_json::to_string(rule).ok().map(|json| RuleSnapshot {
+                rule_id: id(rule).to_string(),
+                json,
+            })
+        })
+        .collect()
+}
+
+/// One rule a change of the whole set added, removed or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleChange {
+    pub action: AuditAction,
+    pub rule_id: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// What replacing the rules `before` with the rules `after` did to each rule,
+/// matched by id: added and changed rules in the order of `after`, then the
+/// removed ones in the order of `before`.
+pub fn rule_diff(before: &[RuleSnapshot], after: &[RuleSnapshot]) -> Vec<RuleChange> {
+    let previous: std::collections::HashMap<&str, &str> = before
+        .iter()
+        .map(|s| (s.rule_id.as_str(), s.json.as_str()))
+        .collect();
+    let kept: std::collections::HashSet<&str> = after.iter().map(|s| s.rule_id.as_str()).collect();
+
+    let mut changes = Vec::new();
+    for snapshot in after {
+        match previous.get(snapshot.rule_id.as_str()) {
+            None => changes.push(RuleChange {
+                action: AuditAction::RuleAdded,
+                rule_id: snapshot.rule_id.clone(),
+                before: None,
+                after: Some(snapshot.json.clone()),
+            }),
+            Some(old) if *old != snapshot.json.as_str() => changes.push(RuleChange {
+                action: AuditAction::RuleUpdated,
+                rule_id: snapshot.rule_id.clone(),
+                before: Some((*old).to_string()),
+                after: Some(snapshot.json.clone()),
+            }),
+            Some(_) => {}
+        }
+    }
+    for snapshot in before {
+        if !kept.contains(snapshot.rule_id.as_str()) {
+            changes.push(RuleChange {
+                action: AuditAction::RuleRemoved,
+                rule_id: snapshot.rule_id.clone(),
+                before: Some(snapshot.json.clone()),
+                after: None,
+            });
+        }
+    }
+    changes
 }
 
 #[cfg(test)]
@@ -580,5 +676,93 @@ mod tests {
         let rc_store: Arc<dyn RuleChangeStore> = Arc::new(MockRuleChangeStore::new(1));
         let svc2 = AuditAppService::new(sink2).with_rule_change_store(rc_store);
         assert!(svc2.has_rule_change_store());
+    }
+
+    fn snap(id: &str, json: &str) -> RuleSnapshot {
+        RuleSnapshot {
+            rule_id: id.to_string(),
+            json: json.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_changed_set_gives_one_version_per_rule_added_changed_or_removed() {
+        let before = [
+            snap("kept", r#"{"port":22}"#),
+            snap("changed", r#"{"port":80}"#),
+            snap("gone", r#"{"port":25}"#),
+        ];
+        let after = [
+            snap("changed", r#"{"port":443}"#),
+            snap("kept", r#"{"port":22}"#),
+            snap("new", r#"{"port":53}"#),
+        ];
+
+        let changes = rule_diff(&before, &after);
+
+        assert_eq!(
+            changes,
+            [
+                RuleChange {
+                    action: AuditAction::RuleUpdated,
+                    rule_id: "changed".to_string(),
+                    before: Some(r#"{"port":80}"#.to_string()),
+                    after: Some(r#"{"port":443}"#.to_string()),
+                },
+                RuleChange {
+                    action: AuditAction::RuleAdded,
+                    rule_id: "new".to_string(),
+                    before: None,
+                    after: Some(r#"{"port":53}"#.to_string()),
+                },
+                RuleChange {
+                    action: AuditAction::RuleRemoved,
+                    rule_id: "gone".to_string(),
+                    before: Some(r#"{"port":25}"#.to_string()),
+                    after: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unchanged_set_gives_no_version() {
+        let rules = [snap("a", "{}"), snap("b", r#"{"x":1}"#)];
+        assert!(rule_diff(&rules, &rules).is_empty());
+    }
+
+    #[test]
+    fn a_rule_diff_writes_one_versioned_entry_per_change() {
+        let sink = Arc::new(CountingSink::new());
+        let rc_store = Arc::new(MockRuleChangeStore::new(1));
+        let svc = AuditAppService::new(Arc::clone(&sink) as Arc<dyn AuditSink>)
+            .with_rule_change_store(Arc::clone(&rc_store) as Arc<dyn RuleChangeStore>);
+
+        svc.record_rule_diff(
+            AuditComponent::Firewall,
+            ChangeActor::ConfigReload,
+            &[snap("a", "{}"), snap("b", "{}")],
+            &[snap("a", r#"{"x":1}"#), snap("b", "{}"), snap("c", "{}")],
+        );
+
+        assert_eq!(rc_store.store_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.write_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_snapshot_is_the_rule_serialised_under_its_id() {
+        #[derive(serde::Serialize)]
+        struct Rule {
+            id: String,
+            port: u16,
+        }
+        let rules = [Rule {
+            id: "fw-1".to_string(),
+            port: 22,
+        }];
+        assert_eq!(
+            rule_snapshots(&rules, |r| r.id.as_str()),
+            [snap("fw-1", r#"{"id":"fw-1","port":22}"#)]
+        );
     }
 }

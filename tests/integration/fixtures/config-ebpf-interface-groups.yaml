@@ -1,9 +1,19 @@
-# config-ebpf-interface-groups.yaml - firewall rules scoped to a named group of
-# interfaces, to its complement, and to one interface by name.
+# config-ebpf-interface-groups.yaml - rules of the six programs that read
+# interface groups, scoped to a named group of interfaces, to its complement,
+# and to one interface by name.
 #
 # The agent watches two links: the test link, alone in `inside`, and a dummy
 # the suite creates, alone in `outside`. Traffic on the test link is in
 # `inside` and `!outside`, and in neither `outside` nor `!inside`.
+#
+# Every program carries one rule scoped to `inside` and its twin scoped to
+# `outside`, on ports of its own so the rules never meet:
+#   7301-7305  xdp-firewall    deny
+#   7311-7312  tc-ids          alert
+#   7321-7322  tc-nat-ingress  redirect to 7331 and 7332
+#   7341-7342  tc-nat-egress   source translation of a datagram to the namespace
+#   7351-7352  tc-qos          a pipe that loses every packet
+#   7361       xdp-ratelimit   one rule per spoofed source, 10.200.0.3 and .4
 #
 # Network topology (placeholders substituted by prepare_ebpf_config):
 #   Host: __HOST_IP__  (veth-ebpf0)
@@ -65,14 +75,113 @@ firewall:
       scope:
         interface: __INTERFACE__
 
+ids:
+  enabled: true
+  mode: alert
+  rules:
+    - id: ids-group-inside
+      description: "Scoped to the group holding the test link"
+      severity: high
+      protocol: tcp
+      dst_port: 7311
+      interfaces: ["inside"]
+    - id: ids-group-outside
+      description: "Scoped to the group holding the dummy link"
+      severity: high
+      protocol: tcp
+      dst_port: 7312
+      interfaces: ["outside"]
+
 ips:
   enabled: false
 
 dlp:
   enabled: false
 
+conntrack:
+  enabled: true
+
+nat:
+  enabled: true
+  # A datagram from the host to the namespace leaves through the test link,
+  # where only the `inside` rule rewrites its source. 10.200.0.77 is a free
+  # address of the test subnet, so the namespace accepts it as a peer.
+  snat_rules:
+    - id: snat-group-inside
+      type: snat
+      translated_addr: "10.200.0.77"
+      match_dst: "__NS_IP__/32"
+      match_dst_port: 7341
+      match_protocol: udp
+      interfaces: ["inside"]
+    - id: snat-group-outside
+      type: snat
+      translated_addr: "10.200.0.77"
+      match_dst: "__NS_IP__/32"
+      match_dst_port: 7342
+      match_protocol: udp
+      interfaces: ["outside"]
+  # Nothing listens on 7321; the suite's listener on 7322 answers apart
+  # from the one on 7332, so the answer says whether the port moved.
+  dnat_rules:
+    - id: dnat-group-inside
+      type: redirect
+      translated_port: 7331
+      match_dst: "__HOST_IP__/32"
+      match_dst_port: 7321
+      match_protocol: tcp
+      interfaces: ["inside"]
+    - id: dnat-group-outside
+      type: redirect
+      translated_port: 7332
+      match_dst: "__HOST_IP__/32"
+      match_dst_port: 7322
+      match_protocol: tcp
+      interfaces: ["outside"]
+
+qos:
+  enabled: true
+  pipes:
+    # Floating: which packets reach it is the classifiers' scope alone.
+    - id: pipe-group-lossy
+      bandwidth: "1gbps"
+      loss: 100.0
+      direction: both
+  queues:
+    - id: queue-group-lossy
+      pipe_id: pipe-group-lossy
+  classifiers:
+    - id: cls-group-inside
+      queue_id: queue-group-lossy
+      match:
+        dst_port: 7351
+        protocol: tcp
+      interfaces: ["inside"]
+    - id: cls-group-outside
+      queue_id: queue-group-lossy
+      match:
+        dst_port: 7352
+        protocol: tcp
+      interfaces: ["outside"]
+
 ratelimit:
-  enabled: false
+  enabled: true
+  # No default bucket: a source no rule names is never limited, so a
+  # rule passed over by its scope leaves its source unlimited.
+  default_rate: 0
+  rules:
+    - id: rl-group-inside
+      rate: 10
+      burst: 20
+      src_ip: "10.200.0.3"
+      action: drop
+      interfaces: ["inside"]
+    - id: rl-group-outside
+      rate: 10
+      burst: 20
+      src_ip: "10.200.0.4"
+      action: drop
+      interfaces: ["outside"]
 
 threatintel:
   enabled: false
