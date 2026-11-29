@@ -413,7 +413,7 @@ _uprobe_inode_count() {
 @test "the broker scans a mounted host procfs from inside its own pid namespace" {
     require_root
     command -v unshare >/dev/null 2>&1 || env_skip "unshare(1) not available"
-    [ -x "$(dirname "${AGENT_BIN:-}")/warden" ] ||
+    [ -x "${EBPFSENTINEL_WARDEN_BIN:-}" ] ||
         env_skip "no warden binary: this lane runs the agent without a broker"
 
     local hostproc="${DATA_DIR}/hostproc"

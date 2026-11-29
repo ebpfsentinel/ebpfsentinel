@@ -127,9 +127,28 @@ impl ProcessTable {
     /// Record a fork: a new process that runs its parent's image until it
     /// execs. Counted apart from execs, so `recorded` keeps meaning what it
     /// meant before forks were followed.
+    ///
+    /// A fork reported after the exec it preceded leaves the exec's entry in
+    /// place: the two events travel apart, and the image the exec recorded
+    /// is the newer one.
     pub fn record_fork(&mut self, entry: ProcessEntry) -> Option<ProcessEntry> {
         self.forks += 1;
+        if self.holds_exec_of(&entry) {
+            return None;
+        }
         self.insert(entry)
+    }
+
+    /// Whether the table already holds the process this fork entry names,
+    /// recorded by its exec. Only a known start tells the same process from
+    /// an earlier holder of the pid.
+    #[must_use]
+    pub fn holds_exec_of(&self, fork: &ProcessEntry) -> bool {
+        fork.start_ns.is_some()
+            && self
+                .entries
+                .get(&fork.pid)
+                .is_some_and(|held| held.key() == fork.key())
     }
 
     fn insert(&mut self, entry: ProcessEntry) -> Option<ProcessEntry> {
@@ -426,6 +445,28 @@ mod tests {
         assert!(table.get(10).is_none());
         assert_eq!(table.stats().purged, 1);
         assert_eq!(table.stats().missing_exit, 0);
+    }
+
+    #[test]
+    fn a_fork_reported_after_its_exec_keeps_the_exec_entry() {
+        let mut table = ProcessTable::new(8);
+        let mut exec = child(11, 200, (10, 100), 3);
+        exec.comm = "perl".to_string();
+        table.record(exec);
+        let mut fork = child(11, 200, (10, 100), 2);
+        fork.comm = "bash".to_string();
+        assert!(table.record_fork(fork).is_none());
+        assert_eq!(table.get(11).map(|e| e.comm.as_str()), Some("perl"));
+        assert_eq!(table.stats().forks, 1);
+        assert_eq!(table.stats().replaced, 0);
+    }
+
+    #[test]
+    fn a_fork_on_a_pid_held_by_an_earlier_process_replaces_it() {
+        let mut table = ProcessTable::new(8);
+        table.record(child(11, 150, (10, 100), 1));
+        table.record_fork(child(11, 200, (10, 100), 2));
+        assert_eq!(table.get(11).and_then(|e| e.start_ns), Some(200));
     }
 
     #[test]

@@ -439,6 +439,19 @@ impl ProcessTableService {
         entry.parent_pid = event.parent_pid;
         entry.parent_start_ns = event.parent_start_ns;
 
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table.holds_exec_of(&entry) {
+            // Reported after the exec it preceded: the exec named the image
+            // the process runs, and the parent's would undo it.
+            table.record_fork(entry);
+            debug!(pid, "process table kept the exec over a late fork");
+            return;
+        }
+        drop(table);
+
         // The child runs the parent's binary, so the policies that name the
         // binary apply to it now and not at an exec that may never come.
         self.notify_exec(&entry);

@@ -2722,6 +2722,7 @@ pub async fn start_workload_firewall(
                 &services.remote_identities,
                 cancel,
             );
+            follow_label_policy(config, &service);
             let (quarantine, quarantine_metrics) = startup::arm_quarantine(
                 &mut loader,
                 config,
@@ -2772,6 +2773,36 @@ pub async fn start_workload_firewall(
     publish_unattached(config, services, &reason);
     refuse_unattached(config, &policy, &reason)?;
     Ok(None)
+}
+
+/// Read each container's policy labels off the Docker event stream into the
+/// workload policy, as the agent's own start-up does beside its enricher.
+fn follow_label_policy(
+    config: &AgentConfig,
+    service: &Arc<application::workload_policy_service::WorkloadPolicyService>,
+) {
+    let docker = &config.container.docker;
+    if !docker.enabled || !docker.label_policy {
+        return;
+    }
+    let client = adapters::container::DockerClient::docker(&docker.socket, docker.timeout_ms);
+    if !client.may_reach() {
+        warn!(
+            socket = %docker.socket,
+            "container.docker.label_policy is on and the Docker socket cannot be reached, so no \
+             container label is read"
+        );
+        return;
+    }
+    let cache = Arc::new(adapters::container::DockerCache::new(
+        docker.cache_size,
+        std::time::Duration::from_secs(docker.cache_ttl_seconds),
+    ));
+    let _watcher = adapters::container::DockerEventWatcher::spawn_with_labels(
+        &docker.socket,
+        cache,
+        Some(startup::follow_container_labels(service)),
+    );
 }
 
 /// The hooks did not attach: refuse to start where a rule, a network policy

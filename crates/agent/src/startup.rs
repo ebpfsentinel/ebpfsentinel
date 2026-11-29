@@ -6526,7 +6526,7 @@ pub fn try_load_cgroup_connect_redirect(
 
 /// Forward what the Docker watcher learns of each container's labels into
 /// the workload policy, and hand back the channel the watcher writes.
-fn follow_container_labels(
+pub(crate) fn follow_container_labels(
     workload: &Arc<application::workload_policy_service::WorkloadPolicyService>,
 ) -> mpsc::Sender<adapters::container::LabelUpdate> {
     let (tx, mut rx) =
