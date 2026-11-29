@@ -22,6 +22,9 @@
 #     the default policy, and one a deny rule names is closed by that rule.
 #   * A reachable listener nobody connected to reads exposed_unused, and
 #     exposed_used once a connection was accepted on it.
+#   * A reload that turns the catch-all to drop closes the listeners no
+#     rule names, in the reading and in the kernel, and an agent started with
+#     drop reads them closed by the default policy from the start.
 #
 # Requires: root, kernel >= 6.18, jq, python3, curl, nft.
 
@@ -97,7 +100,7 @@ setup_file() {
 
 teardown_file() {
     local f
-    for f in graph flow open closed promise; do
+    for f in graph flow open closed promise late; do
         [ -f "${DATA_DIR}/${f}.pid" ] && kill "$(cat "${DATA_DIR}/${f}.pid")" 2>/dev/null
     done
     nft delete table inet ebpfsentinel_readings 2>/dev/null || true
@@ -322,4 +325,88 @@ PY
     }
     [ "$(echo "$open" | jq -r '.accepted')" -ge 1 ]
     [ "$(echo "$open" | jq -r '.last_accepted_boot_ns')" != "null" ]
+}
+
+# _set_default_policy <pass|drop> - rewrite the catch-all in the agent's file
+# in place: the file belongs to the agent's user in a sticky /tmp, where
+# fs.protected_regular refuses root an O_CREAT open of it.
+_set_default_policy() {
+    python3 - "$PREPARED_CONFIG" "$1" <<'PY'
+import os, re, sys
+path, policy = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    text = f.read()
+text, n = re.subn(r"(?m)^  default_policy: \w+$", f"  default_policy: {policy}", text)
+assert n == 1, "the fixture names one firewall default_policy"
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), "w") as f:
+    f.write(text)
+PY
+}
+
+# _listener_on <port> - the TCP listener the agent reports on that port.
+_listener_on() {
+    api_get /api/v1/exposure/listeners | jq -c --argjson p "$1" \
+        '[.listeners[] | select(.port == $p and .protocol == "tcp")] | first // empty'
+}
+
+@test "a reload to a dropping catch-all closes the listeners no rule names" {
+    _set_default_policy drop
+    local body
+    body="$(api_post /api/v1/config/reload '{}' --max-time 30)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ] || {
+        echo "# reload to drop refused: ${body}" >&3
+        false
+    }
+
+    local i open=""
+    for i in $(seq 1 20); do
+        open="$(_listener_on "$OPEN_PORT")"
+        [ "$(echo "$open" | jq -r '.reachable')" = "false" ] && break
+        sleep 0.5
+    done
+    [ "$(echo "$open" | jq -r '.reachable')" = "false" ] || {
+        echo "# after the reload to drop: ${open}" >&3
+        false
+    }
+    [ "$(echo "$open" | jq -r '.decided_by')" = "default_policy" ]
+    [ "$(echo "$open" | jq -r '.class')" = "closed_by_policy" ]
+
+    # The kernel drops it too: the reading is what the datapath does.
+    run ip netns exec "$EBPF_TEST_NS" curl -s -o /dev/null --max-time 3 \
+        "http://${EBPF_HOST_IP}:${OPEN_PORT}/"
+    [ "$status" -ne 0 ]
+}
+
+@test "an agent started with a dropping catch-all reads its listeners as closed by it" {
+    # The previous test left the file at drop; this start reads it.
+    stop_ebpf_agent
+    start_ebpf_agent "$PREPARED_CONFIG"
+    wait_for_ebpf_loaded 30 || {
+        tail -20 "$AGENT_LOG_FILE" >&2
+        return 1
+    }
+    wait_for_ebpf_program cgroup-attribution 30 || {
+        tail -20 "$AGENT_LOG_FILE" >&2
+        return 1
+    }
+
+    # A listener is listed from the bind the hook saw, so this one binds
+    # after the start.
+    local late_port=8884
+    _serve host "$EBPF_HOST_IP" "$late_port" late
+    local i late=""
+    for i in $(seq 1 20); do
+        late="$(_listener_on "$late_port")"
+        [ -n "$late" ] && break
+        sleep 0.5
+    done
+    kill "$(cat "${DATA_DIR}/late.pid")" 2>/dev/null || true
+    _set_default_policy pass
+    [ -n "$late" ] || {
+        echo "# no listener on ${late_port}" >&3
+        false
+    }
+    [ "$(echo "$late" | jq -r '.reachable')" = "false" ]
+    [ "$(echo "$late" | jq -r '.decided_by')" = "default_policy" ]
 }

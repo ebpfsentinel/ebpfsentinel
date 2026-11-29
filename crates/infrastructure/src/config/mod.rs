@@ -784,6 +784,7 @@ impl AgentConfig {
                 &rule_cfg.interfaces,
             )?;
         }
+        self.firewall.validate_schedules()?;
         self.firewall.network_executables.to_domain()?;
         if self.firewall.dns_clients.to_domain()?.is_some()
             && let Some(idx) = self.firewall.rules.iter().position(|rule| {
@@ -2810,6 +2811,114 @@ mod tests {
     use domain::threatintel::entity::FeedFormat;
 
     // ── Flow export across sections ────────────────────────────────
+
+    fn lb_services_yaml(count: usize) -> String {
+        use std::fmt::Write as _;
+
+        let mut yaml = String::from("agent:\n  interfaces: [eth0]\nloadbalancer:\n  services:\n");
+        for i in 0..count {
+            let _ = write!(
+                yaml,
+                "    - id: svc-{i}\n      name: svc-{i}\n      protocol: tcp\n      listen_port: {}\n      \
+                 backends:\n        - id: be-{i}\n          addr: 10.0.0.1\n          port: 8080\n",
+                10_000 + i
+            );
+        }
+        yaml
+    }
+
+    #[test]
+    fn the_load_balancer_ceiling_the_loader_checks_is_the_one_the_engine_runs() {
+        let max = domain::loadbalancer::engine::MAX_SERVICES;
+        let config = AgentConfig::from_yaml(&lb_services_yaml(max))
+            .expect("as many services as the agent runs is a valid file");
+        let mut engine = domain::loadbalancer::engine::LbEngine::new();
+        engine
+            .reload(config.lb_services().expect("the services convert"))
+            .expect("what the loader accepts, the engine runs");
+
+        let message = AgentConfig::from_yaml(&lb_services_yaml(max + 1))
+            .expect_err("one more than the agent runs is refused at load")
+            .to_string();
+        assert!(message.contains("loadbalancer.services"), "{message}");
+    }
+
+    fn schedule_refusal(schedules: &str, rule_schedule: &str) -> String {
+        let yaml = format!(
+            "agent:\n  interfaces: [eth0]\nfirewall:\n  schedules:\n{schedules}  rules:\n    - id: fw-scheduled\n      priority: 10\n      action: deny\n      schedule: {rule_schedule}\n"
+        );
+        AgentConfig::from_yaml(&yaml)
+            .expect_err("the schedule is not one the service can read")
+            .to_string()
+    }
+
+    const OFFICE: &str = "    office:\n      entries:\n        - days: [mon, fri]\n          time: \"08:00-18:00\"\n";
+
+    #[test]
+    fn a_readable_schedule_named_by_a_rule_is_accepted() {
+        let yaml = format!(
+            "agent:\n  interfaces: [eth0]\nfirewall:\n  schedules:\n{OFFICE}  rules:\n    - id: fw-scheduled\n      priority: 10\n      action: deny\n      schedule: office\n"
+        );
+        assert!(AgentConfig::from_yaml(&yaml).is_ok());
+    }
+
+    #[test]
+    fn a_rule_naming_an_undeclared_schedule_is_refused() {
+        let message = schedule_refusal(OFFICE, "weekends");
+        assert!(message.contains("firewall.rules[0].schedule"), "{message}");
+        assert!(message.contains("weekends"), "{message}");
+    }
+
+    #[test]
+    fn an_unknown_day_is_refused() {
+        let message = schedule_refusal(
+            "    office:\n      entries:\n        - days: [mon, funday]\n          time: \"08:00-18:00\"\n",
+            "office",
+        );
+        assert!(
+            message.contains("firewall.schedules.office.entries[0].days"),
+            "{message}"
+        );
+        assert!(message.contains("funday"), "{message}");
+    }
+
+    #[test]
+    fn an_unreadable_time_range_is_refused() {
+        let message = schedule_refusal(
+            "    office:\n      entries:\n        - days: [mon]\n          time: \"8h-18h\"\n",
+            "office",
+        );
+        assert!(
+            message.contains("firewall.schedules.office.entries[0].time"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_range_ending_before_it_starts_is_refused() {
+        let message = schedule_refusal(
+            "    office:\n      entries:\n        - days: [mon]\n          time: \"22:00-06:00\"\n",
+            "office",
+        );
+        assert!(
+            message.contains("does not end after it starts"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_entry_with_no_day_and_a_schedule_with_no_entry_are_refused() {
+        let message = schedule_refusal(
+            "    office:\n      entries:\n        - days: []\n          time: \"08:00-18:00\"\n",
+            "office",
+        );
+        assert!(message.contains("entries[0].days"), "{message}");
+        let message = schedule_refusal("    office:\n      entries: []\n", "office");
+        assert!(
+            message.contains("firewall.schedules.office.entries"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn otlp_flows_without_a_collector_are_refused() {

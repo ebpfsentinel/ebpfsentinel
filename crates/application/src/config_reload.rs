@@ -20,7 +20,7 @@ use ports::secondary::metrics_port::MetricsPort;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::alias_service_impl::AliasAppService;
-use crate::audit_service_impl::AuditAppService;
+use crate::audit_service_impl::{AuditAppService, RuleSnapshot, rule_snapshots};
 use crate::conntrack_service_impl::ConnTrackAppService;
 use crate::ddos_service_impl::DdosAppService;
 use crate::dlp_service_impl::DlpAppService;
@@ -609,6 +609,18 @@ impl ConfigReloadService {
             .set_source_limits(enforced);
     }
 
+    /// Apply the catch-all policy a reload read: recorded by the firewall
+    /// service, which reports it and restores it when a deny-all posture is
+    /// lifted, and written to the kernel's catch-all unless that posture is
+    /// in force.
+    pub async fn set_firewall_default_policy(&self, policy: u8) {
+        let _guard = self.reload_locks.firewall.lock().await;
+        self.firewall_service
+            .write()
+            .await
+            .set_default_policy(policy);
+    }
+
     /// Publish the anti-lockout settings ahead of a firewall reload, which is
     /// what installs the rules they produce.
     pub async fn set_firewall_anti_lockout(
@@ -656,10 +668,18 @@ impl ConfigReloadService {
         // If disabled, clear all rules (default-to-pass behavior)
         let effective_rules = if enabled { rules } else { Vec::new() };
         let rule_count = effective_rules.len();
+        let before = firewall_snapshots(&svc.configured_rules());
 
         match svc.reload_rules(effective_rules) {
             Ok(()) => {
+                let after = firewall_snapshots(&svc.configured_rules());
                 drop(svc);
+                self.audit_service.record_rule_diff(
+                    AuditComponent::Firewall,
+                    ChangeActor::ConfigReload,
+                    &before,
+                    &after,
+                );
                 // The new rules may name aliases the previous set did not.
                 self.refresh_firewall_alias_bindings().await;
                 self.metrics.record_config_reload("firewall", "success");
@@ -732,10 +752,18 @@ impl ConfigReloadService {
 
         let effective_rules = if enabled { rules } else { Vec::new() };
         let rule_count = effective_rules.len();
+        let before = rule_snapshots(svc.list_rules(), |r| r.id.0.as_str());
 
         match svc.reload_rules(effective_rules) {
             Ok(()) => {
+                let after = rule_snapshots(svc.list_rules(), |r| r.id.0.as_str());
                 self.ids_service.store(Arc::new(svc));
+                self.audit_service.record_rule_diff(
+                    AuditComponent::Ids,
+                    ChangeActor::ConfigReload,
+                    &before,
+                    &after,
+                );
                 self.metrics.record_config_reload("ids", "success");
                 tracing::info!(
                     rule_count = rule_count,
@@ -843,6 +871,7 @@ impl ConfigReloadService {
         // Try fallible operation first
         let effective_rules = if enabled { rules } else { Vec::new() };
         let rule_count = effective_rules.len();
+        let before = rule_snapshots(svc.list_rules(), |r| r.id.0.as_str());
 
         match svc.reload_rules(effective_rules.clone()) {
             Ok(()) => {
@@ -891,7 +920,14 @@ impl ConfigReloadService {
                 svc.reload_whitelist(whitelist);
                 svc.set_sampling(sampling);
 
+                let after = rule_snapshots(svc.list_rules(), |r| r.id.0.as_str());
                 self.ips_service.store(Arc::new(svc));
+                self.audit_service.record_rule_diff(
+                    AuditComponent::Ips,
+                    ChangeActor::ConfigReload,
+                    &before,
+                    &after,
+                );
                 self.metrics.record_config_reload("ips", "success");
                 tracing::info!(
                     rule_count = rule_count,
@@ -964,10 +1000,18 @@ impl ConfigReloadService {
             Vec::new()
         };
         let rule_count = effective_rules.len();
+        let before = rule_snapshots(svc.rules(), |r| r.id.0.as_str());
 
         match svc.reload_rules(effective_rules) {
             Ok(()) => {
+                let after = rule_snapshots(svc.rules(), |r| r.id.0.as_str());
                 self.l7_service.store(Arc::new(svc));
+                self.audit_service.record_rule_diff(
+                    AuditComponent::L7,
+                    ChangeActor::ConfigReload,
+                    &before,
+                    &after,
+                );
                 self.metrics.record_config_reload("l7", "success");
                 tracing::info!(
                     rule_count = rule_count,
@@ -1017,10 +1061,18 @@ impl ConfigReloadService {
 
         let effective_policies = if enabled { policies } else { Vec::new() };
         let policy_count = effective_policies.len();
+        let before = rule_snapshots(svc.policies(), |p| p.id.0.as_str());
 
         match svc.reload_policies(effective_policies) {
             Ok(()) => {
+                let after = rule_snapshots(svc.policies(), |p| p.id.0.as_str());
                 drop(svc);
+                self.audit_service.record_rule_diff(
+                    AuditComponent::Ratelimit,
+                    ChangeActor::ConfigReload,
+                    &before,
+                    &after,
+                );
                 self.metrics.record_config_reload("ratelimit", "success");
                 tracing::info!(
                     policy_count = policy_count,
@@ -1093,10 +1145,18 @@ impl ConfigReloadService {
 
         let effective_policies = if enabled { policies } else { Vec::new() };
         let policy_count = effective_policies.len();
+        let before = rule_snapshots(svc.policies(), |p| p.id.0.as_str());
 
         match svc.reload_policies(effective_policies) {
             Ok(()) => {
+                let after = rule_snapshots(svc.policies(), |p| p.id.0.as_str());
                 self.ddos_service.store(Arc::new(svc));
+                self.audit_service.record_rule_diff(
+                    AuditComponent::Ddos,
+                    ChangeActor::ConfigReload,
+                    &before,
+                    &after,
+                );
                 self.metrics.record_config_reload("ddos", "success");
                 tracing::info!(
                     policy_count = policy_count,
@@ -1185,6 +1245,24 @@ impl ConfigReloadService {
         );
         Ok(())
     }
+}
+
+/// The firewall rules as their history compares them. The `enabled` flag of
+/// a scheduled rule is the schedule's to flip, so it is left at `true` on
+/// both sides: a reload during an inactive window is not a change to the
+/// rule.
+fn firewall_snapshots(rules: &[FirewallRule]) -> Vec<RuleSnapshot> {
+    let compared: Vec<FirewallRule> = rules
+        .iter()
+        .cloned()
+        .map(|mut rule| {
+            if rule.schedule.is_some() {
+                rule.enabled = true;
+            }
+            rule
+        })
+        .collect();
+    rule_snapshots(&compared, |r| r.id.0.as_str())
 }
 
 #[cfg(test)]
@@ -2258,5 +2336,102 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(metrics.failure_count.load(Ordering::Relaxed), 1);
+    }
+
+    /// Keeps every version it is given, so a test can read what a reload wrote.
+    #[derive(Default)]
+    struct RecordingRuleChanges {
+        entries: std::sync::Mutex<Vec<domain::audit::rule_change::RuleChangeEntry>>,
+    }
+
+    impl ports::secondary::rule_change_store::RuleChangeStore for RecordingRuleChanges {
+        fn store_change(
+            &self,
+            entry: &domain::audit::rule_change::RuleChangeEntry,
+        ) -> Result<(), AuditError> {
+            self.entries.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+        fn query_rule_history(
+            &self,
+            _rule_id: &str,
+            _limit: usize,
+        ) -> Result<Vec<domain::audit::rule_change::RuleChangeEntry>, AuditError> {
+            Ok(vec![])
+        }
+        fn next_version(&self, _rule_id: &str) -> Result<u64, AuditError> {
+            Ok(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_records_each_rule_it_changed_with_both_snapshots() {
+        let (fw_svc, ids_svc, ips_svc, l7_svc, rl_svc, ddos_svc, ti_svc, _, metrics) =
+            make_services();
+        let changes = Arc::new(RecordingRuleChanges::default());
+        let audit_svc = Arc::new(
+            AuditAppService::new(Arc::new(NoopAuditSink))
+                .with_rule_change_store(Arc::clone(&changes)
+                    as Arc<dyn ports::secondary::rule_change_store::RuleChangeStore>),
+        );
+        let reload = ConfigReloadService::new(
+            fw_svc, ids_svc, ips_svc, l7_svc, rl_svc, ddos_svc, ti_svc, audit_svc, metrics,
+        );
+
+        let mut moved = make_fw_rule("fw-moved", 20);
+        reload
+            .reload(
+                vec![
+                    make_fw_rule("fw-kept", 10),
+                    moved.clone(),
+                    make_fw_rule("fw-gone", 30),
+                ],
+                true,
+                DomainMode::Alert,
+            )
+            .await
+            .unwrap();
+        changes.entries.lock().unwrap().clear();
+
+        moved.dst_port = Some(domain::firewall::entity::PortRange {
+            start: 8443,
+            end: 8443,
+        });
+        reload
+            .reload(
+                vec![make_fw_rule("fw-kept", 10), moved],
+                true,
+                DomainMode::Alert,
+            )
+            .await
+            .unwrap();
+
+        let entries = changes.entries.lock().unwrap();
+        let per_rule: Vec<_> = entries
+            .iter()
+            .filter(|e| e.rule_id.starts_with("fw-"))
+            .map(|e| (e.rule_id.as_str(), e.action, e.actor))
+            .collect();
+        assert_eq!(
+            per_rule,
+            [
+                (
+                    "fw-moved",
+                    AuditAction::RuleUpdated,
+                    ChangeActor::ConfigReload
+                ),
+                (
+                    "fw-gone",
+                    AuditAction::RuleRemoved,
+                    ChangeActor::ConfigReload
+                ),
+            ],
+            "the unchanged rule has no version, the others one each"
+        );
+        let updated = entries.iter().find(|e| e.rule_id == "fw-moved").unwrap();
+        assert!(!updated.before.as_deref().unwrap().contains("8443"));
+        assert!(updated.after.as_deref().unwrap().contains("8443"));
+        let removed = entries.iter().find(|e| e.rule_id == "fw-gone").unwrap();
+        assert!(removed.before.is_some() && removed.after.is_none());
     }
 }

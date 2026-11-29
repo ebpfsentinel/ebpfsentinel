@@ -431,6 +431,76 @@ pub struct ScheduleEntryConfig {
     pub time: String,
 }
 
+impl FirewallConfig {
+    /// Every schedule parses whole and every rule names a schedule that
+    /// exists. The schedule service keeps a rule with a schedule out of the
+    /// kernel while that schedule is not active, so a day it cannot read, a
+    /// range it cannot read or an id nothing declares would leave the rule
+    /// accepted and never enforced.
+    pub(super) fn validate_schedules(&self) -> Result<(), ConfigError> {
+        use domain::firewall::schedule::{parse_day, parse_time_range};
+
+        for (id, schedule) in &self.schedules {
+            if schedule.entries.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: format!("firewall.schedules.{id}.entries"),
+                    message: "a schedule with no entry is never active".to_string(),
+                });
+            }
+            for (idx, entry) in schedule.entries.iter().enumerate() {
+                let field = format!("firewall.schedules.{id}.entries[{idx}]");
+                if entry.days.is_empty() {
+                    return Err(ConfigError::Validation {
+                        field: format!("{field}.days"),
+                        message: "an entry with no day is never active".to_string(),
+                    });
+                }
+                if let Some(day) = entry.days.iter().find(|d| parse_day(d).is_none()) {
+                    return Err(ConfigError::InvalidValue {
+                        field: format!("{field}.days"),
+                        value: day.clone(),
+                        expected: "mon..sun or monday..sunday".to_string(),
+                    });
+                }
+                match parse_time_range(&entry.time) {
+                    None => {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("{field}.time"),
+                            value: entry.time.clone(),
+                            expected: "HH:MM-HH:MM".to_string(),
+                        });
+                    }
+                    Some((start, end)) if start >= end => {
+                        return Err(ConfigError::Validation {
+                            field: format!("{field}.time"),
+                            message: format!(
+                                "{} does not end after it starts; a window crossing midnight \
+                                 is written as two entries, one each side of it",
+                                entry.time
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if let Some(ref schedule) = rule.schedule
+                && !self.schedules.contains_key(schedule)
+            {
+                return Err(ConfigError::Validation {
+                    field: format!("firewall.rules[{idx}].schedule"),
+                    message: format!(
+                        "rule {} names schedule {schedule}, not declared in firewall.schedules",
+                        rule.id
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultPolicy {

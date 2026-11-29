@@ -6,8 +6,10 @@ use crate::common::error::DomainError;
 use super::entity::{LbAlgorithm, LbBackend, LbBackendState, LbService};
 use super::error::LbError;
 
-/// Maximum number of services tracked.
-const MAX_SERVICES: usize = 64;
+/// Maximum number of services the agent runs. The kernel's service map
+/// holds more; this is the ceiling the configuration is validated against,
+/// so a file the loader accepts is one the engine accepts.
+pub const MAX_SERVICES: usize = 64;
 
 /// Maglev ring size. Prime, sufficiently larger than the max backend
 /// count so the permutation fills every slot. Mirrors
@@ -86,9 +88,11 @@ impl LbEngine {
         }
 
         if self.states.len() >= MAX_SERVICES {
-            return Err(
-                LbError::InvalidService("maximum service count reached".to_string()).into(),
-            );
+            return Err(LbError::InvalidService(format!(
+                "{} services, more than the {MAX_SERVICES} the agent runs",
+                self.states.len() + 1
+            ))
+            .into());
         }
 
         let id = service.id.0.clone();
@@ -148,9 +152,11 @@ impl LbEngine {
         }
 
         if services.len() > MAX_SERVICES {
-            return Err(
-                LbError::InvalidService("maximum service count reached".to_string()).into(),
-            );
+            return Err(LbError::InvalidService(format!(
+                "{} services, more than the {MAX_SERVICES} the agent runs",
+                self.states.len() + 1
+            ))
+            .into());
         }
 
         let mut new_states = HashMap::new();

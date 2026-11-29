@@ -2,44 +2,22 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
-use domain::common::entity::{DomainMode, RuleId, Severity};
 use domain::dlp::engine::DlpEngine;
-use domain::dlp::entity::DlpPattern;
+use domain::dlp::entity::{DlpPattern, default_patterns};
 
-fn make_pattern(id: usize, regex: &str) -> DlpPattern {
-    // Built-in `dlp-pci-*` prefix keeps the bench OSS-compatible: custom
-    // (non-builtin) DLP patterns are an Enterprise feature.
-    DlpPattern {
-        id: RuleId(format!("dlp-pci-{id:03}")),
-        name: format!("Pattern {id}"),
-        regex: regex.to_string(),
-        severity: Severity::High,
-        mode: DomainMode::Alert,
-        data_type: "pci".to_string(),
-        description: String::new(),
-        enabled: true,
-    }
+/// The first `n` patterns the open source agent ships. A pattern that is not
+/// a built-in with its own expression needs a paid licence, which a bench of
+/// the open source engine does not hold, so the bench measures those.
+fn builtins(n: usize) -> Vec<DlpPattern> {
+    let all = default_patterns();
+    assert!(n <= all.len(), "only {} built-in patterns", all.len());
+    all.into_iter().take(n).collect()
 }
-
-/// Realistic DLP patterns for credit cards, SSNs, emails, etc.
-const REALISTIC_PATTERNS: &[&str] = &[
-    r"\b4[0-9]{12}(?:[0-9]{3})?\b",                                 // Visa
-    r"\b5[1-5][0-9]{14}\b",                                         // Mastercard
-    r"\b3[47][0-9]{13}\b",                                          // Amex
-    r"\b\d{3}-\d{2}-\d{4}\b",                                       // SSN
-    r"\b[A-Z]{2}\d{2}\s?\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\s?\d{0,2}\b", // IBAN
-    r"\bAKIA[0-9A-Z]{16}\b",                                        // AWS key
-    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",          // Email
-    r"\b(?:\d{1,3}\.){3}\d{1,3}\b",                                 // IPv4
-    r"\b[0-9a-fA-F]{40}\b",                                         // SHA1 hash
-    r"-----BEGIN\s+(RSA\s+)?PRIVATE\s+KEY-----",                    // Private key header
-];
 
 fn engine_with_patterns(n: usize) -> DlpEngine {
     let mut engine = DlpEngine::new();
-    for i in 0..n {
-        let pattern = REALISTIC_PATTERNS[i % REALISTIC_PATTERNS.len()];
-        engine.add_pattern(make_pattern(i, pattern)).unwrap();
+    for pattern in builtins(n) {
+        engine.add_pattern(pattern).unwrap();
     }
     engine
 }
@@ -112,19 +90,14 @@ fn bench_scan_data(c: &mut Criterion) {
 fn bench_reload(c: &mut Criterion) {
     let mut group = c.benchmark_group("dlp_reload");
 
-    for &n in &[5, 10, 20] {
-        let patterns: Vec<DlpPattern> = (0..n)
-            .map(|i| {
-                let p = REALISTIC_PATTERNS[i % REALISTIC_PATTERNS.len()];
-                make_pattern(i, p)
-            })
-            .collect();
+    for n in [5, 10, default_patterns().len()] {
+        let patterns = builtins(n);
 
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter_batched(
                 || (DlpEngine::new(), patterns.clone()),
                 |(mut engine, patterns)| {
-                    let _ = engine.reload(patterns);
+                    engine.reload(patterns).unwrap();
                 },
                 criterion::BatchSize::SmallInput,
             );

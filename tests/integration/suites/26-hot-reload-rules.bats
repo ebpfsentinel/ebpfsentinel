@@ -6,7 +6,8 @@
 #   1. Verify initial rule count
 #   2. Append rules to config and SIGHUP -> rules increase
 #   3. Corrupt config and SIGHUP -> rules unchanged (rollback)
-#   4. Agent stays healthy after failed reload
+#   4. A rule naming an undeclared schedule -> reload refused, rules unchanged
+#   5. Agent stays healthy after failed reload
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -234,6 +235,73 @@ with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC), 'w') as f:
     # leave the config root's and unreadable to the agent.
     dd if="${PREPARED_CONFIG}.bak" of="$PREPARED_CONFIG" conv=nocreat status=none
     rm -f "${PREPARED_CONFIG}.bak"
+}
+
+@test "a rule naming a schedule nobody declares is refused and leaves the rules as they ran" {
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] || require_root
+
+    cp "$PREPARED_CONFIG" "${PREPARED_CONFIG}.bak"
+    python3 -c "
+import os, sys
+with open(sys.argv[1]) as f:
+    lines = f.readlines()
+at = next(i for i, l in enumerate(lines) if l.startswith('ids:'))
+lines[at:at] = [
+    '    - id: fw-reload-unscheduled\\n',
+    '      priority: 60\\n',
+    '      action: deny\\n',
+    '      protocol: tcp\\n',
+    '      dst_port: 7777\\n',
+    '      schedule: no-such-schedule\\n',
+    '\\n',
+]
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC), 'w') as f:
+    f.writelines(lines)
+" "$PREPARED_CONFIG"
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        local remote_config="${_REMOTE_CONFIG_DIR}/$(basename "$PREPARED_CONFIG")"
+        local rewritten="/tmp/ebpfsentinel-2vm-reload-$$.yaml"
+        sed -e "s|/tmp/ebpfsentinel-test-data[^/]*|${_REMOTE_DATA_DIR}|g" \
+            "$PREPARED_CONFIG" > "$rewritten"
+        _agent_push_config "$rewritten" "$remote_config"
+        rm -f "$rewritten"
+    fi
+
+    local body status
+    body="$(api_post /api/v1/config/reload '{}' --max-time 30)"
+    _load_http_status
+    status="$HTTP_STATUS"
+
+    dd if="${PREPARED_CONFIG}.bak" of="$PREPARED_CONFIG" conv=nocreat status=none
+    rm -f "${PREPARED_CONFIG}.bak"
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        local remote_config="${_REMOTE_CONFIG_DIR}/$(basename "$PREPARED_CONFIG")"
+        local rewritten="/tmp/ebpfsentinel-2vm-reload-$$.yaml"
+        sed -e "s|/tmp/ebpfsentinel-test-data[^/]*|${_REMOTE_DATA_DIR}|g" \
+            "$PREPARED_CONFIG" > "$rewritten"
+        _agent_push_config "$rewritten" "$remote_config"
+        rm -f "$rewritten"
+    fi
+
+    [ "$status" = "400" ] || {
+        echo "expected the reload to be refused, got ${status}: ${body}" >&2
+        return 1
+    }
+    echo "$body" | grep -q "firewall.rules\[[0-9]*\].schedule" || {
+        echo "the refusal did not name the rule's schedule field: ${body}" >&2
+        return 1
+    }
+
+    local rules
+    rules="$(api_get /api/v1/firewall/rules)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    [ "$(echo "$rules" | jq '[.[] | select(.id == "fw-reload-unscheduled")] | length')" -eq 0 ]
+    local expected_count
+    expected_count="$(cat "${DATA_DIR}/reload_rule_count.txt" 2>/dev/null)" || true
+    if [ -n "$expected_count" ]; then
+        [ "$(echo "$rules" | jq 'length')" -eq "$expected_count" ]
+    fi
 }
 
 @test "agent stays healthy after failed reload" {

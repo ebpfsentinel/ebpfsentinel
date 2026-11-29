@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{ConfigError, default_true};
 
-/// Maximum number of LB services (matches eBPF `MAX_LB_SERVICES` capacity).
-pub(super) const MAX_LB_SERVICES: usize = 4096;
+/// Maximum number of LB services: the engine's ceiling, which sits below
+/// what the kernel's service map holds.
+pub(super) const MAX_LB_SERVICES: usize = domain::loadbalancer::engine::MAX_SERVICES;
 
 /// Every accepted `algorithm` spelling.
 ///
