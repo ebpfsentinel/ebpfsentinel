@@ -239,11 +239,18 @@ teardown_file() {
 }
 
 @test "a pod that did not opt in reaches nothing at the same address" {
-    local before after
-    # Settled first, so the reading is not the opted-in client's late counts.
+    local before after settled
+    # Settled first, so the reading is not the opted-in client's late counts:
+    # the counter is read off a poll, so wait until it holds this connect.
+    settled="$(translated)"
     reaches_service client >/dev/null
-    sleep 5
-    before="$(translated)"
+    before="$settled"
+    for _ in $(seq 1 15); do
+        before="$(translated)"
+        [ "$before" -gt "$settled" ] && break
+        sleep 2
+    done
+    [ "$before" -gt "$settled" ]
     run reaches_service bystander
     [ "$status" -ne 0 ]
     run reaches_service bystander

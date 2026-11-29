@@ -47,6 +47,12 @@ container_seccomp_mode() {
     docker exec minikube awk '/^Seccomp:/ {print $2}' "/proc/${pid}/status"
 }
 
+container_seccomp_filters() {
+    local pid
+    pid="$(container_pid "$1")" || return 1
+    docker exec minikube awk '/^Seccomp_filters:/ {print $2}' "/proc/${pid}/status"
+}
+
 setup_file() {
     for tool in minikube kubectl helm docker; do
         command -v "$tool" &>/dev/null || soft_skip "${tool} not installed"
@@ -177,13 +183,17 @@ teardown_file() {
     [ "$reason" != "OOMKilled" ]
 }
 
-@test "the kernel holds a seccomp filter on the agent and none on the warden" {
-    local agent warden
+@test "the kernel holds a seccomp filter on the agent and only the warden's own on the warden" {
+    # The warden runs Unconfined, then confines itself: the one filter it
+    # holds is the one it installed, none comes from the runtime.
+    local agent warden filters
     agent="$(container_seccomp_mode agent)"
     warden="$(container_seccomp_mode warden)"
-    echo "agent Seccomp: ${agent}, warden Seccomp: ${warden}" >&3
+    filters="$(container_seccomp_filters warden)"
+    echo "agent Seccomp: ${agent}, warden Seccomp: ${warden}, warden filters: ${filters}" >&3
     [ "$agent" = "2" ]
-    [ "$warden" = "0" ]
+    [ "$warden" = "2" ]
+    [ "$filters" = "1" ]
 }
 
 @test "the agent creates its token and loads its programs under the profile" {
