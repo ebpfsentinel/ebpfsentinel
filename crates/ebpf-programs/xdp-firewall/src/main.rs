@@ -1167,14 +1167,15 @@ fn apply_default_policy(ctx: &XdpContext, ctx_raw: *mut core::ffi::c_void) -> Re
             Some(p) => p,
             None => return Err(()),
         };
-        // `src_addr`/`dst_addr` hold host-order words for IPv6, while the FIB
-        // struct expects them exactly as they appear on the wire - so the v6
-        // path feeds the raw header bytes, not the converted words.
+        // `src_addr`/`dst_addr` hold host-order words for both families, while
+        // the FIB struct expects them exactly as they appear on the wire - so
+        // the v4 path turns its word back to wire order and the v6 path feeds
+        // the raw header bytes, not the converted words.
         let (family, src, dst) = if (pkt.flags & FLAG_IPV6) == 0 {
             (
                 FIB_AF_INET,
-                [pkt.src_addr[0], 0, 0, 0],
-                [pkt.dst_addr[0], 0, 0, 0],
+                [pkt.src_addr[0].to_be(), 0, 0, 0],
+                [pkt.dst_addr[0].to_be(), 0, 0, 0],
             )
         } else {
             (
