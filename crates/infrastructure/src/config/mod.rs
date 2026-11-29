@@ -1710,8 +1710,19 @@ impl AgentConfig {
     /// container attribution needs, and where a server's reply leaves the
     /// host, which an L7 refusal needs: a refused connection is shot in both
     /// directions, and its reply only crosses egress on the host that answers.
+    /// An imported Suricata ruleset needs it too: Suricata reads a connection
+    /// in both directions, and `flow:established` holds only once the
+    /// server's half of the handshake was seen, which on the host that
+    /// answers leaves through egress.
     pub fn ids_on_egress(&self) -> bool {
-        self.ids.inspect_egress || self.container.resolver.enabled || self.l7.enabled
+        self.ids.inspect_egress
+            || self.container.resolver.enabled
+            || self.l7.enabled
+            || self
+                .ids
+                .suricata
+                .as_ref()
+                .is_some_and(|suricata| !suricata.rulesets.is_empty())
     }
 
     /// Extract the unique set of L7-inspected ports for the eBPF `L7_PORTS` map.
@@ -2855,6 +2866,30 @@ firewall:
         let config = AgentConfig::from_yaml(yaml).unwrap();
         let rules = config.firewall_rules().unwrap();
         assert_eq!(rules[0].vlan_id, Some(100));
+    }
+
+    #[test]
+    fn an_imported_suricata_ruleset_attaches_the_classifier_on_egress() {
+        // Nothing else asks for egress: no L7, no container attribution.
+        let mut config = AgentConfig::from_yaml(
+            "agent:\n  interfaces: [eth0]\nl7:\n  enabled: false\ncontainer:\n  resolver:\n    enabled: false\n",
+        )
+        .unwrap();
+        assert!(!config.ids_on_egress());
+        let mut suricata: ids::SuricataImportConfig =
+            serde_norway::from_str("rulesets: []").unwrap();
+        config.ids.suricata = Some(suricata.clone());
+        assert!(
+            !config.ids_on_egress(),
+            "an empty import reads no connection"
+        );
+        suricata
+            .rulesets
+            .push("/etc/ebpfsentinel/suricata.rules".to_owned());
+        config.ids.suricata = Some(suricata);
+        // The server's half of the handshake leaves through egress on the
+        // host that answers, and flow:established waits for it.
+        assert!(config.ids_on_egress());
     }
 
     #[test]

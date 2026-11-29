@@ -676,16 +676,17 @@ impl EventDispatcher {
             AgentEvent::L4(pkt) => {
                 pkt.src_addr[0] ^ pkt.src_addr[1] ^ pkt.src_addr[2] ^ pkt.src_addr[3]
             }
-            AgentEvent::L7 { header, .. } => {
+            // A whole packet feeds the flow state imported rules read, and a
+            // handshake is only read as one in order: the server's SYN-ACK
+            // processed before the client's SYN leaves the connection
+            // midstream, never established.
+            AgentEvent::L7 { header, .. } | AgentEvent::Packet { header, .. } => {
                 let fold = |addr: &[u32; 4]| addr[0] ^ addr[1] ^ addr[2] ^ addr[3];
                 fold(&header.src_addr)
                     ^ fold(&header.dst_addr)
                     ^ u32::from(header.src_port ^ header.dst_port)
             }
             AgentEvent::Dns { header, .. } => {
-                header.src_addr[0] ^ header.src_addr[1] ^ header.src_addr[2] ^ header.src_addr[3]
-            }
-            AgentEvent::Packet { header, .. } => {
                 header.src_addr[0] ^ header.src_addr[1] ^ header.src_addr[2] ^ header.src_addr[3]
             }
             AgentEvent::Dlp(ev) | AgentEvent::DlpRecord { header: ev, .. } => ev.pid ^ ev.tgid,
@@ -3593,6 +3594,36 @@ mod tests {
             assert_eq!(
                 EventDispatcher::worker_index(&l7(request), workers),
                 EventDispatcher::worker_index(&l7(answer), workers),
+                "{workers} workers"
+            );
+        }
+    }
+
+    #[test]
+    fn both_halves_of_a_handshake_land_on_the_same_worker() {
+        let syn = PacketEvent {
+            protocol: 6,
+            ..make_event(ebpf_common::event::EVENT_TYPE_PACKET, 0)
+        };
+        let syn_ack = PacketEvent {
+            src_addr: syn.dst_addr,
+            dst_addr: syn.src_addr,
+            src_port: syn.dst_port,
+            dst_port: syn.src_port,
+            ..syn
+        };
+        let packet = |header| AgentEvent::Packet {
+            header,
+            capture: ebpf_common::event::PacketCapture {
+                wire_len: 0,
+                _pad: 0,
+            },
+            bytes: Vec::new(),
+        };
+        for workers in 2..=16 {
+            assert_eq!(
+                EventDispatcher::worker_index(&packet(syn), workers),
+                EventDispatcher::worker_index(&packet(syn_ack), workers),
                 "{workers} workers"
             );
         }

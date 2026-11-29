@@ -110,12 +110,15 @@ _plain_process() {
     echo "$pid"
 }
 
-# _line_of <pid> - the command line the table holds for pid, waiting for it.
+# _line_of <pid> - the command line the table holds for pid once its exec
+# is recorded, waiting for it.
 _line_of() {
     local pid="$1" attempt=0 out line
     while [ "$attempt" -lt 20 ]; do
         out="$("$AGENT_BIN" --output json processes --port "$AGENT_HTTP_PORT" show "$pid" 2>/dev/null)" || out=""
-        line="$(echo "$out" | jq -r '.command_line // empty' 2>/dev/null)"
+        # Until the exec lands the entry is the fork's, carrying the parent
+        # shell's line: the exec is the one that names perl.
+        line="$(echo "$out" | jq -r 'select(.comm == "perl") | .command_line // empty' 2>/dev/null)"
         if [ -n "$line" ]; then
             echo "$line"
             return 0

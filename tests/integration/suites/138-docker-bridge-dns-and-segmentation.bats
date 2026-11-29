@@ -164,6 +164,13 @@ _counted() {
 @test "a learning window proposes a segmentation that keeps the paths it saw" {
     # Before anything is loaded the bridge is flat.
     _reach client db 5432
+    # That probe stays in the connection table as a closed entry for minutes,
+    # and the window would learn it as a path the client takes: it is dropped
+    # so the window starts from what the workloads do inside it.
+    command -v conntrack >/dev/null || lane_skip conntrack "the conntrack tool is not installed"
+    local db_ip
+    db_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${PREFIX}-db")"
+    sudo conntrack -D -p tcp -d "$db_ip" --dport 5432 >/dev/null 2>&1 || true
 
     local body id k
     body="$(api_post /api/v1/learning/sessions '{"scope":{"kind":"node"},"duration_secs":600}')"
