@@ -469,6 +469,9 @@ mod tests {
             Command::NamespaceIds,
             Command::ConntrackDump,
             Command::ConntrackFlush,
+            Command::ConntrackSettings {
+                settings: vec![(ebpfsentinel_warden_proto::ConntrackSysctl::Acct, 1)],
+            },
             Command::PinnedLinks,
             Command::HoldProgram {
                 name: "process_exec".into(),

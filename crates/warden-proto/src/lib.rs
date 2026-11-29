@@ -1227,6 +1227,86 @@ pub enum Command {
     /// only for the bpffs delegation of a new agent once that process has
     /// exited.
     ArmLoadGuard,
+    /// Write the conntrack settings the agent's configuration owns: the
+    /// timeouts, mid-stream pickup and byte accounting under
+    /// `net.netfilter`. The sysctl files are root's, so a rootless agent
+    /// asks. Each entry names one [`ConntrackSysctl`], never a path, and a
+    /// value outside [`ConntrackSysctl::accepts`] is refused before anything
+    /// is written. Answered with [`Response::Ok`], or an error naming every
+    /// setting the kernel refused.
+    ConntrackSettings {
+        /// The settings to write, in order.
+        settings: Vec<(ConntrackSysctl, u64)>,
+    },
+}
+
+/// A conntrack sysctl [`Command::ConntrackSettings`] may write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConntrackSysctl {
+    /// `nf_conntrack_tcp_timeout_established`, seconds.
+    TcpTimeoutEstablished,
+    /// `nf_conntrack_tcp_timeout_syn_sent`, seconds.
+    TcpTimeoutSynSent,
+    /// `nf_conntrack_tcp_timeout_fin_wait`, seconds.
+    TcpTimeoutFinWait,
+    /// `nf_conntrack_udp_timeout`, seconds.
+    UdpTimeout,
+    /// `nf_conntrack_udp_timeout_stream`, seconds.
+    UdpTimeoutStream,
+    /// `nf_conntrack_icmp_timeout`, seconds.
+    IcmpTimeout,
+    /// `nf_conntrack_tcp_loose`, 0 or 1.
+    TcpLoose,
+    /// `nf_conntrack_acct`, 0 or 1.
+    Acct,
+}
+
+/// The longest conntrack timeout the warden writes: thirty days.
+pub const MAX_CONNTRACK_TIMEOUT_SECS: u64 = 30 * 24 * 3600;
+
+impl ConntrackSysctl {
+    /// Every setting, in declaration order.
+    pub const ALL: [Self; 8] = [
+        Self::TcpTimeoutEstablished,
+        Self::TcpTimeoutSynSent,
+        Self::TcpTimeoutFinWait,
+        Self::UdpTimeout,
+        Self::UdpTimeoutStream,
+        Self::IcmpTimeout,
+        Self::TcpLoose,
+        Self::Acct,
+    ];
+
+    /// The sysctl key, as `sysctl` and a log line write it.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::TcpTimeoutEstablished => "net.netfilter.nf_conntrack_tcp_timeout_established",
+            Self::TcpTimeoutSynSent => "net.netfilter.nf_conntrack_tcp_timeout_syn_sent",
+            Self::TcpTimeoutFinWait => "net.netfilter.nf_conntrack_tcp_timeout_fin_wait",
+            Self::UdpTimeout => "net.netfilter.nf_conntrack_udp_timeout",
+            Self::UdpTimeoutStream => "net.netfilter.nf_conntrack_udp_timeout_stream",
+            Self::IcmpTimeout => "net.netfilter.nf_conntrack_icmp_timeout",
+            Self::TcpLoose => "net.netfilter.nf_conntrack_tcp_loose",
+            Self::Acct => "net.netfilter.nf_conntrack_acct",
+        }
+    }
+
+    /// The file under `/proc/sys` the key names.
+    #[must_use]
+    pub fn proc_path(self) -> String {
+        format!("/proc/sys/{}", self.key().replace('.', "/"))
+    }
+
+    /// Whether `value` is one this setting takes: a switch is 0 or 1, a
+    /// timeout is between one second and [`MAX_CONNTRACK_TIMEOUT_SECS`].
+    #[must_use]
+    pub fn accepts(self, value: u64) -> bool {
+        match self {
+            Self::TcpLoose | Self::Acct => value <= 1,
+            _ => (1..=MAX_CONNTRACK_TIMEOUT_SECS).contains(&value),
+        }
+    }
 }
 
 /// What [`Command::ReadPodmanRecord`] found.
@@ -1716,7 +1796,8 @@ impl Command {
             | Self::OpenPinnedLink { .. }
             | Self::UnpinLinks { .. }
             | Self::HoldProgram { .. }
-            | Self::ArmLoadGuard => None,
+            | Self::ArmLoadGuard
+            | Self::ConntrackSettings { .. } => None,
         }
     }
 
@@ -1771,6 +1852,7 @@ impl Command {
             Self::HoldProgram { .. } => "HoldProgram",
             Self::AttachHeld { .. } => "AttachHeld",
             Self::ArmLoadGuard => "ArmLoadGuard",
+            Self::ConntrackSettings { .. } => "ConntrackSettings",
         }
     }
 
@@ -1828,7 +1910,8 @@ impl Command {
             | Self::ReadPodmanRecord { .. }
             | Self::HoldProgram { .. }
             | Self::AttachHeld { .. }
-            | Self::ArmLoadGuard => CONTROL_FRAME_LEN,
+            | Self::ArmLoadGuard
+            | Self::ConntrackSettings { .. } => CONTROL_FRAME_LEN,
         }
     }
 
@@ -1973,6 +2056,9 @@ impl Command {
                 program: "process_exec".into(),
             },
             Self::ArmLoadGuard,
+            Self::ConntrackSettings {
+                settings: vec![(ConntrackSysctl::TcpLoose, 0), (ConntrackSysctl::Acct, 1)],
+            },
         ]
     }
 
@@ -2087,14 +2173,14 @@ pub fn read_command<R: Read>(r: &mut R) -> io::Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BindProbe, Command, ConntrackRestore, ConntrackTuple, DlpTarget, ExecutableIdentity,
-        FileRoot, GoExecutable, GoExecutableScan, HiddenProcessReading, LINK_PIN_NAME_MAX,
-        ListedPort, LoadGuard, MAX_FRAME_LEN, MappedFile, MappingScan, NamespaceIdReading,
-        NamespacePortReading, NetworkProgram, OpenIntent, OpenerReading, PacketSocket,
-        PidObservation, PodmanRecord, PodmanStoreRead, ProcessFactsReading, ProcessMappings,
-        ProcessStamp, ROOTED_CHUNK_MAX, Response, RootRuntime, RootedFile, RootedRead, RouteSpec,
-        TaskIdentity, read_frame, root_runtime_path_allowed, valid_dpkg_list_name,
-        valid_link_pin_name, write_frame,
+        BindProbe, Command, ConntrackRestore, ConntrackSysctl, ConntrackTuple, DlpTarget,
+        ExecutableIdentity, FileRoot, GoExecutable, GoExecutableScan, HiddenProcessReading,
+        LINK_PIN_NAME_MAX, ListedPort, LoadGuard, MAX_CONNTRACK_TIMEOUT_SECS, MAX_FRAME_LEN,
+        MappedFile, MappingScan, NamespaceIdReading, NamespacePortReading, NetworkProgram,
+        OpenIntent, OpenerReading, PacketSocket, PidObservation, PodmanRecord, PodmanStoreRead,
+        ProcessFactsReading, ProcessMappings, ProcessStamp, ROOTED_CHUNK_MAX, Response,
+        RootRuntime, RootedFile, RootedRead, RouteSpec, TaskIdentity, read_frame,
+        root_runtime_path_allowed, valid_dpkg_list_name, valid_link_pin_name, write_frame,
     };
     use std::io::Cursor;
 
@@ -2343,7 +2429,33 @@ mod tests {
             Command::AttachHeld {
                 program: "ktls_sendmsg".into(),
             },
+            Command::ConntrackSettings {
+                settings: vec![
+                    (ConntrackSysctl::TcpTimeoutEstablished, 432_000),
+                    (ConntrackSysctl::Acct, 1),
+                ],
+            },
         ]
+    }
+
+    #[test]
+    fn a_conntrack_setting_names_its_own_sysctl_and_takes_only_its_range() {
+        for setting in ConntrackSysctl::ALL {
+            let path = setting.proc_path();
+            assert!(
+                path.starts_with("/proc/sys/net/netfilter/nf_conntrack_"),
+                "{path}"
+            );
+            assert!(!path.contains(".."), "{path}");
+        }
+        assert!(ConntrackSysctl::Acct.accepts(0));
+        assert!(ConntrackSysctl::Acct.accepts(1));
+        assert!(!ConntrackSysctl::Acct.accepts(2));
+        assert!(!ConntrackSysctl::TcpLoose.accepts(7));
+        assert!(ConntrackSysctl::UdpTimeout.accepts(30));
+        assert!(!ConntrackSysctl::UdpTimeout.accepts(0));
+        assert!(ConntrackSysctl::TcpTimeoutEstablished.accepts(MAX_CONNTRACK_TIMEOUT_SECS));
+        assert!(!ConntrackSysctl::TcpTimeoutEstablished.accepts(MAX_CONNTRACK_TIMEOUT_SECS + 1));
     }
 
     fn all_responses() -> Vec<Response> {

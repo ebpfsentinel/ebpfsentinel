@@ -22,6 +22,9 @@ reason = "the IPS flow kill and a deny rule's teardown of an established flow, o
 [unfenced.ConntrackFlush]
 reason = "a deny rule's retroactive teardown, on any host; fencing it would refuse what a correct agent does"
 
+[unfenced.ConntrackSettings]
+reason = "writes only the eight conntrack sysctls the agent's configuration owns, each named by a variant never a path, every value inside its range or nothing written (server.rs conntrack_settings, serve.rs a_conntrack_setting_outside_its_range_is_refused_and_a_kernel_refusal_is_named)"
+
 [unfenced.AttachCgroup]
 reason = "attaches the agent's own program, received as a descriptor, to a cgroup: the datapath's attach the agent's namespace cannot make"
 

@@ -31,8 +31,8 @@ use ebpfsentinel_warden_proto::{
 // Re-exported under their real names so callers of the typed control methods can
 // build request values without taking a direct dependency on the protocol crate.
 pub use ebpfsentinel_warden_proto::{
-    BindProbe, ConntrackRestore, ConntrackTuple, DlpTarget, ExecutableIdentity, FileRoot,
-    FimCanary, FimEvent, FimFacts, FimFile, FimFileType, FimMark, FimReading, FimXattr,
+    BindProbe, ConntrackRestore, ConntrackSysctl, ConntrackTuple, DlpTarget, ExecutableIdentity,
+    FileRoot, FimCanary, FimEvent, FimFacts, FimFile, FimFileType, FimMark, FimReading, FimXattr,
     GoExecutable, GoExecutableScan, HeldBpfObjects, HiddenProcessReading, ListedPort, MappedFile,
     MappingScan, NamespaceIdReading, NamespacePortReading, NetworkProgram, OPENER_READINGS_MAX,
     OpenIntent, OpenerReading, PacketSocket, PidObservation, PodmanRecord, PodmanStoreRead,
@@ -577,6 +577,15 @@ impl WardenClient {
         self.expect_ok(&Command::ConntrackRestore { restore }, "ConntrackRestore")
     }
 
+    /// Write the conntrack timeouts, mid-stream pickup and byte accounting
+    /// the agent's configuration owns (root's sysctl files).
+    pub fn conntrack_settings(&mut self, settings: Vec<(ConntrackSysctl, u64)>) -> io::Result<()> {
+        self.expect_ok(
+            &Command::ConntrackSettings { settings },
+            "ConntrackSettings",
+        )
+    }
+
     /// Replace the main table's default route - multi-WAN gateway failover.
     pub fn route_add(&mut self, route: RouteSpec) -> io::Result<()> {
         self.expect_ok(&Command::RouteAdd { route }, "RouteAdd")
@@ -1062,6 +1071,12 @@ impl ReconnectingClient {
     /// Write one established TCP flow into the conntrack table.
     pub fn conntrack_restore(&mut self, restore: &ConntrackRestore) -> io::Result<()> {
         self.with_retry(|c| c.conntrack_restore(restore.clone()))
+    }
+
+    /// Write the conntrack settings, reconnecting if the warden bounced.
+    /// Writing the same values twice leaves the kernel as one write would.
+    pub fn conntrack_settings(&mut self, settings: &[(ConntrackSysctl, u64)]) -> io::Result<()> {
+        self.with_retry(|c| c.conntrack_settings(settings.to_vec()))
     }
 
     /// Replace the main table's default route.

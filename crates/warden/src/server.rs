@@ -1029,6 +1029,23 @@ fn serve_attach_tcx_in_netns(
     }
 }
 
+/// Write the conntrack settings, nothing unless every value is one its
+/// setting takes.
+fn conntrack_settings(
+    settings: &[(ebpfsentinel_warden_proto::ConntrackSysctl, u64)],
+    host: &dyn HostOps,
+) -> Response {
+    match settings
+        .iter()
+        .find(|(setting, value)| !setting.accepts(*value))
+    {
+        Some((setting, value)) => Response::Error {
+            message: format!("{} does not take {value}", setting.key()),
+        },
+        None => result_to_response(host.conntrack_settings(settings)),
+    }
+}
+
 /// Map a request to a response. The conntrack read and the host-network ops go to
 /// `host`. The fd-passing commands (`Delegate`, `PcapOpen`) are answered out of
 /// band by the caller and never reach here.
@@ -1045,6 +1062,7 @@ fn dispatch(cmd: &Command, host: &dyn HostOps, proc_root: &Path) -> Response {
             result_to_response(host.conntrack_restore(restore))
         }
         Command::ConntrackFlush => result_to_response(host.conntrack_flush()),
+        Command::ConntrackSettings { settings } => conntrack_settings(settings, host),
         Command::RouteAdd { route } => result_to_response(host.route_add(route)),
         Command::ArpAnnounce { iface, ip } => result_to_response(host.arp_announce(iface, ip)),
         Command::TcxChain { iface, egress } => match host.tcx_chain(iface, *egress) {
@@ -1168,6 +1186,12 @@ mod tests {
             Err("unused".into())
         }
         fn conntrack_restore(&self, _restore: &ConntrackRestore) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn conntrack_settings(
+            &self,
+            _settings: &[(ebpfsentinel_warden_proto::ConntrackSysctl, u64)],
+        ) -> Result<(), String> {
             Err("unused".into())
         }
         fn route_add(&self, _route: &RouteSpec) -> Result<(), String> {

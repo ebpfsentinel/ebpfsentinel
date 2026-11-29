@@ -29,7 +29,9 @@ use std::sync::Mutex;
 use domain::common::error::DomainError;
 use domain::conntrack::entity::{ConnTrackSettings, Connection, ConnectionState, ReplyTuple};
 use ebpfsentinel_warden::ctnetlink;
-use ebpfsentinel_warden_client::{ConntrackRestore, ConntrackTuple, ReconnectingClient};
+use ebpfsentinel_warden_client::{
+    ConntrackRestore, ConntrackSysctl, ConntrackTuple, ReconnectingClient,
+};
 use ports::secondary::conntrack_kill_port::{ConnTrackFlow, ConnTrackKillPort};
 use ports::secondary::conntrack_map_port::ConnTrackMapPort;
 use ports::secondary::conntrack_restore_port::ConnTrackRestorePort;
@@ -340,44 +342,64 @@ impl ConnTrackMapPort for ProcNetfilterConntrackPort {
     }
 
     fn set_config(&mut self, settings: &ConnTrackSettings) -> Result<(), DomainError> {
-        // Write kernel sysctl timeout values. Best-effort: log on failure
-        // but do not block the agent startup.
-        write_sysctl(
-            "net.netfilter.nf_conntrack_tcp_timeout_established",
-            settings.tcp_established_timeout_secs,
-        );
-        write_sysctl(
-            "net.netfilter.nf_conntrack_tcp_timeout_syn_sent",
-            settings.tcp_syn_timeout_secs,
-        );
-        write_sysctl(
-            "net.netfilter.nf_conntrack_tcp_timeout_fin_wait",
-            settings.tcp_fin_timeout_secs,
-        );
-        write_sysctl(
-            "net.netfilter.nf_conntrack_udp_timeout",
-            settings.udp_timeout_secs,
-        );
-        write_sysctl(
-            "net.netfilter.nf_conntrack_udp_timeout_stream",
-            settings.udp_stream_timeout_secs,
-        );
-        write_sysctl(
-            "net.netfilter.nf_conntrack_icmp_timeout",
-            settings.icmp_timeout_secs,
-        );
-        // Disable mid-stream connection pickup. A stateful security gateway must
-        // not adopt a TCP flow whose opening SYN it never observed - honoring
-        // such flows is a known firewall-evasion vector. It is also what makes a
-        // firewall-driven flow teardown durable: once the kernel conntrack entry
-        // for a denied flow is destroyed, an in-flight reply packet must not
-        // silently re-create an ESTABLISHED entry and resurrect the flow.
-        write_sysctl("net.netfilter.nf_conntrack_tcp_loose", 0);
+        // Best-effort: a refused write is logged and never blocks startup.
+        let mut values = vec![
+            (
+                ConntrackSysctl::TcpTimeoutEstablished,
+                settings.tcp_established_timeout_secs,
+            ),
+            (
+                ConntrackSysctl::TcpTimeoutSynSent,
+                settings.tcp_syn_timeout_secs,
+            ),
+            (
+                ConntrackSysctl::TcpTimeoutFinWait,
+                settings.tcp_fin_timeout_secs,
+            ),
+            (ConntrackSysctl::UdpTimeout, settings.udp_timeout_secs),
+            (
+                ConntrackSysctl::UdpTimeoutStream,
+                settings.udp_stream_timeout_secs,
+            ),
+            (ConntrackSysctl::IcmpTimeout, settings.icmp_timeout_secs),
+            // Disable mid-stream connection pickup. A stateful security gateway
+            // must not adopt a TCP flow whose opening SYN it never observed -
+            // honoring such flows is a known firewall-evasion vector. It is also
+            // what makes a firewall-driven flow teardown durable: once the kernel
+            // conntrack entry for a denied flow is destroyed, an in-flight reply
+            // packet must not silently re-create an ESTABLISHED entry.
+            (ConntrackSysctl::TcpLoose, 0),
+        ];
         // Turned on for a reader that counts bytes and never turned off: other
         // software on the host may rely on the counters, and accounting costs
         // a few bytes per entry. It applies to connections opened after it.
         if settings.byte_accounting {
-            write_sysctl("net.netfilter.nf_conntrack_acct", 1);
+            values.push((ConntrackSysctl::Acct, 1));
+        }
+        values.retain(|(setting, value)| {
+            let taken = setting.accepts(*value);
+            if !taken {
+                warn!(
+                    "sysctl {}={value} is outside its range, left as it is",
+                    setting.key()
+                );
+            }
+            taken
+        });
+        // Rootless agent: the sysctl files are root's, so the warden writes them.
+        if let Some(warden) = &self.warden {
+            let answer = warden
+                .lock()
+                .map_err(|_| DomainError::EngineError("warden client lock poisoned".into()))?
+                .conntrack_settings(&values);
+            match answer {
+                Ok(()) => debug!("kernel netfilter conntrack settings written by the warden"),
+                Err(e) => warn!("warden conntrack settings: {e}"),
+            }
+            return Ok(());
+        }
+        for (setting, value) in values {
+            write_sysctl(setting, value);
         }
         debug!("kernel netfilter conntrack timeouts synced via sysctl");
         Ok(())
@@ -398,10 +420,9 @@ impl ConnTrackMapPort for ProcNetfilterConntrackPort {
 }
 
 /// Write a sysctl value. Best-effort: warns on failure.
-fn write_sysctl(key: &str, value: u64) {
-    let path = format!("/proc/sys/{}", key.replace('.', "/"));
-    if let Err(e) = std::fs::write(&path, value.to_string()) {
-        warn!("sysctl write {key}={value} failed: {e}");
+fn write_sysctl(setting: ConntrackSysctl, value: u64) {
+    if let Err(e) = std::fs::write(setting.proc_path(), value.to_string()) {
+        warn!("sysctl write {}={value} failed: {e}", setting.key());
     }
 }
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use ebpfsentinel_warden::policy::WardenPolicy;
 use ebpfsentinel_warden_proto::{
-    Command, FIM_NO_WATCH, PROTOCOL_VERSION, Response, read_frame, write_frame,
+    Command, ConntrackSysctl, FIM_NO_WATCH, PROTOCOL_VERSION, Response, read_frame, write_frame,
 };
 
 /// Spawn `warden serve <sock> --uid <uid>` and return the child handle. The
@@ -118,6 +118,65 @@ fn handshake_then_conntrack() {
         match &resp {
             Response::Conntrack { .. } => true,
             Response::Error { message } => message.contains("conntrack"),
+            _ => false,
+        },
+        "got {resp:?}"
+    );
+
+    drop(guard);
+}
+
+#[test]
+fn a_conntrack_setting_outside_its_range_is_refused_and_a_kernel_refusal_is_named() {
+    let sock = sock_path("ctset");
+    let guard = Guard {
+        child: spawn_warden(&sock, current_uid()),
+        sock: sock.clone(),
+    };
+    let mut s = connect(&sock);
+    write_frame(
+        &mut s,
+        &Command::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    let _: Response = read_frame(&mut s).unwrap();
+
+    // A switch set to 7 is refused before anything is written, and the
+    // refusal names the setting.
+    write_frame(
+        &mut s,
+        &Command::ConntrackSettings {
+            settings: vec![
+                (ConntrackSysctl::UdpTimeout, 30),
+                (ConntrackSysctl::Acct, 7),
+            ],
+        },
+    )
+    .unwrap();
+    let resp: Response = read_frame(&mut s).unwrap();
+    assert_eq!(
+        resp,
+        Response::Error {
+            message: "net.netfilter.nf_conntrack_acct does not take 7".into()
+        }
+    );
+
+    // A value in range is written, or, for a test user who cannot write
+    // root's sysctl files, the kernel's refusal comes back named.
+    write_frame(
+        &mut s,
+        &Command::ConntrackSettings {
+            settings: vec![(ConntrackSysctl::Acct, 1)],
+        },
+    )
+    .unwrap();
+    let resp: Response = read_frame(&mut s).unwrap();
+    assert!(
+        match &resp {
+            Response::Ok => true,
+            Response::Error { message } => message.contains("nf_conntrack_acct=1"),
             _ => false,
         },
         "got {resp:?}"

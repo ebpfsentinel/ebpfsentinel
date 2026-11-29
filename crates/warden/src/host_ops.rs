@@ -17,7 +17,7 @@
 use std::fs;
 use std::io;
 
-use ebpfsentinel_warden_proto::{ConntrackRestore, ConntrackTuple, RouteSpec};
+use ebpfsentinel_warden_proto::{ConntrackRestore, ConntrackSysctl, ConntrackTuple, RouteSpec};
 
 use crate::net_ops;
 
@@ -37,6 +37,8 @@ pub trait HostOps: Send + Sync {
     fn conntrack_flush(&self) -> Result<(), String>;
     /// Write one established TCP flow into the conntrack table.
     fn conntrack_restore(&self, restore: &ConntrackRestore) -> Result<(), String>;
+    /// Write each conntrack sysctl, every value already inside its range.
+    fn conntrack_settings(&self, settings: &[(ConntrackSysctl, u64)]) -> Result<(), String>;
     /// Replace the main table's default route - multi-WAN gateway programming.
     fn route_add(&self, route: &RouteSpec) -> Result<(), String>;
     /// Broadcast a gratuitous ARP for `ip` on `iface` (VIP takeover).
@@ -69,6 +71,27 @@ impl HostOps for LocalHostOps {
     }
     fn conntrack_restore(&self, restore: &ConntrackRestore) -> Result<(), String> {
         net_ops::conntrack_restore(restore)
+    }
+    fn conntrack_settings(&self, settings: &[(ConntrackSysctl, u64)]) -> Result<(), String> {
+        // Every setting is tried: one the kernel lacks (a module not loaded,
+        // a key an older release does not carry) does not keep the others
+        // from being written, and the answer names each refusal.
+        let refused: Vec<String> = settings
+            .iter()
+            .filter_map(|(setting, value)| {
+                fs::write(setting.proc_path(), value.to_string())
+                    .err()
+                    .map(|e| format!("{}={value}: {e}", setting.key()))
+            })
+            .collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "conntrack settings refused: {}",
+                refused.join(", ")
+            ))
+        }
     }
     fn route_add(&self, route: &RouteSpec) -> Result<(), String> {
         net_ops::replace_default_route(route)

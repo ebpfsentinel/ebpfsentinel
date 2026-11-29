@@ -118,6 +118,16 @@ _serve() {
     setsid "${run[@]}" python3 -m http.server "$port" --bind "$address" \
         --directory "${DATA_DIR}/www" >"${DATA_DIR}/${name}.log" 2>&1 </dev/null &
     echo $! > "${DATA_DIR}/${name}.pid"
+    # Python takes a while to bind on a loaded host: a test curling the port
+    # before it listens reads a refusal, not the verdict it came for.
+    local i
+    for i in $(seq 1 50); do
+        "${run[@]}" ss -Htln "sport = :${port}" | grep -q . && return 0
+        sleep 0.2
+    done
+    echo "# ${name} server never listened on ${port}" >&3
+    cat "${DATA_DIR}/${name}.log" >&3 2>/dev/null
+    return 1
 }
 
 @test "a connection the host opens is written as a flow record and counted as sent" {
