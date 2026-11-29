@@ -9,8 +9,7 @@
 
 <p align="center">
   <b>Network and host security for every Linux node, in one rootless eBPF agent.</b><br>
-  Firewall · IDS/IPS · DDoS · DLP inside TLS · threat intel · NAT · load balancing · QoS<br>
-  workload firewall · process, file and mass-encryption detection · packet trace · flow export<br>
+  Firewall · IDS/IPS · DDoS · DLP inside TLS · threat intel · NAT · load balancing · host detection<br>
   <i>Free and open source, decided in the kernel.</i>
 </p>
 
@@ -21,23 +20,20 @@
   <a href="https://docs.ebpfsentinel.io"><img src="https://img.shields.io/badge/docs-docs.ebpfsentinel.io-7c5cff" alt="Documentation"></a>
 </p>
 
-eBPFsentinel is a network and host security agent for Linux, written in Rust. It
-ships 31 eBPF programs for XDP, TC, cgroup, LSM, tracepoint and uprobe hooks and
-takes its verdicts there: an unwanted packet is dropped in the network driver
-before the kernel has allocated anything for it, a TLS payload is read in the
-application's own library without a proxy or a key, and a process is named,
-followed and stopped from the kernel. About **1.2 to 1.9 µs of kernel time per
-packet** on the full receive path, every feature on: 1848, 1360 and 1238 ns per
-packet at 25 kpps, 50 kpps and the highest rate in the 2026-11-08 run
-([benchmark results](tests/perf/BENCHMARK-RESULTS.md#what-verifying-the-rule-scans-once-costs-a-packet)).
+eBPFsentinel is a network and host security agent for Linux, written in Rust. Its
+31 eBPF programs take their verdicts in the kernel: an unwanted packet is dropped
+at XDP before the network stack, a TLS payload is read in the application's own
+library without a proxy or a key, and a process is named, followed and stopped
+from the kernel.
 
 ## Why eBPFsentinel
 
 - **One agent, not a stack.** Firewall, IDS/IPS, DDoS, DLP, threat intel, NAT, QoS and host detection share one kernel pipeline and one configuration, instead of a rack of appliances or a pile of daemons each with its own parser and its own copy of the packet. Less to deploy, less to patch, less attack surface.
-- **The verdict at the driver.** Unwanted traffic dies at XDP, before a socket, a copy or a context switch exists for it. What passes is inspected at TC without leaving the kernel: no sidecar hop, no packet copied to userspace on the fast path.
+- **The verdict at the driver.** Unwanted traffic dies at XDP, before a socket, a copy or a context switch exists for it. What passes is inspected at TC without leaving the kernel: no sidecar hop, no packet copied to userspace on the fast path. About 1 to 2 µs of kernel time per packet with every feature on ([benchmarks](tests/perf/BENCHMARK-RESULTS.md)).
 - **Network and host, from one vantage point.** One agent per node sees east-west and north-south traffic, and also the process behind each flow, the files it changes and the executables allowed to reach the network. No per-app instrumentation, no sidecar per workload.
-- **Rootless by construction.** The agent loads its programs through a BPF token and holds zero `CAP_BPF` / `CAP_NET_ADMIN`; a small broker, the warden, keeps the few operations the kernel will not delegate. The domain, ports, application and agent crates are `#![forbid(unsafe_code)]`, and every alert carries its MITRE ATT&CK technique.
-- **Free, with its limits stated.** Every engine below is in this repository under AGPL-3.0, on as many hosts as you like. A few stop at a stated ceiling (three automatic response policies, one alert-triggered capture of 60 s, DLP in alert mode on the built-in card, national identifier and credential patterns, three fixed roles); the [commercial layer](#oss-vs-enterprise) lifts them and adds fleet, investigation and compliance on top.
+- **Next to your CNI, not instead of it.** Kubernetes `NetworkPolicy` is enforced on the node's pods where Flannel or kubenet leave it unenforced, and the agent is tested beside Cilium and Calico.
+- **Rootless by construction.** The agent loads its programs through a BPF token and holds zero `CAP_BPF` / `CAP_NET_ADMIN`; a small broker, the warden, keeps the few operations the kernel will not delegate. The domain, ports, application and agent crates are `#![forbid(unsafe_code)]`.
+- **Free, with its limits stated.** Every engine below is in this repository under AGPL-3.0, on as many hosts as you like. A few stop at a ceiling stated in the [comparison table](#oss-vs-enterprise); the commercial layer lifts them and adds fleet, investigation and compliance on top.
 
 ## What it does
 
