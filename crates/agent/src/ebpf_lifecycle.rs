@@ -1123,15 +1123,15 @@ impl EbpfProgramManager {
                 warn!("vip announcer configure failed: {e}");
             }
         }
-        let cancel = CancellationToken::new();
-        let jh = tokio::spawn(vip_announcer_tick(vip_svc, cancel.clone()));
+        // The announcer's tick (grant expiry, BGP supervision, counters)
+        // runs for the agent's life from start-up, responder or not.
         self.programs.insert(
             "xdp_vip_announcer".to_string(),
             ProgramHandle {
                 name: "xdp_vip_announcer".to_string(),
                 loader: vip_loader,
-                reader_cancel: cancel,
-                reader_handles: vec![jh],
+                reader_cancel: CancellationToken::new(),
+                reader_handles: Vec::new(),
             },
         );
         self.set_status("xdp_vip_announcer", true).await;
@@ -1179,11 +1179,16 @@ impl EbpfProgramManager {
                     }));
                 }
 
-                self.services
-                    .firewall_svc
-                    .write()
-                    .await
-                    .set_map_port(Box::new(map_manager));
+                {
+                    // The loader wrote the catch-all byte into the map; the
+                    // service records it too, for what it reports and what
+                    // the deny-all posture puts back.
+                    let mut svc = self.services.firewall_svc.write().await;
+                    svc.set_map_port(Box::new(map_manager));
+                    svc.set_default_policy(startup::firewall_policy_byte(
+                        config.firewall.default_policy,
+                    ));
+                }
                 if let Some(rdr) = metrics_rdr {
                     self.metrics_readers.write().await.push(rdr);
                 }
@@ -1384,6 +1389,17 @@ impl EbpfProgramManager {
             "xdp_firewall" => {
                 self.programs.remove("xdp_firewall_reject");
                 self.clear_status("xdp_firewall_reject").await;
+                // The ARP responder is reached only through the firewall's
+                // program array: it goes with it, and the announce policy
+                // carries on without it, saying why.
+                if self.programs.remove("xdp_vip_announcer").is_some()
+                    && let Some(vip_svc) = self.vip_svc.clone()
+                {
+                    vip_svc.write().await.set_responder_absent(
+                        startup::vip_responder_absent_reason(config.firewall.enabled, true, None),
+                    );
+                    self.set_status("xdp_vip_announcer", false).await;
+                }
                 if let Some(handle) = self.programs.remove("xdp_firewall") {
                     handle.reader_cancel.cancel();
                     for jh in &handle.reader_handles {

@@ -408,3 +408,81 @@ PY
         return 1
     fi
 }
+
+# ── Firewall off: the policy runs without the kernel ARP responder ───
+
+@test "firewall off: the speaker announces by gratuitous ARP and BGP, and says why no ARP is answered" {
+    require_root
+    stop_ebpf_agent 2>/dev/null || true
+    sleep 1
+
+    local sock="${DATA_DIR}/bird.ctl" log="${DATA_DIR}/bird.log"
+    chmod 0755 "$DATA_DIR"
+    : > "$log"
+    rm -f "${log}.conf"
+    local bird_pid
+    bird_pid="$(_start_fake_bird "$sock" "$log")"
+    for _ in $(seq 1 20); do [ -S "$sock" ] && break; sleep 0.2; done
+    [ -S "$sock" ] || { kill "$bird_pid" 2>/dev/null; echo "fake daemon socket never appeared" >&2; return 1; }
+
+    NOFW_CONFIG="$(prepare_ebpf_config \
+        "${FIXTURE_DIR}/config-ebpf-vip-announcer-no-firewall.yaml" \
+        "/tmp/ebpfsentinel-test-vip-nofw-$$.yaml")"
+    export NOFW_CONFIG
+    start_ebpf_agent "$NOFW_CONFIG"
+    # No xdp-firewall, so /readyz never reports ebpf_loaded: wait for the
+    # API, then for the line start-up ends on.
+    wait_for_agent || { kill "$bird_pid" 2>/dev/null; echo "agent API never came up" >&2; return 1; }
+    for _ in $(seq 1 30); do
+        grep -q "agent ready, waiting for shutdown signal" "$AGENT_LOG_FILE" 2>/dev/null && break
+        sleep 1
+    done
+
+    local body
+    body="$(api_get /api/v1/lb/vips)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ] || { kill "$bird_pid" 2>/dev/null; echo "status $HTTP_STATUS: $body" >&2; return 1; }
+    [ "$(echo "$body" | jq -r '.is_speaker')" = "true" ] || { kill "$bird_pid" 2>/dev/null; echo "not speaking: $body" >&2; return 1; }
+    [ "$(echo "$body" | jq -r '.arp_responder')" = "false" ] || { kill "$bird_pid" 2>/dev/null; echo "responder claimed: $body" >&2; return 1; }
+    echo "$body" | jq -e '.arp_responder_reason | startswith("firewall.enabled is false")' >/dev/null || {
+        kill "$bird_pid" 2>/dev/null
+        echo "no reason given for the absent responder: $body" >&2
+        return 1
+    }
+    [ "$(echo "$body" | jq -r '.vips[] | select(.name == "web-vip") | .self_announced')" = "true" ] || {
+        kill "$bird_pid" 2>/dev/null
+        echo "VIP not self-announced: $body" >&2
+        return 1
+    }
+
+    # The program status says the responder is wanted and not running,
+    # rather than leaving it out as if nothing had been asked.
+    local status
+    status="$(get_metrics_value ebpfsentinel_ebpf_program_status '{program="xdp_vip_announcer"}')" || true
+    [ "$status" = "0" ] || { kill "$bird_pid" 2>/dev/null; echo "xdp_vip_announcer status: '${status}'" >&2; return 1; }
+
+    # Gratuitous ARP went out on takeover.
+    wait_for_metric ebpfsentinel_lb_vip_takeovers_total 1 20 '{vip="web-vip"}' >/dev/null || {
+        kill "$bird_pid" 2>/dev/null
+        echo "no gratuitous ARP on takeover without the firewall" >&2
+        return 1
+    }
+
+    # The BGP export reaches the daemon and its session reads back.
+    local bgp ok=""
+    for _ in $(seq 1 20); do
+        bgp="$(api_get /api/v1/lb/vips/bgp)"
+        if [ "$(echo "$bgp" | jq -r '[.sessions[]? | select(.peer == "upstream" and .state == "Established")] | length')" = "1" ]; then
+            ok=1; break
+        fi
+        sleep 1
+    done
+    kill "$bird_pid" 2>/dev/null || true
+    [ -n "$ok" ] || { echo "no established session without the firewall: $bgp; daemon log: $(cat "$log")" >&2; return 1; }
+    [ "$(echo "$bgp" | jq -r '.exporting')" = "true" ] || { echo "not exporting: $bgp" >&2; return 1; }
+    grep -q "route ${VIP_ADDR}/32 blackhole" "${log}.conf" || {
+        echo "VIP not exported without the firewall: $(cat "${log}.conf" 2>/dev/null)" >&2
+        return 1
+    }
+    rm -f "$NOFW_CONFIG"
+}

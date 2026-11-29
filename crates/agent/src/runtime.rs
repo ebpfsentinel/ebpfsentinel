@@ -187,24 +187,40 @@ async fn load_vip_announcer(
         }
     };
     let asked = wanted.is_some();
-    let started = match (fw, wanted) {
-        (Some(fw), Some((announce, bgp))) => startup::start_vip_announcer(
-            ebpf_dir,
-            fw,
-            &services.vip_svc,
-            announce,
-            bgp,
-            readers.child_token(),
-        )
-        .await
-        .map_err(|e| warn!("xdp-vip-announcer load failed (VIP announce disabled): {e}"))
-        .ok(),
+    let mut load_error = None;
+    let started = match (fw, wanted.clone()) {
+        (Some(fw), Some((announce, bgp))) => {
+            match startup::start_vip_announcer(ebpf_dir, fw, &services.vip_svc, announce, bgp).await
+            {
+                Ok(loader) => Some(loader),
+                Err(e) => {
+                    load_error = Some(e.to_string());
+                    None
+                }
+            }
+        }
         _ => None,
     };
-    if started.is_none() {
-        let mut svc = services.vip_svc.write().await;
-        svc.clear_map_port();
-        svc.clear_binding_port();
+    match (&started, wanted) {
+        (None, Some((announce, bgp))) => {
+            // The policy does not wait for the responder: gratuitous ARP on
+            // takeover and the BGP export still run, and the reason is read
+            // back on /api/v1/lb/vips.
+            let reason = startup::vip_responder_absent_reason(
+                config.firewall.enabled,
+                true,
+                load_error.as_deref(),
+            );
+            warn!("VIP announcer runs without its ARP responder: {reason}");
+            startup::apply_vip_policy_without_responder(&services.vip_svc, announce, bgp, reason)
+                .await;
+        }
+        (None, None) => {
+            let mut svc = services.vip_svc.write().await;
+            svc.clear_map_port();
+            svc.clear_binding_port();
+        }
+        (Some(_), _) => {}
     }
     if asked {
         services
@@ -215,6 +231,12 @@ async fn load_vip_announcer(
             .metrics
             .clear_ebpf_program_status("xdp_vip_announcer");
     }
+    // Grant expiry, BGP supervision and the reply counters for this
+    // generation, responder or not.
+    tokio::spawn(crate::ebpf_lifecycle::vip_announcer_tick(
+        Arc::clone(&services.vip_svc),
+        readers.child_token(),
+    ));
     started
 }
 
@@ -3746,8 +3768,10 @@ pub fn start_process_detections(
     true
 }
 
-/// The reputation each resolved domain earns, scored from the DNS blocklist's
-/// `GeoIP` factors and, when auto-blocking is on, enforced through the IPS
+/// The reputation each resolved domain earns, fed by every resolution the DNS
+/// blocklist sees (blocklist and CTI hits, entropy, TTL, query rate, L7 rule
+/// matches, and the country when `geoip` is given) and, when auto-blocking is
+/// on, enforced through the IPS
 /// blacklist with its alerts on `alerts`. `None` when DNS or the reputation
 /// is turned off in the configuration.
 #[must_use]
@@ -3791,10 +3815,10 @@ pub fn start_domain_reputation(
         );
     }
     let rep_svc = Arc::new(rep_svc);
+    blocklist.set_reputation_port(Arc::clone(&rep_svc)
+        as Arc<dyn ports::secondary::domain_reputation_port::DomainReputationPort>);
     if let Some(geoip) = geoip {
         blocklist.set_geoip_port(Arc::clone(geoip));
-        blocklist.set_reputation_port(Arc::clone(&rep_svc)
-            as Arc<dyn ports::secondary::domain_reputation_port::DomainReputationPort>);
         blocklist.set_high_risk_countries(config.dns.reputation.high_risk_countries.clone());
     }
     Some(rep_svc)

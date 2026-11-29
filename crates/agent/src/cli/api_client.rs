@@ -1488,6 +1488,10 @@ pub struct LbVipStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_remaining_ms: Option<u64>,
     pub bindings_count: usize,
+    #[serde(default)]
+    pub arp_responder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arp_responder_reason: Option<String>,
     pub vips: Vec<LbVipResponse>,
 }
 
@@ -2781,6 +2785,28 @@ pub struct KernelFeaturesResponse {
     /// Absent from an agent that predates the capability report.
     #[serde(default)]
     pub capabilities: Option<Vec<CapabilityEntry>>,
+    /// Absent from an agent that predates the degraded-program list.
+    #[serde(default)]
+    pub degraded_programs: Option<Vec<DegradedProgramEntry>>,
+    /// Absent from an agent that predates the degraded-program list.
+    #[serde(default)]
+    pub weakened_rules: Option<Vec<WeakenedRuleEntry>>,
+}
+
+/// A program running with an optional kfunc call neutralized.
+#[derive(Deserialize, Serialize)]
+pub struct DegradedProgramEntry {
+    pub program: String,
+    pub kfuncs: Vec<String>,
+    pub declared: bool,
+    pub reason: String,
+}
+
+/// A configured rule a degraded program cannot apply in full.
+#[derive(Deserialize, Serialize)]
+pub struct WeakenedRuleEntry {
+    pub area: String,
+    pub detail: String,
 }
 
 /// One capability above the kernel floor, as the node answered it.

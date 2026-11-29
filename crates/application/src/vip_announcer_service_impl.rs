@@ -47,6 +47,10 @@ pub struct VipAnnouncerService {
     bgp_sessions: Vec<BgpSession>,
     /// Why the last push to the daemon or the last read of it failed.
     bgp_error: Option<String>,
+    /// Why the kernel ARP responder is not running while a role is set:
+    /// the policy, gratuitous ARP on takeover and BGP still apply, but no
+    /// ARP request for a VIP is answered by this node.
+    responder_absent: Option<String>,
 }
 
 impl VipAnnouncerService {
@@ -64,6 +68,7 @@ impl VipAnnouncerService {
             bgp_port: None,
             bgp_sessions: Vec::new(),
             bgp_error: None,
+            responder_absent: None,
         }
     }
 
@@ -114,7 +119,30 @@ impl VipAnnouncerService {
     /// Set the eBPF map port (announcer program loaded) and reconcile.
     pub fn set_map_port(&mut self, port: Box<dyn VipMapPort + Send>) -> Result<(), DomainError> {
         self.map_port = Some(port);
+        self.responder_absent = None;
         self.reconcile()
+    }
+
+    /// Record that the kernel ARP responder cannot run on this node and
+    /// why, dropping any map it held. The announce policy stays applied:
+    /// gratuitous ARP on takeover and the BGP export do not need it.
+    pub fn set_responder_absent(&mut self, reason: String) {
+        self.map_port = None;
+        self.binding_port = None;
+        self.bindings.clear();
+        self.responder_absent = Some(reason);
+    }
+
+    /// Whether the kernel ARP responder holds its maps.
+    #[must_use]
+    pub fn responder_loaded(&self) -> bool {
+        self.map_port.is_some()
+    }
+
+    /// Why the kernel ARP responder is not running, when it was asked for.
+    #[must_use]
+    pub fn responder_absent(&self) -> Option<&str> {
+        self.responder_absent.as_deref()
     }
 
     /// Clear the eBPF map port (program unloaded).
@@ -266,6 +294,16 @@ impl VipAnnouncerService {
         self.metrics.set_vip_speaker(speaks);
         self.sync_bgp();
         let Some(map) = self.map_port.as_mut() else {
+            // No kernel responder: the takeover still announces the VIPs
+            // from userspace, so the self-owned bindings it checks before
+            // each gratuitous ARP follow the role all the same.
+            self.bindings.clear();
+            if speaks && let Some(resolver) = self.mac_resolver.as_ref() {
+                let mac = resolver.mac(self.config.interface.as_str())?;
+                for vip in &self.config.vips {
+                    self.bindings.register(L2Binding::new(vip.addr, mac));
+                }
+            }
             return Ok(());
         };
 
@@ -839,6 +877,34 @@ mod tests {
         fn sessions(&self) -> Result<Vec<BgpSession>, DomainError> {
             Ok(self.sessions.lock().unwrap().clone())
         }
+    }
+
+    #[test]
+    fn without_responder_the_policy_still_speaks_over_garp_and_bgp() {
+        let mut s = svc();
+        let garp = Arc::new(FakeGarp::default());
+        s.set_gratuitous_arp(garp.clone());
+        let bgp = Arc::new(FakeBgp {
+            applies: Mutex::new(Vec::new()),
+            sessions: Mutex::new(Vec::new()),
+        });
+        s.set_bgp_port(bgp.clone());
+        s.set_responder_absent("firewall.enabled is false".into());
+        s.configure(primary_cfg()).unwrap();
+        s.configure_bgp(bgp_cfg()).unwrap();
+
+        assert!(s.is_speaker());
+        assert!(!s.responder_loaded());
+        assert_eq!(s.responder_absent(), Some("firewall.enabled is false"));
+        // Takeover is announced from userspace for both VIPs.
+        assert_eq!(garp.sent.lock().unwrap().len(), 2);
+        // The routing daemon exports both VIPs.
+        let last = bgp.applies.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last, vec![ip(192, 0, 2, 10), ip(192, 0, 2, 11)]);
+        // A responder loaded later clears the reason.
+        s.set_map_port(Box::new(FakeMap::default())).unwrap();
+        assert!(s.responder_loaded());
+        assert_eq!(s.responder_absent(), None);
     }
 
     fn bgp_cfg() -> BgpConfig {

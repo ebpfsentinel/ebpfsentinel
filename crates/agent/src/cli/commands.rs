@@ -2213,6 +2213,10 @@ pub async fn cmd_lb_vips(client: &ApiClient, output: OutputFormat) -> Result<()>
         println!("  Grant left:     {}.{:03}s", ms / 1000, ms % 1000);
     }
     println!("  Bindings count: {}", status.bindings_count);
+    println!("  ARP responder:  {}", yes_no(status.arp_responder));
+    if let Some(reason) = &status.arp_responder_reason {
+        println!("  Why not:        {reason}");
+    }
 
     if status.vips.is_empty() {
         println!("\n  No VIPs configured.");
@@ -5835,6 +5839,31 @@ fn print_lsm_blocks(resp: &crate::cli::api_client::KernelFeaturesResponse) {
     match &resp.capabilities {
         Some(entries) => print_capabilities(entries),
         None => println!("\nCapabilities above the floor\n  Not reported by this agent."),
+    }
+    match (&resp.degraded_programs, &resp.weakened_rules) {
+        (Some(programs), weakened) => {
+            print_degraded(programs, weakened.as_deref().unwrap_or_default());
+        }
+        (None, _) => println!("\nDegraded programs\n  Not reported by this agent."),
+    }
+}
+
+/// Print the programs running without an optional kfunc call, and the
+/// configured rules that lose part of their effect because of it.
+fn print_degraded(
+    programs: &[crate::cli::api_client::DegradedProgramEntry],
+    weakened: &[crate::cli::api_client::WeakenedRuleEntry],
+) {
+    println!("\nDegraded programs");
+    if programs.is_empty() {
+        println!("  None: every loaded program kept every kfunc call.");
+    }
+    for p in programs {
+        println!("  {:<22} without {}", p.program, p.kfuncs.join(", "));
+        println!("    Why: {}", p.reason);
+    }
+    for w in weakened {
+        println!("  Weakened {} rule: {}", w.area, w.detail);
     }
 }
 

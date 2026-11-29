@@ -1550,7 +1550,12 @@ pub async fn run(
                     );
                 }
 
-                app_state = app_state.with_domain_reputation_service(Arc::new(rep_svc));
+                let rep_svc = Arc::new(rep_svc);
+                // Every resolution feeds the reputation, GeoIP or not; the
+                // country factor alone waits for a GeoIP database.
+                dns_blocklist_svc.set_reputation_port(Arc::clone(&rep_svc)
+                    as Arc<dyn ports::secondary::domain_reputation_port::DomainReputationPort>);
+                app_state = app_state.with_domain_reputation_service(rep_svc);
             }
 
             Some(dns_cache_svc as Arc<dyn ports::secondary::dns_cache_port::DnsCachePort>)
@@ -1884,6 +1889,7 @@ pub async fn run(
     let (mut ct_ok, mut nat_ok, mut scrub_ok, mut lb_ok) = (false, false, false, false);
     let mut qos_ok = false;
     let mut vip_announcer_ok = false;
+    let mut vip_load_error: Option<String> = None;
     // The two tail-call targets: loaded beside their parent and reached only
     // through its program array, so neither has an attach of its own to
     // answer for it, and a parent in force says nothing about whether its
@@ -1993,6 +1999,11 @@ pub async fn run(
                     });
                     let mut svc = firewall_svc.write().await;
                     svc.set_map_port(Box::new(map_manager));
+                    // The loader wrote the catch-all byte into the map; the
+                    // service records it too, so what it reports, what a
+                    // reload changes and what the deny-all posture puts back
+                    // is the configured policy, not its own default.
+                    svc.set_default_policy(firewall_policy_byte(config.firewall.default_policy));
                     if let Some(rdr) = fw_metrics_rdr {
                         metrics_readers.push(rdr);
                     }
@@ -2076,17 +2087,19 @@ pub async fn run(
                         svc.set_lpm_port(Box::new(rl_lpm));
                         svc.set_alias_resolution(Arc::clone(&alias_resolver));
                         // Load initial country tiers
-                        if let Ok(tiers) = config.ratelimit_country_tiers()
-                            && !tiers.is_empty()
-                        {
-                            if let Err(e) = svc.reload_country_tiers(&tiers) {
-                                warn!("initial country tier load failed (non-fatal): {e}");
-                            } else {
-                                info!(
-                                    count = tiers.len(),
-                                    "initial country-tier rate limits loaded"
-                                );
+                        match config.ratelimit_country_tiers() {
+                            Ok(tiers) if !tiers.is_empty() => {
+                                if let Err(e) = svc.reload_country_tiers(&tiers) {
+                                    warn!("initial country tier load failed (non-fatal): {e}");
+                                } else {
+                                    info!(
+                                        count = tiers.len(),
+                                        "initial country-tier rate limits loaded"
+                                    );
+                                }
                             }
+                            Ok(_) => {}
+                            Err(e) => warn!("country tiers unreadable: {e}"),
                         }
                     }
                     // Wire tail-call: firewall → ratelimit (if both loaded).
@@ -2358,7 +2371,6 @@ pub async fn run(
                 &vip_svc,
                 vip_announce_cfg.clone(),
                 vip_bgp_cfg.clone(),
-                readers.child_token(),
             )
             .await
             {
@@ -2373,8 +2385,7 @@ pub async fn run(
                     );
                 }
                 Err(e) => {
-                    warn!("xdp-vip-announcer load failed (VIP announce disabled): {e}");
-                    metrics.set_ebpf_program_status("xdp_vip_announcer", false);
+                    vip_load_error = Some(e.to_string());
                 }
             }
         } else {
@@ -3297,6 +3308,35 @@ pub async fn run(
             }
         }
     } // end if ebpf_capable
+
+    // The announce policy does not wait for its kernel responder: a role
+    // set on a node whose firewall is off, or whose responder did not load,
+    // still announces by gratuitous ARP on takeover and over BGP, and the
+    // status and /api/v1/lb/vips say why no ARP request is answered.
+    if vip_announce_cfg.role != domain::loadbalancer::vip::AnnounceRole::Disabled
+        && !vip_announcer_ok
+    {
+        let reason = vip_responder_absent_reason(
+            config.firewall.enabled,
+            ebpf_capable,
+            vip_load_error.as_deref(),
+        );
+        warn!("VIP announcer runs without its ARP responder: {reason}");
+        metrics.set_ebpf_program_status("xdp_vip_announcer", false);
+        apply_vip_policy_without_responder(
+            &vip_svc,
+            vip_announce_cfg.clone(),
+            vip_bgp_cfg.clone(),
+            reason,
+        )
+        .await;
+    }
+    // Grant expiry, BGP supervision and the reply counters, for the agent's
+    // life: a responder loaded later by a reload reuses this tick.
+    tokio::spawn(crate::ebpf_lifecycle::vip_announcer_tick(
+        Arc::clone(&vip_svc),
+        readers.child_token(),
+    ));
 
     // Every probe and every attach has answered by now: say once which
     // capability above the floor is active here and why each other one is not.
@@ -4456,15 +4496,11 @@ pub async fn run(
         ti_svc.store(Arc::new(svc));
     }
 
-    // Wire DNS blocklist GeoIP reputation
+    // The country factor of the DNS reputation, read through GeoIP.
     if let Some(ref geoip) = geoip_port
         && let Some(ref dns_bl) = dns_blocklist_ref
     {
         dns_bl.set_geoip_port(Arc::clone(geoip));
-        if let Some(ref rep_svc) = app_state.domain_reputation_service {
-            dns_bl.set_reputation_port(Arc::clone(rep_svc)
-                as Arc<dyn ports::secondary::domain_reputation_port::DomainReputationPort>);
-        }
         dns_bl.set_high_risk_countries(config.dns.reputation.high_risk_countries.clone());
     }
 
@@ -9387,15 +9423,9 @@ pub fn try_load_tc_nat(
         )?;
     }
 
-    let degraded: Vec<_> = ingress_loader
-        .degraded_programs()
-        .iter()
-        .chain(egress_loader.degraded_programs())
-        .cloned()
-        .collect();
-    for line in tunnel_rules_without_kfuncs(&degraded, &config.nat) {
-        warn!("{line}");
-    }
+    // Both loaders recorded what they came to; the rules weakened by it are
+    // named in the log and on the kernel-features endpoint.
+    report_nat_tunnel_rules(&config.nat);
 
     let nat_mgr =
         NatMapManager::from_ingress_egress(ingress_loader.ebpf_mut(), egress_loader.ebpf_mut())?;
@@ -9407,6 +9437,30 @@ pub fn try_load_tc_nat(
     }
 
     Ok((ingress_loader, egress_loader, nat_mgr, rdrs))
+}
+
+/// The two NAT programs, whose tunnel kfunc calls are optional.
+const NAT_PROGRAMS: [&str; 2] = ["tc_nat_ingress", "tc_nat_egress"];
+
+/// Name every enabled NAT rule whose tunnel the loaded NAT programs cannot
+/// apply, in the log and on `/api/v1/ebpf/kernel-features`, and return the
+/// lines. Run where the NAT programs load and where a reload re-applies the
+/// rules, so a tunnel rule added later is named as well. Disabled NAT clears
+/// the list.
+pub fn report_nat_tunnel_rules(nat: &infrastructure::config::NatConfig) -> Vec<String> {
+    let lines = if nat.enabled {
+        tunnel_rules_without_kfuncs(
+            &adapters::ebpf::degraded_kfuncs::programs_named(&NAT_PROGRAMS),
+            nat,
+        )
+    } else {
+        Vec::new()
+    };
+    for line in &lines {
+        warn!("{line}");
+    }
+    adapters::ebpf::degraded_kfuncs::publish_weakened("nat", lines.clone());
+    lines
 }
 
 /// The configured NAT rules that take no effect because the kernel lost the
@@ -9432,14 +9486,16 @@ fn tunnel_rules_without_kfuncs(
         if xfrm_lost && rule.ipsec.is_some() {
             lines.push(format!(
                 "NAT rule {} names an xfrmi device, but this kernel has no xfrm kfuncs \
-                 (load the xfrm_interface module): the rule translates without the IPsec steering",
+                 (load the xfrm_interface module, then restart the agent): the rule translates \
+                 without the IPsec steering",
                 rule.id
             ));
         }
         if fou_lost && rule.fou.is_some() {
             lines.push(format!(
                 "NAT rule {} adds a FOU header, but this kernel has no bpf_skb_set_fou_encap \
-                 (load the fou module): the rule translates without the encapsulation",
+                 (load the fou module, then restart the agent): the rule translates without the \
+                 encapsulation",
                 rule.id
             ));
         }
@@ -9723,7 +9779,6 @@ pub(crate) async fn start_vip_announcer(
     vip_svc: &Arc<RwLock<application::vip_announcer_service_impl::VipAnnouncerService>>,
     announce: domain::loadbalancer::vip::VipAnnounceConfig,
     bgp: domain::loadbalancer::bgp::BgpConfig,
-    cancel: CancellationToken,
 ) -> anyhow::Result<EbpfLoader> {
     let (vip_loader, vip_mgr, binding_mgr) = try_load_xdp_vip_announcer(ebpf_dir)?;
     if let Ok(vip_fd) = vip_loader.program_raw_fd("xdp_vip_announcer") {
@@ -9748,13 +9803,52 @@ pub(crate) async fn start_vip_announcer(
             warn!("vip announcer bgp configure failed: {e}");
         }
     }
-    // Lapse unrenewed speaker grants and mirror the kernel per-VIP
-    // forged-reply counters into Prometheus.
-    tokio::spawn(crate::ebpf_lifecycle::vip_announcer_tick(
-        Arc::clone(vip_svc),
-        cancel,
-    ));
     Ok(vip_loader)
+}
+
+/// Why the kernel ARP responder of the VIP announcer is not running while a
+/// role is set, in the words the warning, the program status and
+/// `/api/v1/lb/vips` carry.
+pub(crate) fn vip_responder_absent_reason(
+    firewall_enabled: bool,
+    ebpf_capable: bool,
+    load_error: Option<&str>,
+) -> String {
+    const WITHOUT: &str = "this node announces its VIPs by gratuitous ARP on takeover and \
+                           over BGP, but answers no ARP request for them";
+    if !firewall_enabled {
+        format!(
+            "firewall.enabled is false and the ARP responder is reached only as a tail call \
+             of xdp-firewall: {WITHOUT}"
+        )
+    } else if let Some(e) = load_error {
+        format!("xdp-vip-announcer did not load ({e}): {WITHOUT}")
+    } else if !ebpf_capable {
+        format!("eBPF is unavailable on this host: {WITHOUT}")
+    } else {
+        format!(
+            "xdp-firewall did not load and the ARP responder is reached only as a tail call \
+             of it: {WITHOUT}"
+        )
+    }
+}
+
+/// Apply the announce policy and the BGP export to the announcer with no
+/// kernel ARP responder behind it, recording `reason`.
+pub(crate) async fn apply_vip_policy_without_responder(
+    vip_svc: &Arc<RwLock<application::vip_announcer_service_impl::VipAnnouncerService>>,
+    announce: domain::loadbalancer::vip::VipAnnounceConfig,
+    bgp: domain::loadbalancer::bgp::BgpConfig,
+    reason: String,
+) {
+    let mut svc = vip_svc.write().await;
+    svc.set_responder_absent(reason);
+    if let Err(e) = svc.configure(announce) {
+        warn!("vip announcer configure failed: {e}");
+    }
+    if let Err(e) = svc.configure_bgp(bgp) {
+        warn!("vip announcer bgp configure failed: {e}");
+    }
 }
 
 /// Load the bounded XDP VIP announcer program.
@@ -9867,6 +9961,28 @@ fn attach_tc_egress_auto(
 mod tests {
     use super::*;
 
+    /// A role set with the firewall off names the firewall as the reason and
+    /// says what still runs; a failed load names the error instead.
+    #[test]
+    fn vip_responder_reason_names_the_missing_firewall_or_the_load_error() {
+        let off = vip_responder_absent_reason(false, true, None);
+        assert!(off.starts_with("firewall.enabled is false"), "{off}");
+        assert!(off.contains("gratuitous ARP on takeover"), "{off}");
+        assert!(off.contains("over BGP"), "{off}");
+
+        let failed = vip_responder_absent_reason(true, true, Some("ELF missing"));
+        assert!(
+            failed.contains("xdp-vip-announcer did not load (ELF missing)"),
+            "{failed}"
+        );
+
+        let no_fw = vip_responder_absent_reason(true, true, None);
+        assert!(no_fw.starts_with("xdp-firewall did not load"), "{no_fw}");
+
+        let no_ebpf = vip_responder_absent_reason(true, false, None);
+        assert!(no_ebpf.starts_with("eBPF is unavailable"), "{no_ebpf}");
+    }
+
     /// An object holding an LSM, tracepoint or uprobe program that start-up
     /// does not load before the hand-over is refused on its own load later.
     #[test]
@@ -9946,6 +10062,56 @@ mod tests {
         assert!(only_fou[0].contains("via-fou"));
         let plain = infrastructure::config::NatConfig::default();
         assert!(tunnel_rules_without_kfuncs(&lost(&["bpf_skb_set_xfrm_info"]), &plain).is_empty());
+    }
+
+    #[test]
+    fn a_lost_tunnel_kfunc_is_published_with_its_rule_and_says_to_restart() {
+        adapters::ebpf::degraded_kfuncs::record_load(
+            NAT_PROGRAMS,
+            &lost(&["bpf_skb_set_fou_encap"]),
+        );
+        let mut nat = nat_with_tunnels();
+        let lines = report_nat_tunnel_rules(&nat);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("via-fou") && lines[0].contains("then restart the agent"));
+        let published: Vec<_> = adapters::ebpf::degraded_kfuncs::weakened()
+            .into_iter()
+            .filter(|w| w.area == "nat")
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].detail, lines[0]);
+
+        // NAT switched off by a reload: nothing is weakened any more.
+        nat.enabled = false;
+        assert!(report_nat_tunnel_rules(&nat).is_empty());
+        assert!(
+            adapters::ebpf::degraded_kfuncs::weakened()
+                .iter()
+                .all(|w| w.area != "nat")
+        );
+
+        // The module loaded and the programs reloaded clean.
+        adapters::ebpf::degraded_kfuncs::record_load(NAT_PROGRAMS, &[]);
+        nat.enabled = true;
+        assert!(report_nat_tunnel_rules(&nat).is_empty());
+    }
+
+    /// An optional kfunc is loaded around rather than refused, so its loss
+    /// must be said by whoever loses something by it. A kfunc added to the
+    /// list with no such report fails here.
+    #[test]
+    fn every_optional_kfunc_has_a_report_of_what_its_loss_weakens() {
+        for kfunc in adapters::ebpf::kfunc_loader::OPTIONAL_KFUNCS {
+            let reported = if *kfunc == adapters::ebpf::dlp_record::RECORD_KFUNC {
+                let mut uprobe = lost(&[*kfunc]);
+                uprobe[0].name = "uprobe_dlp".to_string();
+                adapters::ebpf::dlp_record::outcome(&uprobe, 0)
+                    != adapters::ebpf::dlp_record::outcome(&[], 0)
+            } else {
+                !tunnel_rules_without_kfuncs(&lost(&[*kfunc]), &nat_with_tunnels()).is_empty()
+            };
+            assert!(reported, "the loss of {kfunc} is reported nowhere");
+        }
     }
 
     const NO_ENFORCE: &str = "agent:\n  interfaces: [eth0]\n";

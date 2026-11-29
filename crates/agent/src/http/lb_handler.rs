@@ -453,6 +453,14 @@ pub struct LbVipStatusResponse {
     /// Number of self-owned bindings registered in the kernel
     /// `SELF_OWNED_BINDINGS` map.
     pub bindings_count: usize,
+    /// Whether the kernel ARP responder is loaded and answers ARP requests
+    /// for the VIPs while this node speaks.
+    pub arp_responder: bool,
+    /// Why the ARP responder is not running while a role is set (the
+    /// firewall is off, or the program did not load). Gratuitous ARP on
+    /// takeover and the BGP export run without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arp_responder_reason: Option<String>,
     pub vips: Vec<LbVipResponse>,
 }
 
@@ -750,6 +758,8 @@ fn snapshot_status(
             .grant_remaining(Instant::now())
             .map(|left| u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
         bindings_count: svc.bindings_count(),
+        arp_responder: svc.responder_loaded(),
+        arp_responder_reason: svc.responder_absent().map(str::to_string),
         vips,
     })
 }
