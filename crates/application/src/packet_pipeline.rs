@@ -790,7 +790,10 @@ impl EventDispatcher {
             &detail,
         );
 
-        if event.action == 1 {
+        // A deny rule in alert mode passes the packet and says so (action 2):
+        // that mode exists to see what a rule would stop before it stops it,
+        // so the match is an alert as much as a drop is.
+        if event.action == 1 || event.action == 2 {
             self.emit_packet_security_alert(
                 domain::alert::entity::PacketAlertComponent::Firewall,
                 &event,
@@ -3295,6 +3298,25 @@ mod tests {
         event.action = 2;
         dispatcher.dispatch_event(event);
         assert_eq!(*metrics.last_action.lock().unwrap(), "log");
+    }
+
+    #[tokio::test]
+    async fn firewall_deny_in_alert_mode_raises_an_alert_and_a_pass_does_not() {
+        let ids = make_service_with_rules(vec![]);
+        let metrics = Arc::new(TestMetrics::new());
+        let (alert_tx, mut alert_rx) = mpsc::channel(10);
+        let dispatcher = make_dispatcher(Arc::clone(&ids), Arc::clone(&metrics), alert_tx);
+
+        let mut event = make_event(EVENT_TYPE_FIREWALL, 0);
+        dispatcher.dispatch_event(event);
+        assert!(alert_rx.try_recv().is_err(), "a pass raises no alert");
+
+        event.action = 2;
+        dispatcher.dispatch_event(event);
+        match alert_rx.try_recv() {
+            Ok(AlertEvent::PacketSecurity(alert)) => assert_eq!(alert.action_label, "log"),
+            _ => panic!("a logged deny raises a firewall alert"),
+        }
     }
 
     #[tokio::test]
