@@ -35,6 +35,8 @@ credentials.json
 
 # Allow test fixture keys (not real secrets, used by include_bytes! in tests)
 !crates/adapters/tests/fixtures/*.pem
+# The development eBPF loader signing pair, refused by every release build
+!crates/xtask/signing/test-loader-signing.*.pem
 
 # IA
 CLAUDE.*
