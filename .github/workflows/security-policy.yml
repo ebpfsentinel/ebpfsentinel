@@ -1,0 +1,45 @@
+# The dependency and secret policy held in ebpfsentinel-release, applied here.
+#
+# security.yml (where this repository has one) runs the lanes particular to
+# this tree. This one runs the floor every product repository shares: the
+# deny.toml checked against the central baseline before cargo-deny reads it,
+# cargo audit, a full-history secret scan and dependency review on pull
+# requests. Weakening any of it is a pull request against the release
+# repository, not against this one. Every input is written out, so a default
+# changed upstream is a visible diff rather than a silent one.
+#
+# This repository is public, so CodeQL and Scorecard run; Scorecard results stay
+# in the Security tab and are not published to the OpenSSF API.
+name: security-policy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 6 * * 1" # Weekly, Monday 06:23 UTC: an advisory published since the last push
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-policy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  central:
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: read
+      id-token: write
+    uses: ebpfsentinel/ebpfsentinel-release/.github/workflows/security-scan.yml@v1
+    with:
+      workspace: .
+      toolchain: stable
+      deny-config: deny.toml
+      secret-scan: true
+      dependency-review: true
+      codeql: true
+      scorecard: true
+      scorecard-publish: false
