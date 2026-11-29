@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 # 23-ebpf-scrub-scenarios.bats - Packet normalization (tc-scrub) eBPF tests
-# Requires: root, kernel >= 6.18, bpftool, ping
+# Requires: root, kernel >= 6.18, bpftool, ping, ncat
 #
 # Tests tc-scrub program with:
 #   - Program attachment and health checks
@@ -8,6 +8,7 @@
 #   - Metrics increment on processed packets
 #   - Configuration accessible via REST API
 #   - Fragmented packet handling
+#   - TCP timestamp strip and IPv6 hop-limit floor counted on real traffic
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -145,56 +146,61 @@ teardown_file() {
     [ -n "$value" ]
 }
 
-# ── Additional scrub tests ────────────────────────────────────────
+# ── Rewrites the configuration asks for ──────────────────────────
+#
+# The bytes each rewrite leaves are asserted by BPF_PROG_TEST_RUN in
+# crates/adapters/tests/ebpf_prog_test_run.rs. Here the question is whether
+# the configuration key reaches the program on a real hook: the program's own
+# per-rewrite counter moves only when it rewrote a packet that came in.
 
-@test "Scrub random IP ID enabled" {
+@test "Scrub strips the timestamp option of a TCP SYN from the namespace" {
     require_root
+    require_tool ncat
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] \
+        && env_skip "local lane: the namespace's TCP stack is the one set to send timestamps"
 
-    local body
-    body="$(api_get /api/v1/config)"
-    _load_http_status
+    wait_for_ebpf_counters SCRUB_METRICS
+    local before after
+    before="$(ebpf_counter SCRUB_METRICS tcp_ts_stripped)"
+    before="${before:-0}"
 
-    [ "$HTTP_STATUS" = "200" ]
+    # Linux puts a timestamp option on every SYN while tcp_timestamps is on;
+    # the port is closed, the SYN is what is counted.
+    ip netns exec "$EBPF_TEST_NS" sysctl -qw net.ipv4.tcp_timestamps=1
+    local i
+    for i in 1 2 3; do
+        ip netns exec "$EBPF_TEST_NS" ncat -z -w 2 "$EBPF_HOST_IP" 9923 2>/dev/null || true
+    done
 
-    # Verify scrub section exposes the random_ip_id or equivalent field
-    local random_ip_id
-    random_ip_id="$(echo "$body" | jq -r '.scrub.random_ip_id // .firewall.scrub.random_ip_id // empty' 2>/dev/null)" || true
-    [ -n "$random_ip_id" ]
-    [ "$random_ip_id" != "false" ]
+    after="$(ebpf_counter_above SCRUB_METRICS tcp_ts_stripped "$before")"
+    [ "$after" -gt "$before" ] || {
+        echo "tcp_ts_stripped stayed at ${before} after three SYNs with timestamps" >&2
+        return 1
+    }
 }
 
-@test "Scrub strips TCP timestamps" {
+@test "Scrub raises the hop limit of IPv6 traffic below min_hop_limit" {
     require_root
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] \
+        && env_skip "local lane: the namespace end carries the IPv6 address"
 
-    # Generate TCP traffic and verify scrub metrics increment (timestamps are
-    # stripped in the datapath; the counter is the observable side-effect here)
-    send_icmp_from_ns "$EBPF_HOST_IP" 5 10 || true
-    sleep 2
+    local host6="fd00:23::1" ns6="fd00:23::2"
+    ip -6 addr replace "${host6}/64" dev "$EBPF_VETH_HOST" nodad
+    ip netns exec "$EBPF_TEST_NS" ip -6 addr replace "${ns6}/64" dev "$EBPF_VETH_NS" nodad
 
-    # Let the 10s kernel-metrics loop tick so SCRUB_METRICS counters are exposed
-    wait_for_metric "ebpfsentinel_packets_total" 1 20 '{interface="SCRUB_METRICS",action="total_seen"}' >/dev/null || true
+    wait_for_ebpf_counters SCRUB_METRICS
+    local before after
+    before="$(ebpf_counter SCRUB_METRICS hop_fixed)"
+    before="${before:-0}"
 
-    local metrics
-    metrics="$(scrape_metrics "http://${AGENT_HOST}:${AGENT_HTTP_PORT}/metrics")" || true
+    # Hop limit 2 is below the fixture's floor of 64; the echo reaches the
+    # host directly, so the rewrite is the only thing that can move the counter.
+    ip netns exec "$EBPF_TEST_NS" ping -6 -c 3 -W 2 -t 2 "$host6" >/dev/null 2>&1 || true
 
-    [ -n "$metrics" ]
-    echo "$metrics" | grep -qE 'ebpfsentinel_packets_total\{interface="SCRUB_METRICS"'
-}
-
-@test "Scrub IPv6 hop limit normalization" {
-    require_root
-
-    # Attempt an IPv6 ping; skip gracefully if IPv6 is not available in the netns
-    if ip netns exec "$EBPF_TEST_NS" ping6 -c 3 -W 2 "$EBPF_HOST_IP" 2>/dev/null; then
-        sleep 2
-    else
-        # Fallback: send standard ICMP to verify scrub metrics increment regardless
-        send_icmp_from_ns "$EBPF_HOST_IP" 3 5 || true
-        sleep 2
-    fi
-
-    local value
-    value="$(wait_for_metric "ebpfsentinel_packets_total" 1 20 '{interface="SCRUB_METRICS",action="total_seen"}')" || true
-
-    [ -n "$value" ]
+    after="$(ebpf_counter_above SCRUB_METRICS hop_fixed "$before")"
+    ip -6 addr del "${host6}/64" dev "$EBPF_VETH_HOST" 2>/dev/null || true
+    [ "$after" -gt "$before" ] || {
+        echo "hop_fixed stayed at ${before} after three echoes at hop limit 2" >&2
+        return 1
+    }
 }

@@ -320,30 +320,24 @@ teardown_file() {
 
 # ── Cross-domain: L7 country matching ───────────────────────────
 
-@test "GeoIP cross-domain: L7 rules with country matching" {
+@test "GeoIP cross-domain: an L7 rule is served with the countries it is scoped to" {
     require_root
 
     local body
     body="$(api_get /api/v1/firewall/l7-rules)"
     _load_http_status
-
     [ "$HTTP_STATUS" = "200" ]
 
-    # Fixture may have L7 rules with country_codes configured - verify endpoint is accessible
-    local count
-    count="$(echo "$body" | jq 'if type == "array" then length else .rules | length end' 2>/dev/null)" || true
-
-    # At minimum, L7 rules endpoint must respond; country-aware L7 rules may or may not exist
-    [ "${count:-0}" -ge 0 ]
-
-    # If any L7 rules have country_codes, verify the field is non-empty
-    local country_l7
-    country_l7="$(echo "$body" | \
-        jq '[if type == "array" then .[] else .rules[] end | select(.country_codes != null and (.country_codes | length) > 0)] | length' \
-        2>/dev/null)" || country_l7=0
-
-    # This is a cross-domain integration check - country_l7 may be 0 if not configured
-    [ "${country_l7:-0}" -ge 0 ]
+    # The scoped rule carries its country, and only that one.
+    [ "$(echo "$body" | jq -c '.[] | select(.id == "l7-test-geo-kp") | .src_country_codes')" = '["KP"]' ] || {
+        echo "l7-test-geo-kp is not served scoped to KP: $body" >&2
+        return 1
+    }
+    # A rule declared without countries is not served as scoped to any.
+    [ "$(echo "$body" | jq -r '.[] | select(.id == "l7-test-geo-any") | has("src_country_codes")')" = "false" ] || {
+        echo "l7-test-geo-any is served with countries it was never given: $body" >&2
+        return 1
+    }
 }
 
 # ── GeoIP lookup endpoint ──────────────────────────────────────

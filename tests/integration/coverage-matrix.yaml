@@ -17,7 +17,11 @@
 #   coverage[].topology    none | 2vm | 3vm | docker | k8s
 #   coverage[].kernel_min  string ("6.18" minimum, "n/a" when no eBPF)
 #   coverage[].profile     pr | nightly | manual
-#   coverage[].notes       short free-text, optional
+#   coverage[].notes       short free-text, optional; says what the suites
+#                          assert, never what they leave out
+#   coverage[].gap         a behaviour of a covered surface that no suite
+#                          runs, one sentence; counted against
+#                          `matrix_gap_ceiling`
 #
 # Rules:
 #   - Every eBPF program under crates/ebpf-programs/* MUST have a row
@@ -34,6 +38,9 @@
 #   - `suites: [TBD]` is permitted with an owner, and tracked as a gap in
 #     the CI summary and the rendered README.
 #   - Suites listed must exist under tests/integration/suites/.
+#   - A note admitting a behaviour no suite runs ("no suite", "is not run")
+#     fails: that sentence is a `gap`, and the number of rows carrying one
+#     equals `matrix_gap_ceiling`.
 
 # Domains intentionally not test-mapped (shared types, no behaviour).
 skip_domains:
@@ -73,6 +80,11 @@ owners:
 # count must equal `routes_gap_ceiling`: a new one fails, and closing one
 # lowers the ceiling in the same change.
 routes_gap_ceiling: 0
+
+# Rows whose surface is covered but one behaviour of which no suite runs,
+# each in its `gap` field. A new one fails, closing one lowers the ceiling in
+# the same change.
+matrix_gap_ceiling: 3
 routes:
   POST /api/v1/agent/stop: {suites: [], elsewhere: ["ebpfsentinel-enterprise/62"]}
   GET /api/v1/ebpf/hidden-ports: {suites: ["79"]}
@@ -241,6 +253,7 @@ suite_profiles:
   "161": datapath
   "162": datapath
   "163": datapath
+  "164": pr
   # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130 and 131 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
@@ -320,11 +333,11 @@ coverage:
 
   - kind: ebpf_program
     feature: tc-ids
-    suites: ["12", "25", "perf/04", "39", "66", "67", "77"]
+    suites: ["12", "25", "perf/04", "39", "66", "67"]
     topology: 2vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Intrusion detection (TC); ringbuf overrun behaviour at >1 Mpps in perf/04; slow-attack signatures in 39; what the agent decided to drop against what the kernel confirmed it tore down in 66, driven from both sides of the tc hook so the confirmation is not read as a copy of the drop count; refused by name with fou unloaded in 77"
+    notes: "Intrusion detection (TC); ringbuf overrun behaviour at >1 Mpps in perf/04; slow-attack signatures in 39; what the agent decided to drop against what the kernel confirmed it tore down in 66, driven from both sides of the tc hook so the confirmation is not read as a copy of the drop count"
 
   - kind: ebpf_program
     feature: tc-threatintel
@@ -336,11 +349,11 @@ coverage:
 
   - kind: ebpf_program
     feature: tc-conntrack
-    suites: ["18", "24", "47", "67"]
+    suites: ["18", "24", "47", "67", "77"]
     topology: 3vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Connection tracking; kernel-CT kill via kill_flow_via_xdp_ct/skb_ct asserted in 47"
+    notes: "Connection tracking; kernel-CT kill via kill_flow_via_xdp_ct/skb_ct asserted in 47; refused by name, with the module and the command loading it, when nf_conntrack is unloaded in 77"
 
   - kind: ebpf_program
     feature: tc-dns
@@ -360,11 +373,11 @@ coverage:
 
   - kind: ebpf_program
     feature: tc-nat-egress
-    suites: ["21", "50", "perf/06", "67"]
+    suites: ["21", "50", "perf/06", "67", "77"]
     topology: 2vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "SNAT (TC egress); NPTv6 (RFC 6296) checksum-neutral prefix swap config + CLI/REST surface asserted in 50 (wire-level swap gated on IPv6 routability); SNAT/masquerade datapath throughput overhead measured in perf/06"
+    notes: "SNAT (TC egress); NPTv6 (RFC 6296) checksum-neutral prefix swap config + CLI/REST surface asserted in 50 (wire-level swap gated on IPv6 routability); SNAT/masquerade datapath throughput overhead measured in perf/06; with fou unloaded it loads with the FOU call switched off, translation still runs and the FOU rule is named on kernel-features in 77"
 
   - kind: ebpf_program
     feature: tc-qos
@@ -380,7 +393,7 @@ coverage:
     topology: 3vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Packet normalization; spoofed-source amplification drop in 40; byte-level pcap assertions (TTL floor, MSS clamp, DF clear, IP-ID rand) in 46"
+    notes: "Packet normalization; TCP timestamp strip and IPv6 hop-limit floor counted on real traffic in 23; spoofed-source amplification drop in 40; byte-level pcap assertions (TTL floor, MSS clamp, DF clear, IP-ID rand) in 46; the bytes of the timestamp strip, hop-limit floor, ECN strip, TOS normalise and TCP flag scrub are asserted by BPF_PROG_TEST_RUN in crates/adapters/tests/ebpf_prog_test_run.rs"
 
   - kind: ebpf_program
     feature: uprobe-dlp
@@ -953,7 +966,8 @@ coverage:
     topology: 2vm
     kernel_min: "6.18"
     profile: nightly
-    notes: "cgroup_id enrichment via Docker enricher + resolver metric surface asserted in 54; a Podman container named by id, name and image, rootful and rootless through its user's own socket, with each runtime reported reachable, in 130; a container containerd and CRI-O start through the CRI attributed to its id, its runtime and its scope in 131, both on the vagrant-runtimes lane; a veth created after start-up, its peer in a namespace of its own, carries the agent's TC programs within seconds and the window before the attach is counted under its kind, in 137. The agent itself running as a Podman container has no suite: no agent image is published to pull, and building one is a full Rust build per run. Per-tenant cgroup filtering is enterprise-only and is tested in the enterprise repo"
+    notes: "cgroup_id enrichment via Docker enricher + resolver metric surface asserted in 54; a Podman container named by id, name and image, rootful and rootless through its user's own socket, with each runtime reported reachable, in 130; a container containerd and CRI-O start through the CRI attributed to its id, its runtime and its scope in 131, both on the vagrant-runtimes lane; a veth created after start-up, its peer in a namespace of its own, carries the agent's TC programs within seconds and the window before the attach is counted under its kind, in 137. Per-tenant cgroup filtering is enterprise-only and is tested in the enterprise repo"
+    gap: "The agent itself running as a Podman container: no lane pulls or builds an agent image to run under Podman"
 
   - kind: domain_module
     feature: ddos
@@ -1089,7 +1103,8 @@ coverage:
     topology: 2vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53; egress shifting on a real link-down with traffic in flight needs the 3-VM transit topology and no suite runs it yet"
+    notes: "Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53"
+    gap: "Egress shifting to the backup gateway on a real link-down with traffic in flight: it needs the 3-VM transit topology and no suite runs it"
 
   - kind: domain_module
     feature: telemetry
@@ -1142,11 +1157,12 @@ coverage:
 
   - kind: domain_module
     feature: flow
-    suites: ["90"]
+    suites: ["90", "141"]
     topology: none
     kernel_min: "6.18"
     profile: datapath
-    notes: "Flow records and their IPFIX, OTLP, JSON and SIEM encodings; 90 exports a connection to the JSON lines sink and reads it back with the export status, and no suite decodes IPFIX, OTLP or the SIEM encodings at a collector"
+    notes: "Flow records and their encodings; 90 exports a connection to the JSON lines sink and reads it back with the export status; 141 decodes the IPFIX data record with its template, the RFC 5424 syslog and CEF messages and the JSON lines of one tracked connection at the collector"
+    gap: "The OTLP flow sink: no suite reads a flow record at an OTLP collector"
 
   - kind: domain_module
     feature: learning
@@ -1264,11 +1280,11 @@ coverage:
 
   - kind: cli_subcommand
     feature: exposure
-    suites: ["90"]
+    suites: ["90", "148"]
     topology: none
     kernel_min: "6.18"
     profile: datapath
-    notes: "exposure listeners; 90 reads the same listing through the API, and no suite drives the CLI"
+    notes: "exposure listeners; 90 reads the listing through the API, 148 drives the CLI leaf"
 
   - kind: cli_subcommand
     feature: trace

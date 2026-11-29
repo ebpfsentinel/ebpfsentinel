@@ -225,17 +225,35 @@ teardown_file() {
 
 # ── Routing routes list ─────────────────────────────────────────
 
-@test "Routing routes list accessible" {
+@test "Routing routes list is the default route through the preferred usable gateway" {
     require_root
 
-    local body
+    # The gateway list and the routes are read back to back: the route is
+    # the default through the lowest-priority gateway reported healthy, and
+    # there is none only when no gateway is.
+    local gateways body
+    gateways="$(api_get /api/v1/routing/gateways)"
     body="$(api_get /api/v1/routing/routes)"
     _load_http_status
-
     [ "$HTTP_STATUS" = "200" ]
 
-    # Routes endpoint must return a valid response (may be empty if no routes configured)
-    local count
-    count="$(echo "$body" | jq 'if type == "array" then length else (.routes // []) | length end' 2>/dev/null)" || true
-    [ "${count:-0}" -ge 0 ]
+    local expected
+    expected="$(echo "$gateways" | jq -r '
+        (if type == "array" then . else (.gateways // []) end)
+        | map(select(.enabled and .status == "healthy"))
+        | sort_by(.priority) | (.[0].id // "none")')"
+
+    if [ "$expected" = "none" ]; then
+        [ "$(echo "$body" | jq 'length')" = "0" ] || {
+            echo "a route with no healthy gateway: $body (gateways: $gateways)" >&2
+            return 1
+        }
+    else
+        [ "$(echo "$body" | jq 'length')" = "1" ] || { echo "routes: $body" >&2; return 1; }
+        [ "$(echo "$body" | jq -r '.[0].destination')" = "0.0.0.0/0" ]
+        [ "$(echo "$body" | jq -r '.[0].gateway_id')" = "$expected" ] || {
+            echo "route via $(echo "$body" | jq -r '.[0].gateway_id'), preferred healthy gateway is ${expected}" >&2
+            return 1
+        }
+    fi
 }

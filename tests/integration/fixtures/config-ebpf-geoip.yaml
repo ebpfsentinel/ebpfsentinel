@@ -87,7 +87,26 @@ ddos:
         CU: 100
 
 l7:
-  enabled: false
+  enabled: true
+  # No traffic of the suite reaches these ports: the rules are read back
+  # through the API with the countries they are scoped to.
+  ports:
+    - 8897
+  rules:
+    - id: l7-test-geo-kp
+      priority: 10
+      action: deny
+      protocol: http
+      path: "/geo"
+      src_country_codes:
+        - "KP"
+      enabled: true
+    - id: l7-test-geo-any
+      priority: 20
+      action: deny
+      protocol: http
+      path: "/any"
+      enabled: true
 
 geoip:
   enabled: true

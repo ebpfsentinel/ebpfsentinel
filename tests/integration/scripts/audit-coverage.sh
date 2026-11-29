@@ -88,6 +88,7 @@ rows = matrix.get("coverage") or []
 owners = set((matrix.get("owners") or {}).keys())
 route_entries = matrix.get("routes") or {}
 routes_gap_ceiling = matrix.get("routes_gap_ceiling")
+matrix_gap_ceiling = matrix.get("matrix_gap_ceiling")
 
 # ── Enumerate observable surface on disk ────────────────────────────
 ebpf_dir = repo_root / "crates" / "ebpf-programs"
@@ -240,6 +241,111 @@ for row in rows:
         if s not in known_suites:
             stale_suite_refs.append(f"  - {kind}/{feat} references suite {s}")
 
+# ── Behaviours of a covered row that no suite runs ──────────────────
+# A note says what the suites assert. A sentence admitting that a behaviour
+# runs nowhere belongs in the row's `gap`, where the ceiling counts it, or the
+# ledger reads the row as covered.
+ADMITS_UNRUN = re.compile(
+    r"\bno suite\b|\bis not run\b|\bnot run yet\b|\bno test\b|\buntested\b",
+    re.IGNORECASE,
+)
+matrix_gaps: list[str] = []
+unrun_in_notes: list[str] = []
+for row in rows:
+    feat = row.get("feature")
+    kind = row.get("kind")
+    gap = row.get("gap")
+    if gap is not None:
+        if not isinstance(gap, str) or not gap.strip():
+            unrun_in_notes.append(f"  - {kind}/{feat} has an empty `gap`")
+        else:
+            matrix_gaps.append(f"  - {kind}/{feat}: {gap}")
+    note = row.get("notes") or ""
+    if isinstance(note, str) and ADMITS_UNRUN.search(note):
+        unrun_in_notes.append(
+            f"  - {kind}/{feat} notes admit a behaviour no suite runs; move that sentence to `gap`"
+        )
+
+# ── Assertions true for any answer ──────────────────────────────────
+# `[ "${x:-0}" -ge 0 ]` holds for every number and for no answer at all, so a
+# test resting on it asserts nothing and a row citing the suite is covered by
+# nothing. Any such line in a suite fails.
+TAUTOLOGY = re.compile(r'\[\s*"\$\{\w+:-0\}"\s+-ge\s+0\s*\]')
+tautologies: list[str] = []
+if suites_dir.exists():
+    for p in sorted(suites_dir.glob("*.bats")):
+        for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if TAUTOLOGY.search(line):
+                tautologies.append(f"  - {p.name}:{n}: {line.strip()}")
+
+# ── Log sentences a suite waits for that no code writes ─────────────
+# A test grepping the agent's log for a sentence passes only if some code
+# still writes it. Each fixed sentence a suite requires (`grep` on
+# AGENT_LOG_FILE, not negated, no pattern syntax) must be part of a string
+# literal of the userspace crates, a format string's `{...}` matching any
+# text and the sentence starting and ending in its fixed parts. A sentence the code stopped writing fails here rather than as an
+# env-skip or a timeout on a lane.
+def rust_literals(text: str) -> list[str]:
+    text = re.sub(r"\\\n\s*", "", text)
+    return [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', text)]
+
+code_literals: list[str] = []
+for p in sorted((repo_root / "crates").rglob("*.rs")):
+    if "ebpf-programs" in p.parts:
+        continue
+    code_literals.extend(rust_literals(p.read_text(encoding="utf-8", errors="ignore")))
+code_text = "\n".join(code_literals)
+format_parts = [
+    [part for part in re.split(r"\{[^{}]*\}", lit) if part]
+    for lit in code_literals
+    if re.search(r"\{[^{}]*\}", lit)
+]
+
+def rest_fits(rest: str, parts: list[str], m: int) -> bool:
+    """`rest` is placeholder text, then a non-empty start of parts[m], or
+    the whole of parts[m] followed by what fits the parts after it."""
+    if m >= len(parts):
+        return False
+    if any(parts[m].startswith(rest[t:]) for t in range(len(rest))):
+        return True
+    i = rest.find(parts[m])
+    while i >= 0:
+        if rest_fits(rest[i + len(parts[m]):], parts, m + 1):
+            return True
+        i = rest.find(parts[m], i + 1)
+    return False
+
+def renders(sentence: str, parts: list[str]) -> bool:
+    """Whether `sentence` can be read in a rendering of the format string:
+    it starts inside one fixed part and ends inside a later one."""
+    for i in range(len(parts) - 1):
+        for k in range(1, min(len(parts[i]), len(sentence)) + 1):
+            if parts[i].endswith(sentence[:k]) and rest_fits(sentence[k:], parts, i + 1):
+                return True
+    return False
+
+LOG_GREP = re.compile(
+    r"""(?P<neg>!\s*)?grep\s+(?P<flags>(?:-[A-Za-z]+\s+)*)(?:'(?P<sq>[^']+)'|"(?P<dq>[^"$]+)")\s+"?\$\{?AGENT_LOG_FILE"""
+)
+unwritten_log_lines: list[str] = []
+if suites_dir.exists():
+    for p in sorted(suites_dir.glob("*.bats")):
+        for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            for m in LOG_GREP.finditer(line):
+                # The quotes of a JSON log line's message are the log's own.
+                sentence = (m.group("sq") or m.group("dq")).strip('"')
+                if m.group("neg") or "E" in m.group("flags") or "P" in m.group("flags"):
+                    continue
+                if re.search(r"[\\\[\]*^$]", sentence):
+                    continue
+                if sentence in code_text or any(renders(sentence, f) for f in format_parts):
+                    continue
+                unwritten_log_lines.append(f"  - {p.name}:{n}: {sentence}")
+
 # ── Routes: found in the suites, or listed with suites or an owner ──
 # A route counts where code requests it and reads the answer: a full-line
 # comment naming a path requests nothing, a path requested inside a lib helper
@@ -365,26 +471,140 @@ def calls_of(names) -> re.Pattern | None:
     alternatives = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
     return re.compile(r"(?<![A-Za-z0-9_])(" + alternatives + r")(?![A-Za-z0-9_])")
 
+# What a request line keeps of the answer: `run` keeps it in `$output` and
+# `$status`, an assignment in its variable, a redirection or `-o` in a file.
+# A request keeping nothing has its answer read only by an assertion on the
+# same line, the pipe into `jq -e` or `grep -q`, or the test it sits in.
+RUN_PREFIX = re.compile(r"^\s*(?:!\s+)?run(?:\s+--?[A-Za-z-]+(?:=\S+)?)*\s")
+ASSIGNED = re.compile(r"^\s*(?:(?:local|export|declare(?:\s+-[A-Za-z]+)?)\s+)?([A-Za-z_][A-Za-z0-9_]*)\+?=")
+REDIRECT = re.compile(r"(?:(?<![0-9&])>>?|\s(?:-o|--output)\s+|\btee\s+(?:-a\s+)?)\s*[\"']?([^\s\"'|;&)]+)")
+RUN_READERS = ("output", "status", "lines", "stderr", "stderr_lines")
+RUN_CHECKS = re.compile(r"(?<![A-Za-z0-9_])(?:assert_(?:output|success|failure|line|equal|regex)|refute_(?:output|line))(?![A-Za-z0-9_])")
+
+def refers(line: str, names: set[str], files: set[str]) -> bool:
+    """Whether a line expands one of these variables or names one of these files."""
+    for name in names:
+        if re.search(r"\$\{?" + re.escape(name) + r"(?![A-Za-z0-9_])", line):
+            return True
+    return any(f in line for f in files)
+
+def statement(lines, i: int) -> tuple[str, int]:
+    """The line at `i` with its backslash continuations, and the index after it."""
+    text = lines[i]
+    j = i + 1
+    while text.rstrip().endswith("\\") and j < len(lines):
+        text = text.rstrip()[:-1] + " " + lines[j]
+        j += 1
+    return text, j
+
+def kept(text: str) -> tuple[set[str], set[str], bool]:
+    """The variables and files a request statement keeps its answer in, and
+    whether it is a `run`."""
+    names: set[str] = set()
+    files: set[str] = set()
+    is_run = bool(RUN_PREFIX.match(text))
+    if is_run:
+        names.update(RUN_READERS)
+    assigned = ASSIGNED.match(text)
+    if assigned:
+        names.add(assigned.group(1))
+    for target in REDIRECT.findall(text):
+        if target.startswith("/dev/"):
+            continue
+        var = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", target)
+        if var:
+            names.add(var.group(1))
+        else:
+            files.add(target)
+    return names, files, is_run
+
+def read_later(lines, start: int, names: set[str], files: set[str], is_run: bool, checking) -> bool:
+    """Whether a line after the request asserts on what it kept: an assertion
+    or a checking function expanding one of its variables or naming one of
+    its files, a variable derived from them carrying the reading on. A
+    variable assigned again from something else stops being the answer, and
+    the next `run` replaces `$output`."""
+    names = set(names)
+    for line in lines[start:]:
+        if is_run and RUN_PREFIX.match(line):
+            names.difference_update(RUN_READERS)
+            is_run = False
+        if is_run and RUN_CHECKS.search(line):
+            return True
+        if not names and not files:
+            return False
+        if not refers(line, names, files):
+            assigned = ASSIGNED.match(line)
+            if assigned:
+                names.discard(assigned.group(1))
+            continue
+        if ASSERTION.search(line) or any(call.search(line) for call in checking.values()):
+            return True
+        assigned = ASSIGNED.match(line)
+        if assigned:
+            names.add(assigned.group(1))
+    return False
+
 def reads_answer(lines, rx, calls, reading, checking) -> tuple[bool, bool]:
     """Whether these lines request the route, and whether an assertion reads
-    the answer: one follows the request, the call that requests it is to a
-    function that reads the answer itself, or the path is handed as an
-    argument to a function that checks what it gets back. `calls` matches a
-    call to a function already known to request the route."""
+    the answer of that very request: on the request's own line, through what
+    the request kept (`$output`, the variable it was assigned to, the file it
+    was written to), or by the status `_load_http_status` loads right after
+    it; or the call that requests it is to a function that reads the answer
+    itself, or the path is handed to a function that checks what it gets
+    back. `calls` matches a call to a function already known to request the
+    route. An assertion elsewhere in the test, on another value, reads
+    nothing of this answer."""
     requested = False
-    for i, line in enumerate(lines):
-        direct = rx.search(line)
-        called = set(calls.findall(line)) if calls else set()
+    i = 0
+    while i < len(lines):
+        text, after = statement(lines, i)
+        direct = rx.search(text)
+        called = set(calls.findall(text)) if calls else set()
         if not direct and not called:
+            i += 1
             continue
         requested = True
         if called & reading:
             return True, True
-        if direct and any(call.search(line) for call in checking.values()):
+        if direct and any(call.search(text) for call in checking.values()):
             return True, True
-        if any(ASSERTION.search(rest) for rest in lines[i:]):
+        if ASSERTION.search(text) or RUN_CHECKS.search(text):
             return True, True
+        names, files, is_run = kept(text)
+        if after < len(lines) and re.match(r"^\s*_load_http_status\b", lines[after]):
+            names.add("HTTP_STATUS")
+        if read_later(lines, after, names, files, is_run, checking):
+            return True, True
+        i = after
     return requested, False
+
+# The reading above on tests whose verdict is known, checked on every run so
+# the gate cannot drift into crediting a request nobody reads. Each case is a
+# test body requesting GET /api/v1/x and whether it reads that answer.
+_KNOWN_READINGS = [
+    ("api_get /api/v1/x >/dev/null\n[ \"$other\" = 1 ]", False),
+    ("api_get /api/v1/x\nrun true\n[ \"$status\" -eq 0 ]", False),
+    ("body=\"$(api_get /api/v1/x)\"\nbody=\"$(cat f)\"\n[ -n \"$body\" ]", False),
+    ("body=\"$(api_get /api/v1/x)\"\n[ -n \"$other\" ]", False),
+    ("api_get /api/v1/x | jq -e '.ok' >/dev/null", True),
+    ("body=\"$(api_get /api/v1/x)\"\necho \"$body\" | jq -e '.ok'", True),
+    ("local body\nbody=$(api_get /api/v1/x)\nn=\"$(echo \"$body\" | jq length)\"\n[ \"$n\" -gt 0 ]", True),
+    ("run api_get /api/v1/x\nassert_success", True),
+    ("run api_get /api/v1/x\n[[ \"$output\" == *ok* ]]", True),
+    ("api_get /api/v1/x > \"$out\"\njq -e '.ok' \"$out\"", True),
+    ("api_get /api/v1/x >/dev/null\n_load_http_status\n[ \"$HTTP_STATUS\" = 200 ]", True),
+]
+_known_rx = route_pattern("GET /api/v1/x")
+_misread = [
+    body for body, expected in _KNOWN_READINGS
+    if reads_answer(body.split("\n"), _known_rx, None, set(), {}) != (True, expected)
+]
+if _misread:
+    sys.stderr.write("the routes gate misreads its own known cases:\n")
+    for body in _misread:
+        sys.stderr.write("  - " + body.replace("\n", " ; ") + "\n")
+    sys.exit(2)
 
 lib_lines = {name: body.splitlines() for name, body in lib_funcs.items()}
 lib_text = "\n".join(lib_funcs.values())
@@ -587,6 +807,31 @@ if stale_suite_refs:
     banner("STALE suite references (suite id not under suites/)")
     print("\n".join(stale_suite_refs))
     failed = True
+
+if unrun_in_notes:
+    banner("Notes hiding a gap (a behaviour no suite runs, outside `matrix_gap_ceiling`)")
+    print("\n".join(unrun_in_notes))
+    failed = True
+if tautologies:
+    banner("Assertions true for any answer (`\"${x:-0}\" -ge 0`)")
+    print("\n".join(tautologies))
+    failed = True
+if unwritten_log_lines:
+    banner("Log sentences a suite waits for that no code writes")
+    print("\n".join(unwritten_log_lines))
+    failed = True
+if not isinstance(matrix_gap_ceiling, int):
+    banner("`matrix_gap_ceiling` is missing from coverage-matrix.yaml")
+    failed = True
+elif len(matrix_gaps) != matrix_gap_ceiling:
+    banner(
+        f"{len(matrix_gaps)} rows carry a `gap`, matrix_gap_ceiling is {matrix_gap_ceiling}: "
+        + ("a new hole, cover it or count it" if len(matrix_gaps) > matrix_gap_ceiling else "lower the ceiling with the fix")
+    )
+    failed = True
+if matrix_gaps:
+    banner(f"Behaviours no suite runs ({len(matrix_gaps)} rows, ceiling {matrix_gap_ceiling})")
+    print("\n".join(matrix_gaps))
 
 if bad_owners:
     banner("GAPS with no owner (owner must be a key of `owners`)")

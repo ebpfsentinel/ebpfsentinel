@@ -27,6 +27,7 @@ firewall:
     max_mss: 1460
     random_ip_id: true
     strip_tcp_timestamps: true
+    min_hop_limit: 64
 
 ids:
   enabled: false

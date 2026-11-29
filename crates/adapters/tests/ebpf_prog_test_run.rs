@@ -458,3 +458,233 @@ fn only_the_slot_the_selector_names_is_read() {
         }
     }
 }
+
+/// Fold a ones' complement sum to the 16 bits a checksum field holds.
+fn fold(mut sum: u32) -> u16 {
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    u16::try_from(sum).unwrap_or(u16::MAX)
+}
+
+/// Ones' complement sum of `bytes` read as big-endian words, odd tail padded.
+fn sum_words(bytes: &[u8]) -> u32 {
+    bytes
+        .chunks(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], w.get(1).copied().unwrap_or(0)])))
+        .sum()
+}
+
+/// True when the IPv4 header at `l3` verifies.
+fn ipv4_header_verifies(pkt: &[u8], l3: usize) -> bool {
+    let ihl = usize::from(pkt[l3] & 0x0f) * 4;
+    fold(sum_words(&pkt[l3..l3 + ihl])) == 0xffff
+}
+
+/// True when the TCP segment of an IPv4 packet verifies against its
+/// pseudo-header.
+fn ipv4_tcp_verifies(pkt: &[u8], l3: usize) -> bool {
+    let ihl = usize::from(pkt[l3] & 0x0f) * 4;
+    let total = usize::from(u16::from_be_bytes([pkt[l3 + 2], pkt[l3 + 3]]));
+    let segment = &pkt[l3 + ihl..l3 + total];
+    let pseudo =
+        sum_words(&pkt[l3 + 12..l3 + 20]) + 6 + u32::try_from(segment.len()).unwrap_or(u32::MAX);
+    fold(pseudo + sum_words(segment)) == 0xffff
+}
+
+/// An IPv4 TCP segment over Ethernet with `tos`, the TCP byte 12 low nibble
+/// (reserved bits and NS), the TCP flags byte and `options` (a multiple of
+/// four bytes), both checksums correct.
+fn tcp_v4_with(tos: u8, reserved: u8, flags: u8, options: &[u8]) -> Vec<u8> {
+    let tcp_len = 20 + options.len();
+    let total = u16::try_from(20 + tcp_len).unwrap_or(u16::MAX);
+    let doff = u8::try_from(tcp_len / 4).unwrap_or(0);
+    let mut pkt = Vec::with_capacity(14 + usize::from(total));
+    pkt.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
+    pkt.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
+    pkt.extend_from_slice(&[0x08, 0x00]);
+    pkt.extend_from_slice(&[0x45, tos]);
+    pkt.extend_from_slice(&total.to_be_bytes());
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+    pkt.extend_from_slice(&[0x40, 0x06, 0x00, 0x00]);
+    pkt.extend_from_slice(&[10, 0, 0, 1]);
+    pkt.extend_from_slice(&[10, 0, 0, 2]);
+    pkt.extend_from_slice(&[0x04, 0x00, 0x00, 0x50]);
+    pkt.extend_from_slice(&[0, 0, 0, 1]);
+    pkt.extend_from_slice(&[0, 0, 0, 1]);
+    pkt.extend_from_slice(&[(doff << 4) | (reserved & 0x0f), flags, 0x20, 0x00]);
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(options);
+    let ip_csum = !fold(sum_words(&pkt[14..34]));
+    pkt[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+    let pseudo = sum_words(&pkt[26..34]) + 6 + u32::try_from(tcp_len).unwrap_or(u32::MAX);
+    let tcp_csum = !fold(pseudo + sum_words(&pkt[34..]));
+    pkt[50..52].copy_from_slice(&tcp_csum.to_be_bytes());
+    pkt
+}
+
+/// NOP, NOP, then a timestamp option (kind 8, length 10) with both words set.
+const TS_OPTIONS: [u8; 12] = [1, 1, 8, 10, 0, 0, 0x12, 0x34, 0, 0, 0x56, 0x78];
+
+/// Load `tc-scrub`, write `flags` into its configuration, run `packet`
+/// through it once and hand back the verdict and the packet as it left.
+/// `None` means the objects are absent or the host cannot run them.
+fn scrub_run(flags: ebpf_common::scrub::ScrubFlags, packet: &[u8]) -> Option<(u32, Vec<u8>)> {
+    let dir = objects_dir();
+    if !dir.join("tc-scrub").is_file() {
+        no_objects(&dir);
+        return None;
+    }
+    let bytes = std::fs::read(dir.join("tc-scrub")).expect("tc-scrub object");
+    let Ok(mut loaded) = EbpfLoader::load_unpinned(&bytes) else {
+        eprintln!("skipped: cannot load eBPF objects here");
+        return None;
+    };
+    let mut config: Array<MapData, ebpf_common::scrub::ScrubFlags> = Array::try_from(
+        loaded
+            .ebpf_mut()
+            .take_map("SCRUB_CONFIG")
+            .expect("SCRUB_CONFIG map"),
+    )
+    .expect("SCRUB_CONFIG typed");
+    config.set(0, &flags, 0).expect("scrub configuration write");
+    let fd = loaded
+        .program_fd_owned("tc_scrub")
+        .expect("tc_scrub entry program");
+    match prog_test_run::run(borrow(&fd), packet, 1) {
+        Ok(outcome) => Some((outcome.retval, outcome.data_out)),
+        Err(e) => {
+            assert!(e.is_unavailable(), "tc_scrub could not be run: {e}");
+            eprintln!("skipped: {e}");
+            None
+        }
+    }
+}
+
+/// Scrubbing switched on with nothing else asked of it.
+fn scrub_on() -> ebpf_common::scrub::ScrubFlags {
+    ebpf_common::scrub::ScrubFlags {
+        enabled: 1,
+        ..ebpf_common::scrub::ScrubFlags::defaults()
+    }
+}
+
+/// The timestamp option is overwritten with NOPs, the options around it are
+/// left alone, and the TCP checksum still verifies.
+#[test]
+fn scrub_strips_the_tcp_timestamp_and_keeps_the_checksum_true() {
+    let packet = tcp_v4_with(0, 0, 0x10, &TS_OPTIONS);
+    let flags = ebpf_common::scrub::ScrubFlags {
+        strip_tcp_timestamps: 1,
+        ..scrub_on()
+    };
+    let Some((retval, out)) = scrub_run(flags, &packet) else {
+        return;
+    };
+    // A pass is handed on as `TCX_NEXT` (-1) so the chain keeps running.
+    assert_eq!(retval, u32::MAX, "a scrubbed segment is let through");
+    assert_eq!(&out[54..56], &[1, 1], "the leading NOPs are untouched");
+    assert_eq!(&out[56..66], &[1; 10], "the timestamp option became NOPs");
+    assert!(ipv4_tcp_verifies(&out, 14), "TCP checksum after the strip");
+
+    // Off, the same segment leaves exactly as it came.
+    let Some((_, untouched)) = scrub_run(scrub_on(), &packet) else {
+        return;
+    };
+    assert_eq!(untouched, packet, "no timestamp strip unless configured");
+}
+
+/// A hop limit below the floor is raised to it; one above it is not lowered.
+#[test]
+fn scrub_raises_an_ipv6_hop_limit_below_the_floor() {
+    let flags = ebpf_common::scrub::ScrubFlags {
+        min_hop_limit: 64,
+        ..scrub_on()
+    };
+    let mut low = tcp_syn_v6();
+    low[21] = 2;
+    let Some((retval, out)) = scrub_run(flags, &low) else {
+        return;
+    };
+    assert_eq!(retval, u32::MAX, "a scrubbed packet is let through");
+    assert_eq!(out[21], 64, "hop limit 2 raised to the floor of 64");
+
+    let mut high = tcp_syn_v6();
+    high[21] = 200;
+    let Some((_, out)) = scrub_run(flags, &high) else {
+        return;
+    };
+    assert_eq!(out[21], 200, "a hop limit above the floor is kept");
+}
+
+/// The two ECN bits are cleared from the IPv4 TOS byte, the DSCP bits kept,
+/// and the header checksum still verifies.
+#[test]
+fn scrub_strips_ecn_and_keeps_dscp() {
+    let packet = tcp_v4_with(0xbb, 0, 0x10, &[]);
+    let flags = ebpf_common::scrub::ScrubFlags {
+        strip_ecn: 1,
+        ..scrub_on()
+    };
+    let Some((_, out)) = scrub_run(flags, &packet) else {
+        return;
+    };
+    assert_eq!(out[15], 0xb8, "ECN bits cleared, DSCP 46 kept");
+    assert!(
+        ipv4_header_verifies(&out, 14),
+        "IPv4 checksum after ECN strip"
+    );
+}
+
+/// The whole TOS byte is set to the configured value, checksum kept true.
+#[test]
+fn scrub_normalises_the_tos_byte_to_the_configured_value() {
+    let packet = tcp_v4_with(0xb8, 0, 0x10, &[]);
+    let flags = ebpf_common::scrub::ScrubFlags {
+        normalize_tos: 1,
+        tos_value: 0x20,
+        ..scrub_on()
+    };
+    let Some((_, out)) = scrub_run(flags, &packet) else {
+        return;
+    };
+    assert_eq!(out[15], 0x20, "TOS 0xb8 normalised to 0x20");
+    assert!(
+        ipv4_header_verifies(&out, 14),
+        "IPv4 checksum after TOS rewrite"
+    );
+}
+
+/// Reserved bits and NS are cleared on every segment; CWR and ECE are cleared
+/// on a non-SYN segment and kept on a SYN, where they negotiate ECN.
+#[test]
+fn scrub_clears_reserved_tcp_bits_and_keeps_ecn_negotiation_on_syn() {
+    let flags = ebpf_common::scrub::ScrubFlags {
+        scrub_tcp_flags: 1,
+        ..scrub_on()
+    };
+
+    // ACK with CWR and ECE set, reserved bits and NS set.
+    let ack = tcp_v4_with(0, 0x0f, 0xd0, &[]);
+    let Some((_, out)) = scrub_run(flags, &ack) else {
+        return;
+    };
+    assert_eq!(
+        out[46], 0x50,
+        "reserved bits and NS cleared, data offset kept"
+    );
+    assert_eq!(out[47], 0x10, "CWR and ECE cleared on a non-SYN segment");
+    assert!(ipv4_tcp_verifies(&out, 14), "TCP checksum after flag scrub");
+
+    // SYN with CWR and ECE set: ECN negotiation survives.
+    let syn = tcp_v4_with(0, 0x01, 0xc2, &[]);
+    let Some((_, out)) = scrub_run(flags, &syn) else {
+        return;
+    };
+    assert_eq!(out[46], 0x50, "NS cleared on a SYN too");
+    assert_eq!(out[47], 0xc2, "CWR and ECE kept on a SYN");
+    assert!(
+        ipv4_tcp_verifies(&out, 14),
+        "TCP checksum after SYN flag scrub"
+    );
+}
