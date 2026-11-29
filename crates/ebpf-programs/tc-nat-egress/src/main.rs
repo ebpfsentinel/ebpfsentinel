@@ -12,12 +12,12 @@ use aya_ebpf::{
 use ebpf_common::{
     nat::{
         MAX_NAT_REVERSE_ENTRIES, MAX_NAT_RULES, MAX_NAT_RULES_V6, MAX_NPTV6_RULES,
-        NAT_MATCH_DST_IP, NAT_MATCH_PROTO, NAT_MATCH_SRC_IP, NAT_METRIC_COUNT, NAT_METRIC_ERRORS,
-        NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED, NAT_METRIC_NPTV6_TRANSLATED,
-        NAT_METRIC_PORT_ALLOC_FAIL, NAT_METRIC_REVERSE_APPLIED, NAT_METRIC_REVERSE_UNTRACKED,
-        NAT_METRIC_SNAT_APPLIED, NAT_METRIC_TOTAL_SEEN, NAT_METRIC_XFRM_STEERED,
-        NAT_TYPE_MASQUERADE, NatReverseKeyV4, NatReverseKeyV6, NatReverseValueV4,
-        NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
+        NAT_MATCH_DST_IP, NAT_MATCH_DST_PORT, NAT_MATCH_PROTO, NAT_MATCH_SRC_IP, NAT_METRIC_COUNT,
+        NAT_METRIC_ERRORS, NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED,
+        NAT_METRIC_NPTV6_TRANSLATED, NAT_METRIC_PORT_ALLOC_FAIL, NAT_METRIC_REVERSE_APPLIED,
+        NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_SNAT_APPLIED, NAT_METRIC_TOTAL_SEEN,
+        NAT_METRIC_XFRM_STEERED, NAT_TYPE_MASQUERADE, NatReverseKeyV4, NatReverseKeyV6,
+        NatReverseValueV4, NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -294,6 +294,7 @@ struct SnatScanCtx {
     src_ip: u32,
     dst_ip: u32,
     src_port: u16,
+    dst_port: u16,
     protocol: u8,
     /// Result: translated source IP (0 = no match).
     new_src_ip: u32,
@@ -327,6 +328,7 @@ struct SnatScanCtxV6 {
     src_addr: [u32; 4],
     dst_addr: [u32; 4],
     src_port: u16,
+    dst_port: u16,
     protocol: u8,
     /// Result: translated source address.
     new_src_addr: [u32; 4],
@@ -360,7 +362,7 @@ unsafe extern "C" fn scan_snat_rule_v4(index: u32, ctx: *mut c_void) -> i64 {
             if rule.tenant_id != 0 && rule.tenant_id != lctx.tenant_id {
                 return 0; // tenant mismatch, continue to next rule
             }
-            if match_snat_rule(rule, lctx.src_ip, lctx.dst_ip, lctx.protocol) {
+            if match_snat_rule(rule, lctx.src_ip, lctx.dst_ip, lctx.dst_port, lctx.protocol) {
                 let new_src_ip = rule.nat_addr;
                 // Skip rules with no translation address (unless masquerade).
                 if new_src_ip == 0 && rule.nat_type != NAT_TYPE_MASQUERADE {
@@ -413,7 +415,13 @@ unsafe extern "C" fn scan_snat_rule_v6(index: u32, ctx: *mut c_void) -> i64 {
             if rule.tenant_id != 0 && rule.tenant_id != lctx.tenant_id {
                 return 0; // tenant mismatch, continue to next rule
             }
-            if match_snat_rule_v6(rule, &lctx.src_addr, &lctx.dst_addr, lctx.protocol) {
+            if match_snat_rule_v6(
+                rule,
+                &lctx.src_addr,
+                &lctx.dst_addr,
+                lctx.dst_port,
+                lctx.protocol,
+            ) {
                 let new_src_addr = rule.nat_addr;
                 if new_src_addr == [0; 4] && rule.nat_type != NAT_TYPE_MASQUERADE {
                     return 0;
@@ -560,6 +568,7 @@ fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         src_ip,
         dst_ip,
         src_port,
+        dst_port,
         protocol,
         new_src_ip: 0,
         new_src_port: 0,
@@ -785,6 +794,7 @@ fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         src_addr,
         dst_addr,
         src_port,
+        dst_port,
         protocol,
         new_src_addr: [0; 4],
         new_src_port: 0,
@@ -1216,7 +1226,13 @@ fn rewrite_src_port(
 
 /// Check if a SNAT rule matches the packet (IPv4).
 #[inline(always)]
-fn match_snat_rule(rule: &NatRuleEntry, src_ip: u32, dst_ip: u32, protocol: u8) -> bool {
+fn match_snat_rule(
+    rule: &NatRuleEntry,
+    src_ip: u32,
+    dst_ip: u32,
+    dst_port: u16,
+    protocol: u8,
+) -> bool {
     let flags = rule.match_flags;
 
     if (flags & NAT_MATCH_PROTO) != 0 && rule.match_protocol != protocol {
@@ -1226,6 +1242,11 @@ fn match_snat_rule(rule: &NatRuleEntry, src_ip: u32, dst_ip: u32, protocol: u8) 
         return false;
     }
     if (flags & NAT_MATCH_DST_IP) != 0 && (dst_ip & rule.match_dst_mask) != rule.match_dst_ip {
+        return false;
+    }
+    if (flags & NAT_MATCH_DST_PORT) != 0
+        && (dst_port < rule.match_dst_port_start || dst_port > rule.match_dst_port_end)
+    {
         return false;
     }
 
@@ -1238,6 +1259,7 @@ fn match_snat_rule_v6(
     rule: &NatRuleEntryV6,
     src_addr: &[u32; 4],
     dst_addr: &[u32; 4],
+    dst_port: u16,
     protocol: u8,
 ) -> bool {
     let flags = rule.match_flags;
@@ -1252,6 +1274,11 @@ fn match_snat_rule_v6(
     }
     if (flags & NAT_MATCH_DST_IP) != 0
         && !ipv6_mask_match(dst_addr, &rule.match_dst_addr, &rule.match_dst_mask)
+    {
+        return false;
+    }
+    if (flags & NAT_MATCH_DST_PORT) != 0
+        && (dst_port < rule.match_dst_port_start || dst_port > rule.match_dst_port_end)
     {
         return false;
     }

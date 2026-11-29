@@ -173,10 +173,11 @@ _cached_ips() {
     _load_http_status
 
     [ "$HTTP_STATUS" = "200" ]
-    # The fixture configures an empty blocklist: the listing is an array and
-    # carries no pattern.
-    echo "$body" | jq -e 'type == "array" and length == 0' >/dev/null || {
-        echo "the blocklist listing is not the configured empty list: ${body}" >&2
+    # The fixture configures no pattern of its own: the one entry is the
+    # domain the STIX feed carries as a CTI indicator.
+    echo "$body" | jq -e 'type == "array"
+        and ([.[].pattern] == ["c2.reputation.example.test"])' >/dev/null || {
+        echo "the blocklist listing is not the feed's one domain: ${body}" >&2
         return 1
     }
 }
