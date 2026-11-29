@@ -81,6 +81,10 @@ pub struct ServiceHandles {
     pub zone_svc: Arc<RwLock<ZoneAppService>>,
     pub alias_svc: Arc<RwLock<AliasAppService>>,
     pub alias_resolver: Arc<dyn AliasResolutionPort>,
+    /// The `GeoIP` database once [`attach_geoip`] opened it, read by the alias
+    /// resolver above for country and ASN aliases. Empty where the
+    /// configuration turns `GeoIP` off or the database did not open.
+    pub geoip: Arc<std::sync::OnceLock<Arc<adapters::geoip::MaxMindGeoIpAdapter>>>,
     pub routing_svc: Arc<RwLock<RoutingAppService>>,
     pub schedule_svc: Arc<RwLock<ScheduleService>>,
     pub audit_svc: Arc<AuditAppService>,
@@ -737,7 +741,11 @@ pub fn build_services(config: &AgentConfig) -> anyhow::Result<ServiceHandles> {
 
     // ── Alias ────────────────────────────────────────────────────
     let mut alias_svc = AliasAppService::new(Arc::clone(&metrics) as Arc<dyn MetricsPort>);
-    let alias_resolver = adapters::alias::alias_resolution_adapter::AliasResolutionAdapter::new();
+    let geoip = Arc::new(std::sync::OnceLock::new());
+    let alias_resolver =
+        adapters::alias::alias_resolution_adapter::AliasResolutionAdapter::with_geoip_slot(
+            Arc::clone(&geoip),
+        );
     let alias_resolver: Arc<dyn AliasResolutionPort> = Arc::new(alias_resolver);
     alias_svc.set_resolution_port(Arc::clone(&alias_resolver));
     let aliases = config.aliases()?;
@@ -754,6 +762,21 @@ pub fn build_services(config: &AgentConfig) -> anyhow::Result<ServiceHandles> {
         &config.ips.whitelist_aliases,
         &alias_svc,
     );
+    // NAT and L7 rules were loaded above with their alias references intact,
+    // and a rule whose only restriction is an alias name carries no criterion
+    // until that name is resolved, so it matches everything: resolved here,
+    // as the community start-up does. The lock was created above and nothing
+    // else holds it yet, so taking it cannot fail.
+    if config.nat.enabled
+        && let Ok(mut nat) = nat_svc.try_write()
+    {
+        application::nat_aliases::apply_rule_aliases(&mut nat, &alias_svc);
+    }
+    if config.l7.enabled {
+        let mut svc = (**l7_svc.load()).clone();
+        application::l7_aliases::apply_rule_aliases(&mut svc, &alias_svc);
+        l7_svc.store(Arc::new(svc));
+    }
     let alias_svc = Arc::new(RwLock::new(alias_svc));
 
     // ── Routing ──────────────────────────────────────────────────
@@ -924,6 +947,7 @@ pub fn build_services(config: &AgentConfig) -> anyhow::Result<ServiceHandles> {
         zone_svc,
         alias_svc,
         alias_resolver,
+        geoip,
         routing_svc,
         schedule_svc,
         audit_svc,
@@ -957,6 +981,220 @@ use tokio::sync::mpsc;
 
 use crate::reload::EbpfMapHolder;
 use crate::startup::{self, EbpfState};
+
+/// The senders an alert route can name, wired onto `pipeline`: the log sender
+/// always, webhook, email and OTLP when a route names them (and, for email and
+/// OTLP, when their block is configured). The community agent and the
+/// enterprise agent both call this, so a route delivers under either.
+///
+/// # Errors
+///
+/// The SMTP or OTLP sender refusing its configuration.
+pub fn with_alert_senders(
+    config: &AgentConfig,
+    metrics: &Arc<dyn MetricsPort>,
+    mut pipeline: application::alert_pipeline::AlertPipeline,
+) -> anyhow::Result<application::alert_pipeline::AlertPipeline> {
+    use adapters::alert::email_sender::EmailAlertSender;
+    use adapters::alert::log_sender::LogAlertSender;
+    use adapters::alert::webhook_sender::WebhookAlertSender;
+    use domain::alert::circuit_breaker::CircuitBreaker;
+    use infrastructure::retry::RetryConfig;
+    use ports::secondary::alert_sender::AlertSender;
+    use std::time::Duration;
+
+    let retry_config = RetryConfig::default();
+
+    // Log sender (always available)
+    let log_sender: Arc<dyn AlertSender> = Arc::new(LogAlertSender);
+    pipeline = pipeline.with_log_sender(log_sender);
+    info!("log alert sender initialized");
+
+    // Webhook sender (if any webhook routes exist)
+    let has_webhook_routes = config
+        .alerting
+        .routes
+        .iter()
+        .any(|r| r.destination.eq_ignore_ascii_case("webhook"));
+    if has_webhook_routes {
+        let cb = CircuitBreaker::new(5, Duration::from_mins(1));
+        let webhook_sender: Arc<dyn AlertSender> = Arc::new(WebhookAlertSender::new(
+            cb,
+            retry_config.clone(),
+            Arc::clone(metrics),
+            "webhook".to_string(),
+        ));
+        pipeline = pipeline.with_webhook_sender(webhook_sender);
+        info!("webhook alert sender initialized");
+    }
+
+    // Email sender (if SMTP config present and email routes exist)
+    let has_email_routes = config
+        .alerting
+        .routes
+        .iter()
+        .any(|r| r.destination.eq_ignore_ascii_case("email"));
+    if has_email_routes && let Some(ref smtp) = config.alerting.smtp {
+        let cb = CircuitBreaker::new(5, Duration::from_mins(1));
+        let email_sender = EmailAlertSender::new(
+            &smtp.host,
+            smtp.port,
+            smtp.username.as_deref(),
+            smtp.password.as_deref(),
+            smtp.tls,
+            smtp.from_address.clone(),
+            cb,
+            retry_config,
+            Arc::clone(metrics),
+            "email".to_string(),
+        )?;
+        let email_sender: Arc<dyn AlertSender> = Arc::new(email_sender);
+        pipeline = pipeline.with_email_sender(email_sender);
+        info!(
+            smtp_host = %smtp.host,
+            smtp_port = smtp.port,
+            "email alert sender initialized"
+        );
+    }
+
+    // OTLP sender (if otlp config present and otlp routes exist)
+    let has_otlp_routes = config
+        .alerting
+        .routes
+        .iter()
+        .any(|r| r.destination.eq_ignore_ascii_case("otlp"));
+    // A route with no collector block is refused by configuration validation
+    // rather than dropped here, so what reaches this point either exports or
+    // is not asked to.
+    if has_otlp_routes && let Some(ref otlp_cfg) = config.alerting.otlp {
+        let otlp_sender =
+            adapters::alert::otlp_sender::OtlpAlertSender::new(otlp_cfg, Arc::clone(metrics))?;
+        pipeline = pipeline.with_otlp_sender(Arc::new(otlp_sender));
+        info!(
+            endpoint = %otlp_cfg.endpoint,
+            protocol = %otlp_cfg.protocol,
+            "OTLP alert sender initialized"
+        );
+    }
+    Ok(pipeline)
+}
+
+/// The `auto_response` section as the alert pipeline answers it: empty when
+/// the section is off, so a caller wires the handler only where a policy
+/// exists. Public so a build composing its own pipeline over these services
+/// answers the same section the same way.
+#[must_use]
+pub fn auto_response_policies(
+    config: &AgentConfig,
+) -> Vec<domain::response::entity::SimpleResponsePolicy> {
+    use domain::common::entity::Severity;
+    use domain::response::entity::{ResponseActionType, SimpleResponsePolicy};
+    if !config.auto_response.enabled {
+        return Vec::new();
+    }
+    config
+        .auto_response
+        .policies
+        .iter()
+        .map(|p| SimpleResponsePolicy {
+            name: p.name.clone(),
+            min_severity: match p.min_severity.as_str() {
+                "low" => Severity::Low,
+                "medium" => Severity::Medium,
+                "critical" => Severity::Critical,
+                _ => Severity::High,
+            },
+            components: p.components.clone(),
+            action: if p.action == "throttle" {
+                ResponseActionType::ThrottleIp
+            } else {
+                ResponseActionType::BlockIp
+            },
+            ttl_secs: p.ttl_secs,
+            rate_pps: p.rate_pps,
+        })
+        .collect()
+}
+
+/// Open the `GeoIP` database the configuration names and hand it to every
+/// service that reads one: the alias resolver (country and ASN aliases), the
+/// `DDoS`, IPS, IDS, L7, threat-intelligence and rate-limit services (country
+/// rules and tiers) and the DNS blocklist (country reputation). Downloaded
+/// databases are refreshed on their period.
+///
+/// Called once, after [`build_services`] and before the first load, so the
+/// rules compiled by that load already resolve their countries. The community
+/// agent does the same from its own start-up; a build composing its own boot
+/// over these services calls this. Returns the database, `None` where
+/// `GeoIP` is off or the database did not open (logged).
+pub async fn attach_geoip(
+    config: &AgentConfig,
+    services: &ServiceHandles,
+) -> Option<Arc<adapters::geoip::MaxMindGeoIpAdapter>> {
+    use ports::secondary::geoip_port::GeoIpPort;
+    let geoip_cfg = config.geoip.as_ref().filter(|g| g.enabled)?;
+    let adapter = match crate::startup::build_geoip_adapter(geoip_cfg).await {
+        Ok((adapter, download)) => {
+            let adapter = Arc::new(
+                adapter.with_metrics(Arc::clone(&services.metrics) as Arc<dyn MetricsPort>),
+            );
+            if let Some(download) = download {
+                crate::startup::spawn_geoip_refresh(
+                    Arc::clone(&adapter),
+                    download,
+                    std::path::PathBuf::from(&geoip_cfg.database_dir),
+                    geoip_cfg.refresh_interval_hours,
+                );
+            }
+            adapter
+        }
+        Err(e) => {
+            warn!("GeoIP lookup not available: {e}");
+            return None;
+        }
+    };
+    if services.geoip.set(Arc::clone(&adapter)).is_err() {
+        // Already attached: the services hold the first database.
+        return services.geoip.get().cloned();
+    }
+    let port = Arc::clone(&adapter) as Arc<dyn GeoIpPort>;
+    {
+        let mut svc = (**services.ddos_svc.load()).clone();
+        svc.set_geoip_port(Arc::clone(&port));
+        services.ddos_svc.store(Arc::new(svc));
+    }
+    {
+        let mut svc = (**services.ips_svc.load()).clone();
+        svc.set_geoip_port(Arc::clone(&port));
+        services.ips_svc.store(Arc::new(svc));
+    }
+    {
+        let mut svc = (**services.ids_svc.load()).clone();
+        svc.set_geoip_port(Arc::clone(&port));
+        services.ids_svc.store(Arc::new(svc));
+    }
+    {
+        let mut svc = (**services.l7_svc.load()).clone();
+        svc.set_geoip_port(Arc::clone(&port));
+        services.l7_svc.store(Arc::new(svc));
+    }
+    {
+        let mut svc = (**services.ti_svc.load()).clone();
+        svc.set_geoip_port(Arc::clone(&port));
+        services.ti_svc.store(Arc::new(svc));
+    }
+    services
+        .rl_svc
+        .write()
+        .await
+        .set_geoip_port(Arc::clone(&port));
+    if let Some(ref dns_bl) = services.dns_blocklist_svc {
+        dns_bl.set_geoip_port(Arc::clone(&port));
+        dns_bl.set_high_risk_countries(config.dns.reputation.high_risk_countries.clone());
+    }
+    info!("GeoIP wired to aliases, DDoS, IPS, IDS, L7, ThreatIntel, RateLimit, DNS blocklist");
+    Some(adapter)
+}
 
 /// Result of loading all eBPF programs.
 pub struct EbpfLoadResult {
@@ -1211,6 +1449,9 @@ pub async fn load_ebpf_programs(
 
     // ── XDP Firewall ────────────────────────────────────────────
     let mut fw_loader: Option<EbpfLoader> = None;
+    // Kept until the balancer is loaded, which takes a slot in its tail-call
+    // table.
+    let mut rl_keep: Option<EbpfLoader> = None;
     let fw_ok = if config.firewall.enabled {
         match startup::try_load_xdp_firewall(&ebpf_dir, config) {
             Ok((mut loader, map_manager, fw_metrics_rdr, reader, zone_mgr, zone_rdrs)) => {
@@ -1368,7 +1609,7 @@ pub async fn load_ebpf_programs(
                     "xdp_ratelimit_syncookie",
                     Some(syncookie_ok),
                 );
-                ebpf_state.add_loader(rl_loader);
+                rl_keep = Some(rl_loader);
                 rl_reached
             }
             Err(e) => {
@@ -1438,6 +1679,73 @@ pub async fn load_ebpf_programs(
         "xdp_firewall_reject",
         reject_ok,
     );
+    // ── XDP Load Balancer ───────────────────────────────────────
+    let lb_ok = if config.loadbalancer.enabled {
+        match startup::try_load_xdp_loadbalancer(&ebpf_dir, config, fw_ok || rl_ok) {
+            Ok((mut loader, lb_mgr, lb_metrics_rdr, reader)) => {
+                let event_tx_clone = event_tx.clone();
+                let rb_obs = RingBufObserver::new(
+                    "xdp-loadbalancer",
+                    Arc::clone(&services.metrics) as Arc<dyn MetricsPort>,
+                );
+                let task_cancel_9 = readers.clone();
+                tokio::spawn(async move {
+                    reader.run(event_tx_clone, task_cancel_9, rb_obs).await;
+                });
+                services.lb_svc.write().await.set_map_port(Box::new(lb_mgr));
+                // Chained, the balancer is reached through the rate
+                // limiter's slot 1 or the firewall's slot 2, as the
+                // community start-up wires it; a balancer no slot holds
+                // runs for nobody, and its status says so.
+                let mut lb_reached = !(fw_ok || rl_ok);
+                match loader.program_raw_fd("xdp_loadbalancer") {
+                    Ok(lb_fd) => {
+                        if let Some(rl) = rl_keep.as_mut() {
+                            match rl.set_tail_call_raw("RL_PROG_ARRAY", 1, lb_fd) {
+                                Ok(()) => lb_reached |= rl_ok,
+                                Err(e) => warn!("ratelimit → LB tail-call wiring failed: {e}"),
+                            }
+                        }
+                        if let Some(fw) = fw_loader.as_mut() {
+                            match fw.set_tail_call_raw("XDP_PROG_ARRAY", 2, lb_fd) {
+                                Ok(()) => lb_reached = true,
+                                Err(e) => warn!("firewall → LB tail-call wiring failed: {e}"),
+                            }
+                        }
+                    }
+                    Err(e) => warn!("loadbalancer fd retrieval failed: {e}"),
+                }
+                if !lb_reached {
+                    warn!(
+                        "eBPF xdp-loadbalancer loaded but no tail-call slot reaches it: load \
+                         balancing is not applied"
+                    );
+                }
+                if let Some(rdr) = lb_metrics_rdr {
+                    metrics_readers.push(rdr);
+                }
+                tenant_vlan_mgr.add_map(loader.ebpf_mut());
+                tenant_ifindex_mgr.add_map(loader.ebpf_mut());
+                ebpf_state.add_loader(loader);
+                lb_reached
+            }
+            Err(e) => {
+                warn!("xdp-loadbalancer load failed (degraded mode): {e}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    publish_load_state(
+        services,
+        &mut program_status,
+        "xdp_loadbalancer",
+        config.loadbalancer.enabled.then_some(lb_ok),
+    );
+    if let Some(loader) = rl_keep {
+        ebpf_state.add_loader(loader);
+    }
     if let Some(loader) = fw_loader {
         ebpf_state.add_loader(loader);
     }
@@ -1878,43 +2186,6 @@ pub async fn load_ebpf_programs(
             }
         });
     }
-
-    // ── XDP Load Balancer ───────────────────────────────────────
-    let lb_ok = if config.loadbalancer.enabled {
-        match startup::try_load_xdp_loadbalancer(&ebpf_dir, config, fw_ok || rl_ok) {
-            Ok((mut loader, lb_mgr, lb_metrics_rdr, reader)) => {
-                let event_tx_clone = event_tx.clone();
-                let rb_obs = RingBufObserver::new(
-                    "xdp-loadbalancer",
-                    Arc::clone(&services.metrics) as Arc<dyn MetricsPort>,
-                );
-                let task_cancel_9 = readers.clone();
-                tokio::spawn(async move {
-                    reader.run(event_tx_clone, task_cancel_9, rb_obs).await;
-                });
-                services.lb_svc.write().await.set_map_port(Box::new(lb_mgr));
-                if let Some(rdr) = lb_metrics_rdr {
-                    metrics_readers.push(rdr);
-                }
-                tenant_vlan_mgr.add_map(loader.ebpf_mut());
-                tenant_ifindex_mgr.add_map(loader.ebpf_mut());
-                ebpf_state.add_loader(loader);
-                true
-            }
-            Err(e) => {
-                warn!("xdp-loadbalancer load failed (degraded mode): {e}");
-                false
-            }
-        }
-    } else {
-        false
-    };
-    publish_load_state(
-        services,
-        &mut program_status,
-        "xdp_loadbalancer",
-        config.loadbalancer.enabled.then_some(lb_ok),
-    );
 
     // ── Populate interface groups across all programs ────────────
     {
@@ -2414,6 +2685,7 @@ pub async fn start_workload_firewall(
 ) -> anyhow::Result<Option<WorkloadFirewall>> {
     let policy = domain::firewall::workload::WorkloadPolicy::from_rules(&config.firewall_rules()?)?
         .with_dns(config.workload_dns()?)?;
+    publish_dns_rule(config)?;
     let netpol_mode = config.container.kubernetes.network_policy.mode;
     let netpol_on = netpol_mode != infrastructure::config::NetworkPolicyMode::Off;
     // Loaded either way: when nothing needs the hooks yet they are kept for
@@ -2498,21 +2770,287 @@ pub async fn start_workload_firewall(
         return Ok(None);
     }
     publish_unattached(config, services, &reason);
+    refuse_unattached(config, &policy, &reason)?;
+    Ok(None)
+}
+
+/// The hooks did not attach: refuse to start where a rule, a network policy
+/// in enforce mode or the container label policy would otherwise enforce
+/// nothing, and say what observes nothing where nothing enforces.
+fn refuse_unattached(
+    config: &AgentConfig,
+    policy: &domain::firewall::workload::WorkloadPolicy,
+    reason: &str,
+) -> anyhow::Result<()> {
+    use infrastructure::config::NetworkPolicyMode;
     if policy.enforces() {
         return Err(anyhow::anyhow!(
-            adapters::ebpf::workload_firewall_attach::enforcement_unavailable(&reason)
+            adapters::ebpf::workload_firewall_attach::enforcement_unavailable(reason)
         ));
     }
-    if netpol_mode == infrastructure::config::NetworkPolicyMode::Enforce {
-        return Err(anyhow::anyhow!(startup::network_policy_unavailable(
-            &reason
-        )));
+    if config.container.kubernetes.network_policy.mode == NetworkPolicyMode::Enforce {
+        return Err(anyhow::anyhow!(startup::network_policy_unavailable(reason)));
     }
-    if netpol_on {
+    if config.container.docker.label_policy {
+        // A label may say enforce on any container started later, and
+        // nothing at that point could refuse it: refused here as the
+        // community agent's own start refuses it.
+        return Err(anyhow::anyhow!(
+            "container.docker.label_policy is on and the cgroup hooks that would carry a \
+             container's labels did not attach: {reason}"
+        ));
+    }
+    if config.container.kubernetes.network_policy.mode != NetworkPolicyMode::Off {
         warn!("network policy observes nothing, the cgroup hooks did not attach: {reason}");
     }
     warn!("workload firewall not loaded, the rules that observe observe nothing: {reason}");
-    Ok(None)
+    Ok(())
+}
+
+/// Translate the configured DNS blocklist feeds into fetch specs.
+///
+/// The format string is validated at config load, so anything other than
+/// `hosts` is the plaintext layout.
+fn dns_feed_specs(
+    feeds: &[infrastructure::config::DnsBlocklistFeedConfig],
+) -> Vec<application::dns_feed_update::DnsFeedSpec> {
+    use domain::dns::blocklist::BlocklistFeedFormat;
+
+    feeds
+        .iter()
+        .map(|feed| application::dns_feed_update::DnsFeedSpec {
+            name: feed.name.clone(),
+            url: feed.url.clone(),
+            format: if feed.format == "hosts" {
+                BlocklistFeedFormat::Hosts
+            } else {
+                BlocklistFeedFormat::Plaintext
+            },
+        })
+        .collect()
+}
+
+/// Refresh the DNS blocklist from its feeds: once now, then on the shortest
+/// interval any feed asked for, never more often than a minute. Nothing runs
+/// without a blocklist or without a feed.
+pub fn spawn_dns_blocklist_feeds(
+    feeds: &[infrastructure::config::DnsBlocklistFeedConfig],
+    dns_blocklist: Option<Arc<DnsBlocklistAppService>>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let dns_bl = dns_blocklist?;
+    if feeds.is_empty() {
+        return None;
+    }
+    let specs = dns_feed_specs(feeds);
+    // Every feed shares one timer, ticking at the shortest interval any of
+    // them asked for, so no feed is refreshed later than configured.
+    let refresh_secs = feeds
+        .iter()
+        .map(|f| f.refresh_interval_secs)
+        .min()
+        .unwrap_or(3600)
+        .max(60);
+    let fetcher = adapters::threatintel::HttpFeedFetcher::default();
+    info!(
+        refresh_interval_secs = refresh_secs,
+        feed_count = specs.len(),
+        "DNS blocklist feed fetcher starting"
+    );
+    Some(tokio::spawn(async move {
+        application::dns_feed_update::refresh_dns_blocklist_feeds(&specs, &fetcher, &dns_bl).await;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(refresh_secs));
+        interval.tick().await; // the first tick is immediate, already done above
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    application::dns_feed_update::refresh_dns_blocklist_feeds(
+                        &specs, &fetcher, &dns_bl,
+                    )
+                    .await;
+                }
+            }
+        }
+    }))
+}
+
+/// Evaluate the firewall's schedules once a minute and hand the firewall the
+/// rule set in force. Without it a scheduled rule keeps the state it booted
+/// with. Nothing runs when no schedule is configured.
+pub fn spawn_schedule_evaluator(
+    schedule_count: usize,
+    schedule_svc: &Arc<RwLock<ScheduleService>>,
+    firewall_svc: &Arc<RwLock<FirewallAppService>>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if schedule_count == 0 {
+        return None;
+    }
+    let sched_svc = Arc::clone(schedule_svc);
+    let sched_fw_svc = Arc::clone(firewall_svc);
+    info!(schedule_count, "schedule evaluator starting (60s interval)");
+    Some(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_mins(1));
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = interval.tick() => {}
+            }
+            let (day, minutes) = crate::schedule_eval::local_day_and_minutes();
+            let changed = sched_svc.write().await.evaluate_at(day, minutes);
+            if let Some(ref active_ids) = changed {
+                info!(
+                    active_count = active_ids.len(),
+                    "schedule change: active rule set updated"
+                );
+                tracing::debug!(?active_ids, "active scheduled rule IDs");
+                sched_fw_svc.write().await.apply_schedule(active_ids);
+            }
+        }
+    }))
+}
+
+/// Expire IPS blacklist entries past their TTL and IDS threshold windows
+/// once a minute. Without it a timed block never lifts.
+pub fn spawn_ips_ids_cleanup(
+    ips_svc: &Arc<ArcSwap<IpsAppService>>,
+    ids_svc: &Arc<ArcSwap<IdsAppService>>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let cleanup_ips = Arc::clone(ips_svc);
+    let cleanup_ids = Arc::clone(ids_svc);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_mins(1));
+        interval.tick().await; // skip first immediate tick
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = interval.tick() => {}
+            }
+            let actions = cleanup_ips.load().cleanup_expired();
+            if !actions.is_empty() {
+                info!(
+                    expired_count = actions.len(),
+                    "IPS cleanup: removed expired blacklist entries"
+                );
+            }
+            cleanup_ids.load().cleanup_expired_thresholds();
+        }
+    });
+}
+
+/// Judge the anti-flood engine's attacks once a second: confirmed, mitigated,
+/// expired. The engine counts events as they arrive, and without this tick an
+/// attack never becomes active, its rate stays at zero and no mitigation, a
+/// country block included, is ever applied. Both agents call it once, on the
+/// service they serve.
+pub fn spawn_ddos_tick(ddos_svc: &Arc<ArcSwap<application::ddos_service_impl::DdosAppService>>) {
+    let ddos_svc = Arc::clone(ddos_svc);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            ddos_svc.load().tick();
+        }
+    });
+}
+
+/// The `auto_capture` section wired onto an alert pipeline: an alert at or
+/// above its severity starts a capture on its source, read off a socket of
+/// `sockets`. Both agents call this on every pipeline they build, so a
+/// configuration carried from one to the other captures the same alerts.
+/// The pipeline comes back as it was when the section is off.
+#[must_use]
+pub fn with_auto_capture(
+    config: &AgentConfig,
+    pipeline: application::alert_pipeline::AlertPipeline,
+    engine: &Arc<RwLock<domain::capture::engine::CaptureEngine>>,
+    sockets: Option<Arc<adapters::net::pcap_capture::PcapSocketPool>>,
+) -> application::alert_pipeline::AlertPipeline {
+    let section = &config.auto_capture;
+    if !section.enabled {
+        return pipeline;
+    }
+    let Some(interface) = section
+        .interface
+        .clone()
+        .or_else(|| config.agent.interfaces.first().cloned())
+    else {
+        warn!("auto-capture asked for but no interface is named: nothing is captured");
+        return pipeline;
+    };
+    let min_severity = match section.min_severity.as_str() {
+        "low" => domain::common::entity::Severity::Low,
+        "medium" => domain::common::entity::Severity::Medium,
+        "critical" => domain::common::entity::Severity::Critical,
+        _ => domain::common::entity::Severity::High,
+    };
+    let policy = domain::capture::entity::AutoCapturePolicy {
+        name: "auto-capture".to_string(),
+        min_severity,
+        components: section.components.clone(),
+        duration_secs: section.duration_secs,
+        snap_length: section.snap_length,
+        interface,
+    };
+    let (capture_tx, mut capture_rx) =
+        tokio::sync::mpsc::channel::<domain::capture::entity::AutoCaptureRequest>(4);
+    let pipeline = pipeline.with_auto_capture(policy, Arc::clone(engine), capture_tx);
+    // Bridges the application layer's request to the socket that reads it.
+    let engine = Arc::clone(engine);
+    tokio::spawn(async move {
+        while let Some(req) = capture_rx.recv().await {
+            let session = req.session;
+            #[cfg(feature = "pcap-capture")]
+            {
+                if let Some(ref pool) = sockets {
+                    tokio::spawn(crate::http::capture_handler::run_pcap_capture(
+                        Arc::clone(pool),
+                        session,
+                        req.stop,
+                        Arc::clone(&engine),
+                    ));
+                } else {
+                    warn!(
+                        capture_id = %session.id,
+                        "auto-capture: no AF_PACKET socket provisioned by the launcher"
+                    );
+                    engine.write().await.fail(&session.id);
+                }
+            }
+            #[cfg(not(feature = "pcap-capture"))]
+            {
+                let _ = &sockets;
+                let _ = req.stop;
+                warn!(
+                    capture_id = %session.id,
+                    "auto-capture: pcap-capture feature not enabled"
+                );
+                engine.write().await.fail(&session.id);
+            }
+        }
+    });
+    info!("auto-capture wired");
+    pipeline
+}
+
+/// Publish what the rule on the DNS ports does not see, whether or not the
+/// hooks attach: it is true of the configuration, and the hooks' own status
+/// says separately whether anything is deciding it. Both agents call this
+/// before the workload firewall loads.
+///
+/// # Errors
+///
+/// The `dns_clients` block not converting.
+pub fn publish_dns_rule(config: &AgentConfig) -> anyhow::Result<()> {
+    adapters::ebpf::workload_firewall_attach::publish_dns_rule(
+        config
+            .dns_clients()?
+            .as_ref()
+            .map(adapters::ebpf::workload_firewall_attach::DnsRuleStatus::of),
+    );
+    Ok(())
 }
 
 /// Say on the status routes that the workload firewall object no rule needed
@@ -2740,9 +3278,10 @@ fn start_process_tracing(
 ) -> Option<(EbpfLoader, adapters::ebpf::ProcessTracingAttacher)> {
     let ebpf_dir = startup::resolve_ebpf_program_dir(config);
     match startup::try_load_process_tracing(&ebpf_dir, config) {
-        // The program's own counters are left unread: this binary polls the
-        // datapath's readers, and the exec rate is not one of its figures.
-        Ok((loader, _metrics, reader, attacher, status)) if status.attached => {
+        // The program's own counters, the command lines the kernel copied at
+        // exec among them, are polled as the agent's own start-up polls them.
+        Ok((loader, metrics_rdr, reader, attacher, status)) if status.attached => {
+            poll_kernel_counters(metrics_rdr.into_iter().collect(), &services.metrics, cancel);
             let observer = RingBufObserver::new(
                 "tracepoint-process",
                 Arc::clone(&services.metrics) as Arc<dyn MetricsPort>,
@@ -3125,6 +3664,55 @@ pub fn start_learning(
         "learning mode ready"
     );
     Some(svc)
+}
+
+/// The three process detections (reverse shell, fileless image, unexpected
+/// descendant of a server), started when the configuration turns them on.
+/// They read the same tables the learning window does and need the process
+/// table for the ancestry they judge, so they stay off without one. Returns
+/// whether they run, which the API reports.
+pub fn start_process_detections(
+    config: &AgentConfig,
+    conntrack: &Arc<RwLock<ConnTrackAppService>>,
+    workloads: &application::workload_resolver::WorkloadResolver,
+    processes: Option<&Arc<application::process_table_service::ProcessTableService>>,
+    alerts: &tokio::sync::mpsc::Sender<application::alert_event::AlertEvent>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let detections = &config.process_table.detections;
+    if !detections.enabled {
+        return false;
+    }
+    let Some(table) = processes else {
+        info!("process detections off: they read the process table, which is disabled");
+        return false;
+    };
+    let proc_root = crate::startup::resolver_proc_path(
+        &config.container.resolver.proc_path,
+        &crate::startup::host_proc_root(),
+    );
+    let detector = Arc::new(
+        application::process_detection_service::ProcessDetector::new(
+            detections.to_policy(),
+            Arc::clone(conntrack),
+            workloads.clone(),
+            Arc::clone(table),
+            Arc::new(adapters::container::ProcFactsReader::new(&proc_root)),
+            alerts.clone(),
+        )
+        .with_kill_process(detections.kill_process),
+    );
+    let interval = std::time::Duration::from_secs(detections.interval_secs);
+    let cancel = cancel.clone();
+    tokio::spawn(async move {
+        detector.run(interval, cancel).await;
+    });
+    info!(
+        interval_secs = detections.interval_secs,
+        kill_process = detections.kill_process,
+        "process detections running"
+    );
+    true
 }
 
 /// The reputation each resolved domain earns, scored from the DNS blocklist's
@@ -3676,6 +4264,25 @@ mod tests {
         config.audit.storage_path = dir.join("audit.redb").display().to_string();
         let services = build_services(&config).unwrap();
         (config, services)
+    }
+
+    #[test]
+    fn auto_response_answers_its_policies_only_when_the_section_is_on() {
+        let yaml = "agent:\n  interfaces: [lo]\nauto_response:\n  enabled: ENABLED\n  policies:\n    - name: crit\n      min_severity: critical\n      components: [ids]\n      action: throttle\n      ttl_secs: 60\n      rate_pps: 10\n";
+        let on = AgentConfig::from_yaml(&yaml.replace("ENABLED", "true")).expect("config");
+        let policies = auto_response_policies(&on);
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].name, "crit");
+        assert_eq!(
+            policies[0].min_severity,
+            domain::common::entity::Severity::Critical
+        );
+        assert_eq!(
+            policies[0].action,
+            domain::response::entity::ResponseActionType::ThrottleIp
+        );
+        let off = AgentConfig::from_yaml(&yaml.replace("ENABLED", "false")).expect("config");
+        assert!(auto_response_policies(&off).is_empty());
     }
 
     #[tokio::test]

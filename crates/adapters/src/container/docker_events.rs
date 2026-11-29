@@ -317,7 +317,7 @@ fn events_request() -> String {
     let filters =
         format!("%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B{events}%5D%7D");
     format!(
-        "GET /v1.43/events?filters={filters} HTTP/1.1\r\n\
+        "GET /v1.44/events?filters={filters} HTTP/1.1\r\n\
          Host: localhost\r\n\
          Accept: application/json\r\n\
          \r\n"
@@ -756,7 +756,7 @@ mod tests {
 
         let (mut list, _) = listener.accept().await.expect("accept list");
         let _ = list.read(&mut request).await;
-        assert!(String::from_utf8_lossy(&request).starts_with("GET /v1.43/containers/json "));
+        assert!(String::from_utf8_lossy(&request).starts_with("GET /v1.44/containers/json "));
         let body =
             r#"[{"Id":"abc","Names":["/web"],"Labels":{"io.ebpfsentinel.policy.mode":"enforce"}}]"#;
         let listed = format!(

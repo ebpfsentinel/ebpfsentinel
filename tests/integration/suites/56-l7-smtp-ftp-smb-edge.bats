@@ -56,6 +56,7 @@ setup_file() {
 }
 
 teardown_file() {
+    _l7_stop_listeners 2>/dev/null || true
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
     rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-l7edge-$$}"
@@ -122,12 +123,16 @@ _l7_start_listener() {
             >/dev/null 2>&1 || return 1
         _L7_REMOTE_PORTS="${_L7_REMOTE_PORTS:-} ${port}"
     else
+        # ncat -k forks one child per connection, and killing the listener
+        # leaves them: closing fd 3 keeps bats from waiting on them at the end
+        # of the file, and the stop below reaps them by command line.
         if [ -n "${responder}" ]; then
-            ncat -l "${EBPF_HOST_IP}" "${port}" -k --exec "${responder}" >/dev/null 2>&1 &
+            ncat -l "${EBPF_HOST_IP}" "${port}" -k --exec "${responder}" >/dev/null 2>&1 3>&- &
         else
-            ncat -l "${EBPF_HOST_IP}" "${port}" -k --recv-only >/dev/null 2>&1 &
+            ncat -l "${EBPF_HOST_IP}" "${port}" -k --recv-only >/dev/null 2>&1 3>&- &
         fi
         _L7_LISTENER_PIDS="${_L7_LISTENER_PIDS:-} $!"
+        _L7_LOCAL_PORTS="${_L7_LOCAL_PORTS:-} ${port}"
     fi
 }
 
@@ -138,6 +143,11 @@ _l7_stop_listeners() {
     # shellcheck disable=SC2086
     for p in ${_L7_LISTENER_PIDS:-}; do kill "${p}" 2>/dev/null || true; done
     _L7_LISTENER_PIDS=""
+    # shellcheck disable=SC2086
+    for port in ${_L7_LOCAL_PORTS:-}; do
+        pkill -f "ncat -l ${EBPF_HOST_IP} ${port}[ ]" 2>/dev/null || true
+    done
+    _L7_LOCAL_PORTS=""
     # shellcheck disable=SC2086
     for port in ${_L7_REMOTE_PORTS:-}; do
         # The trailing bracket expression matches one space in the listener's

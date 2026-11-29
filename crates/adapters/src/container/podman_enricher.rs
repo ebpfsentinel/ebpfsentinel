@@ -515,7 +515,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if !request.starts_with("GET /v1.43/containers/") {
+                    if !request.starts_with("GET /v1.44/containers/") {
                         // The event stream: hold it open, send nothing.
                         tokio::time::sleep(Duration::from_secs(30)).await;
                         return;

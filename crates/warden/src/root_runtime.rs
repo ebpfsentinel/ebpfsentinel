@@ -499,13 +499,13 @@ mod tests {
         let mut agent = open(&path, current_uid()).unwrap();
         let answer = ask(
             &mut agent,
-            "GET /v1.43/networks/abc HTTP/1.1\r\nHost: x\r\nX-Extra: 1\r\n\r\n",
+            "GET /v1.44/networks/abc HTTP/1.1\r\nHost: x\r\nX-Extra: 1\r\n\r\n",
         );
         assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
         assert!(answer.ends_with("OK"), "{answer}");
         let request = asked.recv().unwrap();
         assert!(
-            request.starts_with("GET /v1.43/networks/abc HTTP/1.1\r\n"),
+            request.starts_with("GET /v1.44/networks/abc HTTP/1.1\r\n"),
             "{request}"
         );
         assert!(!request.contains("X-Extra"), "{request}");
@@ -517,9 +517,9 @@ mod tests {
         let path = dir.path().join("docker.sock");
         let asked = fake_runtime(&path);
         for request in [
-            "POST /v1.43/containers/create HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
-            "GET /v1.43/containers/abc/archive?path=/etc HTTP/1.1\r\n\r\n",
-            "GET /v1.43/containers/abc/json HTTP/1.1 extra\r\n\r\n",
+            "POST /v1.44/containers/create HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            "GET /v1.44/containers/abc/archive?path=/etc HTTP/1.1\r\n\r\n",
+            "GET /v1.44/containers/abc/json HTTP/1.1 extra\r\n\r\n",
         ] {
             let mut agent = open(&path, current_uid()).unwrap();
             let answer = ask(&mut agent, request);
@@ -649,18 +649,18 @@ mod tests {
     #[test]
     fn only_the_container_reads_are_projected() {
         assert_eq!(
-            Projection::of("/v1.43/containers/json"),
+            Projection::of("/v1.44/containers/json"),
             Some(Projection::List)
         );
         assert_eq!(
-            Projection::of("/v1.43/containers/abc/json"),
+            Projection::of("/v1.44/containers/abc/json"),
             Some(Projection::Inspect)
         );
         for streamed in [
             "/_ping",
-            "/v1.43/events?filters=x",
-            "/v1.43/networks",
-            "/v1.43/networks/abc",
+            "/v1.44/events?filters=x",
+            "/v1.44/networks",
+            "/v1.44/networks/abc",
         ] {
             assert_eq!(Projection::of(streamed), None, "{streamed}");
         }
@@ -684,7 +684,7 @@ mod tests {
         let mut agent = open(&path, current_uid()).unwrap();
         let answer = ask(
             &mut agent,
-            "GET /v1.43/containers/abc/json HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1.44/containers/abc/json HTTP/1.1\r\nHost: x\r\n\r\n",
         );
         assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
         assert!(answer.contains("\"tier\":\"front\""), "{answer}");
@@ -741,7 +741,7 @@ mod tests {
         let before = ACTIVE.load(Ordering::Acquire);
         let mut agent = open(&path, current_uid()).unwrap();
         agent
-            .write_all(b"GET /v1.43/events?filters=x HTTP/1.1\r\n\r\n")
+            .write_all(b"GET /v1.44/events?filters=x HTTP/1.1\r\n\r\n")
             .unwrap();
         let mut start = [0u8; 15];
         agent.read_exact(&mut start).unwrap();

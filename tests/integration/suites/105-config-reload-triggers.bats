@@ -124,7 +124,9 @@ _reload_attempts() {
     inode_before="$(stat -c %i "$PREPARED_CONFIG")"
     local text
     text="$(sed 's/dst_port: 4545$/dst_port: 4646/' "$PREPARED_CONFIG")"
-    printf '%s\n' "$text" > "$PREPARED_CONFIG"
+    # The agent owns the file in sticky /tmp: fs.protected_regular refuses
+    # root an O_CREAT open of it, so dd truncates and writes without one.
+    printf '%s\n' "$text" | dd of="$PREPARED_CONFIG" conv=nocreat status=none
     [ "$(stat -c %i "$PREPARED_CONFIG")" = "$inode_before" ]
 
     _wait_port fw-reload-deny-4444 4646 10 || {

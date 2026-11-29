@@ -2,7 +2,7 @@
 # posture of each edge.
 #
 # L7 inspection on the two TLS ports the suite serves (8443 at the host's
-# own security level, 8444 lowered so a legacy client can still be answered)
+# own security level, 8445 lowered so a legacy client can still be answered)
 # and on one clear-text HTTP port (8880). tc-ids is attached on egress as
 # well as ingress: the server's flight leaves the host towards the test
 # namespace, and the handshake is read from that flight.
@@ -45,7 +45,7 @@ ddos:
 
 l7:
   enabled: true
-  ports: [8443, 8444, 8880]
+  ports: [8443, 8445, 8880]
   reassembly:
     enabled: true
     max_flows: 4096

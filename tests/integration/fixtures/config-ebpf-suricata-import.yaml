@@ -24,7 +24,7 @@ ids:
   rules: []
   suricata:
     # Written by the suite before the agent starts: two rules the
-    # compiler takes, one it refuses for its flowbits.
+    # compiler takes, one it refuses for its asn1.
     rulesets:
       - __DATA_DIR__/suite.rules
     max_refused_share: 0.5

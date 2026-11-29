@@ -1,8 +1,8 @@
 //! Minimal Docker Engine API client over Unix socket.
 //!
-//! Performs single-request HTTP/1.1 calls - `GET /v1.43/containers/{id}/json`,
-//! `GET /v1.43/containers/json`, `GET /v1.43/networks` and
-//! `GET /v1.43/networks/{id}` - on `/var/run/docker.sock`. No external Docker SDK dependency - raw
+//! Performs single-request HTTP/1.1 calls - `GET /v1.44/containers/{id}/json`,
+//! `GET /v1.44/containers/json`, `GET /v1.44/networks` and
+//! `GET /v1.44/networks/{id}` - on `/var/run/docker.sock`. No external Docker SDK dependency - raw
 //! [`tokio::net::UnixStream`] with manual request framing and response
 //! parsing. Keeps the OSS dependency surface tiny.
 
@@ -292,10 +292,10 @@ impl DockerClient {
         self.dialer.socket()
     }
 
-    /// `GET /v1.43/containers/{id}/json` - returns parsed metadata.
+    /// `GET /v1.44/containers/{id}/json` - returns parsed metadata.
     pub async fn inspect_container(&self, id: &str) -> Result<DockerMetadata, ContainerError> {
         let raw = self
-            .get(&format!("/v1.43/containers/{id}/json"), MAX_BODY_BYTES)
+            .get(&format!("/v1.44/containers/{id}/json"), MAX_BODY_BYTES)
             .await?;
         parse_inspect_response(&raw, id)
     }
@@ -318,29 +318,29 @@ impl DockerClient {
         }
     }
 
-    /// `GET /v1.43/containers/json` - every running container, with its
+    /// `GET /v1.44/containers/json` - every running container, with its
     /// labels.
     pub async fn list_containers(&self) -> Result<Vec<ListedContainer>, ContainerError> {
         let raw = self
-            .get("/v1.43/containers/json", MAX_LIST_BODY_BYTES)
+            .get("/v1.44/containers/json", MAX_LIST_BODY_BYTES)
             .await?;
         parse_list_response(&raw)
     }
 
-    /// `GET /v1.43/networks` filtered to the bridge driver, then
-    /// `GET /v1.43/networks/{id}` for each, since only the inspect call
+    /// `GET /v1.44/networks` filtered to the bridge driver, then
+    /// `GET /v1.44/networks/{id}` for each, since only the inspect call
     /// names the containers attached.
     pub async fn bridge_networks(&self) -> Result<Vec<BridgeNetwork>, ContainerError> {
         let raw = self
             .get(
-                &format!("/v1.43/networks?filters={BRIDGE_DRIVER_FILTER}"),
+                &format!("/v1.44/networks?filters={BRIDGE_DRIVER_FILTER}"),
                 MAX_LIST_BODY_BYTES,
             )
             .await?;
         let mut networks = Vec::new();
         for id in parse_network_list(&raw)? {
             let raw = self
-                .get(&format!("/v1.43/networks/{id}"), MAX_LIST_BODY_BYTES)
+                .get(&format!("/v1.44/networks/{id}"), MAX_LIST_BODY_BYTES)
                 .await?;
             if let Some(network) = parse_network_inspect(&raw)? {
                 networks.push(network);

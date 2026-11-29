@@ -94,7 +94,10 @@ with open(path, 'r') as f:
 text = re.sub(r'priority: 10\b', 'priority: __SWAP_A__', text, count=1)
 text = re.sub(r'priority: 20\b', 'priority: 10', text, count=1)
 text = text.replace('__SWAP_A__', '20')
-with open(path, 'w') as f:
+# The agent owns the file in sticky /tmp: fs.protected_regular refuses
+# root an O_CREAT open of it, so it is rewritten in place without one.
+import os
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), 'w') as f:
     f.write(text)
 PY
     if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then

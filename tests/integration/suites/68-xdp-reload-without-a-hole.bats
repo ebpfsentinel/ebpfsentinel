@@ -115,7 +115,10 @@ def flip(section, value):
 flip("firewall", "false")
 flip("ratelimit", "true")
 
-with open(path, "w") as handle:
+# The agent owns the file in sticky /tmp: fs.protected_regular refuses
+# root an O_CREAT open of it, so it is rewritten in place without one.
+import os
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), "w") as handle:
     handle.write(text)
 PY
     if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then

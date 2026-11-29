@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use domain::common::error::DomainError;
 use domain::firewall::entity::IpNetwork;
@@ -14,12 +14,21 @@ use crate::geoip::MaxMindGeoIpAdapter;
 /// is configured).
 pub struct AliasResolutionAdapter {
     http_client: reqwest::Client,
-    geoip_adapter: Option<Arc<MaxMindGeoIpAdapter>>,
+    /// Shared with whoever installs the database after this adapter was
+    /// built, so the resolver handed out at start answers country and ASN
+    /// aliases from the moment the database is open.
+    geoip_adapter: Arc<OnceLock<Arc<MaxMindGeoIpAdapter>>>,
 }
 
 impl AliasResolutionAdapter {
     /// Create a new adapter.
     pub fn new() -> Self {
+        Self::with_geoip_slot(Arc::new(OnceLock::new()))
+    }
+
+    /// Create an adapter reading the `GeoIP` database from `slot`, which
+    /// another holder fills once the database is open.
+    pub fn with_geoip_slot(slot: Arc<OnceLock<Arc<MaxMindGeoIpAdapter>>>) -> Self {
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("ebpfsentinel-agent/1.0")
@@ -28,13 +37,15 @@ impl AliasResolutionAdapter {
 
         Self {
             http_client,
-            geoip_adapter: None,
+            geoip_adapter: slot,
         }
     }
 
     /// Set the `GeoIP` adapter for country-based CIDR extraction.
+    /// The first adapter set stays: the slot is filled once, as the
+    /// database is opened once and reloaded in place after.
     pub fn set_geoip_adapter(&mut self, adapter: Arc<MaxMindGeoIpAdapter>) {
-        self.geoip_adapter = Some(adapter);
+        let _ = self.geoip_adapter.set(adapter);
     }
 }
 
@@ -195,7 +206,7 @@ impl AliasResolutionPort for AliasResolutionAdapter {
     }
 
     fn lookup_geoip(&self, country_codes: &[String]) -> Result<Vec<IpNetwork>, DomainError> {
-        let Some(ref adapter) = self.geoip_adapter else {
+        let Some(adapter) = self.geoip_adapter.get() else {
             warn!(
                 codes = ?country_codes,
                 "GeoIP lookup requested but no adapter configured"
@@ -206,7 +217,7 @@ impl AliasResolutionPort for AliasResolutionAdapter {
     }
 
     fn lookup_bgp_asn(&self, asn_numbers: &[u32]) -> Result<Vec<IpNetwork>, DomainError> {
-        let Some(ref adapter) = self.geoip_adapter else {
+        let Some(adapter) = self.geoip_adapter.get() else {
             warn!(
                 asns = ?asn_numbers,
                 "BGP ASN lookup requested but no GeoIP adapter configured"

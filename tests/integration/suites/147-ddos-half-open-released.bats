@@ -115,19 +115,22 @@ connect_once() {
     # Every CPU at its ceiling is reached in at most THRESHOLD SYNs per CPU;
     # past that, the source is refused wherever its next SYN lands.
     ceiling=$((THRESHOLD * $(nproc)))
-    while connect_once "$OPEN_PORT"; do
-        if [ "$sent" -ge "$ceiling" ]; then
-            echo "the source passed a half-open ceiling it was past on every CPU" >&2
-            dump_ebpf_counters DDOS_METRICS >&2
-            bpftool -j map dump name HALF_OPEN_COUNT >&2 || true
-            return 1
-        fi
+    # A refused SYN is retransmitted inside the client's timeout, and the
+    # retransmission may land on a CPU still under its ceiling or after a
+    # halving, so a handshake that completes in the end does not say the
+    # guard let the source through. The drop counter says it refused one.
+    while [ "$sent" -lt "$ceiling" ] && connect_once "$OPEN_PORT"; do
         connect_once "$CLOSED_PORT" || true
         sent=$((sent + 1))
     done
-    echo "refused after ${sent} handshakes left half open"
     after="$(ebpf_counter_above DDOS_METRICS half_open_drops "${before:-0}")"
-    [ "$after" -gt "${before:-0}" ]
+    [ "$after" -gt "${before:-0}" ] || {
+        echo "the source passed a half-open ceiling it was past on every CPU" >&2
+        dump_ebpf_counters DDOS_METRICS >&2
+        bpftool -j map dump name HALF_OPEN_COUNT >&2 || true
+        return 1
+    }
+    echo "refused after ${sent} handshakes left half open: drops ${before:-0} -> ${after}"
 }
 
 @test "a refused source is admitted again once its half-open count has aged" {

@@ -126,7 +126,10 @@ else:
         f"      enabled: true\n"
     )
     text = text[:insert_idx] + addition + text[insert_idx:]
-with open(path, 'w') as f:
+# The agent owns the file in sticky /tmp: fs.protected_regular refuses
+# root an O_CREAT open of it, so it is rewritten in place without one.
+import os
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), 'w') as f:
     f.write(text)
 PY
     if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then

@@ -245,7 +245,17 @@ pub(super) fn load(
     let key = Key::of(elf, pin_path, dev_bound_ifindex, optional);
     if let Some(entry) = kept().get(&key) {
         return match entry {
-            Ok(kept) => rebuild(kept),
+            Ok(kept) => {
+                if let Some(pin_path) = pin_path {
+                    super::kfunc_loader::repin_kept_maps(
+                        pin_path,
+                        kept.maps
+                            .iter()
+                            .map(|(name, fd, ty)| (name.as_str(), fd, *ty)),
+                    );
+                }
+                rebuild(kept)
+            }
             Err(reason) => Err(KfuncLoaderError::RefusedAtStartup(reason.clone())),
         };
     }

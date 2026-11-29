@@ -3,7 +3,7 @@
 # the node negotiated, and the posture of each edge they ran on.
 #
 # A client in the test namespace reaches servers on the host: openssl
-# s_server on 8443 and 8444, and a Python HTTP server on 8880. The suite
+# s_server on 8443 and 8445, and a Python HTTP server on 8880. The suite
 # asserts:
 #
 #   * A TLS 1.3 handshake forced onto x25519 is recorded with its version,
@@ -24,7 +24,7 @@ load '../lib/helpers'
 load '../lib/ebpf_helpers'
 
 TLS_PORT=8443
-LEGACY_PORT=8444
+LEGACY_PORT=8445
 HTTP_PORT=8880
 
 setup_file() {
@@ -221,7 +221,7 @@ _wait_edge() {
     OPENSSL_CONF=/dev/null _client "$LEGACY_PORT" -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' \
         || soft_skip "the host's openssl negotiates nothing below TLS 1.2"
     local hs
-    hs="$(_wait_handshake '.server_port == 8444 and .version_name == "TLS 1.1"')"
+    hs="$(_wait_handshake '.server_port == 8445 and .version_name == "TLS 1.1"')"
     [ "$(echo "$hs" | jq -r '.posture')" = "legacy_tls" ]
     _wait_edge "$LEGACY_PORT" '.legacy_tls >= 1' >/dev/null
 }

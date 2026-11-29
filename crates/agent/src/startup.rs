@@ -8,9 +8,6 @@ use crate::ddos_guards::DdosGuards;
 use crate::http::agent_handler::{ContainerCoverage, EnricherState};
 use crate::http::tls::load_rustls_config;
 use crate::http::{AppState, run_http_server, run_metrics_server};
-use adapters::alert::email_sender::EmailAlertSender;
-use adapters::alert::log_sender::LogAlertSender;
-use adapters::alert::webhook_sender::WebhookAlertSender;
 use adapters::audit::log_audit_sink::LogAuditSink;
 use adapters::ebpf::{
     ConfigFlagsManager, ConnTrackMapManager, DlpEventReader, DnsEventReader, EbpfLoader,
@@ -48,7 +45,6 @@ use application::schedule_service_impl::ScheduleService;
 use application::threatintel_service_impl::ThreatIntelAppService;
 use application::zone_service_impl::ZoneAppService;
 use arc_swap::ArcSwap;
-use domain::alert::circuit_breaker::CircuitBreaker;
 use domain::alert::engine::AlertRouter;
 use domain::alert::entity::Alert;
 use domain::dlp::engine::DlpEngine;
@@ -65,8 +61,6 @@ use infrastructure::constants::{
     WORKLOAD_DENIAL_CHANNEL_CAPACITY,
 };
 use infrastructure::logging::init_logging;
-use infrastructure::retry::RetryConfig;
-use ports::secondary::alert_sender::AlertSender;
 use ports::secondary::alert_store::{AlertStore, AlertTriageStore};
 use ports::secondary::audit_sink::AuditSink;
 use ports::secondary::audit_store::AuditStore;
@@ -79,29 +73,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use infrastructure::config::{LogFormat, LogLevel};
-
-/// Translate the configured DNS blocklist feeds into fetch specs.
-///
-/// The format string is validated at config load, so anything other than
-/// `hosts` is the plaintext layout.
-fn dns_feed_specs(
-    feeds: &[infrastructure::config::DnsBlocklistFeedConfig],
-) -> Vec<application::dns_feed_update::DnsFeedSpec> {
-    use domain::dns::blocklist::BlocklistFeedFormat;
-
-    feeds
-        .iter()
-        .map(|feed| application::dns_feed_update::DnsFeedSpec {
-            name: feed.name.clone(),
-            url: feed.url.clone(),
-            format: if feed.format == "hosts" {
-                BlocklistFeedFormat::Hosts
-            } else {
-                BlocklistFeedFormat::Plaintext
-            },
-        })
-        .collect()
-}
 
 /// Distinct bpffs pin path for uprobe-dlp, so its `EVENTS` ring buffer is a
 /// separate kernel object from the shared packet `EVENTS` (same ELF map name).
@@ -853,15 +824,7 @@ pub async fn run(
     // that carries it out is loaded only when the document holds one.
     let workload_policy = domain::firewall::workload::WorkloadPolicy::from_rules(&domain_rules)?
         .with_dns(config.workload_dns()?)?;
-    // Published whether or not the hooks attach: what the rule on the DNS
-    // ports does not see is true of the configuration, and the hooks'
-    // own status says separately whether anything is deciding it.
-    adapters::ebpf::workload_firewall_attach::publish_dns_rule(
-        config
-            .dns_clients()?
-            .as_ref()
-            .map(adapters::ebpf::workload_firewall_attach::DnsRuleStatus::of),
-    );
+    crate::runtime::publish_dns_rule(&config)?;
 
     // ── 3b. Convert and load IDS rules ──────────────────────────────
     let ids_mode = config.ids_mode()?;
@@ -996,16 +959,7 @@ pub async fn run(
     // The engine counts events as they arrive and judges an attack once a
     // second: confirmed, mitigated, expired. Without this tick an attack
     // never left the active list and its rate froze at its last event.
-    {
-        let ddos_svc = Arc::clone(&ddos_svc);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                tick.tick().await;
-                ddos_svc.load().tick();
-            }
-        });
-    }
+    crate::runtime::spawn_ddos_tick(&ddos_svc);
 
     // ── 5c⅝. Build Load Balancer service ────────────────────────────
     let lb_services_cfg = config.lb_services()?;
@@ -1527,318 +1481,8 @@ pub async fn run(
         mpsc::channel::<application::alert_event::AlertEvent>(ALERT_CHANNEL_CAPACITY);
     crate::lifecycle::report_previous(&previous_run, &alert_tx).await;
 
-    // ── Multi-WAN active health-probe loop ──────────────────────────
-    // Probe each gateway's configured health-check target, drive the routing
-    // service's consecutive failure/success counters (which flip a gateway to
-    // Down past its failure_threshold), and raise a single critical
-    // WAN_ALL_DOWN alert the first time every enabled gateway is down.
-    //
-    // The gateway list is read afresh on every tick rather than snapshotted at
-    // boot, because a gateway added through the HTTP API carries a health check
-    // of its own: a snapshot left it reporting healthy for ever with nothing
-    // probing it, went on probing one that had been removed, and never started
-    // at all when no gateway in the file carried a check.
-    if config.routing.enabled {
-        let probe_routing = Arc::clone(&routing_svc);
-        let probe_alert_tx = alert_tx.clone();
-        tokio::spawn(async move {
-            use domain::routing::entity::HealthCheckProto;
-            use std::collections::HashMap;
-            // One tick a second, with each gateway probed on the interval it
-            // was configured with: a tick shared across the estate charged the
-            // shortest interval in it to every other gateway.
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut was_all_down = false;
-            let mut due: HashMap<u8, tokio::time::Instant> = HashMap::new();
-            loop {
-                tick.tick().await;
-                let probe_specs: Vec<(u8, String, domain::routing::entity::HealthCheck)> = {
-                    let svc = probe_routing.read().await;
-                    svc.list_gateways()
-                        .into_iter()
-                        .filter(|s| s.gateway.enabled)
-                        .filter_map(|s| {
-                            s.gateway
-                                .health_check
-                                .clone()
-                                .map(|hc| (s.gateway.id, s.gateway.interface.clone(), hc))
-                        })
-                        .collect()
-                };
-                due.retain(|id, _| probe_specs.iter().any(|(spec_id, _, _)| spec_id == id));
-                for (id, interface, hc) in &probe_specs {
-                    let now = tokio::time::Instant::now();
-                    let next = due.entry(*id).or_insert(now);
-                    if *next > now {
-                        continue;
-                    }
-                    *next = now + Duration::from_secs(u64::from(hc.interval_secs).max(1));
-                    let timeout = Duration::from_secs(u64::from(hc.timeout_secs).max(1));
-                    let ok = match hc.protocol {
-                        HealthCheckProto::Tcp { port } => {
-                            let addr = format!("{}:{port}", hc.target);
-                            matches!(
-                                tokio::time::timeout(
-                                    timeout,
-                                    tokio::net::TcpStream::connect(&addr)
-                                )
-                                .await,
-                                Ok(Ok(_))
-                            )
-                        }
-                        HealthCheckProto::Icmp => {
-                            if is_safe_probe_target(&hc.target) {
-                                let secs = timeout.as_secs().max(1).to_string();
-                                let mut probe = tokio::process::Command::new("ping");
-                                probe.args(["-c", "1", "-W", &secs]);
-                                // Tokio leaves a child running when its handle
-                                // is dropped. This await is inside a task that
-                                // a shutdown cancels and inside the timeout
-                                // below, and either path drops the handle: with
-                                // nothing here, a `ping` that outlived its own
-                                // -W bound would stay on the process table with
-                                // nobody left to reap it, one per probe
-                                // interval per WAN.
-                                probe.kill_on_drop(true);
-                                // A probe leaving by whatever path the default
-                                // route currently takes measures the elected
-                                // gateway rather than this one, so every WAN
-                                // reads healthy until the last of them drops.
-                                if is_safe_interface_name(interface) {
-                                    probe.args(["-I", interface]);
-                                }
-                                // `--` terminates option parsing so a target
-                                // beginning with `-` can never be read as a flag.
-                                probe
-                                    .args(["--", &hc.target])
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null());
-                                // `-W` bounds how long ping waits for a reply,
-                                // not how long the process can take: a probe on
-                                // an interface that stops answering ioctls
-                                // hangs before it ever sends. The TCP arm above
-                                // is bounded by its own timeout, so this one is
-                                // too, and the child is killed by the drop
-                                // rather than left behind.
-                                matches!(
-                                    tokio::time::timeout(
-                                        timeout + std::time::Duration::from_secs(1),
-                                        probe.status()
-                                    )
-                                    .await,
-                                    Ok(Ok(status)) if status.success()
-                                )
-                            } else {
-                                tracing::warn!(
-                                    target = %hc.target,
-                                    "skipping ICMP health probe: invalid target"
-                                );
-                                false
-                            }
-                        }
-                    };
-                    // Recording a probe can elect another gateway, and that
-                    // writes the default route - through the warden in a
-                    // rootless deployment, so blocking and the slowest thing
-                    // this loop does. It runs off the worker and under a bound,
-                    // or a warden that stopped answering would stop every
-                    // gateway in the estate from being probed at all.
-                    let routing = Arc::clone(&probe_routing);
-                    let gateway_id = *id;
-                    if let Err(e) = crate::brokered::brokered("gateway probe record", move || {
-                        let mut svc = routing.blocking_write();
-                        let _ = if ok {
-                            svc.record_probe_success(gateway_id)
-                        } else {
-                            svc.record_probe_failure(gateway_id)
-                        };
-                    })
-                    .await
-                    {
-                        tracing::warn!(error = %e, gateway = gateway_id, "gateway probe result not recorded");
-                    }
-                }
-
-                // Edge-detect the all-down transition under one lock.
-                let down_names: Vec<String> = {
-                    let svc = probe_routing.read().await;
-                    let gws = svc.list_gateways();
-                    let enabled: Vec<_> = gws.iter().filter(|s| s.gateway.enabled).collect();
-                    let all_down = !enabled.is_empty()
-                        && enabled
-                            .iter()
-                            .all(|s| s.status == domain::routing::entity::GatewayStatus::Down);
-                    if all_down {
-                        enabled.iter().map(|s| s.gateway.name.clone()).collect()
-                    } else {
-                        Vec::new()
-                    }
-                };
-
-                if !down_names.is_empty() && !was_all_down {
-                    was_all_down = true;
-                    let now_ns = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos()
-                        .try_into()
-                        .unwrap_or(u64::MAX);
-                    let alert = domain::alert::entity::Alert::wan_all_down(&down_names, now_ns);
-                    let _ = probe_alert_tx
-                        .send(application::alert_event::AlertEvent::System(Box::new(
-                            alert,
-                        )))
-                        .await;
-                    tracing::warn!(gateways = ?down_names, "multi-WAN all gateways down");
-                } else if down_names.is_empty() {
-                    was_all_down = false;
-                }
-            }
-        });
-        info!("multi-WAN health-probe loop started");
-    }
-
-    // ── Load-balancer backend health-probe loop ─────────────────────
-    // Probe every enabled backend of every service that configures a
-    // health check, and drive the LB engine's consecutive failure /
-    // success counters. The engine drops a backend past its failure
-    // threshold out of the balancing set and the map port mirrors the
-    // flag into eBPF, so an unreachable backend stops receiving traffic
-    // without an operator editing anything.
-    //
-    // The spec is a startup snapshot: a service created through the HTTP
-    // API carries no health check, so there is nothing later to pick up.
-    if config.loadbalancer.enabled {
-        type LbBackendProbe = (String, std::net::IpAddr, u16);
-        type LbProbeSpec = (
-            String,
-            domain::routing::entity::HealthCheck,
-            Vec<LbBackendProbe>,
-        );
-
-        // Least-connections reads per-backend counts the data plane moves as
-        // connections open and close. A connection the flow table forgot
-        // before it closed would count forever; recounting from the table
-        // puts each backend back to what it holds.
-        let recount_lb = Arc::clone(&lb_svc);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(LB_CONNECTION_RECOUNT);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                recount_lb.write().await.recount_connections();
-            }
-        });
-
-        let probe_specs: Vec<LbProbeSpec> = {
-            let svc = lb_svc.read().await;
-            svc.services()
-                .into_iter()
-                .filter(|s| s.enabled)
-                .filter_map(|s| {
-                    let hc = s.health_check.clone()?;
-                    let backends: Vec<LbBackendProbe> = s
-                        .backends
-                        .iter()
-                        .filter(|b| b.enabled)
-                        .map(|b| (b.id.clone(), b.addr, b.port))
-                        .collect();
-                    (!backends.is_empty()).then(|| (s.id.to_string(), hc, backends))
-                })
-                .collect()
-        };
-
-        if !probe_specs.is_empty() {
-            let probe_lb = Arc::clone(&lb_svc);
-            let tick_secs = probe_specs
-                .iter()
-                .map(|(_, hc, _)| u64::from(hc.interval_secs).max(1))
-                .min()
-                .unwrap_or(10);
-            let backend_count: usize = probe_specs.iter().map(|(_, _, b)| b.len()).sum();
-            let service_count = probe_specs.len();
-            tokio::spawn(async move {
-                use domain::routing::entity::HealthCheckProto;
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
-                loop {
-                    tick.tick().await;
-                    for (service_id, hc, backends) in &probe_specs {
-                        let timeout =
-                            std::time::Duration::from_secs(u64::from(hc.timeout_secs).max(1));
-                        for (backend_id, addr, port) in backends {
-                            let ok = match hc.protocol {
-                                // The health check carries no target of
-                                // its own: each backend is probed on the
-                                // address and port it serves on.
-                                HealthCheckProto::Tcp { .. } => {
-                                    let target = std::net::SocketAddr::new(*addr, *port);
-                                    matches!(
-                                        tokio::time::timeout(
-                                            timeout,
-                                            tokio::net::TcpStream::connect(target)
-                                        )
-                                        .await,
-                                        Ok(Ok(_))
-                                    )
-                                }
-                                HealthCheckProto::Icmp => {
-                                    let secs = timeout.as_secs().max(1).to_string();
-                                    let target = addr.to_string();
-                                    // `--` terminates option parsing; the
-                                    // target is a parsed IP either way.
-                                    let mut probe = tokio::process::Command::new("ping");
-                                    probe
-                                        .args(["-c", "1", "-W", &secs, "--", &target])
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        // Same two reasons as the WAN probe:
-                                        // `-W` does not bound the process, and
-                                        // a dropped handle leaves the child
-                                        // running unless this is set. One
-                                        // backend per interval is one orphan
-                                        // per interval.
-                                        .kill_on_drop(true);
-                                    matches!(
-                                        tokio::time::timeout(
-                                            timeout + std::time::Duration::from_secs(1),
-                                            probe.status()
-                                        )
-                                        .await,
-                                        Ok(Ok(status)) if status.success()
-                                    )
-                                }
-                            };
-
-                            let threshold = if ok {
-                                hc.recovery_threshold
-                            } else {
-                                hc.failure_threshold
-                            };
-                            let mut svc = probe_lb.write().await;
-                            if let Err(e) = svc.update_backend_health(
-                                service_id,
-                                backend_id,
-                                ok,
-                                threshold.max(1),
-                            ) {
-                                tracing::debug!(
-                                    service = %service_id,
-                                    backend = %backend_id,
-                                    "load balancer backend health update skipped: {e}"
-                                );
-                            }
-                        }
-                    }
-                }
-            });
-            info!(
-                services = service_count,
-                backends = backend_count,
-                "load balancer backend health-probe loop started"
-            );
-        }
-    }
+    // ── Multi-WAN and load-balancer health probes ───────────────────
+    spawn_health_probes(&config, &routing_svc, &lb_svc, &alert_tx).await;
 
     // ── 5b. Wire DNS intelligence and domain reputation services ────
     let mut dns_blocklist_ref: Option<Arc<DnsBlocklistAppService>> = None;
@@ -3880,6 +3524,11 @@ pub async fn run(
                 zone_svc: Arc::clone(&zone_svc),
                 alias_svc: Arc::clone(&alias_svc),
                 alias_resolver: Arc::clone(&alias_resolver),
+                geoip: Arc::new(
+                    geoip_adapter
+                        .clone()
+                        .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+                ),
                 routing_svc: Arc::clone(&routing_svc),
                 schedule_svc: Arc::clone(&schedule_svc),
                 audit_svc: Arc::clone(&audit_svc),
@@ -4446,38 +4095,18 @@ pub async fn run(
         );
     }
 
-    // The three process detections read the same tables the learning window
-    // does, and need the process table for the ancestry they judge.
-    let detections = &config.process_table.detections;
-    if detections.enabled {
-        if let Some(ref table) = process_table_for_learning {
-            let detector = Arc::new(
-                application::process_detection_service::ProcessDetector::new(
-                    detections.to_policy(),
-                    Arc::clone(&conntrack_svc),
-                    workloads.clone(),
-                    Arc::clone(table),
-                    Arc::new(adapters::container::ProcFactsReader::new(&coverage_proc)),
-                    alert_tx.clone(),
-                )
-                .with_kill_process(detections.kill_process),
-            );
-            let interval = Duration::from_secs(detections.interval_secs);
-            let detection_cancel = cancel_token.clone();
-            tokio::spawn(async move {
-                detector.run(interval, detection_cancel).await;
-            });
-            app_state
-                .process_detections
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            info!(
-                interval_secs = detections.interval_secs,
-                kill_process = detections.kill_process,
-                "process detections running"
-            );
-        } else {
-            info!("process detections off: they read the process table, which is disabled");
-        }
+    // The three process detections, started as the enterprise agent starts them.
+    if crate::runtime::start_process_detections(
+        &config,
+        &conntrack_svc,
+        &workloads,
+        process_table_for_learning.as_ref(),
+        &alert_tx,
+        &cancel_token,
+    ) {
+        app_state
+            .process_detections
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     // Pids that answer a null signal and that /proc does not list, swept
@@ -4771,33 +4400,8 @@ pub async fn run(
     }
 
     // Wire simple auto-response (OSS)
-    if config.auto_response.enabled && !config.auto_response.policies.is_empty() {
-        let policies: Vec<domain::response::entity::SimpleResponsePolicy> = config
-            .auto_response
-            .policies
-            .iter()
-            .map(|p| {
-                let min_severity = match p.min_severity.as_str() {
-                    "low" => domain::common::entity::Severity::Low,
-                    "medium" => domain::common::entity::Severity::Medium,
-                    "critical" => domain::common::entity::Severity::Critical,
-                    _ => domain::common::entity::Severity::High,
-                };
-                let action = if p.action == "throttle" {
-                    domain::response::entity::ResponseActionType::ThrottleIp
-                } else {
-                    domain::response::entity::ResponseActionType::BlockIp
-                };
-                domain::response::entity::SimpleResponsePolicy {
-                    name: p.name.clone(),
-                    min_severity,
-                    components: p.components.clone(),
-                    action,
-                    ttl_secs: p.ttl_secs,
-                    rate_pps: p.rate_pps,
-                }
-            })
-            .collect();
+    let policies = crate::runtime::auto_response_policies(&config);
+    if !policies.is_empty() {
         info!(
             policy_count = policies.len(),
             "auto-response policies loaded"
@@ -4807,71 +4411,12 @@ pub async fn run(
     }
 
     // Wire simple auto-capture (OSS)
-    if config.auto_capture.enabled {
-        let iface = config
-            .auto_capture
-            .interface
-            .clone()
-            .unwrap_or_else(|| config.agent.interfaces[0].clone());
-        let min_severity = match config.auto_capture.min_severity.as_str() {
-            "low" => domain::common::entity::Severity::Low,
-            "medium" => domain::common::entity::Severity::Medium,
-            "critical" => domain::common::entity::Severity::Critical,
-            _ => domain::common::entity::Severity::High,
-        };
-        let policy = domain::capture::entity::AutoCapturePolicy {
-            name: "auto-capture".to_string(),
-            min_severity,
-            components: config.auto_capture.components.clone(),
-            duration_secs: config.auto_capture.duration_secs,
-            snap_length: config.auto_capture.snap_length,
-            interface: iface,
-        };
-
-        let (capture_tx, mut capture_rx) =
-            tokio::sync::mpsc::channel::<domain::capture::entity::AutoCaptureRequest>(4);
-
-        alert_pipeline =
-            alert_pipeline.with_auto_capture(policy, Arc::clone(&capture_engine), capture_tx);
-
-        // Spawn capture receiver - bridges application → adapters layer.
-        let cap_engine_clone = Arc::clone(&capture_engine);
-        #[cfg(feature = "pcap-capture")]
-        let cap_pcap_pool = pcap_pool.clone();
-        tokio::spawn(async move {
-            while let Some(req) = capture_rx.recv().await {
-                let s = req.session;
-                #[cfg(feature = "pcap-capture")]
-                {
-                    if let Some(ref pool) = cap_pcap_pool {
-                        let engine = Arc::clone(&cap_engine_clone);
-                        tokio::spawn(crate::http::capture_handler::run_pcap_capture(
-                            Arc::clone(pool),
-                            s,
-                            req.stop,
-                            engine,
-                        ));
-                    } else {
-                        tracing::warn!(
-                            capture_id = %s.id,
-                            "auto-capture: no AF_PACKET socket provisioned by the launcher"
-                        );
-                        cap_engine_clone.write().await.fail(&s.id);
-                    }
-                }
-                #[cfg(not(feature = "pcap-capture"))]
-                {
-                    tracing::warn!(
-                        capture_id = %s.id,
-                        "auto-capture: pcap-capture feature not enabled"
-                    );
-                    cap_engine_clone.write().await.fail(&s.id);
-                }
-            }
-        });
-
-        info!("auto-capture wired");
-    }
+    alert_pipeline = crate::runtime::with_auto_capture(
+        &config,
+        alert_pipeline,
+        &capture_engine,
+        pcap_pool.clone(),
+    );
 
     // Wire GeoIP to domain services
     if let Some(ref geoip) = geoip_port {
@@ -4923,82 +4468,12 @@ pub async fn run(
         dns_bl.set_high_risk_countries(config.dns.reputation.high_risk_countries.clone());
     }
 
-    // Wire alert senders
-    let retry_config = RetryConfig::default();
-
-    // Log sender (always available)
-    let log_sender: Arc<dyn AlertSender> = Arc::new(LogAlertSender);
-    alert_pipeline = alert_pipeline.with_log_sender(log_sender);
-    info!("log alert sender initialized");
-
-    // Webhook sender (if any webhook routes exist)
-    let has_webhook_routes = config
-        .alerting
-        .routes
-        .iter()
-        .any(|r| r.destination.eq_ignore_ascii_case("webhook"));
-    if has_webhook_routes {
-        let cb = CircuitBreaker::new(5, Duration::from_mins(1));
-        let webhook_sender: Arc<dyn AlertSender> = Arc::new(WebhookAlertSender::new(
-            cb,
-            retry_config.clone(),
-            Arc::clone(&metrics) as Arc<dyn MetricsPort>,
-            "webhook".to_string(),
-        ));
-        alert_pipeline = alert_pipeline.with_webhook_sender(webhook_sender);
-        info!("webhook alert sender initialized");
-    }
-
-    // Email sender (if SMTP config present and email routes exist)
-    let has_email_routes = config
-        .alerting
-        .routes
-        .iter()
-        .any(|r| r.destination.eq_ignore_ascii_case("email"));
-    if has_email_routes && let Some(ref smtp) = config.alerting.smtp {
-        let cb = CircuitBreaker::new(5, Duration::from_mins(1));
-        let email_sender = EmailAlertSender::new(
-            &smtp.host,
-            smtp.port,
-            smtp.username.as_deref(),
-            smtp.password.as_deref(),
-            smtp.tls,
-            smtp.from_address.clone(),
-            cb,
-            retry_config,
-            Arc::clone(&metrics) as Arc<dyn MetricsPort>,
-            "email".to_string(),
-        )?;
-        let email_sender: Arc<dyn AlertSender> = Arc::new(email_sender);
-        alert_pipeline = alert_pipeline.with_email_sender(email_sender);
-        info!(
-            smtp_host = %smtp.host,
-            smtp_port = smtp.port,
-            "email alert sender initialized"
-        );
-    }
-
-    // OTLP sender (if otlp config present and otlp routes exist)
-    let has_otlp_routes = config
-        .alerting
-        .routes
-        .iter()
-        .any(|r| r.destination.eq_ignore_ascii_case("otlp"));
-    // A route with no collector block is refused by configuration validation
-    // rather than dropped here, so what reaches this point either exports or
-    // is not asked to.
-    if has_otlp_routes && let Some(ref otlp_cfg) = config.alerting.otlp {
-        let otlp_sender = adapters::alert::otlp_sender::OtlpAlertSender::new(
-            otlp_cfg,
-            Arc::clone(&metrics) as Arc<dyn MetricsPort>,
-        )?;
-        alert_pipeline = alert_pipeline.with_otlp_sender(Arc::new(otlp_sender));
-        info!(
-            endpoint = %otlp_cfg.endpoint,
-            protocol = %otlp_cfg.protocol,
-            "OTLP alert sender initialized"
-        );
-    }
+    // Log, webhook, email and OTLP senders, as the enterprise agent wires them.
+    alert_pipeline = crate::runtime::with_alert_senders(
+        &config,
+        &(Arc::clone(&metrics) as Arc<dyn MetricsPort>),
+        alert_pipeline,
+    )?;
 
     info!(
         route_count = config.alerting.routes.len(),
@@ -5033,50 +4508,11 @@ pub async fn run(
     });
 
     // ── 11c¼. Spawn DNS blocklist feed fetcher (periodic) ─────────────
-    let _dns_feed_handle = match dns_blocklist_ref.clone() {
-        Some(dns_bl) if !config.dns.blocklist.feeds.is_empty() => {
-            let specs = dns_feed_specs(&config.dns.blocklist.feeds);
-            // Every feed shares one timer, ticking at the shortest interval any
-            // of them asked for, so no feed is refreshed later than configured.
-            let refresh_secs = config
-                .dns
-                .blocklist
-                .feeds
-                .iter()
-                .map(|f| f.refresh_interval_secs)
-                .min()
-                .unwrap_or(3600)
-                .max(60);
-            let fetcher = adapters::threatintel::HttpFeedFetcher::default();
-            let feed_cancel = cancel_token.clone();
-            info!(
-                refresh_interval_secs = refresh_secs,
-                feed_count = specs.len(),
-                "DNS blocklist feed fetcher starting"
-            );
-            Some(tokio::spawn(async move {
-                application::dns_feed_update::refresh_dns_blocklist_feeds(
-                    &specs, &fetcher, &dns_bl,
-                )
-                .await;
-
-                let mut interval = tokio::time::interval(Duration::from_secs(refresh_secs));
-                interval.tick().await; // the first tick is immediate, already done above
-                loop {
-                    tokio::select! {
-                        () = feed_cancel.cancelled() => break,
-                        _ = interval.tick() => {
-                            application::dns_feed_update::refresh_dns_blocklist_feeds(
-                                &specs, &fetcher, &dns_bl,
-                            )
-                            .await;
-                        }
-                    }
-                }
-            }))
-        }
-        _ => None,
-    };
+    let _dns_feed_handle = crate::runtime::spawn_dns_blocklist_feeds(
+        &config.dns.blocklist.feeds,
+        dns_blocklist_ref.clone(),
+        cancel_token.clone(),
+    );
 
     // ── 11c½. Spawn eBPF kernel metrics reader (periodic, every 10s) ──
     // Wherever eBPF can load at all, even with nothing loaded yet: a reload
@@ -5130,36 +4566,12 @@ pub async fn run(
     }
 
     // ── 11d. Spawn schedule evaluator (periodic, every 60s) ──────────
-    let _schedule_handle = if config.firewall.schedules.is_empty() {
-        None
-    } else {
-        let sched_svc = Arc::clone(&schedule_svc);
-        let sched_fw_svc = Arc::clone(&firewall_svc);
-        let sched_cancel = cancel_token.clone();
-        info!(
-            schedule_count = config.firewall.schedules.len(),
-            "schedule evaluator starting (60s interval)"
-        );
-        Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_mins(1));
-            loop {
-                tokio::select! {
-                    () = sched_cancel.cancelled() => break,
-                    _ = interval.tick() => {}
-                }
-                let (day, minutes) = crate::schedule_eval::local_day_and_minutes();
-                let changed = sched_svc.write().await.evaluate_at(day, minutes);
-                if let Some(ref active_ids) = changed {
-                    tracing::info!(
-                        active_count = active_ids.len(),
-                        "schedule change: active rule set updated"
-                    );
-                    tracing::debug!(?active_ids, "active scheduled rule IDs");
-                    sched_fw_svc.write().await.apply_schedule(active_ids);
-                }
-            }
-        }))
-    };
+    let _schedule_handle = crate::runtime::spawn_schedule_evaluator(
+        config.firewall.schedules.len(),
+        &schedule_svc,
+        &firewall_svc,
+        cancel_token.clone(),
+    );
 
     // ── 11d½. Put back what was in force before the restart ─────────
     //
@@ -5191,31 +4603,7 @@ pub async fn run(
     }
 
     // ── 11e. Spawn IPS/IDS cleanup task (every 60s) ──────────────────
-    {
-        let cleanup_ips = Arc::clone(&ips_svc);
-        let cleanup_ids = Arc::clone(&ids_svc);
-        let cleanup_cancel = cancel_token.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_mins(1));
-            interval.tick().await; // skip first immediate tick
-            loop {
-                tokio::select! {
-                    () = cleanup_cancel.cancelled() => break,
-                    _ = interval.tick() => {}
-                }
-                // IPS: remove expired blacklist entries
-                let actions = cleanup_ips.load().cleanup_expired();
-                if !actions.is_empty() {
-                    tracing::info!(
-                        expired_count = actions.len(),
-                        "IPS cleanup: removed expired blacklist entries"
-                    );
-                }
-                // IDS: remove expired threshold tracking entries
-                cleanup_ids.load().cleanup_expired_thresholds();
-            }
-        });
-    }
+    crate::runtime::spawn_ips_ids_cleanup(&ips_svc, &ids_svc, cancel_token.clone());
 
     // ── 11e'. URL tables and DNS names, each on its own interval ──
     spawn_timed_alias_refresh(
@@ -5368,6 +4756,338 @@ impl EbpfState {
 
     pub fn attach_bpf_handle(&mut self, handle: adapters::ebpf::BpfLoadingHandle) {
         self.bpf_handle = Some(handle);
+    }
+}
+
+/// Start the probes that keep the health the routing and load-balancer
+/// services report true: each WAN gateway with a health check is probed on
+/// its own interval, and a critical `WAN_ALL_DOWN` alert is raised into
+/// `alert_tx` the first time every enabled gateway is down; each load-balancer
+/// backend under a service with a health check is probed and dropped from the
+/// balancing set past its failure threshold, and connection counts are
+/// recounted from the flow table. Nothing starts where a section is off.
+///
+/// The community agent calls this from its own start-up; a build composing its
+/// own boot over [`crate::runtime::ServiceHandles`] calls it once, with a
+/// sender that lives as long as the process.
+#[allow(clippy::too_many_lines)] // one probe loop per section, in the order the sections start
+pub async fn spawn_health_probes(
+    config: &AgentConfig,
+    routing_svc: &Arc<RwLock<RoutingAppService>>,
+    lb_svc: &Arc<RwLock<application::lb_service_impl::LbAppService>>,
+    alert_tx: &mpsc::Sender<application::alert_event::AlertEvent>,
+) {
+    // ── Multi-WAN active health-probe loop ──────────────────────────
+    // Probe each gateway's configured health-check target, drive the routing
+    // service's consecutive failure/success counters (which flip a gateway to
+    // Down past its failure_threshold), and raise a single critical
+    // WAN_ALL_DOWN alert the first time every enabled gateway is down.
+    //
+    // The gateway list is read afresh on every tick rather than snapshotted at
+    // boot, because a gateway added through the HTTP API carries a health check
+    // of its own: a snapshot left it reporting healthy for ever with nothing
+    // probing it, went on probing one that had been removed, and never started
+    // at all when no gateway in the file carried a check.
+    if config.routing.enabled {
+        let probe_routing = Arc::clone(routing_svc);
+        let probe_alert_tx = alert_tx.clone();
+        tokio::spawn(async move {
+            use domain::routing::entity::HealthCheckProto;
+            use std::collections::HashMap;
+            // One tick a second, with each gateway probed on the interval it
+            // was configured with: a tick shared across the estate charged the
+            // shortest interval in it to every other gateway.
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut was_all_down = false;
+            let mut due: HashMap<u8, tokio::time::Instant> = HashMap::new();
+            loop {
+                tick.tick().await;
+                let probe_specs: Vec<(u8, String, domain::routing::entity::HealthCheck)> = {
+                    let svc = probe_routing.read().await;
+                    svc.list_gateways()
+                        .into_iter()
+                        .filter(|s| s.gateway.enabled)
+                        .filter_map(|s| {
+                            s.gateway
+                                .health_check
+                                .clone()
+                                .map(|hc| (s.gateway.id, s.gateway.interface.clone(), hc))
+                        })
+                        .collect()
+                };
+                due.retain(|id, _| probe_specs.iter().any(|(spec_id, _, _)| spec_id == id));
+                for (id, interface, hc) in &probe_specs {
+                    let now = tokio::time::Instant::now();
+                    let next = due.entry(*id).or_insert(now);
+                    if *next > now {
+                        continue;
+                    }
+                    *next = now + Duration::from_secs(u64::from(hc.interval_secs).max(1));
+                    let timeout = Duration::from_secs(u64::from(hc.timeout_secs).max(1));
+                    let ok = match hc.protocol {
+                        HealthCheckProto::Tcp { port } => {
+                            let addr = format!("{}:{port}", hc.target);
+                            matches!(
+                                tokio::time::timeout(
+                                    timeout,
+                                    tokio::net::TcpStream::connect(&addr)
+                                )
+                                .await,
+                                Ok(Ok(_))
+                            )
+                        }
+                        HealthCheckProto::Icmp => {
+                            if is_safe_probe_target(&hc.target) {
+                                let secs = timeout.as_secs().max(1).to_string();
+                                let mut probe = tokio::process::Command::new("ping");
+                                probe.args(["-c", "1", "-W", &secs]);
+                                // Tokio leaves a child running when its handle
+                                // is dropped. This await is inside a task that
+                                // a shutdown cancels and inside the timeout
+                                // below, and either path drops the handle: with
+                                // nothing here, a `ping` that outlived its own
+                                // -W bound would stay on the process table with
+                                // nobody left to reap it, one per probe
+                                // interval per WAN.
+                                probe.kill_on_drop(true);
+                                // A probe leaving by whatever path the default
+                                // route currently takes measures the elected
+                                // gateway rather than this one, so every WAN
+                                // reads healthy until the last of them drops.
+                                if is_safe_interface_name(interface) {
+                                    probe.args(["-I", interface]);
+                                }
+                                // `--` terminates option parsing so a target
+                                // beginning with `-` can never be read as a flag.
+                                probe
+                                    .args(["--", &hc.target])
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null());
+                                // `-W` bounds how long ping waits for a reply,
+                                // not how long the process can take: a probe on
+                                // an interface that stops answering ioctls
+                                // hangs before it ever sends. The TCP arm above
+                                // is bounded by its own timeout, so this one is
+                                // too, and the child is killed by the drop
+                                // rather than left behind.
+                                matches!(
+                                    tokio::time::timeout(
+                                        timeout + std::time::Duration::from_secs(1),
+                                        probe.status()
+                                    )
+                                    .await,
+                                    Ok(Ok(status)) if status.success()
+                                )
+                            } else {
+                                tracing::warn!(
+                                    target = %hc.target,
+                                    "skipping ICMP health probe: invalid target"
+                                );
+                                false
+                            }
+                        }
+                    };
+                    // Recording a probe can elect another gateway, and that
+                    // writes the default route - through the warden in a
+                    // rootless deployment, so blocking and the slowest thing
+                    // this loop does. It runs off the worker and under a bound,
+                    // or a warden that stopped answering would stop every
+                    // gateway in the estate from being probed at all.
+                    let routing = Arc::clone(&probe_routing);
+                    let gateway_id = *id;
+                    if let Err(e) = crate::brokered::brokered("gateway probe record", move || {
+                        let mut svc = routing.blocking_write();
+                        let _ = if ok {
+                            svc.record_probe_success(gateway_id)
+                        } else {
+                            svc.record_probe_failure(gateway_id)
+                        };
+                    })
+                    .await
+                    {
+                        tracing::warn!(error = %e, gateway = gateway_id, "gateway probe result not recorded");
+                    }
+                }
+
+                // Edge-detect the all-down transition under one lock.
+                let down_names: Vec<String> = {
+                    let svc = probe_routing.read().await;
+                    let gws = svc.list_gateways();
+                    let enabled: Vec<_> = gws.iter().filter(|s| s.gateway.enabled).collect();
+                    let all_down = !enabled.is_empty()
+                        && enabled
+                            .iter()
+                            .all(|s| s.status == domain::routing::entity::GatewayStatus::Down);
+                    if all_down {
+                        enabled.iter().map(|s| s.gateway.name.clone()).collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+
+                if !down_names.is_empty() && !was_all_down {
+                    was_all_down = true;
+                    let now_ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
+                    let alert = domain::alert::entity::Alert::wan_all_down(&down_names, now_ns);
+                    let _ = probe_alert_tx
+                        .send(application::alert_event::AlertEvent::System(Box::new(
+                            alert,
+                        )))
+                        .await;
+                    tracing::warn!(gateways = ?down_names, "multi-WAN all gateways down");
+                } else if down_names.is_empty() {
+                    was_all_down = false;
+                }
+            }
+        });
+        info!("multi-WAN health-probe loop started");
+    }
+
+    // ── Load-balancer backend health-probe loop ─────────────────────
+    // Probe every enabled backend of every service that configures a
+    // health check, and drive the LB engine's consecutive failure /
+    // success counters. The engine drops a backend past its failure
+    // threshold out of the balancing set and the map port mirrors the
+    // flag into eBPF, so an unreachable backend stops receiving traffic
+    // without an operator editing anything.
+    //
+    // The spec is a startup snapshot: a service created through the HTTP
+    // API carries no health check, so there is nothing later to pick up.
+    if config.loadbalancer.enabled {
+        type LbBackendProbe = (String, std::net::IpAddr, u16);
+        type LbProbeSpec = (
+            String,
+            domain::routing::entity::HealthCheck,
+            Vec<LbBackendProbe>,
+        );
+
+        // Least-connections reads per-backend counts the data plane moves as
+        // connections open and close. A connection the flow table forgot
+        // before it closed would count forever; recounting from the table
+        // puts each backend back to what it holds.
+        let recount_lb = Arc::clone(lb_svc);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(LB_CONNECTION_RECOUNT);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                recount_lb.write().await.recount_connections();
+            }
+        });
+
+        let probe_specs: Vec<LbProbeSpec> = {
+            let svc = lb_svc.read().await;
+            svc.services()
+                .into_iter()
+                .filter(|s| s.enabled)
+                .filter_map(|s| {
+                    let hc = s.health_check.clone()?;
+                    let backends: Vec<LbBackendProbe> = s
+                        .backends
+                        .iter()
+                        .filter(|b| b.enabled)
+                        .map(|b| (b.id.clone(), b.addr, b.port))
+                        .collect();
+                    (!backends.is_empty()).then(|| (s.id.to_string(), hc, backends))
+                })
+                .collect()
+        };
+
+        if !probe_specs.is_empty() {
+            let probe_lb = Arc::clone(lb_svc);
+            let tick_secs = probe_specs
+                .iter()
+                .map(|(_, hc, _)| u64::from(hc.interval_secs).max(1))
+                .min()
+                .unwrap_or(10);
+            let backend_count: usize = probe_specs.iter().map(|(_, _, b)| b.len()).sum();
+            let service_count = probe_specs.len();
+            tokio::spawn(async move {
+                use domain::routing::entity::HealthCheckProto;
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
+                loop {
+                    tick.tick().await;
+                    for (service_id, hc, backends) in &probe_specs {
+                        let timeout =
+                            std::time::Duration::from_secs(u64::from(hc.timeout_secs).max(1));
+                        for (backend_id, addr, port) in backends {
+                            let ok = match hc.protocol {
+                                // The health check carries no target of
+                                // its own: each backend is probed on the
+                                // address and port it serves on.
+                                HealthCheckProto::Tcp { .. } => {
+                                    let target = std::net::SocketAddr::new(*addr, *port);
+                                    matches!(
+                                        tokio::time::timeout(
+                                            timeout,
+                                            tokio::net::TcpStream::connect(target)
+                                        )
+                                        .await,
+                                        Ok(Ok(_))
+                                    )
+                                }
+                                HealthCheckProto::Icmp => {
+                                    let secs = timeout.as_secs().max(1).to_string();
+                                    let target = addr.to_string();
+                                    // `--` terminates option parsing; the
+                                    // target is a parsed IP either way.
+                                    let mut probe = tokio::process::Command::new("ping");
+                                    probe
+                                        .args(["-c", "1", "-W", &secs, "--", &target])
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        // Same two reasons as the WAN probe:
+                                        // `-W` does not bound the process, and
+                                        // a dropped handle leaves the child
+                                        // running unless this is set. One
+                                        // backend per interval is one orphan
+                                        // per interval.
+                                        .kill_on_drop(true);
+                                    matches!(
+                                        tokio::time::timeout(
+                                            timeout + std::time::Duration::from_secs(1),
+                                            probe.status()
+                                        )
+                                        .await,
+                                        Ok(Ok(status)) if status.success()
+                                    )
+                                }
+                            };
+
+                            let threshold = if ok {
+                                hc.recovery_threshold
+                            } else {
+                                hc.failure_threshold
+                            };
+                            let mut svc = probe_lb.write().await;
+                            if let Err(e) = svc.update_backend_health(
+                                service_id,
+                                backend_id,
+                                ok,
+                                threshold.max(1),
+                            ) {
+                                tracing::debug!(
+                                    service = %service_id,
+                                    backend = %backend_id,
+                                    "load balancer backend health update skipped: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            info!(
+                services = service_count,
+                backends = backend_count,
+                "load balancer backend health-probe loop started"
+            );
+        }
     }
 }
 

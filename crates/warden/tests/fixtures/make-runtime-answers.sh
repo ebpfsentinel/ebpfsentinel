@@ -38,8 +38,8 @@ id="$(docker inspect -f '{{.Id}}' "$name")"
 docker_get() {
     curl -sS --raw -i --unix-socket /var/run/docker.sock "http://localhost$1"
 }
-docker_get "/v1.43/containers/$id/json" >"$out/docker-inspect.http"
-docker_get "/v1.43/containers/json?filters=%7B%22name%22%3A%5B%22$name%22%5D%7D" \
+docker_get "/v1.44/containers/$id/json" >"$out/docker-inspect.http"
+docker_get "/v1.44/containers/json?filters=%7B%22name%22%3A%5B%22$name%22%5D%7D" \
     >"$out/docker-list.http"
 docker rm -f "$name" >/dev/null
 
@@ -56,8 +56,8 @@ docker run --rm --privileged --name "$name-podman" \
             -l tier=front -l team=payments "$image" sh -c "sleep 600" fixture "$arg_secret" >/dev/null
         id="$(podman inspect -f "{{.Id}}" "$name")"
         get() { curl -sS --raw -i --unix-socket /run/podman/podman.sock "http://localhost$1"; }
-        get "/v1.43/containers/$id/json" >/out/podman-inspect.http
-        get "/v1.43/containers/json?filters=%7B%22name%22%3A%5B%22$name%22%5D%7D" >/out/podman-list.http
+        get "/v1.44/containers/$id/json" >/out/podman-inspect.http
+        get "/v1.44/containers/json?filters=%7B%22name%22%3A%5B%22$name%22%5D%7D" >/out/podman-list.http
         podman rm -f -t 0 "$name" >/dev/null
         chown "$owner" /out/podman-inspect.http /out/podman-list.http
     '

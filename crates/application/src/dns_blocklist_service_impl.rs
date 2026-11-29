@@ -46,7 +46,7 @@ pub struct DnsBlocklistAppService {
     high_risk_countries: RwLock<Vec<String>>,
     metrics: Arc<dyn MetricsPort>,
     cleanup_interval: Duration,
-    alert_tx: Option<mpsc::Sender<AlertEvent>>,
+    alert_tx: RwLock<Option<mpsc::Sender<AlertEvent>>>,
 }
 
 impl DnsBlocklistAppService {
@@ -65,7 +65,7 @@ impl DnsBlocklistAppService {
             reputation_port: RwLock::new(None),
             high_risk_countries: RwLock::new(Vec::new()),
             metrics,
-            alert_tx: None,
+            alert_tx: RwLock::new(None),
         }
     }
 
@@ -146,9 +146,18 @@ impl DnsBlocklistAppService {
 
     /// Set the alert channel for emitting DNS blocklist alerts.
     #[must_use]
-    pub fn with_alert_tx(mut self, tx: mpsc::Sender<AlertEvent>) -> Self {
-        self.alert_tx = Some(tx);
+    pub fn with_alert_tx(self, tx: mpsc::Sender<AlertEvent>) -> Self {
+        self.set_alert_tx(tx);
         self
+    }
+
+    /// Set the alert channel on a service already shared, for a build that
+    /// creates its alert pipeline after its services.
+    pub fn set_alert_tx(&self, tx: mpsc::Sender<AlertEvent>) {
+        *self
+            .alert_tx
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
     }
 
     /// Set the `GeoIP` port for country-based reputation scoring.
@@ -335,7 +344,12 @@ impl DnsBlocklistAppService {
         pattern: &str,
         now_ns: u64,
     ) {
-        if let Some(ref tx) = self.alert_tx {
+        let tx = self
+            .alert_tx
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(ref tx) = tx {
             let severity = match action {
                 BlocklistAction::Block => Severity::High,
                 BlocklistAction::Alert => Severity::Medium,

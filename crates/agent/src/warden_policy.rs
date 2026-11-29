@@ -40,7 +40,9 @@ pub fn derive(config: &AgentConfig) -> WardenPolicy {
         } else {
             Vec::new()
         },
-        write_refusal: file_watch && config.file_watch.write_refusal.enabled,
+        // The refusal runs on its own switch, file watch or not, so the warden
+        // answers it on the same one.
+        write_refusal: config.file_watch.write_refusal.enabled,
         // The DLP probes, and the crypto-call probes the mass encryption
         // engine reads, which runs with the file watch.
         uprobe: config.dlp.enabled || file_watch,
@@ -199,6 +201,16 @@ mod tests {
         assert!(policy.canaries.is_empty());
         assert!(!policy.write_refusal);
         assert!(policy.routes.is_empty());
+    }
+
+    #[test]
+    fn the_write_refusal_is_answered_on_its_own_switch_without_the_file_watch() {
+        let policy = derive(&config(
+            "file_watch:\n  write_refusal:\n    enabled: true\n    route: fanotify\n    paths: [/srv/data]\n",
+        ));
+        assert!(policy.write_refusal);
+        assert!(!policy.file_watch);
+        assert!(policy.families().contains(&Family::WriteRefusal));
     }
 
     #[test]

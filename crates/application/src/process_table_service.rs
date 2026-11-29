@@ -15,7 +15,8 @@
 //! process something still descends from is kept apart, by the table, so the
 //! lineage of a flow survives the shell that launched it.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use domain::container::engine::{ContainerResolverEngine, ResolveOutcome, parse_cgroup_v2};
@@ -46,6 +47,20 @@ use crate::workload_policy_service::WorkloadPolicyService;
 /// within a second, and one pass after the burst names them all.
 const REFRESH_SETTLE: Duration = Duration::from_secs(1);
 
+/// How many parents the table never held are remembered between their
+/// forks. A shell that forks a child a second and started before the agent is
+/// read once, not once per child; past this many, the memo starts over.
+const UNHELD_PARENT_CAPACITY: usize = 1024;
+
+/// What `/proc` answered for a parent the table never held: what each of its
+/// children inherits.
+#[derive(Clone)]
+struct UnheldParent {
+    identity: ProcessIdentity,
+    exe_hash: Option<domain::process::digest::ExeHash>,
+    command_line: Option<String>,
+}
+
 /// The service behind the process table: one writer fed by the ring buffer,
 /// any number of readers behind the API.
 pub struct ProcessTableService {
@@ -64,6 +79,7 @@ pub struct ProcessTableService {
     ransom: Option<Arc<RansomService>>,
     metadata_changes: Option<watch::Receiver<u64>>,
     capture_command_line: bool,
+    unheld_parents: Mutex<HashMap<domain::process::entity::ProcessKey, UnheldParent>>,
 }
 
 impl ProcessTableService {
@@ -91,6 +107,7 @@ impl ProcessTableService {
             ransom: None,
             metadata_changes: None,
             capture_command_line,
+            unheld_parents: Mutex::new(HashMap::new()),
         }
     }
 
@@ -395,7 +412,7 @@ impl ProcessTableService {
             None
         };
         if let Some(parent) = unheld_parent {
-            self.read_unheld_parent(parent, &mut entry);
+            self.inherit_unheld_parent(parent, event.parent_start_ns, &mut entry);
         }
         if let Some(parent) = inherited {
             entry.identity = parent.identity;
@@ -431,6 +448,48 @@ impl ProcessTableService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_fork(entry);
         debug!(pid, "process table recorded a fork");
+    }
+
+    /// The executable and command line of a parent the table never held,
+    /// read once per parent: a parent whose start is known is remembered
+    /// until it exits, so its next child costs no read of `/proc` and no
+    /// digest of its binary.
+    fn inherit_unheld_parent(&self, parent: u32, start_ns: Option<u64>, entry: &mut ProcessEntry) {
+        let key = start_ns.map(|start_ns| domain::process::entity::ProcessKey {
+            pid: parent,
+            start_ns,
+        });
+        if let Some(key) = key
+            && let Some(known) = self
+                .unheld_parents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+        {
+            entry.identity = known.identity;
+            entry.exe_hash = known.exe_hash;
+            entry.command_line = known.command_line;
+            return;
+        }
+        self.read_unheld_parent(parent, entry);
+        if let Some(key) = key {
+            let mut memo = self
+                .unheld_parents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if memo.len() >= UNHELD_PARENT_CAPACITY {
+                memo.clear();
+            }
+            memo.insert(
+                key,
+                UnheldParent {
+                    identity: entry.identity.clone(),
+                    exe_hash: entry.exe_hash,
+                    command_line: entry.command_line.clone(),
+                },
+            );
+        }
     }
 
     /// The executable and command line of a parent the table never held,
@@ -479,6 +538,12 @@ impl ProcessTableService {
 
     fn record_exit(&self, event: &ProcessLifecycleEvent) {
         let pid = event.tgid;
+        if let Some(start_ns) = event.start_ns {
+            self.unheld_parents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&domain::process::entity::ProcessKey { pid, start_ns });
+        }
         // Read before the purge: the entry is what the rule is about, and
         // its ancestry is walked from the live pid.
         let ending = self
@@ -1348,6 +1413,46 @@ mod tests {
             Some("curl -u user:[redacted] https://example.test")
         );
         assert_eq!(child.parent_pid, Some(10));
+    }
+
+    /// Counts the reads it answers, so a test can tell how often `/proc`
+    /// was asked.
+    struct CountedReads(std::sync::atomic::AtomicUsize);
+    impl ProcessExecutableReader for CountedReads {
+        fn read_executable(&self, _pid: u32) -> Option<DlpExecutable> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            OnlyPid(10).read_executable(10)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parent_never_seen_is_read_once_for_all_its_children_until_it_exits() {
+        let reads = Arc::new(CountedReads(std::sync::atomic::AtomicUsize::new(0)));
+        let service = ProcessTableService::new(64, false)
+            .with_executables(Arc::clone(&reads) as Arc<dyn ProcessExecutableReader>);
+        for child in 11..21 {
+            let mut fork = lineage(exec(child, 2), 2, (10, 1));
+            fork.kind = ProcessEventKind::Fork;
+            service.apply(fork).await;
+            assert_eq!(
+                service.get(child).unwrap().identity.path(),
+                Some("/usr/sbin/smbd")
+            );
+        }
+        assert_eq!(reads.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let mut gone = exec(10, 9);
+        gone.kind = ProcessEventKind::Exit;
+        gone.start_ns = Some(1);
+        service.apply(gone).await;
+        let mut fork = lineage(exec(30, 10), 10, (10, 1));
+        fork.kind = ProcessEventKind::Fork;
+        service.apply(fork).await;
+        assert_eq!(
+            reads.0.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "a parent that exited is read again under its reused pid"
+        );
     }
 
     #[tokio::test]

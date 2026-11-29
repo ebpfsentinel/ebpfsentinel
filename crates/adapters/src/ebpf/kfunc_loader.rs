@@ -2277,6 +2277,53 @@ fn create_object_maps(
     Ok(out)
 }
 
+/// Pin again, under `pin_path`, the shareable maps of an object answered
+/// from what an earlier load kept.
+///
+/// A reload wipes the pin directory and the kept object is not created anew,
+/// so without this its maps would be pinned nowhere and the next object
+/// sharing one (cgroup-attribution writing `DLP_TASK_SOCKET` for uprobe-dlp)
+/// would create a copy of its own that nobody reads. A pin some other object
+/// made first is left alone and reported, since the kept program cannot be
+/// pointed at another map.
+pub(super) fn repin_kept_maps<'a>(
+    pin_path: &str,
+    maps: impl IntoIterator<Item = (&'a str, &'a OwnedFd, u32)>,
+) {
+    if std::fs::create_dir_all(pin_path).is_err() {
+        return;
+    }
+    for (name, fd, map_type) in maps {
+        if name.starts_with('.') || !is_shareable_map(map_type) {
+            continue;
+        }
+        let pin = format!("{}/{}", pin_path.trim_end_matches('/'), name);
+        if let Some(existing) = obj_get(&pin) {
+            if map_id(&existing) != map_id(fd) {
+                tracing::warn!(
+                    map = name,
+                    pin = %pin,
+                    "a kept map is shadowed by another object's pin: the objects sharing it \
+                     read different copies until the agent restarts"
+                );
+            }
+            continue;
+        }
+        if let Err(e) = obj_pin(fd.as_raw_fd(), &pin) {
+            tracing::warn!(map = name, error = %e, "kept map could not be pinned again");
+        }
+    }
+}
+
+fn map_id(fd: &OwnedFd) -> Option<u32> {
+    let dup = fd.try_clone().ok()?;
+    MapData::from_fd(dup)
+        .ok()?
+        .info()
+        .ok()
+        .map(|info| info.id())
+}
+
 /// True for the maps `aya_obj` makes of an object's `.rodata`, `.data` and
 /// `.bss` sections.
 fn is_data_section(def: &aya_obj::Map) -> bool {

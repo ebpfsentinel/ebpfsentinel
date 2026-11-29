@@ -221,7 +221,11 @@ start = seg.index("  rules:") + 1
 rules = "\n".join(seg[start:]) + "\n"
 config = open(config_path).read()
 assert config.count("  rules: []\n") == 1, "the fixture holds one empty rule list"
-open(config_path, "w").write(config.replace("  rules: []\n", "  rules:\n" + rules))
+# The agent owns the file in sticky /tmp: fs.protected_regular refuses
+# root an O_CREAT open of it, so it is rewritten in place without one.
+import os
+with os.fdopen(os.open(config_path, os.O_WRONLY | os.O_TRUNC), "w") as handle:
+    handle.write(config.replace("  rules: []\n", "  rules:\n" + rules))
 PY
     local k refused=0
     for k in $(seq 1 20); do

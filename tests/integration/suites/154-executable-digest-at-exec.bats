@@ -143,8 +143,10 @@ _table_hash() {
     local before pid
     before="$(_counter reused)"
     pid="$(_run_copy)"
-    _wait_counter_above reused "$before"
+    local rc=0
+    _wait_counter_above reused "$before" || rc=$?
     kill "$pid" 2>/dev/null || true
+    return "$rc"
 }
 
 @test "a rewrite drops the digest and the next exec carries the new bytes" {
@@ -152,6 +154,14 @@ _table_hash() {
     local dropped computed pid want got
     dropped="$(_counter invalidated)"
     computed="$(_counter computed)"
+    # The kernel refuses to write a file a process is running from: the
+    # copies the tests before started are gone first.
+    pkill -f -- "$PYCOPY" 2>/dev/null || true
+    local i
+    for i in $(seq 1 50); do
+        pgrep -f -- "$PYCOPY" >/dev/null || break
+        sleep 0.1
+    done
     printf 'ebpfsentinel-test-mark' >> "$PYCOPY"
     _wait_counter_above invalidated "$dropped"
 

@@ -1287,8 +1287,10 @@ impl RootRuntime {
 }
 
 /// The Docker API version every path the agent asks for carries; Podman
-/// serves the same compatible paths.
-pub const ROOT_RUNTIME_API_PREFIX: &str = "/v1.43";
+/// serves the same compatible paths. 1.44 is where both meet: Docker Engine 29
+/// answers anything older with 400, and Podman's compatible API reaches 1.44
+/// and refuses a version above the one it serves.
+pub const ROOT_RUNTIME_API_PREFIX: &str = "/v1.44";
 
 /// Whether `target`, the request target of a `GET` the agent wrote to a root
 /// runtime, is one the warden forwards. Six reads, and nothing else: the
@@ -2783,12 +2785,12 @@ mod tests {
     fn the_reads_the_agent_makes_reach_a_root_runtime() {
         for target in [
             "/_ping",
-            "/v1.43/containers/json",
-            "/v1.43/containers/0123abcdef/json",
-            "/v1.43/containers/web-1_a.b/json",
-            "/v1.43/networks?filters=%7B%22driver%22%3A%7B%22bridge%22%3Atrue%7D%7D",
-            "/v1.43/networks/bridge",
-            "/v1.43/events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D",
+            "/v1.44/containers/json",
+            "/v1.44/containers/0123abcdef/json",
+            "/v1.44/containers/web-1_a.b/json",
+            "/v1.44/networks?filters=%7B%22driver%22%3A%7B%22bridge%22%3Atrue%7D%7D",
+            "/v1.44/networks/bridge",
+            "/v1.44/events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D",
         ] {
             assert!(root_runtime_path_allowed(target), "{target}");
         }
@@ -2800,24 +2802,24 @@ mod tests {
             "",
             "/",
             "/containers/json",
-            "/v1.44/containers/json",
-            "/v1.43/containers/create",
-            "/v1.43/containers/abc/export",
-            "/v1.43/containers/abc/archive?path=/etc/shadow",
-            "/v1.43/containers/abc/logs",
-            "/v1.43/containers/../secrets/json",
-            "/v1.43/containers/%2e%2e/json",
-            "/v1.43/containers/abc/json?size=1",
-            "/v1.43/containers/abc/json/",
-            "/v1.43/images/json",
-            "/v1.43/secrets",
-            "/v1.43/networks/abc/connect",
-            "/v1.43/networks/abc?verbose=true",
-            "/v1.43/events?until=1#x",
-            "/v1.43/events?a=/b",
-            "/v1.43/exec/abc/start",
-            "/v1.43/swarm",
-            "/v1.43/_ping",
+            "/v1.43/containers/json",
+            "/v1.44/containers/create",
+            "/v1.44/containers/abc/export",
+            "/v1.44/containers/abc/archive?path=/etc/shadow",
+            "/v1.44/containers/abc/logs",
+            "/v1.44/containers/../secrets/json",
+            "/v1.44/containers/%2e%2e/json",
+            "/v1.44/containers/abc/json?size=1",
+            "/v1.44/containers/abc/json/",
+            "/v1.44/images/json",
+            "/v1.44/secrets",
+            "/v1.44/networks/abc/connect",
+            "/v1.44/networks/abc?verbose=true",
+            "/v1.44/events?until=1#x",
+            "/v1.44/events?a=/b",
+            "/v1.44/exec/abc/start",
+            "/v1.44/swarm",
+            "/v1.44/_ping",
         ] {
             assert!(!root_runtime_path_allowed(target), "{target}");
         }

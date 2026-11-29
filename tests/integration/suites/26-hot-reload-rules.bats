@@ -115,7 +115,11 @@ new_rules = [
     '\n',
 ]
 lines[insert_idx:insert_idx] = new_rules
-with open(sys.argv[1], 'w') as f:
+# Rewritten in place, never opened with O_CREAT: the file belongs to the
+# agent's user in a sticky /tmp, where fs.protected_regular refuses root an
+# O_CREAT open of it.
+import os
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC), 'w') as f:
     f.writelines(lines)
 " "$PREPARED_CONFIG"
 
@@ -181,8 +185,11 @@ with open(sys.argv[1], 'w') as f:
     # Back up valid config
     cp "$PREPARED_CONFIG" "${PREPARED_CONFIG}.bak"
 
-    # Corrupt the config with invalid YAML
-    echo ":::INVALID_YAML{{{{" >> "$PREPARED_CONFIG"
+    # Corrupt the config with invalid YAML. dd with nocreat, as every write to
+    # the config here: the file belongs to the agent's user in a sticky /tmp,
+    # where fs.protected_regular refuses root an O_CREAT open, which `>>` is.
+    echo ":::INVALID_YAML{{{{" |
+        dd of="$PREPARED_CONFIG" conv=nocreat,notrunc oflag=append status=none
 
     # In 2VM mode, update the remote config
     if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
@@ -223,7 +230,10 @@ with open(sys.argv[1], 'w') as f:
     fi
 
     # Restore valid config for subsequent tests
-    mv "${PREPARED_CONFIG}.bak" "$PREPARED_CONFIG"
+    # Copied back into the agent's file rather than moved over it, which would
+    # leave the config root's and unreadable to the agent.
+    dd if="${PREPARED_CONFIG}.bak" of="$PREPARED_CONFIG" conv=nocreat status=none
+    rm -f "${PREPARED_CONFIG}.bak"
 }
 
 @test "agent stays healthy after failed reload" {

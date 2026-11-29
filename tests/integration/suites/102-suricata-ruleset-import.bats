@@ -5,7 +5,7 @@
 # The suite asserts:
 #
 #   * The import report names the ruleset file, counts its three enabled
-#     rules, two of them compiled and one refused for `flowbits`, and the
+#     rules, two of them compiled and one refused for `asn1`, and the
 #     refused share it computed from them.
 #   * The compiled rules are detection rules the IDS lists, under the
 #     `suricata-<sid>` identifier.
@@ -43,8 +43,9 @@ setup_file() {
 # with a second content on another port.
 alert tcp any any -> any 4445 (msg:"suite ruleset probe"; flow:established,to_server; content:"SURICATA_PROBE"; nocase; classtype:misc-activity; sid:${CONTENT_SID}; rev:1;)
 alert tcp any any -> any 4447 (msg:"suite ruleset second"; flow:established,to_server; content:"alpha"; content:"omega"; distance:0; classtype:misc-activity; sid:${SECOND_SID}; rev:1;)
-# State carried between rules is not compiled, and is reported as refused.
-alert tcp any any -> any 4446 (msg:"suite ruleset flowbits"; flow:established,to_server; flowbits:isset,suite.seen; content:"FLOWBITS_PROBE"; classtype:misc-activity; sid:${REFUSED_SID}; rev:1;)
+# A keyword the inspection engine does not evaluate yet is not compiled, and
+# is reported as refused.
+alert tcp any any -> any 4446 (msg:"suite ruleset asn1"; flow:established,to_server; asn1:bitstring_overflow; content:"ASN1_PROBE"; classtype:misc-activity; sid:${REFUSED_SID}; rev:1;)
 RULES
     chmod 644 "${DATA_DIR}/suite.rules"
 
@@ -96,7 +97,7 @@ _alerts_for() {
         and (.rulesets[0].source | endswith("suite.rules"))
         and .rulesets[0].total == 3
         and .rulesets[0].compiled == 2
-        and ([.rulesets[0].refused_by_keyword[] | select(.keyword == "flowbits")][0].count) == 1
+        and ([.rulesets[0].refused_by_keyword[] | select(.keyword == "asn1")][0].count) == 1
         and (.rulesets[0].refused_share > 0.3 and .rulesets[0].refused_share < 0.4)
     ' >/dev/null || { echo "report: ${body}" >&2; return 1; }
 }
@@ -137,7 +138,7 @@ _alerts_for() {
 }
 
 @test "the refused rule raises nothing for the traffic it names" {
-    _send 4446 "FLOWBITS_PROBE"
+    _send 4446 "ASN1_PROBE"
     sleep 4
     [ "$(_alerts_for "suricata-${REFUSED_SID}")" -eq 0 ]
 }
