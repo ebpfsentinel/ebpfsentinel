@@ -6,7 +6,10 @@
 //! agent does, so it is refused: an agent that was taken over cannot collect a
 //! second delegation, a second group or a resolver socket it already holds.
 //! Capture sockets are asked for once per interface or pool slot at start-up,
-//! so they carry a ceiling rather than a single use.
+//! so they carry a ceiling rather than a single use. Each program the warden
+//! holds is handed over once, before the agent reads any input: a second hold
+//! of the same name from the same process is refused, so an agent taken over
+//! after it started reading cannot swap a held program for one of its own.
 //!
 //! The process is named by its pidfd, read off the connection with
 //! `SO_PEERPIDFD`, and identified by the pidfd's inode: the pidfs gives each
@@ -138,6 +141,8 @@ pub enum Handed {
     ResolverSocket { listen: SocketAddr, stream: bool },
     /// One capture socket.
     CaptureSocket,
+    /// The program held under this name of the held programs list.
+    HeldProgram(&'static str),
 }
 
 #[derive(Debug)]
@@ -148,6 +153,7 @@ struct Entry {
     write_refusal_group: bool,
     resolver: Vec<(SocketAddr, bool)>,
     capture: usize,
+    held: Vec<&'static str>,
 }
 
 impl Entry {
@@ -159,6 +165,7 @@ impl Entry {
             write_refusal_group: false,
             resolver: Vec::new(),
             capture: 0,
+            held: Vec::new(),
         })
     }
 
@@ -185,6 +192,15 @@ impl Entry {
                     ));
                 }
                 self.capture += 1;
+                Ok(())
+            }
+            Handed::HeldProgram(name) => {
+                if self.held.contains(&name) {
+                    return Err(format!(
+                        "the program {name:?} was already handed to the warden by this agent process"
+                    ));
+                }
+                self.held.push(name);
                 Ok(())
             }
         }
@@ -310,6 +326,22 @@ mod tests {
         assert!(err.contains("stream socket on 127.0.0.1:53"), "{err}");
         ledger.take(&peer, Handed::WriteRefusalGroup).unwrap();
         assert!(ledger.take(&peer, Handed::WriteRefusalGroup).is_err());
+    }
+
+    #[test]
+    fn each_held_program_is_handed_once() {
+        let (peer, _a, _b) = me();
+        let ledger = Ledger::new();
+        ledger
+            .take(&peer, Handed::HeldProgram("process_exec"))
+            .unwrap();
+        ledger
+            .take(&peer, Handed::HeldProgram("process_fork"))
+            .unwrap();
+        let err = ledger
+            .take(&peer, Handed::HeldProgram("process_exec"))
+            .unwrap_err();
+        assert!(err.contains("\"process_exec\" was already handed"), "{err}");
     }
 
     #[test]

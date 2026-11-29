@@ -18,8 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ebpfsentinel_warden_proto::{
-    Command, FIM_NO_WATCH, MAX_SHARE_SERVERS, PROTOCOL_VERSION, Response, TaskIdentity,
-    read_command, write_frame,
+    Command, FIM_NO_WATCH, PROTOCOL_VERSION, Response, TaskIdentity, read_command, write_frame,
 };
 
 use crate::fim_watch::FimWatch;
@@ -869,6 +868,10 @@ fn handed_once(cmd: &Command) -> Option<Handed> {
             stream: *stream,
         }),
         Command::PcapOpen { .. } => Some(Handed::CaptureSocket),
+        // A name the warden does not hold takes no record: the hold refuses it.
+        Command::HoldProgram { name } => {
+            ebpfsentinel_warden_proto::held_program(name).map(|p| Handed::HeldProgram(p.name))
+        }
         _ => None,
     }
 }
@@ -1072,10 +1075,7 @@ fn dispatch(cmd: &Command, host: &dyn HostOps, proc_root: &Path) -> Response {
             peer: served_peer::read(proc_root, *pid),
         },
         Command::ReadShareWriters { servers } => Response::ShareWriters {
-            pids: served_peer::share_writers(
-                proc_root,
-                &servers[..servers.len().min(MAX_SHARE_SERVERS)],
-            ),
+            pids: served_peer::share_writers(proc_root, servers),
         },
         Command::PacketSockets => Response::PacketSockets {
             sockets: packet_sockets::scan(proc_root),
@@ -1561,6 +1561,63 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(
             resp,
+            Response::TcxChain {
+                prog_ids: vec![41, 7]
+            }
+        );
+    }
+
+    #[test]
+    fn a_program_is_held_once_per_agent_process() {
+        // The first hold of a listed name is answered by the hold itself (the
+        // descriptor here is no program, so the type check refuses it); the
+        // second is refused before it reaches the hold, whatever it carries,
+        // and the connection stays in step.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let handle = run_server(server, None);
+        hello(&mut client);
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            write_frame(
+                &mut client,
+                &Command::HoldProgram {
+                    name: "process_exec".into(),
+                },
+            )
+            .unwrap();
+            let program = std::fs::File::open("/dev/null").unwrap();
+            assert!(crate::send_fd(client.as_raw_fd(), program.as_raw_fd()));
+            let resp: Response = read_frame(&mut client).unwrap();
+            answers.push(resp);
+        }
+        write_frame(
+            &mut client,
+            &Command::TcxChain {
+                iface: "eth0".into(),
+                egress: false,
+            },
+        )
+        .unwrap();
+        let after: Response = read_frame(&mut client).unwrap();
+        drop(client);
+        handle.join().unwrap();
+        match &answers[0] {
+            Response::Error { message } => {
+                assert!(!message.contains("already handed"), "{message}");
+            }
+            other => panic!("expected the hold's own answer, got {other:?}"),
+        }
+        match &answers[1] {
+            Response::Error { message } => {
+                assert!(
+                    message.contains("\"process_exec\" was already handed"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            after,
             Response::TcxChain {
                 prog_ids: vec![41, 7]
             }

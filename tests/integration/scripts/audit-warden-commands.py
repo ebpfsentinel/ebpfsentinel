@@ -16,6 +16,11 @@ each:
   integration tests under `crates/warden/tests`) name `Command::<Variant>`?
   A command no test names carries a `gap` under `[untested]`.
 
+A reason that claims a fence (the command is handed `once`, `refuses` or is
+`refused` something, is `capped` or held to a `ceiling`) names a test of the
+warden that proves it, by its function name: the claim is then read where it
+is checked, not taken on the reason's word.
+
 Every line carries exactly one of `reason` or `gap`; a line for a command
 the scan already settles, or that no longer exists, is stale. The number of
 `gap` lines equals `gap_ceiling`.
@@ -36,6 +41,7 @@ MANIFEST = ROOT / "tests/integration/warden-commands.toml"
 GATE = "ebpfsentinel/warden-commands"
 FLOOR = 40
 RANK = ["scan", "reason", "gap"]
+FENCE_CLAIM = re.compile(r"\b(once|refuses|refused|capped|ceiling)\b")
 
 
 def fail(problems: list[str]) -> None:
@@ -96,6 +102,19 @@ def tested() -> set[str]:
     return named
 
 
+def test_names() -> set[str]:
+    """The function names of every warden test."""
+    names: set[str] = set()
+    for path in sorted((WARDEN / "src").rglob("*.rs")):
+        text = path.read_text()
+        cut = text.find("#[cfg(test)]")
+        if cut >= 0:
+            names.update(re.findall(r"\bfn (\w+)", without_comments(text[cut:])))
+    for path in sorted((WARDEN / "tests").rglob("*.rs")):
+        names.update(re.findall(r"\bfn (\w+)", without_comments(path.read_text())))
+    return names
+
+
 def main() -> None:
     proto = PROTO.read_text()
     inventory = commands(proto)
@@ -128,6 +147,14 @@ def main() -> None:
                 gaps += 1
             else:
                 reasons[f"{table}.{name}"] = line["reason"]
+
+    proofs = test_names()
+    for key, reason in sorted(reasons.items()):
+        claim = FENCE_CLAIM.search(reason)
+        if claim and not proofs & set(re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", reason)):
+            problems.append(
+                f"[{key}] claims a fence ({claim[1]!r}) and names no warden test proving it"
+            )
 
     by_scan = by_reason = by_gap = 0
     for name in inventory:

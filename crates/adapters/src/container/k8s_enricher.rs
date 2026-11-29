@@ -24,7 +24,7 @@ use kube::{
     Api, Client,
     runtime::watcher::{self, Event},
 };
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -33,7 +33,7 @@ use domain::container::entity::{
 };
 use domain::container::error::ContainerError;
 use domain::coverage::PodSubject;
-use ports::secondary::metadata_enricher_port::{MetadataEnricher, NamespaceHook};
+use ports::secondary::metadata_enricher_port::MetadataEnricher;
 use ports::secondary::pod_coverage_port::PodInventoryPort;
 
 /// Prefixes used by the CRI in `containerID` strings.
@@ -369,7 +369,6 @@ pub struct K8sEnricherMetrics {
 pub struct KubernetesEnricher {
     cache: Arc<PodCache>,
     available: AtomicBool,
-    namespace_hook: Mutex<Option<Arc<dyn NamespaceHook>>>,
     metrics: Arc<K8sEnricherMetrics>,
 }
 
@@ -378,7 +377,6 @@ impl KubernetesEnricher {
         Self {
             cache: Arc::new(PodCache::new()),
             available: AtomicBool::new(false),
-            namespace_hook: Mutex::new(None),
             metrics: Arc::new(K8sEnricherMetrics::default()),
         }
     }
@@ -387,7 +385,6 @@ impl KubernetesEnricher {
         Self {
             cache,
             available: AtomicBool::new(true),
-            namespace_hook: Mutex::new(None),
             metrics: Arc::new(K8sEnricherMetrics::default()),
         }
     }
@@ -398,10 +395,6 @@ impl KubernetesEnricher {
 
     pub fn cache(&self) -> Arc<PodCache> {
         Arc::clone(&self.cache)
-    }
-
-    pub async fn set_namespace_hook(&self, hook: Arc<dyn NamespaceHook>) {
-        *self.namespace_hook.lock().await = Some(hook);
     }
 
     fn is_k8s_runtime(runtime: ContainerRuntime) -> bool {
@@ -453,10 +446,6 @@ impl MetadataEnricher for KubernetesEnricher {
             self.metrics.misses_total.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
-        // Fire the namespace hook (best-effort - enterprise multi-tenancy).
-        if let Some(hook) = self.namespace_hook.lock().await.as_ref() {
-            let _ = hook.on_namespace_resolved(&pod.namespace);
-        }
         let namespace_labels = self.cache.namespace_labels(&pod.namespace).await;
         let metadata = pod.to_metadata(container_id, namespace_labels.as_ref());
         Ok(Some(ContainerMetadata::Kubernetes(metadata)))
@@ -916,36 +905,6 @@ mod tests {
         };
         assert!(e.enrich(&info).await.unwrap().is_none());
         assert_eq!(e.metrics.misses_total.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn namespace_hook_invoked_on_hit() {
-        use std::sync::Mutex as StdMutex;
-
-        struct CaptureHook(Arc<StdMutex<Vec<String>>>);
-        impl NamespaceHook for CaptureHook {
-            fn on_namespace_resolved(&self, namespace: &str) -> Option<String> {
-                self.0.lock().unwrap().push(namespace.to_string());
-                None
-            }
-        }
-
-        let captured = Arc::new(StdMutex::new(Vec::new()));
-        let hook = Arc::new(CaptureHook(Arc::clone(&captured)));
-
-        let cache = Arc::new(PodCache::new());
-        let p = pod("uid-1", "app", "prod", "n", &[("app", "containerd://abc")]);
-        cache.upsert(pod_info_from(&p).unwrap()).await;
-        let e = KubernetesEnricher::with_cache(cache);
-        e.set_namespace_hook(hook).await;
-        let info = ContainerInfo::Container {
-            container_id: "abc".into(),
-            runtime: ContainerRuntime::Containerd,
-            cgroup_path: "/".into(),
-            pid: 1,
-        };
-        e.enrich(&info).await.unwrap();
-        assert_eq!(captured.lock().unwrap().as_slice(), &["prod".to_string()]);
     }
 
     #[test]

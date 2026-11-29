@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
+use ebpfsentinel_warden_proto::MAX_SHARE_SERVERS;
+
 /// The ports a file service listens on: SMB, the `NetBIOS` session, NFS.
 const FILE_SERVICE_PORTS: [u16; 3] = [445, 139, 2049];
 
@@ -43,11 +45,13 @@ pub fn read(proc_root: &Path, pid: u32) -> Option<IpAddr> {
 
 /// Every process in the procfs at `proc_root` holding an established
 /// connection to a file-service port of one of `servers`, lowest pid first.
+/// Only the first [`MAX_SHARE_SERVERS`] servers are read.
 ///
 /// The TCP tables are read once per network namespace rather than once per
 /// process, since every process of a namespace reads the same ones.
 #[must_use]
 pub fn share_writers(proc_root: &Path, servers: &[IpAddr]) -> Vec<u32> {
+    let servers = &servers[..servers.len().min(MAX_SHARE_SERVERS)];
     if servers.is_empty() {
         return Vec::new();
     }
@@ -300,6 +304,15 @@ mod tests {
         std::fs::copy(root.path().join("7/net/tcp"), decoy.join("net/tcp")).expect("tcp");
         assert_eq!(share_writers(root.path(), &[IpAddr::V4(share)]), vec![7]);
         assert!(share_writers(root.path(), &[]).is_empty());
+
+        // A share named past the ceiling is not read.
+        let mut past: Vec<IpAddr> = (0..MAX_SHARE_SERVERS)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(192, 0, 2, u8::try_from(i).expect("small"))))
+            .collect();
+        past.push(IpAddr::V4(share));
+        assert!(share_writers(root.path(), &past).is_empty());
+        past.swap(0, MAX_SHARE_SERVERS);
+        assert_eq!(share_writers(root.path(), &past), vec![7]);
     }
 
     #[test]

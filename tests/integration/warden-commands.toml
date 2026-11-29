@@ -8,10 +8,10 @@ gap_ceiling = 0
 reason = "the version handshake, carrying the version and nothing else"
 
 [unfenced.Delegate]
-reason = "the bpffs delegation every agent loads its datapath with, and the serial of the read-only loader keyring the kernel checks its signed loads against, and whether the guard holding token loads to that keyring is attached, handed once per agent process by the ledger"
+reason = "the bpffs delegation every agent loads its datapath with, and the serial of the read-only loader keyring the kernel checks its signed loads against, and whether the guard holding token loads to that keyring is attached, handed once per agent process by the ledger (handed.rs two_connections_of_one_process_are_one_peer)"
 
 [unfenced.PcapOpen]
-reason = "a capture socket from the pool opened at start, handed up to the per-process ceiling of the ledger"
+reason = "a capture socket from the pool opened at start, handed up to the per-process ceiling of the ledger (handed.rs capture_sockets_stop_at_the_ceiling)"
 
 [unfenced.ConntrackDump]
 reason = "the conntrack table read by flow attribution on every host"
@@ -29,7 +29,7 @@ reason = "attaches the agent's own program, received as a descriptor, to a cgrou
 reason = "read-only: the program ids on one interface's TCX hook, which the agent's namespace cannot query"
 
 [unfenced.AttachTcxInNetns]
-reason = "attaches the agent's own program in a pod's network namespace; the handler refuses the host's namespace, the warden's own and a pid outside a pod"
+reason = "attaches the agent's own program in a pod's network namespace; the handler refuses the host's namespace, the warden's own and a pid outside a pod (server.rs a_namespace_attach_outside_a_pod_is_refused_over_the_wire, netns_tcx_ops.rs a_pod_process_sharing_the_host_namespace_is_refused)"
 
 [unfenced.ReadExecutable]
 reason = "read-only: the executable behind a pid, named on every alert that carries a process"
@@ -44,7 +44,7 @@ reason = "read-only: two link targets the process detection weighs"
 reason = "read-only: the client a file-service process serves, for attribution of a write over a share"
 
 [unfenced.ReadShareWriters]
-reason = "read-only: the processes connected to a file-service port of the named servers, capped by MAX_SHARE_SERVERS"
+reason = "read-only: the processes connected to a file-service port of the named servers, capped by MAX_SHARE_SERVERS (served_peer.rs the_processes_connected_to_a_named_share_are_listed)"
 
 [unfenced.OpenerReadings]
 reason = "read-only: what a thread blocked on a permission event is opening; answers nothing unless a permission event is pending"
@@ -68,10 +68,10 @@ reason = "hands a restarted agent the link it pinned, by a checked name in the w
 reason = "removes pins from the warden's own pin directory only, by checked names; the uninstall and a datapath swap use it"
 
 [unfenced.HoldProgram]
-reason = "the agent hands over its kernel-reading programs once, before it reads any input; the warden keeps one only under a name listed in warden-proto and with the type listed for it"
+reason = "the agent hands over its kernel-reading programs once, before it reads any input, and the warden refuses a second hold of a name from the same agent process (handed.rs each_held_program_is_handed_once, server.rs a_program_is_held_once_per_agent_process); it keeps one only under a name listed in warden-proto and with the type listed for it"
 
 [unfenced.AttachHeld]
-reason = "the family is the held program's own: none for the raw tracepoints, whose one target is compiled into the warden, uprobe for the TLS kprobes, so the scan's arm-by-arm reading does not see it; the policy refuses the uprobe ones with the uprobe family off"
+reason = "the family is the held program's own: none for the raw tracepoints, whose one target is compiled into the warden, uprobe for the TLS kprobes, so the scan's arm-by-arm reading does not see it; the policy refuses the uprobe ones with the uprobe family off (policy.rs every_family_is_refused_by_an_empty_policy)"
 
 [unfenced.ArmLoadGuard]
 reason = "attaches the warden's own guard on program loads, read before it confined itself; it narrows what a token may load and widens nothing, and a second ask answers the same state"
