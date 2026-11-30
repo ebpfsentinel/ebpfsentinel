@@ -33,8 +33,9 @@ pub struct RouteFence {
     pub gateway: IpAddr,
 }
 
-/// A gateway health probe the Multi-WAN monitor may send: an ICMP echo to
-/// `target` out of `interface` (empty for an unbound probe).
+/// A health probe the agent may have sent: an ICMP echo to `target` out of
+/// `interface`, a Multi-WAN gateway on its own interface or a load-balancer
+/// backend unbound (empty), by whichever interface the route picks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeFence {
@@ -73,7 +74,8 @@ pub struct WardenPolicy {
     /// The default routes the Multi-WAN failover may install; none turns
     /// routing off.
     pub routes: Vec<RouteFence>,
-    /// The ICMP gateway probes the Multi-WAN monitor may send.
+    /// The ICMP probes the Multi-WAN monitor and the load-balancer backend
+    /// checks may send.
     pub probes: Vec<ProbeFence>,
     /// The VIPs the announcer may claim; none turns announcing off.
     pub announces: Vec<AnnounceFence>,
@@ -311,7 +313,7 @@ impl WardenPolicy {
         } else {
             Err(Refusal::fence(
                 family,
-                format!("{target} on {iface} is not a configured gateway probe"),
+                format!("{target} on {iface} is not a configured health probe"),
             ))
         }
     }
@@ -633,6 +635,22 @@ mod tests {
         assert_eq!(policy.families(), vec![Family::Routing]);
         assert_eq!(policy.check(&probe("wan1", "192.0.2.1")), Ok(()));
         assert!(policy.check(&route("wan1", "192.0.2.1")).is_err());
+    }
+
+    #[test]
+    fn an_unbound_backend_probe_is_served_unbound_only() {
+        let policy = WardenPolicy {
+            probes: vec![ProbeFence {
+                interface: String::new(),
+                target: "10.0.0.11".parse().expect("ip"),
+            }],
+            ..WardenPolicy::default()
+        };
+        assert_eq!(policy.check(&probe("", "10.0.0.11")), Ok(()));
+        // Bound to an interface it would test that link, not the backend the
+        // policy named, so it is refused.
+        assert!(policy.check(&probe("eth0", "10.0.0.11")).is_err());
+        assert!(policy.check(&probe("", "10.0.0.12")).is_err());
     }
 
     #[test]

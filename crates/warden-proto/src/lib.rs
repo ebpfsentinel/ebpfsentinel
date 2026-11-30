@@ -1239,10 +1239,11 @@ pub enum Command {
         settings: Vec<(ConntrackSysctl, u64)>,
     },
     /// Send one ICMP echo request to `target` out of `iface` and wait at most
-    /// `timeout_ms` for its reply (Multi-WAN gateway health). Answered `Ok`
-    /// when the reply came back, `Error` otherwise. The agent cannot do it
-    /// from its user namespace: neither a raw nor a ping socket is granted
-    /// there. The warden serves only the targets the policy names per
+    /// `timeout_ms` for its reply (Multi-WAN gateway and load-balancer
+    /// backend health). Answered `Ok` when the reply came back, `Error`
+    /// otherwise. The agent cannot do it from its user namespace: neither a
+    /// raw nor a ping socket is granted there. The warden serves only the
+    /// targets the policy names per interface, a backend under the empty
     /// interface.
     IcmpProbe {
         /// Interface the probe leaves by, empty for whichever the route picks.
@@ -1701,7 +1702,8 @@ pub enum Response {
 /// tears flows out of, and the attaches of the agent's own verified programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Family {
-    /// `RouteAdd`, `IcmpProbe`: the Multi-WAN gateways.
+    /// `RouteAdd`, `IcmpProbe`: the Multi-WAN gateways and the
+    /// load-balancer backends checked by ICMP.
     Routing,
     /// `ArpAnnounce`: the load balancer's VIP announcer.
     Neighbour,

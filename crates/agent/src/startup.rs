@@ -4795,6 +4795,61 @@ impl EbpfState {
     }
 }
 
+/// One ICMP echo to a load-balancer backend, true when it answered. A
+/// rootless agent hands it to its warden, which sends it out of whichever
+/// interface the route to the backend picks and only to a backend its
+/// policy names; an agent holding its own privileges runs `ping`.
+async fn lb_backend_echo(
+    warden: Option<&Arc<adapters::warden::icmp_probe::WardenIcmpProbe>>,
+    addr: std::net::IpAddr,
+    timeout: Duration,
+    service_id: &str,
+    backend_id: &str,
+) -> bool {
+    let target = addr.to_string();
+    if let Some(warden) = warden {
+        let warden = Arc::clone(warden);
+        return match crate::brokered::brokered_within(
+            "load balancer ICMP probe",
+            timeout + Duration::from_secs(3),
+            move || warden.probe("", &target, timeout),
+        )
+        .await
+        {
+            Ok(Ok(())) => true,
+            // A missing reply is what a probe is for; a refusal by the
+            // warden's policy is a configuration to fix, and says so.
+            Ok(Err(e)) if e.to_string().contains("no echo reply") => {
+                tracing::debug!(error = %e, service = service_id, backend = backend_id, "load balancer ICMP probe unanswered");
+                false
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, service = service_id, backend = backend_id, "load balancer ICMP probe failed");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, service = service_id, backend = backend_id, "load balancer ICMP probe not answered");
+                false
+            }
+        };
+    }
+    let secs = timeout.as_secs().max(1).to_string();
+    // `--` terminates option parsing; the target is a parsed IP either way.
+    let mut probe = tokio::process::Command::new("ping");
+    probe
+        .args(["-c", "1", "-W", &secs, "--", &target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Same two reasons as the WAN probe: `-W` does not bound the process,
+        // and a dropped handle leaves the child running unless this is set.
+        // One backend per interval is one orphan per interval.
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(timeout + Duration::from_secs(1), probe.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
 /// Start the probes that keep the health the routing and load-balancer
 /// services report true: each WAN gateway with a health check is probed on
 /// its own interval, and a critical `WAN_ALL_DOWN` alert is raised into
@@ -5080,6 +5135,11 @@ pub async fn spawn_health_probes(
                 .unwrap_or(10);
             let backend_count: usize = probe_specs.iter().map(|(_, _, b)| b.len()).sum();
             let service_count = probe_specs.len();
+            // Same reason as the WAN probe: a rootless agent cannot send an
+            // echo, its warden does, out of whichever interface the route to
+            // the backend picks.
+            let warden_probe = warden_sock_from_env()
+                .map(|sock| Arc::new(adapters::warden::icmp_probe::WardenIcmpProbe::new(sock)));
             tokio::spawn(async move {
                 use domain::routing::entity::HealthCheckProto;
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
@@ -5105,30 +5165,14 @@ pub async fn spawn_health_probes(
                                     )
                                 }
                                 HealthCheckProto::Icmp => {
-                                    let secs = timeout.as_secs().max(1).to_string();
-                                    let target = addr.to_string();
-                                    // `--` terminates option parsing; the
-                                    // target is a parsed IP either way.
-                                    let mut probe = tokio::process::Command::new("ping");
-                                    probe
-                                        .args(["-c", "1", "-W", &secs, "--", &target])
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        // Same two reasons as the WAN probe:
-                                        // `-W` does not bound the process, and
-                                        // a dropped handle leaves the child
-                                        // running unless this is set. One
-                                        // backend per interval is one orphan
-                                        // per interval.
-                                        .kill_on_drop(true);
-                                    matches!(
-                                        tokio::time::timeout(
-                                            timeout + std::time::Duration::from_secs(1),
-                                            probe.status()
-                                        )
-                                        .await,
-                                        Ok(Ok(status)) if status.success()
+                                    lb_backend_echo(
+                                        warden_probe.as_ref(),
+                                        *addr,
+                                        timeout,
+                                        service_id,
+                                        backend_id,
                                     )
+                                    .await
                                 }
                             };
 

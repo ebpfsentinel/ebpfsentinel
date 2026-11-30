@@ -86,19 +86,17 @@ fn routes(config: &AgentConfig) -> Vec<RouteFence> {
         .collect()
 }
 
-/// Every ICMP health check a configured WAN gateway names, out of its
-/// interface: the agent cannot send an echo from its user namespace, so the
-/// warden sends it, to these targets only. A target that is not an IP
-/// literal is left out, and its probe is refused.
+/// Every ICMP health check the configuration names: the agent cannot send an
+/// echo from its user namespace, so the warden sends it, to these targets
+/// only. A WAN gateway's check leaves by the gateway's own interface. A
+/// load-balancer backend's check has no interface of its own: it leaves by
+/// whichever the kernel's route to the backend picks, the way the agent's
+/// own `ping` did, so its fence names the backend and an empty interface.
+/// A target that is not an IP literal is left out, and its probe is refused.
 fn probes(config: &AgentConfig) -> Vec<ProbeFence> {
-    if !config.routing.enabled {
-        return Vec::new();
-    }
-    config
-        .routing
-        .gateways
-        .iter()
-        .filter_map(|g| {
+    let mut fences = Vec::new();
+    if config.routing.enabled {
+        fences.extend(config.routing.gateways.iter().filter_map(|g| {
             let hc = g.health_check.as_ref()?;
             if !hc.protocol.eq_ignore_ascii_case("icmp") {
                 return None;
@@ -107,8 +105,33 @@ fn probes(config: &AgentConfig) -> Vec<ProbeFence> {
                 interface: g.interface.clone(),
                 target: hc.target.trim().parse::<IpAddr>().ok()?,
             })
-        })
-        .collect()
+        }));
+    }
+    if config.loadbalancer.enabled {
+        for service in &config.loadbalancer.services {
+            let Some(hc) = service.health_check.as_ref() else {
+                continue;
+            };
+            if !hc.protocol.eq_ignore_ascii_case("icmp") {
+                continue;
+            }
+            for backend in &service.backends {
+                let Ok(target) = backend.addr.trim().parse::<IpAddr>() else {
+                    continue;
+                };
+                let fence = ProbeFence {
+                    interface: String::new(),
+                    target,
+                };
+                // Two services behind one backend probe it once each, under
+                // one fence.
+                if !fences.contains(&fence) {
+                    fences.push(fence);
+                }
+            }
+        }
+    }
+    fences
 }
 
 /// The VIPs on the announce interface, when this node announces at all.
@@ -226,6 +249,36 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_load_balancer_icmp_check_fences_each_backend_on_the_route_interface() {
+        let policy = derive(&config(
+            "loadbalancer:\n  enabled: true\n  services:\n    - id: web\n      name: web\n      listen_port: 80\n      backends:\n        - id: a\n          addr: 10.0.0.11\n          port: 8080\n        - id: b\n          addr: 2001:db8::12\n          port: 8080\n      health_check:\n        protocol: icmp\n    - id: api\n      name: api\n      listen_port: 443\n      backends:\n        - id: a\n          addr: 10.0.0.11\n          port: 8443\n      health_check:\n        protocol: ICMP\n    - id: db\n      name: db\n      listen_port: 5432\n      backends:\n        - id: c\n          addr: 10.0.0.13\n          port: 5432\n      health_check:\n        protocol: tcp\n",
+        ));
+        assert_eq!(
+            policy.probes,
+            vec![
+                ProbeFence {
+                    interface: String::new(),
+                    target: "10.0.0.11".parse().expect("ip"),
+                },
+                ProbeFence {
+                    interface: String::new(),
+                    target: "2001:db8::12".parse().expect("ip"),
+                },
+            ]
+        );
+        assert!(policy.families().contains(&Family::Routing));
+        assert!(policy.routes.is_empty(), "a backend probe adds no route");
+    }
+
+    #[test]
+    fn a_disabled_load_balancer_fences_no_backend() {
+        let policy = derive(&config(
+            "loadbalancer:\n  enabled: false\n  services:\n    - id: web\n      name: web\n      listen_port: 80\n      backends:\n        - id: a\n          addr: 10.0.0.11\n          port: 8080\n      health_check:\n        protocol: icmp\n",
+        ));
+        assert!(policy.probes.is_empty());
     }
 
     #[test]
