@@ -414,9 +414,12 @@ fn assert_threatintel(family: Family, listing: Listing, slot: char, reads: u32, 
         .program_fd_owned("tc_threatintel")
         .expect("tc_threatintel entry program");
     match prog_test_run::run(borrow(&fd), &packet, 1) {
-        Ok(outcome) => assert_eq!(
-            outcome.retval, want,
-            "{family:?} {listing:?} in slot {slot}, selector {reads}"
+        // The program hands a pass on as `TCX_NEXT` (-1, read back as
+        // `u32::MAX`) so the programs after it on the hook still run.
+        Ok(outcome) => assert!(
+            outcome.retval == want || (want == TC_ACT_OK && outcome.retval == u32::MAX),
+            "{family:?} {listing:?} in slot {slot}, selector {reads}: want {want}, got {}",
+            outcome.retval
         ),
         Err(e) => {
             assert!(e.is_unavailable(), "tc_threatintel could not be run: {e}");

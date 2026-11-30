@@ -215,7 +215,7 @@ jobs:
           rm -f /tmp/grpcurl.tar.gz
 
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y jq openssl
+        run: sudo apt-get update && sudo apt-get install -y jq openssl stress-ng
 
       - name: Generate TLS certificates
         run: bash tests/integration/scripts/generate-certs.sh
