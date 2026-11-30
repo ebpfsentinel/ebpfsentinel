@@ -96,7 +96,10 @@ Vagrant.configure(VAGRANTFILE_API_VERSION) do |config|
       # usually stale (and here was still pre-BTF), and rsync --delete would
       # push it over whatever the VM staged, so the image silently ships an
       # older datapath than the code under test. The VM stages its own.
-      rsync__exclude: [".git/", "target/", "node_modules/", ".vagrant/", "ebpf-out/"]
+      rsync__exclude: [".git/", "target/", "node_modules/", ".vagrant/", "ebpf-out/"],
+      # Sent when the content differs, timed on the node: a host time older
+      # than the last build there would leave cargo reusing a stale artifact.
+      rsync__args: ["--verbose", "--archive", "--no-times", "--checksum", "--delete", "-z", "--copy-links"]
 
     # VirtualBox provider (default)
     agent.vm.provider "virtualbox" do |vb|
@@ -608,7 +611,10 @@ UNIT
       # usually stale (and here was still pre-BTF), and rsync --delete would
       # push it over whatever the VM staged, so the image silently ships an
       # older datapath than the code under test. The VM stages its own.
-      rsync__exclude: [".git/", "target/", "node_modules/", ".vagrant/", "ebpf-out/"]
+      rsync__exclude: [".git/", "target/", "node_modules/", ".vagrant/", "ebpf-out/"],
+      # Sent when the content differs, timed on the node: a host time older
+      # than the last build there would leave cargo reusing a stale artifact.
+      rsync__args: ["--verbose", "--archive", "--no-times", "--checksum", "--delete", "-z", "--copy-links"]
 
     # VirtualBox provider (default)
     attacker.vm.provider "virtualbox" do |vb|
@@ -860,7 +866,10 @@ NETPLAN
       # usually stale (and here was still pre-BTF), and rsync --delete would
       # push it over whatever the VM staged, so the image silently ships an
       # older datapath than the code under test. The VM stages its own.
-      rsync__exclude: [".git/", "target/", "node_modules/", ".vagrant/", "ebpf-out/"]
+      rsync__exclude: [".git/", "target/", "node_modules/", ".vagrant/", "ebpf-out/"],
+      # Sent when the content differs, timed on the node: a host time older
+      # than the last build there would leave cargo reusing a stale artifact.
+      rsync__args: ["--verbose", "--archive", "--no-times", "--checksum", "--delete", "-z", "--copy-links"]
 
       backend.vm.provider "virtualbox" do |vb|
         vb.memory = 1024
