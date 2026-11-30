@@ -9,6 +9,7 @@ use domain::ips::engine::IpsEngine;
 use domain::ips::entity::{
     BlacklistEntry, EnforcementAction, IpsPolicy, PersistedBlock, WhitelistEntry,
 };
+use domain::ips::error::IpsError;
 use ebpf_common::firewall::{ACTION_DROP, ACTION_REJECT, FirewallLpmEntryV4, FirewallLpmEntryV6};
 use ports::secondary::geoip_port::GeoIpPort;
 use ports::secondary::lpm_coordinator_port::LpmCoordinatorPort;
@@ -196,20 +197,47 @@ impl IpsAppService {
     /// Manually add an IP to the blacklist.
     ///
     /// The entry is pushed to the firewall LPM Trie as a host route, so the
-    /// kernel drops the source without waiting for a userspace verdict.
+    /// kernel drops the source without waiting for a userspace verdict. When
+    /// the datapath refuses the route, the entry is taken back out of the
+    /// blacklist and the refusal is returned as
+    /// [`IpsError::EnforcementFailed`]: a block the kernel does not hold is
+    /// not reported as a block.
     pub fn add_to_blacklist(
         &self,
         ip: IpAddr,
         reason: String,
         ttl: Duration,
-    ) -> Result<(), DomainError> {
-        self.engine
-            .add_to_blacklist(ip, reason, false, ttl)
-            .map_err(DomainError::from)?;
+    ) -> Result<(), IpsError> {
+        self.engine.add_to_blacklist(ip, reason, false, ttl)?;
+        if let Err(e) = self.install_host_route(ip) {
+            if let Err(rollback) = self.engine.remove_from_blacklist(&ip) {
+                tracing::warn!(%ip, "IPS blacklist: refused entry could not be taken back: {rollback}");
+            }
+            tracing::warn!(addr = %ip, "IPS blacklist: datapath refused the entry: {e}");
+            return Err(IpsError::EnforcementFailed(format!(
+                "the datapath refused the host route for {ip}: {e}"
+            )));
+        }
         self.update_blacklist_metric();
-        self.apply_enforcements(&[EnforcementAction::BlacklistIp { ip, ttl }]);
         self.write_down(ip);
         tracing::info!(%ip, "IPS blacklist entry added");
+        Ok(())
+    }
+
+    /// Install the host route that drops `ip`, when the IPS enforces and a
+    /// firewall is loaded. In alert mode, or before a firewall is attached,
+    /// there is nothing to install and nothing can be refused.
+    fn install_host_route(&self, ip: IpAddr) -> Result<(), DomainError> {
+        let Some(ref coordinator) = self.lpm_coordinator else {
+            return Ok(());
+        };
+        if self.mode != DomainMode::Block {
+            tracing::debug!("IPS in alert mode: enforcement recorded but not installed");
+            return Ok(());
+        }
+        let (v4, v6) = Self::ip_to_lpm_entries(ip, host_prefix_len(ip), ACTION_DROP);
+        coordinator.insert_entries("ips", &v4, &v6)?;
+        tracing::info!(addr = %ip, "IPS blacklist: injected LPM entry");
         Ok(())
     }
 
@@ -526,6 +554,7 @@ impl ports::secondary::ips_blacklist_port::IpsBlacklistPort for IpsBlacklistAdap
     ) -> Result<(), DomainError> {
         let svc = self.inner.load();
         svc.add_to_blacklist(ip, reason, ttl)
+            .map_err(DomainError::from)
     }
 
     fn remove_from_blacklist(&self, ip: &IpAddr) -> Result<(), DomainError> {
@@ -1057,6 +1086,79 @@ mod tests {
 
         let inserted = coordinator.inserted.lock().expect("lock");
         assert_eq!(*inserted, vec![(32, [203, 0, 113, 5])]);
+    }
+
+    /// A datapath whose LPM tries refuse every insert, as a full map does.
+    struct RefusingCoordinator;
+
+    impl LpmCoordinatorPort for RefusingCoordinator {
+        fn replace_source_entries(
+            &self,
+            _source: &str,
+            _src_v4: &[FirewallLpmEntryV4],
+            _dst_v4: &[FirewallLpmEntryV4],
+            _src_v6: &[FirewallLpmEntryV6],
+            _dst_v6: &[FirewallLpmEntryV6],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn insert_entries(
+            &self,
+            _source: &str,
+            _src_v4: &[FirewallLpmEntryV4],
+            _src_v6: &[FirewallLpmEntryV6],
+        ) -> Result<(), DomainError> {
+            Err(DomainError::EngineError(
+                "LPM insert failed: No space left on device".to_string(),
+            ))
+        }
+
+        fn remove_entries(
+            &self,
+            _source: &str,
+            _src_v4: &[FirewallLpmEntryV4],
+            _src_v6: &[FirewallLpmEntryV6],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn remove_all_for_source(&self, _source: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_blacklist_entry_the_datapath_refuses_is_refused() {
+        let store = Arc::new(TestStore::default());
+        let (mut svc, metrics) = make_service();
+        svc.set_mitigation_store(Arc::clone(&store) as Arc<dyn MitigationStore>);
+        svc.set_lpm_coordinator(Arc::new(RefusingCoordinator) as Arc<dyn LpmCoordinatorPort>);
+        svc.set_mode(DomainMode::Block);
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+
+        let err = svc
+            .add_to_blacklist(ip, "manual".to_string(), Duration::from_mins(5))
+            .expect_err("a refused host route refuses the entry");
+
+        assert!(matches!(err, IpsError::EnforcementFailed(_)), "{err}");
+        assert!(err.to_string().contains("203.0.113.9"), "{err}");
+        assert!(!svc.is_blacklisted(ip));
+        assert_eq!(svc.blacklist_size(), 0);
+        assert_eq!(metrics.blacklist_size.load(Ordering::Relaxed), 0);
+        assert!(store.blocks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_entry_does_not_reach_the_datapath_in_alert_mode() {
+        let (mut svc, _) = make_service();
+        svc.set_lpm_coordinator(Arc::new(RefusingCoordinator) as Arc<dyn LpmCoordinatorPort>);
+        svc.set_mode(DomainMode::Alert);
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+
+        svc.add_to_blacklist(ip, "manual".to_string(), Duration::from_mins(5))
+            .expect("alert mode installs nothing, so nothing is refused");
+        assert!(svc.is_blacklisted(ip));
     }
 
     #[test]

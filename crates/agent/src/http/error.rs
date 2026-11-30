@@ -24,6 +24,9 @@ pub(crate) struct ErrorDetail {
 ///
 /// All variants produce a JSON response matching:
 /// `{"error":{"code":"SCREAMING_SNAKE","message":"human-readable"}}`.
+///
+/// `InsufficientStorage` is a valid request the kernel had no room for, such
+/// as a host route in a full LPM trie.
 #[derive(Debug)]
 pub enum ApiError {
     NotFound { code: &'static str, message: String },
@@ -33,6 +36,7 @@ pub enum ApiError {
     Conflict { code: &'static str, message: String },
     Internal { message: String },
     ServiceUnavailable { message: String },
+    InsufficientStorage { code: &'static str, message: String },
 }
 
 impl IntoResponse for ApiError {
@@ -53,6 +57,9 @@ impl IntoResponse for ApiError {
                 "SERVICE_UNAVAILABLE",
                 message,
             ),
+            Self::InsufficientStorage { code, message } => {
+                (StatusCode::INSUFFICIENT_STORAGE, code, message)
+            }
         };
 
         (

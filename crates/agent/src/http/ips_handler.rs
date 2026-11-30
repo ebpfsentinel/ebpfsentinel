@@ -3,10 +3,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
+use domain::ips::error::IpsError;
 use infrastructure::config::{group_mask_words, parse_domain_mode};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -15,6 +17,7 @@ use super::error::{ApiError, ErrorBody};
 use super::ids_handler::{
     SlotContentionResponse, format_domain_match_mode, format_protocol, format_severity,
 };
+use super::middleware::auth::subject;
 use super::state::AppState;
 
 // ── Request / Response DTOs ─────────────────────────────────────────
@@ -162,6 +165,7 @@ pub async fn list_ips_rules(State(state): State<Arc<AppState>>) -> Json<Vec<IpsR
 )]
 pub async fn patch_ips_rule_mode(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
     Json(req): Json<PatchRuleModeRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -241,10 +245,10 @@ pub async fn patch_ips_rule_mode(
     }
 
     if old_mode != new_mode {
-        state.audit_service.record_rule_change(
+        state.audit_service.record_api_rule_change(
             domain::audit::entity::AuditComponent::Ips,
             domain::audit::entity::AuditAction::RuleUpdated,
-            domain::audit::rule_change::ChangeActor::Api,
+            subject(claims.as_ref()),
             &id,
             before_json,
             after_json,
@@ -308,6 +312,7 @@ pub async fn list_ips_blacklist(
         (status = 400, description = "Invalid IP address or blacklist full", body = ErrorBody),
         (status = 401, description = "Authentication required", body = ErrorBody),
         (status = 403, description = "Insufficient permissions", body = ErrorBody),
+        (status = 507, description = "The datapath refused the host route; the entry was not added", body = ErrorBody),
     ),
     security(
         ("bearer_auth" = []),
@@ -316,6 +321,7 @@ pub async fn list_ips_blacklist(
 )]
 pub async fn add_ips_blacklist(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<AddBlacklistRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ip = IpAddr::from_str(req.ip.trim()).map_err(|_| ApiError::BadRequest {
@@ -334,16 +340,13 @@ pub async fn add_ips_blacklist(
         .map_or(max_ttl, |s| Duration::from_secs(s).min(max_ttl));
 
     svc.add_to_blacklist(ip, reason.clone(), ttl)
-        .map_err(|e| ApiError::BadRequest {
-            code: "IPS_BLACKLIST_ERROR",
-            message: e.to_string(),
-        })?;
+        .map_err(|e| blacklist_refusal(&e))?;
 
     tracing::info!(component = "ips", %ip, %reason, "IPS blacklist entry added via API");
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ips,
         domain::audit::entity::AuditAction::RuleAdded,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &ip.to_string(),
         None,
         serde_json::to_string(&serde_json::json!({ "ip": ip.to_string(), "reason": reason })).ok(),
@@ -357,6 +360,21 @@ pub async fn add_ips_blacklist(
             ttl_remaining_secs: ttl.as_secs(),
         }),
     ))
+}
+
+/// The answer to a blacklist entry that was not taken. An entry the datapath
+/// refused is not in the blacklist either: the service took it back.
+fn blacklist_refusal(err: &IpsError) -> ApiError {
+    match err {
+        IpsError::EnforcementFailed(_) => ApiError::InsufficientStorage {
+            code: "BLACKLIST_NOT_INSTALLED",
+            message: err.to_string(),
+        },
+        _ => ApiError::BadRequest {
+            code: "IPS_BLACKLIST_ERROR",
+            message: err.to_string(),
+        },
+    }
 }
 
 /// `DELETE /api/v1/ips/blacklist/{ip}` - remove an IP from the IPS blacklist.
@@ -378,6 +396,7 @@ pub async fn add_ips_blacklist(
 )]
 pub async fn delete_ips_blacklist(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(ip_str): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ip = IpAddr::from_str(ip_str.trim()).map_err(|_| ApiError::BadRequest {
@@ -395,10 +414,10 @@ pub async fn delete_ips_blacklist(
         })?;
 
     tracing::info!(component = "ips", %ip, "IPS blacklist entry removed via API");
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ips,
         domain::audit::entity::AuditAction::RuleRemoved,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &ip.to_string(),
         None,
         None,
@@ -456,6 +475,27 @@ pub async fn list_ips_domain_blocks(
 mod tests {
     use super::*;
     use domain::common::entity::{Protocol, Severity};
+
+    #[test]
+    fn a_blacklist_entry_the_datapath_refused_answers_507() {
+        let refused = blacklist_refusal(&IpsError::EnforcementFailed(
+            "the datapath refused the host route for 203.0.113.9: map full".to_string(),
+        ));
+        assert!(matches!(
+            refused,
+            ApiError::InsufficientStorage {
+                code: "BLACKLIST_NOT_INSTALLED",
+                ..
+            }
+        ));
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+
+        let full = blacklist_refusal(&IpsError::BlacklistFull);
+        assert_eq!(full.into_response().status(), StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn format_severity_variants() {
