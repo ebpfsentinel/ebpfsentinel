@@ -84,7 +84,7 @@ routes_gap_ceiling: 0
 # Rows whose surface is covered but one behaviour of which no suite runs,
 # each in its `gap` field. A new one fails, closing one lowers the ceiling in
 # the same change.
-matrix_gap_ceiling: 3
+matrix_gap_ceiling: 1
 routes:
   POST /api/v1/agent/stop: {suites: [], elsewhere: ["ebpfsentinel-enterprise/62"]}
   GET /api/v1/ebpf/hidden-ports: {suites: ["79"]}
@@ -254,10 +254,11 @@ suite_profiles:
   "162": datapath
   "163": datapath
   "164": pr
+  "165": nightly
   # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130 and 131 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
-  # 38-47, 50, 107, 108 and 139 need the attacker or backend VM.
+  # 38-47, 50, 107, 108, 139 and 165 need the attacker or backend VM.
   "perf/01": nightly
   "perf/02": nightly
   "perf/03": nightly
@@ -967,7 +968,7 @@ coverage:
     kernel_min: "6.18"
     profile: nightly
     notes: "cgroup_id enrichment via Docker enricher + resolver metric surface asserted in 54; a Podman container named by id, name and image, rootful and rootless through its user's own socket, with each runtime reported reachable, in 130; a container containerd and CRI-O start through the CRI attributed to its id, its runtime and its scope in 131, both on the vagrant-runtimes lane; a veth created after start-up, its peer in a namespace of its own, carries the agent's TC programs within seconds and the window before the attach is counted under its kind, in 137. Per-tenant cgroup filtering is enterprise-only and is tested in the enterprise repo"
-    gap: "The agent itself running as a Podman container: no lane pulls or builds an agent image to run under Podman"
+    gap: "The agent itself running as a Podman container: no lane pulls or builds an agent image to run under Podman, and the Docker deployment page of the documentation says so"
 
   - kind: domain_module
     feature: ddos
@@ -1099,12 +1100,11 @@ coverage:
 
   - kind: domain_module
     feature: routing
-    suites: ["32", "53"]
-    topology: 2vm
+    suites: ["32", "53", "165"]
+    topology: 3vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53"
-    gap: "Egress shifting to the backup gateway on a real link-down with traffic in flight: it needs the 3-VM transit topology and no suite runs it"
+    notes: "Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53. On the 3-VM lane, 165 takes the primary uplink down under a running ping: the primary is reported down, the failover counter moves, the default route and the ping's packets move to the backup link, and both come back when the link does"
 
   - kind: domain_module
     feature: telemetry
@@ -1161,8 +1161,7 @@ coverage:
     topology: none
     kernel_min: "6.18"
     profile: datapath
-    notes: "Flow records and their encodings; 90 exports a connection to the JSON lines sink and reads it back with the export status; 141 decodes the IPFIX data record with its template, the RFC 5424 syslog and CEF messages and the JSON lines of one tracked connection at the collector"
-    gap: "The OTLP flow sink: no suite reads a flow record at an OTLP collector"
+    notes: "Flow records and their encodings; 90 exports a connection to the JSON lines sink and reads it back with the export status; 141 decodes the IPFIX data record with its template, the RFC 5424 syslog and CEF messages, the OTLP log record over HTTP and the JSON lines of one tracked connection at the collector"
 
   - kind: domain_module
     feature: learning
@@ -1720,7 +1719,7 @@ attack_suites:
     kernel_min: "6.18"
     profile: nightly
     surfaces: ["routing"]
-    notes: "Multi-WAN failover-ordering contract: both gateways round-trip /api/v1/routing/gateways sorted primary→secondary by priority, /api/v1/routing/status reports the configured count, ebpfsentinel_routing_gateways gauge equals 2, ebpfsentinel_routing_failovers counter is exposed, and a SIGHUP-driven priority swap re-orders the list deterministically without changing the agent PID. The probe loop marks both unreachable gateways down and raises WAN_ALL_DOWN (routing-wan-all-down), and a gateway added through the API is probed rather than reported healthy for ever. Egress shifting on a real link-down needs the 3-VM transit topology and is not run"
+    notes: "Multi-WAN failover-ordering contract: both gateways round-trip /api/v1/routing/gateways sorted primary→secondary by priority, /api/v1/routing/status reports the configured count, ebpfsentinel_routing_gateways gauge equals 2, ebpfsentinel_routing_failovers counter is exposed, and a SIGHUP-driven priority swap re-orders the list deterministically without changing the agent PID. The probe loop marks both unreachable gateways down and raises WAN_ALL_DOWN (routing-wan-all-down), and a gateway added through the API is probed rather than reported healthy for ever. Egress shifting on a real link-down needs the 3-VM transit topology and is run by 165"
 
   - suite: "54"
     name: container-cgroup-enrichment
@@ -1766,6 +1765,15 @@ attack_suites:
     profile: nightly
     surfaces: ["ids", "ips"]
     notes: "SSH brute-force IDS + IPS sweep: pre-loaded threshold rules (port 22, count=5 in 30s, track_by=src_ip) round-trip via /api/v1/ids/rules + /api/v1/ips/rules; a SYN burst from the test netns to TCP/22 fires an alert with rule_id=ids-ssh-bruteforce, severity=high, MITRE T1110(.001) per the domain dst-port mapping; the IPS auto-blacklist captures the source under the same threshold. A real hydra credential burst fires the same alert and cracks nothing"
+
+  - suite: "165"
+    name: multiwan-link-down
+    topology: 3vm
+    lanes: ["3vm"]
+    kernel_min: "6.18"
+    profile: nightly
+    surfaces: ["routing"]
+    notes: "The transit agent's primary uplink (eth2, towards the backend) taken down under a ping the agent keeps sending: the primary is reported down, the failover counter moves, the default route goes through the backup (eth1, towards the client) and the same ping is captured on the client's link; with eth2 back up the primary recovers and the route and the ping return to it"
 
   - suite: "107"
     name: identity-across-hosts

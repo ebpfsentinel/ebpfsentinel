@@ -19,7 +19,7 @@
 #
 # Not asserted here: egress shifting between two real WAN gateways on a link
 # going down with traffic in flight. That needs two upstream NICs on the agent
-# VM (the 3-VM transit topology), and no suite runs it yet.
+# VM (the 3-VM transit topology); suite 165 runs it there.
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
