@@ -13,6 +13,9 @@
 #     message is the same five-tuple as key=value pairs;
 #   * CEF over UDP: the header names the vendor, product and agent version, the
 #     message id is `CEF`, and the extension holds the same five-tuple;
+#   * OTLP logs over HTTP: the collector decodes a log record whose
+#     attributes carry the same five-tuple under the semantic-convention
+#     names, and its packet count;
 #   * JSON lines on disk hold the same flow;
 #   * the status route counts what each sink sent and reports every sink
 #     healthy;
@@ -36,6 +39,7 @@ IPFIX_PORT=18190
 SYSLOG_PORT=18191
 CEF_PORT=18192
 SERVICE_PORT=18193
+OTLP_PORT=18196
 NFT_TABLE="ebpfsentinel_flow_suite"
 
 setup_file() {
@@ -53,6 +57,7 @@ setup_file() {
     export DATA_DIR="/tmp/ebpfsentinel-test-data-flow-export-$$"
     mkdir -p "$DATA_DIR"
     export FLOW_LOG="${DATA_DIR}/collector.jsonl"
+    export OTLP_LOG="${DATA_DIR}/otlp.jsonl"
 
     nft add table inet "$NFT_TABLE"
     nft add chain inet "$NFT_TABLE" input '{ type filter hook input priority 0; policy accept; }'
@@ -72,6 +77,21 @@ setup_file() {
     kill -0 "$COLLECTOR_PID" 2>/dev/null || {
         echo "the flow collector did not start:" >&2
         cat "${DATA_DIR}/collector.stderr" >&2
+        return 1
+    }
+
+    # The OTLP collector the fixture's alerting block names.
+    setsid python3 "${BATS_TEST_DIRNAME}/../scripts/otlp-sink.py" \
+        --bind 127.0.0.1 --port "$OTLP_PORT" --log "$OTLP_LOG" \
+        </dev/null >>"${DATA_DIR}/otlp.stderr" 2>&1 &
+    export OTLP_PID="$!"
+    for attempt in $(seq 1 30); do
+        curl -sf "http://127.0.0.1:${OTLP_PORT}/ready" >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    kill -0 "$OTLP_PID" 2>/dev/null || {
+        echo "the OTLP collector did not start:" >&2
+        cat "${DATA_DIR}/otlp.stderr" >&2
         return 1
     }
 
@@ -99,6 +119,7 @@ teardown_file() {
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
     kill "${COLLECTOR_PID:-0}" 2>/dev/null || true
+    kill "${OTLP_PID:-0}" 2>/dev/null || true
     nft delete table inet "$NFT_TABLE" 2>/dev/null || true
     rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-flow-export-$$}"
     rm -f "${PREPARED_CONFIG:-}"
@@ -221,6 +242,39 @@ _wait_for_flow() {
     }
 }
 
+# _otlp_ours - the OTLP log records of the suite's connection, one per line.
+_otlp_ours() {
+    jq -c --arg dst "$EBPF_HOST_IP" --arg dport "$SERVICE_PORT" '
+        .records[]? | select(.attributes["destination.address"] == $dst
+            and (.attributes["destination.port"] | tostring) == $dport)
+    ' "$OTLP_LOG" 2>/dev/null
+}
+
+@test "OTLP: the collector decodes a log record carrying the same flow" {
+    _wait_for_flow ipfix
+    local attempt
+    for attempt in $(seq 1 45); do
+        [ -n "$(_otlp_ours)" ] && break
+        sleep 1
+    done
+    [ -z "$(jq -c 'select(.format == "undecodable")' "$OTLP_LOG" 2>/dev/null)" ] || {
+        jq -c 'select(.format == "undecodable")' "$OTLP_LOG" >&2
+        return 1
+    }
+    local ipfix_port
+    ipfix_port="$(_ours ipfix | head -1 | jq -r '.fields["7"]')"
+    _otlp_ours | head -1 | jq -e --arg src "$EBPF_NS_IP" --arg sport "$ipfix_port" '
+        .attributes["source.address"] == $src
+        and (.attributes["source.port"] | tostring) == $sport
+        and .attributes["network.transport"] == "tcp"
+        and (.attributes["ebpfsentinel.flow.packets"] | tonumber) >= 3
+        and (.body | length) > 0
+    ' >/dev/null || {
+        echo "no OTLP record of the connection; the collector got: $(tail -2 "$OTLP_LOG" 2>/dev/null)" >&2
+        return 1
+    }
+}
+
 @test "the status route counts what every sink sent and reports each healthy" {
     _wait_for_flow ipfix
     local status
@@ -228,7 +282,7 @@ _wait_for_flow() {
     echo "$status" | jq -e '
         .enabled == true and .exported >= 1 and .queue_drops == 0
         and .idle_timeout_secs == 2
-        and (.sinks | length) == 4
+        and (.sinks | length) == 5
         and all(.sinks[]; .healthy == true and .records_sent >= 1 and .records_failed == 0)
     ' >/dev/null || {
         echo "status: ${status}" >&2
@@ -240,8 +294,8 @@ _wait_for_flow() {
     _wait_for_flow ipfix
     local metrics
     metrics="$(scrape_metrics)"
-    # Four sinks delivered, each counted under its own name.
-    [ "$(echo "$metrics" | awk '/^ebpfsentinel_flows_exported_total\{sink="/ && $2 >= 1' | wc -l)" -eq 4 ] || {
+    # Five sinks delivered, each counted under its own name.
+    [ "$(echo "$metrics" | awk '/^ebpfsentinel_flows_exported_total\{sink="/ && $2 >= 1' | wc -l)" -eq 5 ] || {
         echo "$metrics" | grep -E '^ebpfsentinel_flow' >&2
         return 1
     }

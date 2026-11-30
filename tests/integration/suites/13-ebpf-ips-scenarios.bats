@@ -273,3 +273,96 @@ teardown_file() {
     fi
     assert_alert_has_any_mitre_technique 15
 }
+
+# ── Blacklist expiry ──────────────────────────────────────────────
+
+# _attacker_reaches_agent: one new connection from the attacker to the
+# agent's API port, which no IPS rule watches. A blacklisted source is
+# dropped before it reaches the socket, a released one is answered.
+_attacker_reaches_agent() {
+    local url="http://${EBPF_HOST_IP}:${AGENT_HTTP_PORT}/healthz"
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        curl -s -o /dev/null --max-time 2 "${url}"
+    else
+        ip netns exec "${EBPF_TEST_NS}" curl -s -o /dev/null --max-time 2 "${url}"
+    fi
+}
+
+@test "an auto-blacklisted source is released when its TTL runs out" {
+    require_root
+    require_tool ncat
+    require_tool curl
+
+    # A fresh agent whose automatic blocks last 15 seconds, so the expiry
+    # sweep (once a minute) lifts the block inside the test. It writes to its
+    # own data directory: the earlier tests' blocks sit in the mitigation store
+    # under a 300 second TTL, and a restarted agent puts them back in force.
+    local short_dir="${DATA_DIR}/short-ttl"
+    mkdir -p "${short_dir}"
+    local short_config="${short_dir}/config-ebpf-ips-short-ttl.yaml"
+    sed -E -e 's|^([[:space:]]*)max_blacklist_duration_secs:.*|\1max_blacklist_duration_secs: 15|' \
+        -e "s|${DATA_DIR}/|${short_dir}/|g" \
+        "${PREPARED_CONFIG}" > "${short_config}"
+    grep -q 'max_blacklist_duration_secs: 15' "${short_config}"
+    start_ebpf_agent "${short_config}"
+    wait_for_ebpf_loaded 30 || {
+        echo "the agent did not load its eBPF programs with the short TTL" >&2
+        return 1
+    }
+    [ "$(get_blacklist_count 5)" -eq 0 ]
+    _attacker_reaches_agent || {
+        echo "the attacker does not reach the agent before any block" >&2
+        return 1
+    }
+
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        _agent_ssh_sudo bash -c "timeout 20 ncat -l -k 0.0.0.0 4444 >/dev/null 2>&1 &"
+    else
+        timeout 20 ncat -l -k "$EBPF_HOST_IP" 4444 >/dev/null 2>&1 &
+    fi
+    sleep 0.5
+    local i
+    for i in $(seq 1 5); do
+        send_tcp_from_ns "$EBPF_HOST_IP" 4444 "TRIGGER_${i}" 1
+        sleep 0.5
+    done
+
+    # Blocked: listed with a TTL no longer than the one configured, and the
+    # attacker's connections dropped.
+    local body waited
+    for waited in $(seq 1 10); do
+        body="$(api_get /api/v1/ips/blacklist 2>/dev/null)" || body="[]"
+        echo "$body" | jq -e --arg ip "${EBPF_NS_IP}" 'any(.[]; (.ip == $ip or .ip == ($ip + "/32")))' >/dev/null && break
+        sleep 1
+    done
+    echo "$body" | jq -e --arg ip "${EBPF_NS_IP}" \
+        'any(.[]; (.ip == $ip or .ip == ($ip + "/32")) and .auto_generated == true and .ttl_remaining_secs <= 15)' >/dev/null || {
+        echo "the attacker is not listed with the short TTL: ${body}" >&2
+        return 1
+    }
+    if _attacker_reaches_agent; then
+        echo "a blacklisted attacker still reaches the agent" >&2
+        return 1
+    fi
+
+    # Released: the entry leaves the list once its TTL runs out, and the
+    # sweep removes it from the kernel map, so the attacker passes again.
+    for waited in $(seq 1 90); do
+        body="$(api_get /api/v1/ips/blacklist 2>/dev/null)" || body=""
+        if [ -n "$body" ] && echo "$body" | jq -e --arg ip "${EBPF_NS_IP}" \
+            'type == "array" and (any(.[]; (.ip == $ip or .ip == ($ip + "/32"))) | not)' >/dev/null \
+            && _attacker_reaches_agent; then
+            break
+        fi
+        sleep 1
+    done
+    echo "$body" | jq -e --arg ip "${EBPF_NS_IP}" \
+        'type == "array" and (any(.[]; (.ip == $ip or .ip == ($ip + "/32"))) | not)' >/dev/null || {
+        echo "the attacker is still listed after its TTL ran out: ${body}" >&2
+        return 1
+    }
+    _attacker_reaches_agent || {
+        echo "the attacker is unlisted but still dropped after the expiry sweep" >&2
+        return 1
+    }
+}

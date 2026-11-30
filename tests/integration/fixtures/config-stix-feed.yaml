@@ -21,7 +21,9 @@ threatintel:
       name: Test STIX Feed
       url: "http://203.0.113.20:18888/bundle-basic.json"
       format: stix
-      refresh_interval_secs: 30
+      # Hourly: the refresh test proves a fetch the route triggers, which a
+      # cycle landing on its own during the test would hide.
+      refresh_interval_secs: 3600
       min_confidence: 0
 
 dns:

@@ -1,4 +1,5 @@
-# config-ebpf-flow-export.yaml - flow records leave by IPFIX, syslog and CEF
+# config-ebpf-flow-export.yaml - flow records leave by IPFIX, syslog, CEF,
+# OTLP logs and a JSON lines file
 #
 # Network topology:
 #   Host: 10.200.0.1 (veth-ebpf0)
@@ -46,8 +47,14 @@ conntrack:
 l7:
   enabled: false
 
+# No alert route: the block is here because the OTLP flow sink sends to the
+# collector this section names rather than carrying an address of its own.
 alerting:
   enabled: false
+  otlp:
+    endpoint: "http://127.0.0.1:18196"
+    protocol: http
+    timeout_ms: 2000
 
 audit:
   enabled: true
@@ -82,6 +89,8 @@ flow_export:
   json_lines:
     enabled: true
     path: __DATA_DIR__/flows.jsonl
+  otlp:
+    enabled: true
 
 # The suites drive the datapath, not the control plane's identity: the
 # agent answers unauthenticated plaintext here, which the two opt-outs

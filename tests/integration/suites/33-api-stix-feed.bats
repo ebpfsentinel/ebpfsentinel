@@ -17,8 +17,13 @@ setup_file() {
     export DATA_DIR="/tmp/ebpfsentinel-test-data-stix-$$"
     mkdir -p "$DATA_DIR"
 
-    # Start a local HTTP server to serve the STIX bundle fixture
-    local stix_dir="${FIXTURE_DIR}/stix"
+    # Start a local HTTP server to serve the STIX bundle fixture. It serves a
+    # copy, so the refresh test can change what the feed answers without
+    # touching the committed fixture.
+    local stix_dir="${DATA_DIR}/stix-served"
+    mkdir -p "${stix_dir}"
+    cp "${FIXTURE_DIR}/stix/"*.json "${stix_dir}/"
+    export STIX_SERVED_DIR="${stix_dir}"
     # 3>&- closes bats' TAP fd so the server can never hold it open and
     # hang teardown if a kill is missed.
     # The agent refuses a feed URL pointing at loopback/private/link-local
@@ -78,6 +83,12 @@ teardown_file() {
 
     rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-stix-$$}"
     rm -f "${PREPARED_CONFIG:-}"
+}
+
+# _holds_ioc <iocs-json> <ip>: the IOC list carries the address, bare or as
+# a single-host range.
+_holds_ioc() {
+    echo "$1" | jq -e --arg ip "$2" 'any(.[]; .ip == $ip or .ip == ($ip + "/32"))' >/dev/null
 }
 
 # ── Feed loading ─────────────────────────────────────────────────
@@ -245,26 +256,63 @@ teardown_file() {
 # ── Feed refresh ────────────────────────────────────────────────
 
 @test "STIX feed refresh triggers re-fetch" {
-    # Trigger a manual feed refresh
-    local body
-    body="$(api_post /api/v1/threatintel/feeds/refresh '{"feed_id":"test-stix"}')"
-    _load_http_status
-
-    # 409 means a feed cycle was already fetching when the request landed, which
-    # is the same outcome for this test: a re-fetch is running. The route is
-    # single-flight so a second caller is refused rather than queued.
-    [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "202" ] \
-        || [ "$HTTP_STATUS" = "204" ] || [ "$HTTP_STATUS" = "409" ]
-
-    # Wait briefly for refresh to complete
-    sleep 3
-
-    # Verify IOCs are still present after refresh
+    # The served bundle gains an indicator the agent has not read yet. The
+    # feed fixture asks for an hourly cycle, so the only fetch able to bring
+    # it in during this test is the one the refresh route triggers.
+    local fresh_ip="198.51.100.77"
     local ioc_body
     ioc_body="$(api_get /api/v1/threatintel/iocs)"
     _load_http_status
     [ "$HTTP_STATUS" = "200" ]
+    if _holds_ioc "$ioc_body" "${fresh_ip}"; then
+        echo "the agent already holds ${fresh_ip} before the feed served it: ${ioc_body}" >&2
+        return 1
+    fi
 
+    local served="${STIX_SERVED_DIR}/bundle-basic.json"
+    jq --arg ip "${fresh_ip}" '.objects += [{
+        "type": "indicator",
+        "spec_version": "2.1",
+        "id": "indicator--refreshed",
+        "pattern": ("[ipv4-addr:value = \u0027" + $ip + "\u0027]"),
+        "pattern_type": "stix",
+        "valid_from": "2024-01-01T00:00:00Z",
+        "confidence": 80,
+        "indicator_types": ["malicious-activity"]
+    }]' "${served}" > "${served}.new"
+    mv "${served}.new" "${served}"
+    curl -sf --max-time 5 "http://${STIX_SRV_IP}:18888/bundle-basic.json" | grep -qF "${fresh_ip}"
+
+    # The route is single-flight: a 409 means a cycle that started before
+    # the bundle changed is still running, so ask again once it ends.
+    local body attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        body="$(api_post /api/v1/threatintel/feeds/refresh '{"feed_id":"test-stix"}')"
+        _load_http_status
+        [ "$HTTP_STATUS" = "409" ] || break
+        sleep 1
+    done
+    [ "$HTTP_STATUS" = "200" ] || {
+        echo "refresh answered ${HTTP_STATUS}: ${body}" >&2
+        return 1
+    }
+    echo "$body" | jq -e '.status == "ok"' >/dev/null || {
+        echo "refresh did not answer that a fetch was triggered: ${body}" >&2
+        return 1
+    }
+
+    # The re-fetch reads the changed bundle: the new indicator is an IOC,
+    # and the ones the bundle already carried are still there.
+    local waited
+    for waited in $(seq 1 15); do
+        ioc_body="$(api_get /api/v1/threatintel/iocs)"
+        _holds_ioc "$ioc_body" "${fresh_ip}" && break
+        sleep 1
+    done
+    _holds_ioc "$ioc_body" "${fresh_ip}" || {
+        echo "the indicator served after the change was not read by the refresh: ${ioc_body}" >&2
+        return 1
+    }
     assert_contains "$ioc_body" "198.51.100.1"
 }
 
