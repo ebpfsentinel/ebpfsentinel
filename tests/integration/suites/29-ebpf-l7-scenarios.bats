@@ -337,6 +337,17 @@ _send_client_hello() {
     _load_http_status
 
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
+
+    # The L7 rule list no longer holds the deleted rule.
+    local listing
+    listing="$(api_get /api/v1/firewall/l7-rules)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    echo "$listing" | jq -e --arg id "${L7_CRUD_RULE_ID}" \
+        'type == "array" and (map(.id) | index($id) | not)' >/dev/null || {
+        echo "L7 rule ${L7_CRUD_RULE_ID} still listed after delete: ${listing}" >&2
+        return 1
+    }
 }
 
 # ── Rule ordering ────────────────────────────────────────────────

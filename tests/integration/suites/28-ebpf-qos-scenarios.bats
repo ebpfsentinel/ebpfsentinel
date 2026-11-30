@@ -101,6 +101,17 @@ teardown_file() {
     _load_http_status
 
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
+
+    # The pipe list no longer holds the deleted entry.
+    local listing
+    listing="$(api_get /api/v1/qos/pipes)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    echo "$listing" | jq -e --arg id "${pipe_id}" \
+        'type == "array" and (map(.id) | index($id) | not)' >/dev/null || {
+        echo "pipe ${pipe_id} still listed after delete: ${listing}" >&2
+        return 1
+    }
 }
 
 # ── Bandwidth shaping ────────────────────────────────────────────
@@ -186,6 +197,17 @@ teardown_file() {
     _load_http_status
 
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
+
+    # The queue list no longer holds the deleted entry.
+    local listing
+    listing="$(api_get /api/v1/qos/queues)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    echo "$listing" | jq -e --arg id "${queue_id}" \
+        'type == "array" and (map(.id) | index($id) | not)' >/dev/null || {
+        echo "queue ${queue_id} still listed after delete: ${listing}" >&2
+        return 1
+    }
 }
 
 # ── Metrics ──────────────────────────────────────────────────────

@@ -145,11 +145,18 @@ _session() {
     local id
     id="$(cat "${DATA_DIR}/open-window-id")"
 
-    api_get "/api/v1/learning/sessions/${id}/edges" >/dev/null
+    local body
+    body="$(api_get "/api/v1/learning/sessions/${id}/edges")"
     _load_http_status
     [ "$HTTP_STATUS" = "200" ]
+    # The edges answer names the window that came back and carries its
+    # edge and address lists.
+    echo "$body" | jq -e --arg id "$id" \
+        '.session.id == $id and (.edges | type == "array") and (.addresses | type == "array")' >/dev/null || {
+        echo "# edges answered: ${body}" >&3
+        false
+    }
 
-    local body
     body="$(api_get "/api/v1/learning/sessions/${id}/policy")"
     _load_http_status
     [ "$HTTP_STATUS" = "200" ] || {

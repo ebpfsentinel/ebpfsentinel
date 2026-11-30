@@ -146,6 +146,16 @@ teardown_file() {
     api_delete /api/v1/nat/nptv6/nptv6-test >/dev/null
     _load_http_status
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
+
+    # The NPTv6 listing no longer carries the deleted rule.
+    local listing
+    listing="$(api_get /api/v1/nat/nptv6)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    echo "$listing" | jq -e '[ .[] | select(.id == "nptv6-test") ] | length == 0' >/dev/null || {
+        echo "the deleted NPTv6 rule is still listed: ${listing}" >&2
+        return 1
+    }
 }
 
 @test "NAT metrics present" {

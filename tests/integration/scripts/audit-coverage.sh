@@ -3,8 +3,10 @@
 # (eBPF programs, CLI subcommands, domain modules, the capabilities of
 # capabilities.json and the operations of openapi.json, method and path) and verifies that
 # every entry has a row in tests/integration/coverage-matrix.yaml, or for
-# an operation, a suite requesting it with its method and reading the answer. The last line printed
-# is the routes summary the meta runner scripts/audit-surfaces.sh collects.
+# an operation, a suite requesting it with its method and reading the answer. The two last lines
+# printed are the matrix summary (rows, and the behaviours of them no suite runs against
+# `matrix_gap_ceiling`) and, last, the routes summary the meta runner scripts/audit-surfaces.sh
+# collects.
 #
 # Modes:
 #   audit-coverage.sh             check only - exit 1 on any missing row
@@ -28,7 +30,7 @@ MODE="${1:-audit}"
 
 case "${MODE}" in
   --help|-h)
-    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
   --render|--check-render|audit) ;;
@@ -422,6 +424,16 @@ class RoutePattern:
         rx = re.escape(path)
         rx = re.sub(r"\\\{[^}]*\\\}", r"[^/\\s\"']+", rx)
         self.path = re.compile(rx + r"(?![A-Za-z0-9_/-])")
+        # A write answering `204` or a bare acknowledgement says nothing of
+        # what it changed: it is read when a later GET of the resource it
+        # changes (the path itself, or a path it extends, down to
+        # `/api/v1/<name>`) has its answer read. A DELETE is read by the
+        # list that no longer holds the entry, not by its status.
+        self.read_back: list[RoutePattern] = []
+        if self.method != "GET":
+            segments = path.split("/")
+            for end in range(len(segments), 3, -1):
+                self.read_back.append(RoutePattern("GET " + "/".join(segments[:end])))
 
     def search(self, line: str):
         found = self.path.search(line)
@@ -549,8 +561,7 @@ def reads_answer(lines, rx, calls, reading, checking) -> tuple[bool, bool]:
     """Whether these lines request the route, and whether an assertion reads
     the answer of that very request: on the request's own line, through what
     the request kept (`$output`, the variable it was assigned to, the file it
-    was written to), or by the status `_load_http_status` loads right after
-    it; or the call that requests it is to a function that reads the answer
+    was written to); or the call that requests it is to a function that reads the answer
     itself, or the path is handed to a function that checks what it gets
     back. `calls` matches a call to a function already known to request the
     route. An assertion elsewhere in the test, on another value, reads
@@ -572,9 +583,9 @@ def reads_answer(lines, rx, calls, reading, checking) -> tuple[bool, bool]:
         if ASSERTION.search(text) or RUN_CHECKS.search(text):
             return True, True
         names, files, is_run = kept(text)
-        if after < len(lines) and re.match(r"^\s*_load_http_status\b", lines[after]):
-            names.add("HTTP_STATUS")
         if read_later(lines, after, names, files, is_run, checking):
+            return True, True
+        if direct and any(reads_answer(lines[after:], back, None, set(), checking)[1] for back in rx.read_back):
             return True, True
         i = after
     return requested, False
@@ -593,12 +604,25 @@ _KNOWN_READINGS = [
     ("run api_get /api/v1/x\nassert_success", True),
     ("run api_get /api/v1/x\n[[ \"$output\" == *ok* ]]", True),
     ("api_get /api/v1/x > \"$out\"\njq -e '.ok' \"$out\"", True),
-    ("api_get /api/v1/x >/dev/null\n_load_http_status\n[ \"$HTTP_STATUS\" = 200 ]", True),
+    ("api_get /api/v1/x >/dev/null\n_load_http_status\n[ \"$HTTP_STATUS\" = 200 ]", False),
+]
+# The same for a write, DELETE /api/v1/x/{id}: read by a later GET of the
+# list it changed, never by its own status nor by a list nobody reads.
+_KNOWN_WRITE_READINGS = [
+    ("api_delete /api/v1/x/1 >/dev/null\n_load_http_status\n[ \"$HTTP_STATUS\" = 204 ]", False),
+    ("api_delete /api/v1/x/1 >/dev/null\napi_get /api/v1/x >/dev/null\n_load_http_status\n[ \"$HTTP_STATUS\" = 200 ]", False),
+    ("api_delete /api/v1/x/1 >/dev/null\napi_get /api/v1/y | jq -e 'length == 0' >/dev/null", False),
+    ("api_delete /api/v1/x/1 >/dev/null\nbody=\"$(api_get /api/v1/x)\"\necho \"$body\" | jq -e 'map(.id) | index(\"1\") == null'", True),
+    ("api_delete \"/api/v1/x/${id}\" >/dev/null\napi_get \"/api/v1/x/${id}\" | jq -e '.error' >/dev/null", True),
 ]
 _known_rx = route_pattern("GET /api/v1/x")
+_known_write_rx = route_pattern("DELETE /api/v1/x/{id}")
 _misread = [
     body for body, expected in _KNOWN_READINGS
     if reads_answer(body.split("\n"), _known_rx, None, set(), {}) != (True, expected)
+] + [
+    body for body, expected in _KNOWN_WRITE_READINGS
+    if reads_answer(body.split("\n"), _known_write_rx, None, set(), {}) != (True, expected)
 ]
 if _misread:
     sys.stderr.write("the routes gate misreads its own known cases:\n")
@@ -999,11 +1023,19 @@ if status_only_tests:
 
 if failed:
     sys.exit(1)
+# The matrix half in the same form: a row is a surface a suite runs, and the
+# rows carrying a `gap` are behaviours of it no suite runs yet, held to
+# `matrix_gap_ceiling`. Printed before the routes line, which stays last.
+print(
+    f"\nebpfsentinel/matrix: {len(rows)} surfaces, 0 by scan, "
+    f"{len(rows) - len(matrix_gaps)} by suite, 0 by reason, {len(matrix_gaps)} gaps "
+    f"(ceiling {matrix_gap_ceiling})"
+)
 # The routes half of this audit in the standard form the meta runner
 # `scripts/audit-surfaces.sh` collects: no `routes` line has a reason, and the
 # lines naming an owner are the gaps.
 print(
-    f"\nebpfsentinel/routes: {len(disk_routes)} surfaces, {routes_by_scan} by scan, "
+    f"ebpfsentinel/routes: {len(disk_routes)} surfaces, {routes_by_scan} by scan, "
     f"{routes_by_suite} by suite, 0 by reason, {routes_gaps} gaps (ceiling {routes_gap_ceiling})"
 )
 sys.exit(0)

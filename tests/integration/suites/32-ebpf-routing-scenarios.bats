@@ -152,6 +152,16 @@ teardown_file() {
     _load_http_status
 
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
+
+    # The gateway list no longer holds the deleted gateway.
+    list_body="$(api_get /api/v1/routing/gateways)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    found="$(echo "$list_body" | jq "[if type == \"array\" then .[] else (.gateways // [])[] end | select(.id == \"$gw_id\" or .gateway_id == \"$gw_id\")] | length" 2>/dev/null)" || found=1
+    [ "${found:-1}" -eq 0 ] || {
+        echo "gateway ${gw_id} still listed after delete: ${list_body}" >&2
+        return 1
+    }
 }
 
 # ── Gateway health check status detail ──────────────────────────

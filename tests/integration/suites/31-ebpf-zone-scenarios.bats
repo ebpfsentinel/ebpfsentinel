@@ -157,6 +157,16 @@ teardown_file() {
     _load_http_status
 
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
+
+    # The zone list no longer holds the deleted zone.
+    list_body="$(api_get /api/v1/zones)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    found="$(echo "$list_body" | jq "[if type == \"array\" then .[] else (.zones // [])[] end | select(.id == \"$zone_id\" or .zone_id == \"$zone_id\")] | length" 2>/dev/null)" || found=1
+    [ "${found:-1}" -eq 0 ] || {
+        echo "zone ${zone_id} still listed after delete: ${list_body}" >&2
+        return 1
+    }
 }
 
 # ── Inter-zone policy enforcement via traffic ───────────────────
@@ -445,9 +455,29 @@ _zone_forward_teardown() {
 
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
 
+    # The policy list no longer holds the deleted policy.
+    list_body="$(api_get /api/v1/zones/policies)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    found="$(echo "$list_body" | jq "[if type == \"array\" then .[] else (.policies // [])[] end | select(.id == \"$policy_id\" or .policy_id == \"$policy_id\")] | length" 2>/dev/null)" || found=1
+    [ "${found:-1}" -eq 0 ] || {
+        echo "zone policy ${policy_id} still listed after delete: ${list_body}" >&2
+        api_delete /api/v1/zones/test-policy-zone >/dev/null 2>&1 || true
+        return 1
+    }
+
     api_delete /api/v1/zones/test-policy-zone >/dev/null
     _load_http_status
     [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "204" ]
+
+    # Nor does the zone list hold the zone it was written for.
+    list_body="$(api_get /api/v1/zones)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    echo "$list_body" | jq -e '[if type == "array" then .[] else (.zones // [])[] end | select(.id == "test-policy-zone")] | length == 0' >/dev/null || {
+        echo "zone test-policy-zone still listed after delete: ${list_body}" >&2
+        return 1
+    }
 }
 
 @test "Zone policy with a word outside the vocabulary is refused" {
