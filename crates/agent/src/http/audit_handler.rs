@@ -167,6 +167,11 @@ pub struct RuleChangeResponse {
     pub component: String,
     pub action: String,
     pub actor: String,
+    /// The authenticated identity that sent a change made through the API:
+    /// the token's subject, or the name of the API key. Absent for a reload,
+    /// a restore, and an API that runs without authentication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub before: Option<String>,
     pub after: Option<String>,
 }
@@ -226,6 +231,7 @@ pub async fn rule_history(
             component: e.component.as_str().to_string(),
             action: e.action.as_str().to_string(),
             actor: e.actor.as_str().to_string(),
+            subject: e.subject,
             before: e.before,
             after: e.after,
         })
@@ -361,6 +367,7 @@ mod tests {
             component: "firewall".to_string(),
             action: "rule_added".to_string(),
             actor: "api".to_string(),
+            subject: None,
             before: None,
             after: Some(r#"{"id":"fw-001"}"#.to_string()),
         };

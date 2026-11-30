@@ -1,10 +1,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
 use domain::loadbalancer::entity::{
     LbAlgorithm, LbBackend, LbForwardingMode, LbProtocol, LbService,
 };
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
+use super::middleware::auth::subject;
 use super::state::AppState;
 use super::validation::{MAX_ID_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length};
 
@@ -347,6 +349,7 @@ pub async fn get_lb_service(
 )]
 pub async fn create_lb_service(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateLbServiceRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let service = parse_create_request(req)?;
@@ -366,10 +369,10 @@ pub async fn create_lb_service(
 
     tracing::info!(rule_id = %rule_id, "LB service created via API");
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Loadbalancer,
         domain::audit::entity::AuditAction::RuleAdded,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &rule_id,
         None,
         after_json,
@@ -399,6 +402,7 @@ pub async fn create_lb_service(
 )]
 pub async fn delete_lb_service(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let lb = state
@@ -423,10 +427,10 @@ pub async fn delete_lb_service(
 
     tracing::info!(rule_id = %id, "LB service deleted via API");
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Loadbalancer,
         domain::audit::entity::AuditAction::RuleRemoved,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &id,
         before_json,
         None,
@@ -627,6 +631,7 @@ pub async fn get_lb_vip_bgp(
 )]
 pub async fn apply_lb_announce(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<LbVipAnnounceRequest>,
 ) -> Result<Json<LbVipStatusResponse>, ApiError> {
     let cfg = parse_vip_announce_request(req)?;
@@ -650,10 +655,10 @@ pub async fn apply_lb_announce(
 
     tracing::info!(role = %after_role, "VIP announce configuration applied via API");
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Loadbalancer,
         domain::audit::entity::AuditAction::RuleAdded,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         "lb-announce",
         None,
         after_json,
@@ -687,6 +692,7 @@ pub async fn apply_lb_announce(
 )]
 pub async fn grant_lb_vip_speaker(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<LbVipGrantRequest>,
 ) -> Result<Json<LbVipStatusResponse>, ApiError> {
     let svc = state
@@ -722,10 +728,10 @@ pub async fn grant_lb_vip_speaker(
                 None,
             )
         };
-        state.audit_service.record_rule_change(
+        state.audit_service.record_api_rule_change(
             domain::audit::entity::AuditComponent::Loadbalancer,
             action,
-            domain::audit::rule_change::ChangeActor::Api,
+            subject(claims.as_ref()),
             "lb-speaker",
             before,
             after,

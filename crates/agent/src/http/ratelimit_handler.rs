@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
 use domain::common::entity::RuleId;
 use domain::ratelimit::entity::{RateLimitAction, RateLimitAlgorithm, RateLimitPolicy};
 use infrastructure::config::group_mask_words;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
+use super::middleware::auth::subject;
 use super::state::AppState;
 use super::validation::{
     MAX_ID_LENGTH, MAX_PATTERN_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length,
@@ -129,6 +131,7 @@ pub async fn list_ratelimit_rules(
 )]
 pub async fn create_ratelimit_rule(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateRateLimitRuleRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let policy = parse_request(req)?;
@@ -141,10 +144,10 @@ pub async fn create_ratelimit_rule(
 
     tracing::info!(rule_id = %rule_id, "ratelimit rule created via API");
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ratelimit,
         domain::audit::entity::AuditAction::RuleAdded,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &rule_id,
         None,
         after_json,
@@ -174,6 +177,7 @@ pub async fn create_ratelimit_rule(
 )]
 pub async fn delete_ratelimit_rule(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     // Capture before snapshot for audit trail
@@ -191,10 +195,10 @@ pub async fn delete_ratelimit_rule(
 
     tracing::info!(rule_id = %id, "ratelimit rule deleted via API");
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ratelimit,
         domain::audit::entity::AuditAction::RuleRemoved,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &id,
         before_json,
         None,

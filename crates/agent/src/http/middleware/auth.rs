@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
+use domain::auth::entity::JwtClaims;
 use ports::secondary::auth_provider::COSIGNATURE_HEADER;
 
 use super::super::error::ApiError;
@@ -38,6 +40,13 @@ pub async fn jwt_auth_middleware(
     request.extensions_mut().insert(claims);
 
     Ok(next.run(request).await)
+}
+
+/// The identity a write is recorded under: the token's subject, or the name
+/// of the API key, which the key provider hands on as the subject. `None` is
+/// a request to an agent whose API runs without authentication.
+pub fn subject(claims: Option<&Extension<JwtClaims>>) -> Option<&str> {
+    claims.map(|Extension(claims)| claims.sub.as_str())
 }
 
 /// Extract authentication credential from the request.

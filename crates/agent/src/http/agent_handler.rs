@@ -195,6 +195,11 @@ pub struct ConfigProvenanceDto {
 pub struct RuntimeWriteDto {
     pub method: String,
     pub path: String,
+    /// The authenticated identity that sent the write: the token's subject,
+    /// or the name of the API key. Absent when the API runs without
+    /// authentication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     /// Seconds since the Unix epoch.
     pub at: u64,
 }
@@ -208,6 +213,7 @@ impl From<infrastructure::config::provenance::ConfigProvenance> for ConfigProven
             last_runtime_write: record.last_runtime_write.map(|write| RuntimeWriteDto {
                 method: write.method,
                 path: write.path,
+                subject: write.subject,
                 at: write.at,
             }),
         }

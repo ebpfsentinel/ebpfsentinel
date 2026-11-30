@@ -160,12 +160,61 @@ impl AuditAppService {
         before_json: Option<String>,
         after_json: Option<String>,
     ) {
+        self.record_change(
+            component,
+            action,
+            actor,
+            None,
+            rule_id,
+            before_json,
+            after_json,
+        );
+    }
+
+    /// Record a rule change the REST API accepted, naming the authenticated
+    /// identity that sent it: a token's subject or an API key's name. `None`
+    /// is a request to an agent whose API runs without authentication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_api_rule_change(
+        &self,
+        component: AuditComponent,
+        action: AuditAction,
+        subject: Option<&str>,
+        rule_id: &str,
+        before_json: Option<String>,
+        after_json: Option<String>,
+    ) {
+        self.record_change(
+            component,
+            action,
+            ChangeActor::Api,
+            subject,
+            rule_id,
+            before_json,
+            after_json,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_change(
+        &self,
+        component: AuditComponent,
+        action: AuditAction,
+        actor: ChangeActor,
+        subject: Option<&str>,
+        rule_id: &str,
+        before_json: Option<String>,
+        after_json: Option<String>,
+    ) {
         if !self.enabled {
             return;
         }
 
         // Write a regular audit entry for the audit log
-        let detail = format!("{action} rule {rule_id} by {actor}");
+        let detail = match subject {
+            Some(subject) => format!("{action} rule {rule_id} by {actor} as {subject}"),
+            None => format!("{action} rule {rule_id} by {actor}"),
+        };
         let entry = AuditEntry::config_change(action, &detail);
         self.write_entry(&entry);
 
@@ -187,7 +236,8 @@ impl AuditAppService {
                 actor,
                 before_json,
                 after_json,
-            );
+            )
+            .with_subject(subject.map(str::to_owned));
 
             if let Err(e) = store.store_change(&change_entry) {
                 tracing::warn!(error = %e, rule_id = %rule_id, "rule change store write failed");

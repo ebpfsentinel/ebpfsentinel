@@ -85,6 +85,7 @@ mod tests {
             component: AuditComponent::Firewall,
             action: AuditAction::RuleAdded,
             actor: ChangeActor::Api,
+            subject: None,
             before: None,
             after: Some(format!(r#"{{"id":"{rule_id}","v":{version}}}"#)),
         }

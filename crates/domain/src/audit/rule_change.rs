@@ -53,8 +53,14 @@ pub struct RuleChangeEntry {
     pub component: AuditComponent,
     /// The type of change (`RuleAdded`, `RuleRemoved`, `RuleUpdated`).
     pub action: AuditAction,
-    /// Who initiated the change.
+    /// Which channel the change came through.
     pub actor: ChangeActor,
+    /// The authenticated identity that sent the change, for a change made
+    /// through the API with authentication on: the token's subject, or the
+    /// name of the API key. Absent for a reload, a restore, and a request
+    /// to an agent whose API runs without authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     /// JSON snapshot of the rule before the change (None for adds).
     pub before: Option<String>,
     /// JSON snapshot of the rule after the change (None for deletes).
@@ -80,9 +86,17 @@ impl RuleChangeEntry {
             component,
             action,
             actor,
+            subject: None,
             before,
             after,
         }
+    }
+
+    /// The same entry, naming the identity that sent it.
+    #[must_use]
+    pub fn with_subject(mut self, subject: Option<String>) -> Self {
+        self.subject = subject;
+        self
     }
 }
 
@@ -132,6 +146,27 @@ mod tests {
         assert!(entry.before.is_none());
         assert!(entry.after.is_some());
         assert!(entry.timestamp_ns > 0);
+    }
+
+    #[test]
+    fn the_subject_is_kept_and_omitted_when_unknown() {
+        let entry = RuleChangeEntry::new(
+            "fw-002".to_string(),
+            1,
+            AuditComponent::Firewall,
+            AuditAction::RuleAdded,
+            ChangeActor::Api,
+            None,
+            None,
+        );
+        let anonymous = serde_json::to_string(&entry).unwrap();
+        assert!(!anonymous.contains("subject"), "{anonymous}");
+
+        let signed = entry.with_subject(Some("soc-key".to_string()));
+        let json = serde_json::to_string(&signed).unwrap();
+        assert!(json.contains("\"subject\":\"soc-key\""), "{json}");
+        let back: RuleChangeEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.subject.as_deref(), Some("soc-key"));
     }
 
     #[test]

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
 use domain::common::entity::RuleId;
 use domain::firewall::entity::{FirewallAction, IpCidr, IpNetwork, PortRange};
 use domain::l7::domain_matcher::DomainMatcher;
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
+use super::middleware::auth::subject;
 use super::state::AppState;
 use super::validation::{
     MAX_ID_LENGTH, MAX_PATTERN_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length,
@@ -320,6 +322,7 @@ pub async fn list_l7_rules(State(state): State<Arc<AppState>>) -> Json<Vec<L7Rul
 )]
 pub async fn create_l7_rule(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateL7RuleRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let rule = req.into_domain_rule()?;
@@ -333,10 +336,10 @@ pub async fn create_l7_rule(
         state.l7_service.store(Arc::new(svc));
     }
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::L7,
         domain::audit::entity::AuditAction::RuleAdded,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &rule_id,
         None,
         after_json,
@@ -363,6 +366,7 @@ pub async fn create_l7_rule(
 )]
 pub async fn delete_l7_rule(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     // The before snapshot is read off the same clone the removal changes.
@@ -379,10 +383,10 @@ pub async fn delete_l7_rule(
         before_json
     };
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::L7,
         domain::audit::entity::AuditAction::RuleRemoved,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &id,
         before_json,
         None,
@@ -489,7 +493,7 @@ mod tests {
             .map(|n| {
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    create_l7_rule(State(state), Json(http_rule(format!("l7-{n:02}"))))
+                    create_l7_rule(State(state), None, Json(http_rule(format!("l7-{n:02}"))))
                         .await
                         .map(|_| ())
                 })
@@ -504,7 +508,7 @@ mod tests {
             .map(|n| {
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    delete_l7_rule(State(state), Path(format!("l7-{n:02}")))
+                    delete_l7_rule(State(state), None, Path(format!("l7-{n:02}")))
                         .await
                         .map(|_| ())
                 })

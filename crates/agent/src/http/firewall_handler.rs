@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
+use super::middleware::auth::subject;
 use super::middleware::rbac::{require_namespace_traffic, require_namespace_write};
 use super::state::AppState;
 use super::validation::{
@@ -588,10 +589,10 @@ pub async fn create_rule(
     let after_json = serde_json::to_string(&rule).ok();
     state.firewall_service.write().await.add_rule(rule)?;
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Firewall,
         domain::audit::entity::AuditAction::RuleAdded,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &rule_id,
         None,
         after_json,
@@ -644,10 +645,10 @@ pub async fn delete_rule(
         .await
         .remove_rule(&RuleId(id.clone()))?;
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Firewall,
         domain::audit::entity::AuditAction::RuleRemoved,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &id,
         before_json,
         None,

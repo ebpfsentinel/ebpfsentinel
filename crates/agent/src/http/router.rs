@@ -564,15 +564,31 @@ fn is_policy_write(path: &str) -> bool {
 /// Only an accepted write counts: a refusal changed nothing, and a read
 /// changes nothing either, so a router that serves both can layer this over
 /// the whole of it.
+///
+/// The authentication layer runs before this one, so the identity that sent
+/// the write is in the request when it is authenticated, and is recorded
+/// with it.
 pub async fn record_policy_write(req: Request, next: middleware::Next) -> Response {
     let read = req.method().is_safe();
     let method = req.method().to_string();
     let path = req.uri().path().to_owned();
+    let subject = writer(&req);
     let response = next.run(req).await;
     if !read && response.status().is_success() && is_policy_write(&path) {
-        infrastructure::config::provenance::record_runtime_write(&method, &path);
+        infrastructure::config::provenance::record_runtime_write(
+            &method,
+            &path,
+            subject.as_deref(),
+        );
     }
     response
+}
+
+/// The identity the authentication layer found on a request, if any.
+fn writer(req: &Request) -> Option<String> {
+    req.extensions()
+        .get::<domain::auth::entity::JwtClaims>()
+        .map(|claims| claims.sub.clone())
 }
 
 /// Build the `/metrics` route group: rate-limited (scrape-DoS guard, applied
@@ -1865,5 +1881,113 @@ mod tests {
             .await,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    fn admin(sub: &str) -> domain::auth::entity::JwtClaims {
+        domain::auth::entity::JwtClaims {
+            sub: sub.to_string(),
+            exp: u64::MAX,
+            iat: 0,
+            iss: None,
+            aud: None,
+            role: Some("admin".to_string()),
+            namespaces: None,
+            tenant_id: None,
+            roles: None,
+        }
+    }
+
+    /// A rule history kept in memory, as the redb store keeps it on disk.
+    #[derive(Default)]
+    struct History(std::sync::Mutex<Vec<domain::audit::rule_change::RuleChangeEntry>>);
+
+    impl ports::secondary::rule_change_store::RuleChangeStore for History {
+        fn store_change(
+            &self,
+            entry: &domain::audit::rule_change::RuleChangeEntry,
+        ) -> Result<(), AuditError> {
+            self.0.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+
+        fn query_rule_history(
+            &self,
+            rule_id: &str,
+            limit: usize,
+        ) -> Result<Vec<domain::audit::rule_change::RuleChangeEntry>, AuditError> {
+            let mut entries: Vec<_> = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.rule_id == rule_id)
+                .cloned()
+                .collect();
+            entries.sort_by_key(|e| std::cmp::Reverse(e.version));
+            entries.truncate(limit);
+            Ok(entries)
+        }
+
+        fn next_version(&self, rule_id: &str) -> Result<u64, AuditError> {
+            let entries = self.0.lock().unwrap();
+            Ok(entries
+                .iter()
+                .filter(|e| e.rule_id == rule_id)
+                .map(|e| e.version)
+                .max()
+                .unwrap_or(0)
+                + 1)
+        }
+    }
+
+    /// A rule written through the API names, in its history, the identity
+    /// that sent it: the token's subject, or the API key's name, which the
+    /// key provider hands on as the subject.
+    #[tokio::test]
+    async fn the_history_names_who_wrote_the_rule() {
+        let mut state = base_test_state();
+        state.audit_service = Arc::new(
+            AuditAppService::new(Arc::new(NoopSink) as Arc<dyn AuditSink>)
+                .with_rule_change_store(Arc::new(History::default())),
+        );
+        let router = build_router(Arc::new(state), false, false, ApiRateLimitConfig::default())
+            .layer(axum::Extension(admin("soc-key")));
+
+        assert_eq!(
+            status_of(
+                &router,
+                "POST",
+                "/api/v1/firewall/rules",
+                r#"{"id":"fw-who","priority":10,"action":"deny","dst_port":22}"#
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status_of(&router, "DELETE", "/api/v1/firewall/rules/fw-who", "").await,
+            StatusCode::NO_CONTENT
+        );
+
+        let history = json_of(&router, "GET", "/api/v1/audit/rules/fw-who/history", "").await;
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{history}");
+        for entry in entries {
+            assert_eq!(entry["actor"], "api", "{entry}");
+            assert_eq!(entry["subject"], "soc-key", "{entry}");
+        }
+    }
+
+    /// The provenance record takes the writer from what the authentication
+    /// layer left on the request, and names nobody when it left nothing.
+    #[test]
+    fn the_runtime_write_is_recorded_under_the_authenticated_subject() {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/firewall/rules")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(writer(&req), None);
+        req.extensions_mut().insert(admin("ci-pipeline"));
+        assert_eq!(writer(&req).as_deref(), Some("ci-pipeline"));
     }
 }

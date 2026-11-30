@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
 use domain::common::entity::RuleId;
 use domain::ddos::entity::{
     DdosAttackType, DdosMitigationAction, DdosMitigationStatus, DdosPolicy,
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use super::error::{ApiError, ErrorBody};
+use super::middleware::auth::subject;
 use super::state::AppState;
 use super::validation::{MAX_ID_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length};
 
@@ -280,6 +282,7 @@ pub async fn list_ddos_policies(
 )]
 pub async fn create_ddos_policy(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateDdosPolicyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let policy = parse_create_request(req)?;
@@ -299,10 +302,10 @@ pub async fn create_ddos_policy(
 
     tracing::info!(rule_id = %rule_id, "DDoS policy created via API");
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ddos,
         domain::audit::entity::AuditAction::RuleAdded,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &rule_id,
         None,
         after_json,
@@ -332,6 +335,7 @@ pub async fn create_ddos_policy(
 )]
 pub async fn delete_ddos_policy(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ddos = state.ddos_service.as_ref().ok_or(ApiError::NotFound {
@@ -355,10 +359,10 @@ pub async fn delete_ddos_policy(
 
     tracing::info!(rule_id = %id, "DDoS policy deleted via API");
 
-    state.audit_service.record_rule_change(
+    state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ddos,
         domain::audit::entity::AuditAction::RuleRemoved,
-        domain::audit::rule_change::ChangeActor::Api,
+        subject(claims.as_ref()),
         &id,
         before_json,
         None,

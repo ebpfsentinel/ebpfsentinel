@@ -5321,6 +5321,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "The datapath refused the host route; the entry was not added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -19344,6 +19354,13 @@
           "component": {
             "type": "string"
           },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The authenticated identity that sent a change made through the API:\nthe token's subject, or the name of the API key. Absent for a reload,\na restore, and an API that runs without authentication."
+          },
           "timestamp_ns": {
             "type": "integer",
             "format": "int64",
@@ -19747,6 +19764,13 @@
           },
           "path": {
             "type": "string"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The authenticated identity that sent the write: the token's subject,\nor the name of the API key. Absent when the API runs without\nauthentication."
           }
         }
       },

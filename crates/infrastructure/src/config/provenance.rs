@@ -25,6 +25,10 @@ pub struct RuntimeWrite {
     pub method: String,
     /// The route as requested, without its query string.
     pub path: String,
+    /// The authenticated identity that sent it: the token's subject, or the
+    /// name of the API key. Absent when the API runs without authentication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     /// When it was accepted, in seconds since the Unix epoch.
     pub at: u64,
 }
@@ -79,13 +83,15 @@ pub fn record_load(digest: String) {
     guard.loaded_at = Some(now());
 }
 
-/// Record a policy write the API accepted.
-pub fn record_runtime_write(method: &str, path: &str) {
+/// Record a policy write the API accepted, and who sent it when the API
+/// authenticated the request.
+pub fn record_runtime_write(method: &str, path: &str, subject: Option<&str>) {
     let mut guard = PROVENANCE.write().unwrap_or_else(PoisonError::into_inner);
     guard.runtime_writes = guard.runtime_writes.saturating_add(1);
     guard.last_runtime_write = Some(RuntimeWrite {
         method: method.to_owned(),
         path: path.to_owned(),
+        subject: subject.map(str::to_owned),
         at: now(),
     });
 }
@@ -115,7 +121,7 @@ mod tests {
     #[test]
     fn a_load_keeps_the_count_and_a_write_adds_to_it() {
         let before = provenance().runtime_writes;
-        record_runtime_write("POST", "/api/v1/firewall/rules");
+        record_runtime_write("POST", "/api/v1/firewall/rules", None);
         record_load(document_digest("agent: {}"));
         let after = provenance();
         assert!(after.runtime_writes > before, "the write was not counted");
