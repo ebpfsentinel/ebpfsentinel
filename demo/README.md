@@ -5,19 +5,35 @@ tutorials in the documentation run every command against them, and the videos
 were recorded from them.
 
 It is retrieved from the release and from nowhere else, like every other
-artifact:
+artifact, and checked before it is unpacked. The archive is listed in the
+release's `ebpfsentinel-SHA256SUMS`, signed keyless by the release workflow:
 
 ```bash
-curl -fsSLO https://github.com/ebpfsentinel/ebpfsentinel-release/releases/latest/download/ebpfsentinel-demo.tar.gz
+BASE=https://github.com/ebpfsentinel/ebpfsentinel-release/releases/latest/download
+curl -fsSLO "$BASE/ebpfsentinel-demo.tar.gz"
+curl -fsSLO "$BASE/ebpfsentinel-SHA256SUMS"
+curl -fsSLO "$BASE/ebpfsentinel-SHA256SUMS.sig"
+curl -fsSLO "$BASE/ebpfsentinel-SHA256SUMS.crt"
+
+cosign verify-blob \
+  --certificate ebpfsentinel-SHA256SUMS.crt \
+  --signature ebpfsentinel-SHA256SUMS.sig \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/ebpfsentinel/ebpfsentinel-release/\.github/workflows/sign-blob\.yml@refs/tags/v.*$' \
+  --certificate-github-workflow-repository ebpfsentinel/ebpfsentinel-release \
+  ebpfsentinel-SHA256SUMS
+sha256sum --ignore-missing -c ebpfsentinel-SHA256SUMS
+
 tar xzf ebpfsentinel-demo.tar.gz && cd ebpfsentinel-demo
 ```
 
 That tarball is this directory, with two differences: an `.env` pinning
 `EBPFSENTINEL_TAG` to the release it came from, so the lab keeps running that
 release rather than following `latest`, and no `compose.local.yaml`, since
-`--local` builds from a checkout and a tarball is not one. Its checksum and
-signature are in the release's `SHA256SUMS`, verifiable with `policy/verify.sh`
-from the same release.
+`--local` builds from a checkout and a tarball is not one. The same check is
+also `policy/verify.sh sums ebpfsentinel-SHA256SUMS ebpfsentinel-SHA256SUMS.sig
+ebpfsentinel-SHA256SUMS.crt`; `verify.sh` is attached to the measurements
+release `measurements/v<version>`, not to the product release.
 
 | Lab | Start | What it shows |
 |---|---|---|
