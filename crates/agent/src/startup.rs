@@ -4837,6 +4837,12 @@ pub async fn spawn_health_probes(
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut was_all_down = false;
             let mut due: HashMap<u8, tokio::time::Instant> = HashMap::new();
+            // A rootless agent can neither open a raw socket nor, on a host
+            // whose ping_group_range leaves it out, a ping socket over the
+            // host network namespace: `ping` run from it fails before it
+            // sends, and every gateway reads down. Its warden sends the echo.
+            let warden_probe = warden_sock_from_env()
+                .map(|sock| Arc::new(adapters::warden::icmp_probe::WardenIcmpProbe::new(sock)));
             loop {
                 tick.tick().await;
                 let probe_specs: Vec<(u8, String, domain::routing::entity::HealthCheck)> = {
@@ -4874,7 +4880,37 @@ pub async fn spawn_health_probes(
                             )
                         }
                         HealthCheckProto::Icmp => {
-                            if is_safe_probe_target(&hc.target) {
+                            if let Some(warden) = &warden_probe {
+                                let warden = Arc::clone(warden);
+                                let iface = interface.clone();
+                                let target = hc.target.clone();
+                                let gateway = *id;
+                                match crate::brokered::brokered_within(
+                                    "gateway ICMP probe",
+                                    timeout + Duration::from_secs(3),
+                                    move || warden.probe(&iface, &target, timeout),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => true,
+                                    // A missing reply is what a probe is for;
+                                    // anything else (a refusal by the warden's
+                                    // policy, an interface that does not exist)
+                                    // is a configuration to fix, and says so.
+                                    Ok(Err(e)) if e.to_string().contains("no echo reply") => {
+                                        tracing::debug!(error = %e, gateway, "gateway ICMP probe unanswered");
+                                        false
+                                    }
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(error = %e, gateway, "gateway ICMP probe failed");
+                                        false
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, gateway, "gateway ICMP probe not answered");
+                                        false
+                                    }
+                                }
+                            } else if is_safe_probe_target(&hc.target) {
                                 let secs = timeout.as_secs().max(1).to_string();
                                 let mut probe = tokio::process::Command::new("ping");
                                 probe.args(["-c", "1", "-W", &secs]);

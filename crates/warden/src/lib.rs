@@ -57,6 +57,7 @@ pub mod held_programs;
 pub mod hidden_ports;
 pub mod hidden_processes;
 pub mod host_ops;
+pub mod icmp_probe;
 pub mod link_pins;
 pub mod load_guard;
 pub mod loader_keyring;

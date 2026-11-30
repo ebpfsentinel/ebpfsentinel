@@ -1065,6 +1065,11 @@ fn dispatch(cmd: &Command, host: &dyn HostOps, proc_root: &Path) -> Response {
         Command::ConntrackSettings { settings } => conntrack_settings(settings, host),
         Command::RouteAdd { route } => result_to_response(host.route_add(route)),
         Command::ArpAnnounce { iface, ip } => result_to_response(host.arp_announce(iface, ip)),
+        Command::IcmpProbe {
+            iface,
+            target,
+            timeout_ms,
+        } => result_to_response(host.icmp_probe(iface, target, *timeout_ms)),
         Command::TcxChain { iface, egress } => match host.tcx_chain(iface, *egress) {
             Ok(prog_ids) => Response::TcxChain { prog_ids },
             Err(message) => Response::Error { message },
@@ -1198,6 +1203,9 @@ mod tests {
             Err("unused".into())
         }
         fn arp_announce(&self, _iface: &str, _ip: &str) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn icmp_probe(&self, _iface: &str, _target: &str, _timeout_ms: u32) -> Result<(), String> {
             Err("unused".into())
         }
         fn tcx_chain(&self, iface: &str, egress: bool) -> Result<Vec<u32>, String> {

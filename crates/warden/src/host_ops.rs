@@ -1,6 +1,6 @@
 //! Host-network operations the warden performs that need authority over the
 //! **init** network namespace - conntrack teardown, route programming, gratuitous
-//! ARP - plus the conntrack-table read of the `0440 root` proc file, or of
+//! ARP, the gateway ICMP probe - plus the conntrack-table read of the `0440 root` proc file, or of
 //! a ctnetlink dump on a kernel that has none.
 //!
 //! A conntrack/route/ARP op is netlink (or an `AF_PACKET` send), and the kernel
@@ -43,6 +43,9 @@ pub trait HostOps: Send + Sync {
     fn route_add(&self, route: &RouteSpec) -> Result<(), String>;
     /// Broadcast a gratuitous ARP for `ip` on `iface` (VIP takeover).
     fn arp_announce(&self, iface: &str, ip: &str) -> Result<(), String>;
+    /// Send one ICMP echo to `target` out of `iface` and wait for its reply
+    /// (Multi-WAN gateway health).
+    fn icmp_probe(&self, iface: &str, target: &str, timeout_ms: u32) -> Result<(), String>;
     /// The program ids on `iface`'s TCX ingress or egress hook, in run order.
     fn tcx_chain(&self, iface: &str, egress: bool) -> Result<Vec<u32>, String>;
 }
@@ -98,6 +101,13 @@ impl HostOps for LocalHostOps {
     }
     fn arp_announce(&self, iface: &str, ip: &str) -> Result<(), String> {
         net_ops::arp_announce(iface, ip)
+    }
+    fn icmp_probe(&self, iface: &str, target: &str, timeout_ms: u32) -> Result<(), String> {
+        crate::icmp_probe::probe(
+            iface,
+            target,
+            std::time::Duration::from_millis(u64::from(timeout_ms)),
+        )
     }
     fn tcx_chain(&self, iface: &str, egress: bool) -> Result<Vec<u32>, String> {
         crate::tcx_ops::tcx_chain(iface, egress)

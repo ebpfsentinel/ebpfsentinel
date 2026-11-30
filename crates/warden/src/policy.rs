@@ -33,6 +33,15 @@ pub struct RouteFence {
     pub gateway: IpAddr,
 }
 
+/// A gateway health probe the Multi-WAN monitor may send: an ICMP echo to
+/// `target` out of `interface` (empty for an unbound probe).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeFence {
+    pub interface: String,
+    pub target: IpAddr,
+}
+
 /// A VIP the announcer may claim, `address` on `interface`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +73,8 @@ pub struct WardenPolicy {
     /// The default routes the Multi-WAN failover may install; none turns
     /// routing off.
     pub routes: Vec<RouteFence>,
+    /// The ICMP gateway probes the Multi-WAN monitor may send.
+    pub probes: Vec<ProbeFence>,
     /// The VIPs the announcer may claim; none turns announcing off.
     pub announces: Vec<AnnounceFence>,
     /// Whether flows taken over from a failed HA peer are written into the
@@ -137,7 +148,10 @@ impl WardenPolicy {
                 on.push(family);
             }
         };
-        push(!self.routes.is_empty(), Family::Routing);
+        push(
+            !self.routes.is_empty() || !self.probes.is_empty(),
+            Family::Routing,
+        );
         push(!self.announces.is_empty(), Family::Neighbour);
         push(self.conntrack_restore, Family::ConntrackRestore);
         push(
@@ -168,6 +182,7 @@ impl WardenPolicy {
         };
         match cmd {
             Command::RouteAdd { route } => self.check_route(route, family),
+            Command::IcmpProbe { iface, target, .. } => self.check_probe(iface, target, family),
             Command::ArpAnnounce { iface, ip } => self.check_announce(iface, ip, family),
             Command::ConntrackRestore { .. } => on(self.conntrack_restore, family),
             Command::ConnectRootRuntime { runtime } => match runtime {
@@ -282,6 +297,25 @@ impl WardenPolicy {
         }
     }
 
+    fn check_probe(&self, iface: &str, target: &str, family: Family) -> Result<(), Refusal> {
+        if self.probes.is_empty() {
+            return Err(Refusal::off(family));
+        }
+        let address = target.parse::<IpAddr>().ok();
+        let named = self
+            .probes
+            .iter()
+            .any(|p| p.interface == iface && Some(p.target) == address);
+        if named {
+            Ok(())
+        } else {
+            Err(Refusal::fence(
+                family,
+                format!("{target} on {iface} is not a configured gateway probe"),
+            ))
+        }
+    }
+
     fn check_announce(&self, iface: &str, ip: &str, family: Family) -> Result<(), Refusal> {
         if self.announces.is_empty() {
             return Err(Refusal::off(family));
@@ -334,6 +368,14 @@ mod tests {
         }
     }
 
+    fn probe(iface: &str, target: &str) -> Command {
+        Command::IcmpProbe {
+            iface: iface.into(),
+            target: target.into(),
+            timeout_ms: 1000,
+        }
+    }
+
     fn restore() -> Command {
         let tuple = ConntrackTuple {
             proto: 6,
@@ -356,6 +398,10 @@ mod tests {
             routes: vec![RouteFence {
                 interface: "wan1".into(),
                 gateway: "192.0.2.1".parse().expect("ip"),
+            }],
+            probes: vec![ProbeFence {
+                interface: "wan1".into(),
+                target: "192.0.2.1".parse().expect("ip"),
             }],
             announces: vec![AnnounceFence {
                 interface: "eth0".into(),
@@ -384,6 +430,7 @@ mod tests {
     fn inside() -> Vec<Command> {
         vec![
             route("wan1", "192.0.2.1"),
+            probe("wan1", "192.0.2.1"),
             Command::ArpAnnounce {
                 iface: "eth0".into(),
                 ip: "198.51.100.10".into(),
@@ -496,6 +543,10 @@ mod tests {
             (route("wan1", "203.0.113.1"), Family::Routing),
             (route("eth9", "192.0.2.1"), Family::Routing),
             (route("wan1", "not-an-address"), Family::Routing),
+            (probe("wan1", "203.0.113.1"), Family::Routing),
+            (probe("eth9", "192.0.2.1"), Family::Routing),
+            (probe("", "192.0.2.1"), Family::Routing),
+            (probe("wan1", "gateway.example"), Family::Routing),
             (
                 Command::ArpAnnounce {
                     iface: "eth0".into(),
@@ -568,6 +619,20 @@ mod tests {
                 .is_err()
         );
         assert!(policy.check(&Command::ConnectPodman { uid: 1000 }).is_err());
+    }
+
+    #[test]
+    fn a_probe_policy_alone_serves_probes_and_never_a_route() {
+        let policy = WardenPolicy {
+            probes: vec![ProbeFence {
+                interface: "wan1".into(),
+                target: "192.0.2.1".parse().expect("ip"),
+            }],
+            ..WardenPolicy::default()
+        };
+        assert_eq!(policy.families(), vec![Family::Routing]);
+        assert_eq!(policy.check(&probe("wan1", "192.0.2.1")), Ok(()));
+        assert!(policy.check(&route("wan1", "192.0.2.1")).is_err());
     }
 
     #[test]

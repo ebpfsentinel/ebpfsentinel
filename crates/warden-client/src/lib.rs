@@ -591,6 +591,21 @@ impl WardenClient {
         self.expect_ok(&Command::RouteAdd { route }, "RouteAdd")
     }
 
+    /// Send one ICMP echo to `target` out of `iface` (unbound when empty) and
+    /// wait at most `timeout_ms` for the reply: `Ok` when it came back. The
+    /// call blocks for up to that long, so the client's own timeout must be
+    /// longer.
+    pub fn icmp_probe(&mut self, iface: &str, target: &str, timeout_ms: u32) -> io::Result<()> {
+        self.expect_ok(
+            &Command::IcmpProbe {
+                iface: iface.to_owned(),
+                target: target.to_owned(),
+                timeout_ms,
+            },
+            "IcmpProbe",
+        )
+    }
+
     /// Broadcast a gratuitous ARP for `ip` on `iface` (VIP takeover).
     pub fn arp_announce(&mut self, iface: &str, ip: &str) -> io::Result<()> {
         self.expect_ok(
@@ -1087,6 +1102,11 @@ impl ReconnectingClient {
     /// Broadcast a gratuitous ARP for `ip` on `iface`.
     pub fn arp_announce(&mut self, iface: &str, ip: &str) -> io::Result<()> {
         self.with_retry(|c| c.arp_announce(iface, ip))
+    }
+
+    /// Probe `target` out of `iface` with one ICMP echo.
+    pub fn icmp_probe(&mut self, iface: &str, target: &str, timeout_ms: u32) -> io::Result<()> {
+        self.with_retry(|c| c.icmp_probe(iface, target, timeout_ms))
     }
 
     /// Open a capture socket on `iface`, reconnecting if the warden bounced.

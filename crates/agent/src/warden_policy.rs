@@ -12,7 +12,9 @@ use std::path::Path;
 
 use anyhow::Context;
 use domain::loadbalancer::vip::AnnounceRole;
-use ebpfsentinel_warden::policy::{AnnounceFence, RouteFence, RuntimeFence, WardenPolicy};
+use ebpfsentinel_warden::policy::{
+    AnnounceFence, ProbeFence, RouteFence, RuntimeFence, WardenPolicy,
+};
 use infrastructure::config::AgentConfig;
 
 /// The policy `config` needs.
@@ -25,6 +27,7 @@ pub fn derive(config: &AgentConfig) -> WardenPolicy {
     let container = &config.container;
     WardenPolicy {
         routes: routes(config),
+        probes: probes(config),
         announces: announces(config),
         conntrack_restore: false,
         runtimes: RuntimeFence {
@@ -78,6 +81,31 @@ fn routes(config: &AgentConfig) -> Vec<RouteFence> {
             Some(RouteFence {
                 interface: g.interface.clone(),
                 gateway,
+            })
+        })
+        .collect()
+}
+
+/// Every ICMP health check a configured WAN gateway names, out of its
+/// interface: the agent cannot send an echo from its user namespace, so the
+/// warden sends it, to these targets only. A target that is not an IP
+/// literal is left out, and its probe is refused.
+fn probes(config: &AgentConfig) -> Vec<ProbeFence> {
+    if !config.routing.enabled {
+        return Vec::new();
+    }
+    config
+        .routing
+        .gateways
+        .iter()
+        .filter_map(|g| {
+            let hc = g.health_check.as_ref()?;
+            if !hc.protocol.eq_ignore_ascii_case("icmp") {
+                return None;
+            }
+            Some(ProbeFence {
+                interface: g.interface.clone(),
+                target: hc.target.trim().parse::<IpAddr>().ok()?,
             })
         })
         .collect()
@@ -177,6 +205,27 @@ mod tests {
             ]
         );
         assert!(policy.families().contains(&Family::Routing));
+        assert!(policy.probes.is_empty(), "no health check, no probe");
+    }
+
+    #[test]
+    fn multi_wan_fences_the_icmp_probe_to_each_gateway_target() {
+        let policy = derive(&config(
+            "routing:\n  enabled: true\n  gateways:\n    - id: 1\n      name: a\n      interface: wan1\n      gateway_ip: 192.0.2.1\n      health_check:\n        target: 192.0.2.1\n    - id: 2\n      name: b\n      interface: wan2\n      gateway_ip: 198.51.100.1\n      health_check:\n        target: 198.51.100.1\n        protocol: \"tcp:443\"\n    - id: 3\n      name: c\n      interface: wan3\n      gateway_ip: 203.0.113.1\n      health_check:\n        target: 2001:db8::1\n        protocol: ICMP\n",
+        ));
+        assert_eq!(
+            policy.probes,
+            vec![
+                ProbeFence {
+                    interface: "wan1".into(),
+                    target: "192.0.2.1".parse().expect("ip"),
+                },
+                ProbeFence {
+                    interface: "wan3".into(),
+                    target: "2001:db8::1".parse().expect("ip"),
+                },
+            ]
+        );
     }
 
     #[test]

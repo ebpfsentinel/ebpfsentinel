@@ -1238,6 +1238,20 @@ pub enum Command {
         /// The settings to write, in order.
         settings: Vec<(ConntrackSysctl, u64)>,
     },
+    /// Send one ICMP echo request to `target` out of `iface` and wait at most
+    /// `timeout_ms` for its reply (Multi-WAN gateway health). Answered `Ok`
+    /// when the reply came back, `Error` otherwise. The agent cannot do it
+    /// from its user namespace: neither a raw nor a ping socket is granted
+    /// there. The warden serves only the targets the policy names per
+    /// interface.
+    IcmpProbe {
+        /// Interface the probe leaves by, empty for whichever the route picks.
+        iface: String,
+        /// IP literal to probe.
+        target: String,
+        /// How long to wait for the reply, clamped by the warden.
+        timeout_ms: u32,
+    },
 }
 
 /// A conntrack sysctl [`Command::ConntrackSettings`] may write.
@@ -1687,7 +1701,7 @@ pub enum Response {
 /// tears flows out of, and the attaches of the agent's own verified programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Family {
-    /// `RouteAdd`: the Multi-WAN gateways.
+    /// `RouteAdd`, `IcmpProbe`: the Multi-WAN gateways.
     Routing,
     /// `ArpAnnounce`: the load balancer's VIP announcer.
     Neighbour,
@@ -1752,7 +1766,7 @@ impl Command {
     #[must_use]
     pub fn family(&self) -> Option<Family> {
         match self {
-            Self::RouteAdd { .. } => Some(Family::Routing),
+            Self::RouteAdd { .. } | Self::IcmpProbe { .. } => Some(Family::Routing),
             Self::ArpAnnounce { .. } => Some(Family::Neighbour),
             Self::ConntrackRestore { .. } => Some(Family::ConntrackRestore),
             Self::ConnectRootRuntime { .. }
@@ -1812,6 +1826,7 @@ impl Command {
             Self::ConntrackFlush => "ConntrackFlush",
             Self::ConntrackRestore { .. } => "ConntrackRestore",
             Self::RouteAdd { .. } => "RouteAdd",
+            Self::IcmpProbe { .. } => "IcmpProbe",
             Self::ArpAnnounce { .. } => "ArpAnnounce",
             Self::PcapOpen { .. } => "PcapOpen",
             Self::AttachUprobe { .. } => "AttachUprobe",
@@ -1880,6 +1895,7 @@ impl Command {
             | Self::ConntrackFlush
             | Self::ConntrackRestore { .. }
             | Self::RouteAdd { .. }
+            | Self::IcmpProbe { .. }
             | Self::ArpAnnounce { .. }
             | Self::PcapOpen { .. }
             | Self::AttachUprobe { .. }
@@ -2058,6 +2074,11 @@ impl Command {
             Self::ArmLoadGuard,
             Self::ConntrackSettings {
                 settings: vec![(ConntrackSysctl::TcpLoose, 0), (ConntrackSysctl::Acct, 1)],
+            },
+            Self::IcmpProbe {
+                iface: "eth0".into(),
+                target: "192.0.2.1".into(),
+                timeout_ms: 1000,
             },
         ]
     }
@@ -2434,6 +2455,11 @@ mod tests {
                     (ConntrackSysctl::TcpTimeoutEstablished, 432_000),
                     (ConntrackSysctl::Acct, 1),
                 ],
+            },
+            Command::IcmpProbe {
+                iface: "enp0s2".into(),
+                target: "10.0.0.254".into(),
+                timeout_ms: 500,
             },
         ]
     }
