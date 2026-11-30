@@ -308,7 +308,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `capture` | 49, 62 | 2vm | 6.18 | datapath | Pcap export lifecycle (Running → Completed) + on-disk pcap validity asserted in 49; broker-provided AF_PACKET sockets (PcapOpen fd hand-off) asserted in 62 |
 | `clusterip` | ebpfsentinel-operator/coexistence/03 | none | 6.18 | manual | The plan deciding which Services an opted-in workload resolves at connect and which stay with kube-proxy. Exercised by the operator's coexistence suite 03-clusterip.bats on kind, where an opted-in pod's connection is translated and a bystander's stays with kube-proxy; the plan is built from the cluster's Services and EndpointSlices, which no lane here serves |
 | `conntrack` | 16, 18, 24, 47, 62, 66 | 3vm | 6.18 | pr | Connection tracking; kernel-CT kill on block-rule injection mid-flow in 47; what the kernel confirmed it tore down against what the agent decided, on both sides of the tc hook order, in 66; GET /api/v1/conntrack/events SSE stream, a tracked flow read back from the listing and removed by the flush asserted in 18 on the datapath lane; brokered teardown from the user-namespace agent asserted in 62 |
-| `container` | 54, 130, 131, 137 | 2vm | 6.18 | nightly | cgroup_id enrichment via Docker enricher + resolver metric surface asserted in 54; a Podman container named by id, name and image, rootful and rootless through its user's own socket, with each runtime reported reachable, in 130; a container containerd and CRI-O start through the CRI attributed to its id, its runtime and its scope in 131, both on the vagrant-runtimes lane; a veth created after start-up, its peer in a namespace of its own, carries the agent's TC programs within seconds and the window before the attach is counted under its kind, in 137. Per-tenant cgroup filtering is enterprise-only and is tested in the enterprise repo |
+| `container` | 54, 130, 131, 137, 166 | 2vm | 6.18 | nightly | cgroup_id enrichment via Docker enricher + resolver metric surface asserted in 54; a Podman container named by id, name and image, rootful and rootless through its user's own socket, with each runtime reported reachable, in 130; a container containerd and CRI-O start through the CRI attributed to its id, its runtime and its scope in 131, both on the vagrant-runtimes lane; a veth created after start-up, its peer in a namespace of its own, carries the agent's TC programs within seconds and the window before the attach is counted under its kind, in 137; the agent and the warden themselves run by rootful Podman from the published compose file, unprivileged, enforcing a deny rule, and gone on compose down, in 166. Per-tenant cgroup filtering is enterprise-only and is tested in the enterprise repo |
 | `coverage` | 87, ebpfsentinel-operator/coexistence/08 | k8s | 6.18 | datapath | What the node agent sees of each pod and why it misses what it misses. 87 asserts the refusal on a node without a pod inventory; the operator's coexistence suite 08-pods-and-guests.bats reads the per-pod report on kind beside Cilium and Calico (the test pod listed with its attached link and an unobserved loopback) and the counts and named gaps the operator folds into the agent resource's status |
 | `ddos` | 15, 22, 38, 39, 40 | 2vm | 6.18 | pr | DDoS detection + policy; MHDDoS flood matrix in 38; service-exhaustion in 39; amplification in 40 |
 | `dlp` | 16, 27, 60, 62, 150, perf/06 | 2vm | 6.18 | pr | Data loss prevention; suite 27 covers pattern match + uprobe attach, suite 60 the per-container attach path, suite 62 the brokered DlpScan + AttachUprobe half, suite 150 a secret past the first 4,096 bytes of one write and the dlp.record_bytes bounds. TLS-MITM proxy is enterprise-only; wire-level malicious-MITM + decrypted-payload assertions remain 3-VM deferrals (need mitmproxy + injected-CA topology). uprobe SSL-inspection goodput cost benched in perf/06 |
@@ -317,7 +317,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `exposure` | 90 | none | 6.18 | datapath | What this node exposes, read off the socket hooks, and who bound it; 90 binds two listeners after start and reads one reachable by the default policy and one closed by a deny rule |
 | `file_watch` | 94, 97 | none | 6.18 | datapath | Changes to watched files and the process that made them on the host, and a change to the agent's own configuration, asserted in 94. A file a container writes, matched by a host rule at the path the container sees and never at the path under Docker storage, asserted in 97 |
 | `firewall` | 03, 11, 24, 26, 40, 47, 55 | 3vm | 6.18 | pr | Stateful L3/L4 firewall; amplification UDP-port denies in 40; mid-flow block + CT-kill in 47; IPv6 CIDR rule round-trip + v4↔v6 co-existence asserted in 55 |
-| `flow` | 90, 141 | none | 6.18 | datapath | Flow records and their encodings; 90 exports a connection to the JSON lines sink and reads it back with the export status; 141 decodes the IPFIX data record with its template, the RFC 5424 syslog and CEF messages and the JSON lines of one tracked connection at the collector |
+| `flow` | 90, 141 | none | 6.18 | datapath | Flow records and their encodings; 90 exports a connection to the JSON lines sink and reads it back with the export status; 141 decodes the IPFIX data record with its template, the RFC 5424 syslog and CEF messages, the OTLP log record over HTTP and the JSON lines of one tracked connection at the collector |
 | `guest` | 73, 74, 75 | none | 6.18 | nightly | The virtual machines whose traffic crosses this host: a tap device in 73, a policy decided on a guest in 74, a libvirt domain in 75 |
 | `hidden` | 79 | none | 6.18 | datapath | Hidden ports and hidden processes on a busy host: listeners in two network namespaces, SO_REUSEPORT, TIME_WAIT, a many-threaded process and process churn, and neither sweep reports anything twice in a row; the process sweep stays inside its time and CPU budget. The positive case is unit-tested at the port boundary, since a real one needs a rootkit |
 | `hostrule` | 78, 135 | none | 6.18 | datapath | Intent catalogue, typed matchers, shadow book and promotion, decided on process start and exit fed by tracepoint-process; the rule and event grammar is also fuzzed by fuzz_host_rule |
@@ -328,7 +328,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `l2` | 37, 44, 62 | 2vm | 6.18 | nightly | L2 binding + self-whitelist; DSR end-to-end covered by suite 44; gratuitous ARP brokered through the warden (ArpAnnounce) asserted in 62 |
 | `l7` | 16, 29, 38, 39, 56 | 2vm | 6.18 | pr | HTTP/TLS/SNI/gRPC/SMTP/FTP/SMB; slow-request timeout in 39; SMTP/FTP/SMB matcher round-trip + parser robustness (truncated TCP, invalid-protocol POST rejection) asserted in 56. real swaks, lftp and smbclient dialogues on the wire asserted in 56 (SMTP EHLO on the audit trail, FTP PORT and SMB1 negotiate denied) |
 | `learning` | 87 | none | 6.18 | datapath | Watching a node for a window and holding what it reached; 87 opens windows, restarts the agent and reads one back running with the downtime as a gap and one interrupted past its deadline, then its edges, policy, segmentation and stop |
-| `loadbalancer` | 16, 20, 37, 44 | 2vm | 6.18 | pr | Maglev + DSR; 3-VM end-to-end coverage via suite 44 |
+| `loadbalancer` | 16, 20, 37, 44, 166 | 2vm | 6.18 | pr | Maglev + DSR; 3-VM end-to-end coverage via suite 44; ICMP backend checks sent by the warden for a rootless agent in 166 |
 | `nat` | 16, 21, 50, perf/03, perf/06 | 2vm | 6.18 | pr | SNAT/DNAT/NPTv6; NPTv6 rule CRUD + tc-nat-egress config surface asserted in 50; NPTv6 control-plane add latency in perf/03; SNAT/DNAT datapath throughput overhead in perf/06 |
 | `netpol` | 159, ebpfsentinel-operator/coexistence/04 | k8s | 6.18 | nightly | Kubernetes NetworkPolicy compiled for the pods of one node. 159 installs the OSS chart alone on a minikube node whose bridge CNI enforces no policy, with no operator and no custom resource: in enforce a policy admitting nothing into a pod refuses a connect and ingress_refused rises, lifted the path reopens, and in observe the same policy lets the connect through while ingress_would_refuse rises and ingress_refused stays. The operator's coexistence suite 04-networkpolicy-enforce.bats applies it beside Calico and Cilium on kind |
 | `network_program` | 88 | none | 6.18 | datapath | Programs other than the agent's on the node's network path; 88 attaches an XDP program from outside the agent and reads it back as foreign, detaches the agent's own link without the guard and reads the alert, and puts another program in its place and reads that it replaced the agent's |
@@ -338,7 +338,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `ratelimit` | 04, 14, 38 | 2vm | 6.18 | pr | Token bucket + variants; exhaustion under flood in 38 |
 | `raw_socket` | 88 | none | 6.18 | datapath | Packet sockets open on the node and the classic BPF filter behind them; 88 opens an AF_PACKET socket, with and without a classic filter, and reads its holder, its filter length and the alert |
 | `response` | 48 | 2vm | 6.18 | datapath | In-memory ResponseEngine create/list/revoke + TTL auto-expire asserted in 48; auto_response → IpsService → firewall-map mirroring exercised separately by the auto-response pipeline (not in 48) |
-| `routing` | 32, 53 | 2vm | 6.18 | datapath | Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53 |
+| `routing` | 32, 53, 165 | 3vm | 6.18 | datapath | Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53. On the 3-VM lane, 165 takes the primary uplink down under a running ping: the primary is reported down, the failover counter moves, the default route and the ping's packets move to the backup link, and both come back when the link does |
 | `share_writes` | 85 | none | 6.18 | datapath | A host writing to file shares it never wrote to, read off its own flows, including the sealed SMB 3 case |
 | `tcp_health` | 71 | none | 6.18 | datapath | TCP health per edge as named counters, fed by tracepoint-tcp-health; 71 reads the no_listener resets and both ends of a connection |
 | `telemetry` | 106 | none | n/a | datapath | Anonymous heartbeat of version and eBPF load state. The destination is a build-time constant, so the lane's build carries a loopback one and suite 106 receives the beat on a sink beside the agent: three fields and nothing else, the identifier kept across a restart, silence under EBPFSENTINEL_TELEMETRY_DISABLE |
@@ -378,18 +378,18 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | Operation | Suites |
 |---|---|
 | `DELETE /api/v1/captures/{id}` | 49 |
-| `DELETE /api/v1/ddos/policies/{id}` | 15, 22 |
+| `DELETE /api/v1/ddos/policies/{id}` | 15 |
 | `DELETE /api/v1/dns/cache` | 04, 19 |
 | `DELETE /api/v1/domains/blocklist/{domain}` | 04 |
-| `DELETE /api/v1/firewall/l7-rules/{id}` | 29, 56 |
-| `DELETE /api/v1/firewall/rules/{id}` | 03, 164 |
+| `DELETE /api/v1/firewall/l7-rules/{id}` | 04, 29 |
+| `DELETE /api/v1/firewall/rules/{id}` | 03 |
 | `DELETE /api/v1/ips/blacklist/{ip}` | 55 |
 | `DELETE /api/v1/lb/services/{id}` | 16, 20 |
 | `DELETE /api/v1/nat/nptv6/{id}` | 21, 50 |
 | `DELETE /api/v1/qos/classifiers/{id}` | 28 |
 | `DELETE /api/v1/qos/pipes/{id}` | 28 |
 | `DELETE /api/v1/qos/queues/{id}` | 28 |
-| `DELETE /api/v1/ratelimit/rules/{id}` | 14 |
+| `DELETE /api/v1/ratelimit/rules/{id}` | 04, 14 |
 | `DELETE /api/v1/responses/{id}` | 48 |
 | `DELETE /api/v1/routing/gateways/{id}` | 32 |
 | `DELETE /api/v1/zones/policies/{id}` | 31 |
@@ -475,7 +475,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/qos/status` | 28 |
 | `GET /api/v1/ratelimit/rules` | 04, 14, 55 |
 | `GET /api/v1/responses` | 48 |
-| `GET /api/v1/routing/gateways` | 16, 32, 53 |
+| `GET /api/v1/routing/gateways` | 16, 165, 32, 53 |
 | `GET /api/v1/routing/routes` | 32 |
 | `GET /api/v1/routing/status` | 16, 32, 53 |
 | `GET /api/v1/services/graph` | 90 |
@@ -493,27 +493,27 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/zones` | 31 |
 | `GET /api/v1/zones/policies` | 31 |
 | `GET /api/v1/zones/status` | 31 |
-| `GET /healthz` | 01, 02, 07, 08, 105, 11, 132, 137, 23, 26, 43, 52, 55, 56, 58, 68, 91, 99 |
+| `GET /healthz` | 01, 02, 07, 08, 11, 132, 43, 52, 55, 56, 58, 68, 99 |
 | `GET /metrics` | 02, 07, 10, 105, 19, 22, 38, 40, 52, 64, 66, 67 |
-| `GET /readyz` | 01, 02, 06, 07, 106, 130, 132, 140, 141, 151, 152, 23, 37, 41, 55, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
+| `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
 | `PATCH /api/v1/alerts/{id}/triage` | 25 |
 | `PATCH /api/v1/ips/rules/{id}` | 13 |
 | `POST /api/v1/agent/stop` | _MISSING_ |
 | `POST /api/v1/alerts/triage` | 25 |
 | `POST /api/v1/alerts/{id}/false-positive` | 25 |
 | `POST /api/v1/captures/manual` | 49, 62 |
-| `POST /api/v1/config/reload` | 150, 16, 164, 17, 26, 35, 90 |
-| `POST /api/v1/conntrack/flush` | 18, 62 |
+| `POST /api/v1/config/reload` | 150, 16, 26, 35 |
+| `POST /api/v1/conntrack/flush` | 18 |
 | `POST /api/v1/ddos/policies` | 15, 22 |
-| `POST /api/v1/domains/blocklist` | 04, 19 |
-| `POST /api/v1/firewall/l7-rules` | 04, 29, 56 |
-| `POST /api/v1/firewall/rules` | 03, 07, 105, 11, 164, 28, 47 |
+| `POST /api/v1/domains/blocklist` | 04 |
+| `POST /api/v1/firewall/l7-rules` | 04, 29 |
+| `POST /api/v1/firewall/rules` | 03, 07, 11 |
 | `POST /api/v1/ips/blacklist` | 55 |
 | `POST /api/v1/lb/services` | 139, 16, 20, 44 |
 | `POST /api/v1/lb/vips` | 37 |
 | `POST /api/v1/lb/vips/grant` | 37 |
 | `POST /api/v1/learning/sessions` | 138, 87 |
-| `POST /api/v1/learning/sessions/{id}/stop` | 87 |
+| `POST /api/v1/learning/sessions/{id}/stop` | 138 |
 | `POST /api/v1/nat/nptv6` | 21, 50 |
 | `POST /api/v1/netpol/replay` | 87 |
 | `POST /api/v1/qos/classifiers` | 28 |

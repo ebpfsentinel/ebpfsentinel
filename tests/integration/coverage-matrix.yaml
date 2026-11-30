@@ -84,7 +84,7 @@ routes_gap_ceiling: 0
 # Rows whose surface is covered but one behaviour of which no suite runs,
 # each in its `gap` field. A new one fails, closing one lowers the ceiling in
 # the same change.
-matrix_gap_ceiling: 1
+matrix_gap_ceiling: 0
 routes:
   POST /api/v1/agent/stop: {suites: [], elsewhere: ["ebpfsentinel-enterprise/62"]}
   GET /api/v1/ebpf/hidden-ports: {suites: ["79"]}
@@ -255,8 +255,9 @@ suite_profiles:
   "163": datapath
   "164": pr
   "165": nightly
+  "166": nightly
   # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
-  # guest, 130 and 131 Podman, containerd and CRI-O: the VM lane provisions
+  # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
   # 38-47, 50, 107, 108, 139 and 165 need the attacker or backend VM.
   "perf/01": nightly
@@ -963,12 +964,11 @@ coverage:
 
   - kind: domain_module
     feature: container
-    suites: ["54", "130", "131", "137"]
+    suites: ["54", "130", "131", "137", "166"]
     topology: 2vm
     kernel_min: "6.18"
     profile: nightly
-    notes: "cgroup_id enrichment via Docker enricher + resolver metric surface asserted in 54; a Podman container named by id, name and image, rootful and rootless through its user's own socket, with each runtime reported reachable, in 130; a container containerd and CRI-O start through the CRI attributed to its id, its runtime and its scope in 131, both on the vagrant-runtimes lane; a veth created after start-up, its peer in a namespace of its own, carries the agent's TC programs within seconds and the window before the attach is counted under its kind, in 137. Per-tenant cgroup filtering is enterprise-only and is tested in the enterprise repo"
-    gap: "The agent itself running as a Podman container: no lane pulls or builds an agent image to run under Podman, and the Docker deployment page of the documentation says so"
+    notes: "cgroup_id enrichment via Docker enricher + resolver metric surface asserted in 54; a Podman container named by id, name and image, rootful and rootless through its user's own socket, with each runtime reported reachable, in 130; a container containerd and CRI-O start through the CRI attributed to its id, its runtime and its scope in 131, both on the vagrant-runtimes lane; a veth created after start-up, its peer in a namespace of its own, carries the agent's TC programs within seconds and the window before the attach is counted under its kind, in 137; the agent and the warden themselves run by rootful Podman from the published compose file, unprivileged, enforcing a deny rule, and gone on compose down, in 166. Per-tenant cgroup filtering is enterprise-only and is tested in the enterprise repo"
 
   - kind: domain_module
     feature: ddos
@@ -1060,11 +1060,11 @@ coverage:
 
   - kind: domain_module
     feature: loadbalancer
-    suites: ["16", "20", "37", "44"]
+    suites: ["16", "20", "37", "44", "166"]
     topology: 2vm
     kernel_min: "6.18"
     profile: pr
-    notes: "Maglev + DSR; 3-VM end-to-end coverage via suite 44"
+    notes: "Maglev + DSR; 3-VM end-to-end coverage via suite 44; ICMP backend checks sent by the warden for a rootless agent in 166"
 
   - kind: domain_module
     feature: nat
@@ -1810,6 +1810,15 @@ attack_suites:
     profile: nightly
     surfaces: ["container"]
     notes: "A container containerd and CRI-O start through the CRI, with the systemd cgroup driver, attributed to its id, its runtime and its scope. Both runtimes and crictl live on the vagrant-runtimes VM only"
+
+  - suite: "166"
+    name: podman-deployment
+    topology: none
+    lanes: ["runtimes"]
+    kernel_min: "6.18"
+    profile: nightly
+    surfaces: ["container", "firewall", "loadbalancer"]
+    notes: "The agent and the warden run by rootful `podman compose` from dist/compose.yaml as published: the policy job exits 0, the agent runs as 65534 with no capability, loads its programs through the warden and attaches XDP, a deny rule refuses a TCP connection while the next port answers, the warden sends the load balancer's ICMP backend checks (the answering backend healthy, the silent one not), and compose down leaves no container and no XDP. Images from ebpfsentinel-devimg, saved into target/images on the host"
 
   - suite: "132"
     name: start-up-refusals

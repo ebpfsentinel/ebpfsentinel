@@ -55,6 +55,7 @@ Vagrant.configure("2") do |config|
         "--archive", "--delete", "--copy-links", "--prune-empty-dirs",
         "--include=/release/", "--include=/release/ebpfsentinel-agent",
         "--include=/release/warden",
+        "--include=/images/", "--include=/images/ebpfsentinel-images.tar",
         "--include=/bpfel-unknown-none/", "--include=/bpfel-unknown-none/release/",
         "--include=/bpfel-unknown-none/release/*", "--exclude=*"
       ]
@@ -148,7 +149,11 @@ LIMITS
     rt.vm.provision "shell", name: "podman", inline: <<-SHELL
       set -euxo pipefail
       export DEBIAN_FRONTEND=noninteractive
-      apt-get install -y --no-install-recommends podman crun conmon netavark aardvark-dns
+      # podman-compose is the provider `podman compose` hands the published
+      # compose file to. docker-compose-v2 over Podman's Docker-compatible
+      # socket is not used: it sends the seccomp profile's content where
+      # Podman reads a path (suite 166 setup states it).
+      apt-get install -y --no-install-recommends podman crun conmon netavark aardvark-dns podman-compose
       systemctl enable --now podman.socket
       grep -q '^vagrant:' /etc/subuid || usermod --add-subuids 100000-165535 vagrant
       grep -q '^vagrant:' /etc/subgid || usermod --add-subgids 100000-165535 vagrant

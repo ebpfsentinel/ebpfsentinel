@@ -145,6 +145,11 @@ services:
       # resolves the path from the directory `docker compose` runs in.
       - seccomp=./ebpfsentinel-agent.json
       - apparmor=unconfined
+    # A container's /sys is read-only: the delegated bpffs is mounted here.
+    # The short form, because a mode in the long form's YAML is read as
+    # octal by Docker Compose and as a string by podman-compose.
+    tmpfs:
+      - /sys/fs/bpf:mode=1777
     volumes:
       - ./ebpfsentinel.yaml:/etc/ebpfsentinel/config.yaml
       - /sys/fs/cgroup:/sys/fs/cgroup:ro
@@ -176,11 +181,6 @@ services:
       # directory owned by 65534, so the socket is one the agent may dial
       # and the file one BIRD may read.
       # - /run/bird:/run/bird
-      # A container's /sys is read-only: the delegated bpffs is mounted here.
-      - type: tmpfs
-        target: /sys/fs/bpf
-        tmpfs:
-          mode: 0o1777
     # Restarted on every exit, `docker compose stop` included once the daemon
     # restarts: Docker cannot be prevented from stopping a container, and
     # cannot be told to leave one exit status down. So a stop is announced
