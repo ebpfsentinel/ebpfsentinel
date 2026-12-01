@@ -19,6 +19,7 @@ use application::alert_event::AlertEvent;
 use domain::alert::entity::Alert;
 pub use domain::lifecycle::STOP_EXIT_CODE;
 use domain::lifecycle::{EndCause, PreviousRun};
+use infrastructure::constants::GRACEFUL_SHUTDOWN_TIMEOUT;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -40,6 +41,17 @@ static STOP_COMMANDED: AtomicBool = AtomicBool::new(false);
 #[must_use]
 pub fn stop_commanded() -> bool {
     STOP_COMMANDED.load(Ordering::SeqCst)
+}
+
+/// Let the runtime go once the run has ended, waiting at most
+/// [`GRACEFUL_SHUTDOWN_TIMEOUT`] for its blocking threads.
+///
+/// Dropping a runtime waits for every blocking thread it started, and a
+/// brokered call may still sit in a read on the warden's socket that nothing
+/// cancels. The run is over and recorded by then, so the process ends on the
+/// bound rather than outliving its own "agent stopped".
+pub fn release_runtime(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(GRACEFUL_SHUTDOWN_TIMEOUT);
 }
 
 fn now_ns() -> u64 {
@@ -237,4 +249,35 @@ pub fn spawn_unit_watch(alerts: mpsc::Sender<AlertEvent>, cancel: CancellationTo
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GRACEFUL_SHUTDOWN_TIMEOUT, release_runtime};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_blocking_thread_stuck_in_a_read_does_not_keep_the_process() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("a runtime");
+        // A read nothing will ever answer, the way a brokered call parks on
+        // the warden's socket.
+        let (_held, mut parked) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        runtime.spawn_blocking(move || {
+            use std::io::Read;
+            let mut byte = [0_u8; 1];
+            let _ = parked.read(&mut byte);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        let started = Instant::now();
+        release_runtime(runtime);
+        assert!(
+            started.elapsed() < GRACEFUL_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
+            "the runtime outlived its bound: {:?}",
+            started.elapsed()
+        );
+    }
 }

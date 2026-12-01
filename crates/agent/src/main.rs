@@ -15,10 +15,11 @@ fn main() -> Result<()> {
         ebpfsentinel_warden::userns_bootstrap::maybe_bootstrap_from_env();
     }
 
-    let ran = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(&matches));
+        .build()?;
+    let ran = runtime.block_on(run(&matches));
+    ebpfsentinel_agent::lifecycle::release_runtime(runtime);
     // A stop through the API ends with a status of its own, so the unit
     // restarting the agent on anything else leaves this one stopped.
     if ran.is_ok() && ebpfsentinel_agent::lifecycle::stop_commanded() {
