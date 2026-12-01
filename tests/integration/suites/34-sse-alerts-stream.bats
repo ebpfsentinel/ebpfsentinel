@@ -79,14 +79,29 @@ teardown_file() {
 }
 
 @test "severity_min=critical filters out lower-severity alerts" {
-    local out_file pid_file
+    local out_file pid_file headers_file
     out_file="$(mktemp -t sse-filter.XXXXXX)"
     pid_file="$(mktemp -t sse-filter-pid.XXXXXX)"
+    headers_file="$(mktemp -t sse-filter-headers.XXXXXX)"
 
     _start_sse_client "/api/v1/alerts/stream?severity_min=critical" \
-        "$out_file" "$pid_file"
+        "$out_file" "$pid_file" -D "$headers_file"
     sleep 3
     _stop_sse_client "$pid_file"
+
+    # The filtered stream was opened: without this, a refused request or a
+    # dead agent leaves an empty file that no severity line can be found in.
+    grep -qE '^HTTP/[0-9.]+ 200' "$headers_file" || {
+        echo "the filtered stream was not answered 200:"
+        cat "$headers_file" "$out_file"
+        false
+    }
+    grep -qi '^content-type: text/event-stream' "$headers_file" || {
+        echo "the filtered stream is not an event stream:"
+        cat "$headers_file"
+        false
+    }
+    rm -f "$headers_file"
 
     # Any alert frame must have severity == "critical". A `low` / `medium`
     # / `high` payload signals a filter bypass.

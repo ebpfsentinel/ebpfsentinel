@@ -83,6 +83,8 @@ env:
   - "suite 161 places its clients in cgroups beside the agent (local lane only)"
   - "suite 162 signals the agent from beside it (local lane only)"
   - "suite 163 places its clients in cgroups beside the agent (local lane only)"
+  - "suite 167 stops the agent from beside it (local lane only)"
+  - "systemd-run not installed - cannot run the agent under a unit"
   - "this lane claims the tamper guard; the refusals below are its assertions"
   - "this lane claims the connect redirect; the selected client lands on the listener"
   - "IMA is not among this host's security modules"
@@ -142,8 +144,12 @@ env:
   - "suite 137 creates its links on the agent's host (local lane only)"
   - "suite 107 needs a second machine at the far end (2VM lane only)"
   - "suite 108 needs the client on a second machine (2VM lane only)"
+  - "suite 168 drives its flows from a second machine (2VM lane only)"
   - "suite 130 runs its containers through Podman (runtimes lane only: ../vagrant-runtimes)"
   - "suite 131 runs its containers through containerd and CRI-O (runtimes lane only: ../vagrant-runtimes)"
+  - "suite 166 runs the agent through Podman (runtimes lane only: ../vagrant-runtimes)"
+  - "podman-compose is not installed (the runtimes lane installs it)"
+  - "no image archive at"
   - "cannot SSH to the agent VM"
   - "smbd not installed on the agent VM"
   - "suite 74 makes its guest devices beside the agent (local lane only)"
@@ -204,6 +210,7 @@ env:
 
 masking:
   - "no eBPF environment (no local build, no Docker image '"
+  - "suite 167 reads the run record beside a local agent, not the Docker fallback"
   - "ebpfsentinel-agent not found on agent VM"
   - "cannot SSH to agent VM at"
   # A lane provisions every tool its suites drive and runs on a kernel at the

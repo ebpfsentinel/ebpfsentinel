@@ -48,24 +48,53 @@ teardown_file() {
     assert_contains "$output" "AlertStream"
 }
 
-@test "StreamAlerts connects without error" {
-    command -v grpcurl &>/dev/null || { echo "grpcurl not installed" >&2; return 1; }
-
-    # Connect to the stream with a short timeout - we just verify the connection works
-    local output
-    output="$(timeout 3 grpcurl -plaintext -d '{}' "$GRPC_ADDR" \
-        ebpfsentinel.AlertStreamService/StreamAlerts 2>&1)" || true
-    # Connection should succeed (may timeout or return empty - both are fine)
-    # A connection error would contain "failed to connect" or "connection refused"
-    [[ "$output" != *"connection refused"* ]]
+# _stream_alerts <request_json> - call StreamAlerts through the published
+# proto, so the method is resolved from the contract a client builds against
+# rather than from what reflection happens to list, and hold the stream for
+# three seconds. This lane carries no datapath, so no alert arrives: the
+# server's answer is the stream held open until the client's own deadline.
+_stream_alerts() {
+    grpcurl -plaintext -max-time 3 \
+        -import-path "${PROJECT_ROOT}/proto" -proto ebpfsentinel/v1/alerts.proto \
+        -d "$1" "$GRPC_ADDR" \
+        ebpfsentinel.v1.AlertStreamService/StreamAlerts 2>&1
 }
 
-@test "StreamAlerts with severity filter connects" {
+# _agent_log - the agent's log wherever it runs: on the agent VM in the
+# two-machine lane, beside the suite otherwise.
+_agent_log() {
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        _agent_ssh_sudo cat "${_REMOTE_LOG_FILE}" 2>/dev/null
+    else
+        cat "$AGENT_LOG_FILE" 2>/dev/null
+    fi
+}
+
+@test "StreamAlerts holds the stream open until the client's deadline" {
     command -v grpcurl &>/dev/null || { echo "grpcurl not installed" >&2; return 1; }
 
     local output
-    output="$(timeout 3 grpcurl -plaintext \
-        -d '{"min_severity":"high"}' "$GRPC_ADDR" \
-        ebpfsentinel.AlertStreamService/StreamAlerts 2>&1)" || true
-    [[ "$output" != *"connection refused"* ]]
+    output="$(_stream_alerts '{}')" || true
+    # A method the server does not serve answers Unimplemented at once, a
+    # refused connection names the dial; only a served stream reaches the
+    # deadline the client set.
+    assert_contains "$output" "DeadlineExceeded"
+    _agent_log | grep -F 'gRPC client subscribed to alert stream' | grep -q '"min_severity":""' || {
+        echo "the agent logged no subscription without a filter" >&2
+        _agent_log | grep -F 'alert stream' >&2 || true
+        return 1
+    }
+}
+
+@test "StreamAlerts with a severity filter is subscribed with that filter" {
+    command -v grpcurl &>/dev/null || { echo "grpcurl not installed" >&2; return 1; }
+
+    local output
+    output="$(_stream_alerts '{"min_severity":"high"}')" || true
+    assert_contains "$output" "DeadlineExceeded"
+    _agent_log | grep -F 'gRPC client subscribed to alert stream' | grep -q '"min_severity":"high"' || {
+        echo "the agent logged no subscription filtered on min_severity high" >&2
+        _agent_log | grep -F 'alert stream' >&2 || true
+        return 1
+    }
 }

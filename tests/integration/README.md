@@ -121,7 +121,7 @@ Require **root** and **kernel >= 6.18** (or 2-VM mode).
 | ------------------------------ | ----: | ------------------------------------------------------------------------------------------------------------- |
 | **24-packet-accountability**   |     6 | Firewall packet counters: total_seen increments, total_seen >= passed + dropped, UDP/TCP delta accuracy       |
 | **25-alert-end-to-end**        |     7 | Alert pipeline: IDS alert generation, REST query, source/destination fields, count increment, false positive   |
-| **26-hot-reload-rules**        |     4 | Config hot-reload: initial rule count, SIGHUP adds rules, invalid config rollback, agent stays healthy        |
+| **26-hot-reload-rules**        |     8 | Config hot-reload: initial rule count, SIGHUP adds rules, invalid config rollback, agent stays healthy, a rule written through the API kept across a reload beside the file's rules, file wins on a shared id |
 | **27-ebpf-dlp-scenarios**      |     5 | DLP: program attachment, configuration API, metrics, pattern loading, mode verification                       |
 
 ### Performance & Benchmark Suites (suites 15, 29-30)
@@ -304,7 +304,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `alert` | 04, 25, 34, 61 | 2vm | 6.18 | pr | Alert pipeline + routing; outbound delivery asserted in 61 across all three senders - webhook (POST + JSON body identity + route headers + 5xx retry + SSRF refusal of a loopback target), email (SMTP envelope + body) and OTLP (export on /v1/logs with the alert attributes) |
 | `alias` | 16 | none | n/a | pr | AliasSet (CIDR aliases); suite 16 covers alias_count plus PUT /api/v1/aliases/{id}/content on an External alias (accept, with the kernel set entries it answers) and on ip_set / unknown / invalid-CIDR inputs (reject) |
 | `audit` | 04 | none | n/a | pr | Audit trail + rule history |
-| `auth` | 07, 36 | none | n/a | pr | JWT/OIDC/JWKS/API-key + RBAC |
+| `auth` | 07, 36, 169 | none | n/a | pr | JWT/OIDC/JWKS/API-key + RBAC; a key set publishing ML-DSA-65 holds every token to its cosignature |
 | `capture` | 49, 62 | 2vm | 6.18 | datapath | Pcap export lifecycle (Running → Completed) + on-disk pcap validity asserted in 49; broker-provided AF_PACKET sockets (PcapOpen fd hand-off) asserted in 62 |
 | `clusterip` | ebpfsentinel-operator/coexistence/03 | none | 6.18 | manual | The plan deciding which Services an opted-in workload resolves at connect and which stay with kube-proxy. Exercised by the operator's coexistence suite 03-clusterip.bats on kind, where an opted-in pod's connection is translated and a bystander's stays with kube-proxy; the plan is built from the cluster's Services and EndpointSlices, which no lane here serves |
 | `conntrack` | 16, 18, 24, 47, 62, 66 | 3vm | 6.18 | pr | Connection tracking; kernel-CT kill on block-rule injection mid-flow in 47; what the kernel confirmed it tore down against what the agent decided, on both sides of the tc hook order, in 66; GET /api/v1/conntrack/events SSE stream, a tracked flow read back from the listing and removed by the flush asserted in 18 on the datapath lane; brokered teardown from the user-namespace agent asserted in 62 |
@@ -394,20 +394,20 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `DELETE /api/v1/routing/gateways/{id}` | 32 |
 | `DELETE /api/v1/zones/policies/{id}` | 31 |
 | `DELETE /api/v1/zones/{id}` | 31 |
-| `GET /api/v1/agent/identity` | 35, 36 |
+| `GET /api/v1/agent/identity` | 169, 35, 36 |
 | `GET /api/v1/agent/status` | 02, 08, 105, 130, 141, 30 |
-| `GET /api/v1/alerts` | 04, 100, 101, 102, 108, 12, 13, 130, 131, 135, 136, 138, 14, 142, 143, 150, 155, 162, 17, 19, 25, 27, 28, 29, 30, 38, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55, 56, 59, 60, 61, 71, 74, 75, 78, 79, 81, 82, 83, 84, 85, 88, 90, 91, 92, 93, 94, 95, 96, 97, 98 |
+| `GET /api/v1/alerts` | 04, 100, 101, 102, 108, 12, 13, 130, 131, 135, 136, 138, 14, 142, 143, 150, 155, 162, 168, 17, 19, 25, 27, 28, 29, 30, 38, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55, 56, 59, 60, 61, 71, 74, 75, 78, 79, 81, 82, 83, 84, 85, 88, 90, 91, 92, 93, 94, 95, 96, 97, 98 |
 | `GET /api/v1/alerts/stream` | 34 |
 | `GET /api/v1/alerts/{id}` | 34 |
 | `GET /api/v1/aliases/status` | 16 |
-| `GET /api/v1/audit/logs` | 04, 164, 48, 56 |
+| `GET /api/v1/audit/logs` | 04, 164, 167, 48, 56 |
 | `GET /api/v1/audit/rules/{id}/history` | 04, 164 |
 | `GET /api/v1/captures` | 142, 49 |
 | `GET /api/v1/config` | 16, 23, 25 |
 | `GET /api/v1/conntrack/connections` | 107, 161, 18 |
 | `GET /api/v1/conntrack/events` | 18 |
 | `GET /api/v1/conntrack/status` | 16, 18, 21, 65 |
-| `GET /api/v1/crypto/posture` | 58, 86 |
+| `GET /api/v1/crypto/posture` | 169, 58, 86 |
 | `GET /api/v1/ddos/attacks` | 15, 22 |
 | `GET /api/v1/ddos/attacks/history` | 15, 22 |
 | `GET /api/v1/ddos/policies` | 15, 22, 30 |
@@ -498,7 +498,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
 | `PATCH /api/v1/alerts/{id}/triage` | 25 |
 | `PATCH /api/v1/ips/rules/{id}` | 13 |
-| `POST /api/v1/agent/stop` | _MISSING_ |
+| `POST /api/v1/agent/stop` | 167 |
 | `POST /api/v1/alerts/triage` | 25 |
 | `POST /api/v1/alerts/{id}/false-positive` | 25 |
 | `POST /api/v1/captures/manual` | 49, 62 |
@@ -507,7 +507,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `POST /api/v1/ddos/policies` | 15, 22 |
 | `POST /api/v1/domains/blocklist` | 04 |
 | `POST /api/v1/firewall/l7-rules` | 04, 29 |
-| `POST /api/v1/firewall/rules` | 03, 07, 11 |
+| `POST /api/v1/firewall/rules` | 03, 07, 11, 26 |
 | `POST /api/v1/ips/blacklist` | 55 |
 | `POST /api/v1/lb/services` | 139, 16, 20, 44 |
 | `POST /api/v1/lb/vips` | 37 |

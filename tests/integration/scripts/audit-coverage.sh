@@ -714,6 +714,77 @@ for suite, (blocks, _) in parsed_suites.items():
         if checks and all(STATUS_ONLY.match(line) for line in checks) and "/api/" in "\n".join(lines):
             status_only_tests.append(f"  - {suite}: {name}")
 
+# Tests whose every check is an absence. `[[ "$out" != *x* ]]`, `refute_output`,
+# `! grep` and `if grep ...; then false; fi` all hold when the call failed,
+# when the stream was never opened and when the agent is not running, so a
+# test resting on them alone passes on a dead service. Each such test must
+# also assert something that arrived.
+NEGATIVE = re.compile(
+    r"\[\[[^\]]*!=\s*[\"']?\*"
+    r"|(?<![A-Za-z0-9_])refute_(?:output|line)(?![A-Za-z0-9_])"
+    r"|(?:^|[;&|]\s*|\brun\s+)!\s+(?:grep|jq)\b"
+)
+IF_PRESENT = re.compile(r"^\s*(?:el)?if\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:grep|[^!].*\|\s*grep)\b")
+FAILS = re.compile(r"(?<![A-Za-z0-9_])(?:false|return\s+1|exit\s+1|fail)(?![A-Za-z0-9_])")
+
+def negative_lines(lines: list[str]) -> set[int]:
+    """The indexes of the lines that check an absence."""
+    found: set[int] = set()
+    for i, line in enumerate(lines):
+        if NEGATIVE.search(line):
+            found.add(i)
+            continue
+        # `if grep X; then <fail>`: the branch that fails is the one where X
+        # was found, so the test passes on X absent.
+        # The condition may run over continuation lines (`|| grep ...`),
+        # each of them part of the same absence.
+        if IF_PRESENT.match(line):
+            cond = [i]
+            j = i
+            while not re.search(r"\bthen\b", lines[j]) and j + 1 < len(lines):
+                j += 1
+                cond.append(j)
+            tail = re.split(r"\bthen\b", lines[j], maxsplit=1)
+            body = [tail[1]] if len(tail) > 1 and tail[1].strip() else []
+            for nxt in lines[j + 1 : j + 20]:
+                if re.match(r"^\s*(?:fi|else|elif)\b", nxt):
+                    break
+                body.append(nxt)
+            if any(FAILS.search(b) for b in body):
+                found.update(cond)
+    return found
+
+CONDITION = re.compile(r"^\s*(?:if|elif|while|until)\s")
+
+def presence_checkers(bodies: dict[str, list[str]]) -> re.Pattern | None:
+    """The functions that assert something is there: a check outside a
+    condition (an `if [ -f ... ]` steering a cleanup asserts nothing) and
+    not itself an absence."""
+    names = []
+    for fname, lines in bodies.items():
+        negatives = negative_lines(lines)
+        if any(
+            i not in negatives and ASSERTION.search(line) and not CONDITION.match(line)
+            for i, line in enumerate(lines)
+        ):
+            names.append(fname)
+    return calls_of(names)
+
+negative_only_tests: list[str] = []
+for suite, (blocks, _) in parsed_suites.items():
+    calls = presence_checkers(suite_bodies[suite])
+    for name, lines in blocks:
+        negatives = negative_lines(lines)
+        if not negatives:
+            continue
+        positive = any(
+            i not in negatives
+            and (ASSERTION.search(line) or (calls is not None and calls.search(line)))
+            for i, line in enumerate(lines)
+        )
+        if not positive:
+            negative_only_tests.append(f"  - {suite}: {name}")
+
 uncovered_routes: list[str] = []
 stale_route_entries: list[str] = []
 routes_by_scan = routes_by_suite = routes_gaps = 0
@@ -839,6 +910,10 @@ if unrun_in_notes:
 if tautologies:
     banner("Assertions true for any answer (`\"${x:-0}\" -ge 0`)")
     print("\n".join(tautologies))
+    failed = True
+if negative_only_tests:
+    banner("Tests whose only checks are an absence (they pass on a dead service)")
+    print("\n".join(negative_only_tests))
     failed = True
 if unwritten_log_lines:
     banner("Log sentences a suite waits for that no code writes")

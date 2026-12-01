@@ -1,0 +1,5 @@
+# gRPC methods and alert channels no suite line reaches by scan.
+# Read by scripts/audit-alert-channels.py; exactly one of suites, reason, gap
+# per line, and gap_ceiling equals the number of gap lines.
+
+gap_ceiling = 0
