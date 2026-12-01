@@ -12,6 +12,7 @@ use domain::common::entity::{Protocol, RuleId};
 use domain::firewall::entity::{
     FirewallAction, FirewallRule, IpCidr, IpNetwork, PortRange, RuleMode, Scope,
 };
+use domain::firewall::origin::RuleOrigin;
 use domain::firewall::shadow::{ShadowFlow, ShadowReading, ShadowReport};
 use domain::firewall::workload::{WorkloadMatch, WorkloadMode};
 use infrastructure::config::{group_mask_words, parse_cidr};
@@ -83,6 +84,13 @@ pub struct RuleResponse {
     pub enabled: bool,
     /// `enforce` decides traffic; `shadow` only counts what it would do.
     pub mode: &'static str,
+    /// Who gave the agent the rule. `config`: the configuration file, which
+    /// a reload reads again and a restart starts from. `api`: written
+    /// through this API, kept by a configuration reload and gone after a
+    /// restart, which reads the file alone. When the file names a rule with
+    /// the same id, the reload installs the file's and the API's is dropped.
+    #[schema(example = "api")]
+    pub origin: &'static str,
     pub priority: u32,
     pub action: String,
     pub protocol: String,
@@ -457,6 +465,7 @@ impl From<&FirewallRule> for RuleResponse {
             id: rule.id.0.clone(),
             enabled: rule.enabled,
             mode: rule.mode.as_str(),
+            origin: RuleOrigin::default().as_str(),
             priority: rule.priority,
             action: format_action(rule.action).to_string(),
             protocol: format_protocol(rule.protocol).to_string(),
@@ -520,6 +529,7 @@ pub async fn list_rules(State(state): State<Arc<AppState>>) -> Json<Vec<RuleResp
             .iter()
             .map(|rule| {
                 let mut response = RuleResponse::from(rule);
+                response.origin = svc.origin_of(&rule.id).as_str();
                 response.interfaces = group_mask_words(rule.group_mask, &group_bits);
                 response
             })
@@ -551,7 +561,7 @@ pub async fn list_rules(State(state): State<Arc<AppState>>) -> Json<Vec<RuleResp
     tag = "Firewall",
     request_body = CreateRuleRequest,
     responses(
-        (status = 201, description = "Rule created", body = RuleResponse),
+        (status = 201, description = "Rule created, with origin `api`: a configuration reload keeps it, a restart starts from the configuration file without it (header `ebpfsentinel-lifetime: until-restart`)", body = RuleResponse),
         (status = 400, description = "Validation error", body = ErrorBody),
         (status = 409, description = "Duplicate rule", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
@@ -584,10 +594,11 @@ pub async fn create_rule(
             })?;
         require_namespace_traffic(claims, &rule, &namespaces)?;
     }
-    let response = RuleResponse::from(&rule);
+    let mut response = RuleResponse::from(&rule);
+    response.origin = RuleOrigin::Api.as_str();
     let rule_id = rule.id.0.clone();
     let after_json = serde_json::to_string(&rule).ok();
-    state.firewall_service.write().await.add_rule(rule)?;
+    state.firewall_service.write().await.add_api_rule(rule)?;
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Firewall,

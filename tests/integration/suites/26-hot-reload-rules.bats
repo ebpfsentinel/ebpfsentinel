@@ -8,6 +8,9 @@
 #   3. Corrupt config and SIGHUP -> rules unchanged (rollback)
 #   4. A rule naming an undeclared schedule -> reload refused, rules unchanged
 #   5. Agent stays healthy after failed reload
+#   6. A rule written through the API states its lifetime and survives a reload
+#   7. The file's rules still reload beside it
+#   8. The file wins when it names a rule the API wrote
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -312,4 +315,174 @@ with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC), 'w') as f:
     _load_http_status
 
     [ "$HTTP_STATUS" = "200" ]
+}
+
+# ── Rules written through the API across a reload ──────────────────
+
+# _push_reload_config - hand the edited configuration to the agent's host in
+# the 2VM lane, with the data paths rewritten; a no-op on the local lane.
+_push_reload_config() {
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        local remote_config="${_REMOTE_CONFIG_DIR}/$(basename "$PREPARED_CONFIG")"
+        local rewritten="/tmp/ebpfsentinel-2vm-reload-$$.yaml"
+        sed -e "s|/tmp/ebpfsentinel-test-data[^/]*|${_REMOTE_DATA_DIR}|g" \
+            "$PREPARED_CONFIG" > "$rewritten"
+        _agent_push_config "$rewritten" "$remote_config"
+        rm -f "$rewritten"
+    fi
+}
+
+# _insert_config_rule <id> <priority> <dst_port> - add a firewall rule to the
+# configuration file, before the ids block, rewriting the file in place.
+_insert_config_rule() {
+    python3 -c "
+import os, sys
+rule_id, priority, port = sys.argv[2], sys.argv[3], sys.argv[4]
+with open(sys.argv[1]) as f:
+    lines = f.readlines()
+at = next(i for i, l in enumerate(lines) if l.startswith('ids:'))
+lines[at:at] = [
+    '    - id: ' + rule_id + '\n',
+    '      priority: ' + priority + '\n',
+    '      action: deny\n',
+    '      protocol: tcp\n',
+    '      dst_port: ' + port + '\n',
+    '      scope: global\n',
+    '      enabled: true\n',
+    '\n',
+]
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_TRUNC), 'w') as f:
+    f.writelines(lines)
+" "$PREPARED_CONFIG" "$1" "$2" "$3"
+}
+
+# _rule_field <rules-json> <id> <field> - one field of one listed rule.
+_rule_field() {
+    echo "$1" | jq -r --arg id "$2" --arg f "$3" '.[] | select(.id == $id) | .[$f]'
+}
+
+@test "a rule written through the API says it lasts until a restart and survives a reload" {
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] || require_root
+
+    local headers="${DATA_DIR}/api-rule-headers.txt"
+    local body
+    body="$(api_post /api/v1/firewall/rules \
+        '{"id":"fw-api-kept","priority":70,"action":"deny","protocol":"tcp","dst_port":7070}' \
+        -D "$headers")"
+    _load_http_status
+    [ "$HTTP_STATUS" = "201" ] || {
+        echo "rule not created (${HTTP_STATUS}): ${body}" >&2
+        return 1
+    }
+    [ "$(echo "$body" | jq -r '.origin')" = "api" ]
+    grep -qi '^ebpfsentinel-lifetime: until-restart' "$headers" || {
+        echo "the answer did not state the rule's lifetime:" >&2
+        cat "$headers" >&2
+        return 1
+    }
+
+    body="$(api_post /api/v1/config/reload '{}' --max-time 30)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ] || {
+        echo "reload refused (${HTTP_STATUS}): ${body}" >&2
+        return 1
+    }
+
+    local rules
+    rules="$(api_get /api/v1/firewall/rules)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ]
+    [ "$(_rule_field "$rules" fw-api-kept origin)" = "api" ] || {
+        echo "the API rule did not survive the reload: ${rules}" >&2
+        return 1
+    }
+    [ "$(_rule_field "$rules" fw-api-kept priority)" = "70" ]
+    [ "$(_rule_field "$rules" fw-reload-allow-ssh origin)" = "config" ]
+}
+
+@test "the configuration still reloads beside a rule written through the API" {
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] || require_root
+
+    cp "$PREPARED_CONFIG" "${PREPARED_CONFIG}.bak"
+    _insert_config_rule fw-reload-after-api 80 8181
+    _push_reload_config
+
+    if type signal_agent &>/dev/null; then
+        signal_agent HUP
+    else
+        local pid
+        pid="$(cat "$AGENT_PID_FILE" 2>/dev/null)"
+        [ -n "$pid" ] && kill -HUP "$pid"
+    fi
+
+    local rules="" waited=0
+    while [ "$waited" -lt 30 ]; do
+        rules="$(api_get /api/v1/firewall/rules)"
+        _load_http_status
+        if [ "$HTTP_STATUS" = "200" ] &&
+            [ "$(_rule_field "$rules" fw-reload-after-api origin)" = "config" ]; then
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    dd if="${PREPARED_CONFIG}.bak" of="$PREPARED_CONFIG" conv=nocreat status=none
+    rm -f "${PREPARED_CONFIG}.bak"
+    _push_reload_config
+
+    [ "$(_rule_field "$rules" fw-reload-after-api origin)" = "config" ] || {
+        echo "the rule added to the file was not installed by the reload: ${rules}" >&2
+        grep -iE "reload|config" "$AGENT_LOG_FILE" 2>/dev/null | tail -20 >&2
+        return 1
+    }
+    [ "$(_rule_field "$rules" fw-api-kept origin)" = "api" ] || {
+        echo "the API rule did not survive the SIGHUP reload: ${rules}" >&2
+        return 1
+    }
+}
+
+@test "the file wins when it names a rule the API wrote" {
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] || require_root
+
+    cp "$PREPARED_CONFIG" "${PREPARED_CONFIG}.bak"
+    _insert_config_rule fw-api-kept 75 7575
+    _push_reload_config
+
+    local body
+    body="$(api_post /api/v1/config/reload '{}' --max-time 30)"
+    _load_http_status
+    local status="$HTTP_STATUS"
+
+    # A reload past the endpoint's wait answers `pending`, so the result is
+    # polled rather than read once.
+    local rules="" waited=0
+    while [ "$waited" -lt 30 ]; do
+        rules="$(api_get /api/v1/firewall/rules)"
+        [ "$(_rule_field "$rules" fw-api-kept priority)" = "75" ] && break
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    # Back to the file without the rule: it goes, and the API's version does
+    # not come back from underneath.
+    dd if="${PREPARED_CONFIG}.bak" of="$PREPARED_CONFIG" conv=nocreat status=none
+    rm -f "${PREPARED_CONFIG}.bak"
+    _push_reload_config
+    api_post /api/v1/config/reload '{}' --max-time 30 >/dev/null
+    local after="" waited_after=0
+    while [ "$waited_after" -lt 30 ]; do
+        after="$(api_get /api/v1/firewall/rules)"
+        [ "$(echo "$after" | jq '[.[] | select(.id == "fw-api-kept")] | length')" = "0" ] && break
+        sleep 1
+        waited_after=$((waited_after + 1))
+    done
+
+    [ "$status" = "200" ] || {
+        echo "reload refused (${status}): ${body}" >&2
+        return 1
+    }
+    [ "$(_rule_field "$rules" fw-api-kept origin)" = "config" ]
+    [ "$(_rule_field "$rules" fw-api-kept priority)" = "75" ]
+    [ "$(echo "$after" | jq '[.[] | select(.id == "fw-api-kept")] | length')" -eq 0 ]
 }

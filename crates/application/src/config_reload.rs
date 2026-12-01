@@ -665,12 +665,14 @@ impl ConfigReloadService {
         svc.set_mode(mode);
         svc.set_enabled(enabled);
 
-        // If disabled, clear all rules (default-to-pass behavior)
+        // If disabled, clear all rules (default-to-pass behavior), the ones
+        // written through the API included. Enabled, the file's rules replace
+        // the ones it gave before and the API's stay beside them.
         let effective_rules = if enabled { rules } else { Vec::new() };
         let rule_count = effective_rules.len();
         let before = firewall_snapshots(&svc.configured_rules());
 
-        match svc.reload_rules(effective_rules) {
+        match svc.reload_config_rules(effective_rules, enabled) {
             Ok(()) => {
                 let after = firewall_snapshots(&svc.configured_rules());
                 drop(svc);
@@ -1527,6 +1529,47 @@ mod tests {
         assert_eq!(fw_svc.read().await.list_rules()[0].id.0, "new-1");
 
         assert_eq!(metrics.success_count.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_rules_written_through_the_api() {
+        let (fw_svc, ids_svc, ips_svc, l7_svc, rl_svc, ddos_svc, ti_svc, audit_svc, metrics) =
+            make_services();
+        let reload = ConfigReloadService::new(
+            Arc::clone(&fw_svc),
+            Arc::clone(&ids_svc),
+            Arc::clone(&ips_svc),
+            Arc::clone(&l7_svc),
+            Arc::clone(&rl_svc),
+            Arc::clone(&ddos_svc),
+            Arc::clone(&ti_svc),
+            Arc::clone(&audit_svc),
+            metrics.clone(),
+        );
+
+        reload
+            .reload(vec![make_fw_rule("old-1", 1)], true, DomainMode::Alert)
+            .await
+            .unwrap();
+        fw_svc
+            .write()
+            .await
+            .add_api_rule(make_fw_rule("api-1", 5))
+            .unwrap();
+
+        reload
+            .reload(vec![make_fw_rule("new-1", 10)], true, DomainMode::Alert)
+            .await
+            .unwrap();
+
+        let svc = fw_svc.read().await;
+        let mut ids: Vec<&str> = svc.list_rules().iter().map(|r| r.id.0.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["api-1", "new-1"]);
+        assert_eq!(
+            svc.origin_of(&RuleId("api-1".to_string())),
+            domain::firewall::origin::RuleOrigin::Api
+        );
     }
 
     #[tokio::test]

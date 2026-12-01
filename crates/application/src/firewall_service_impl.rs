@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use domain::common::error::DomainError;
 use domain::firewall::engine::FirewallEngine;
 use domain::firewall::entity::{FirewallAction, FirewallRule, PortRange, RuleMode, Scope};
 use domain::firewall::error::FirewallError;
+use domain::firewall::origin::{RuleOrigin, merge_on_reload};
 use domain::firewall::shadow::{
     ShadowCounters, ShadowFlow, ShadowReading, ShadowReport, ShadowVerdict,
 };
@@ -343,6 +344,10 @@ pub struct FirewallAppService {
     trace_index: FirewallTraceIndex,
     /// Which rule each shadow slot holds, as of the last sync.
     shadow: ShadowIndex,
+    /// The rules written through the API, which a configuration reload keeps
+    /// and a restart, reading the file alone, does not. Every other rule came
+    /// from the file.
+    api_rule_ids: HashSet<RuleId>,
 }
 
 impl FirewallAppService {
@@ -365,6 +370,7 @@ impl FirewallAppService {
             deny_all: None,
             trace_index: FirewallTraceIndex::default(),
             shadow: ShadowIndex::default(),
+            api_rule_ids: HashSet::new(),
         }
     }
 
@@ -543,7 +549,29 @@ impl FirewallAppService {
         Ok(())
     }
 
+    /// Add a rule written through the API. It is installed as [`Self::add_rule`]
+    /// installs one, and remembered as the API's, so a configuration reload
+    /// keeps it beside the file's rules.
+    pub fn add_api_rule(&mut self, rule: FirewallRule) -> Result<(), DomainError> {
+        let id = rule.id.clone();
+        self.add_rule(rule)?;
+        self.api_rule_ids.insert(id);
+        Ok(())
+    }
+
+    /// Who gave the service the rule carrying `id`.
+    pub fn origin_of(&self, id: &RuleId) -> RuleOrigin {
+        if self.api_rule_ids.contains(id) {
+            RuleOrigin::Api
+        } else {
+            RuleOrigin::Config
+        }
+    }
+
     /// Remove a firewall rule by ID. System rules (anti-lockout) cannot be removed.
+    ///
+    /// A rule the API wrote is gone for good; a rule the file gave comes back
+    /// at the next reload, because the file still names it.
     pub fn remove_rule(&mut self, id: &RuleId) -> Result<(), DomainError> {
         // Check if the rule is a system rule (anti-lockout).
         if let Some(rule) = self.engine.rules().iter().find(|r| r.id == *id)
@@ -560,6 +588,7 @@ impl FirewallAppService {
                 .position(|r| r.id == *id)
                 .ok_or_else(|| FirewallError::RuleNotFound { id: id.to_string() })?;
             snapshot.rules.remove(pos);
+            self.api_rule_ids.remove(id);
             tracing::info!(
                 id = id.0,
                 "firewall rule removed, effective when the deny-all posture is lifted"
@@ -569,6 +598,7 @@ impl FirewallAppService {
         let previous = self.engine.rules().to_vec();
         self.engine.remove_rule(id)?;
         self.sync_or_restore(previous)?;
+        self.api_rule_ids.remove(id);
         self.update_metrics();
         tracing::info!(
             id = id.0,
@@ -639,13 +669,70 @@ impl FirewallAppService {
     /// While the deny-all posture is in force the rules are checked and kept
     /// for when it is lifted, and the posture is installed again so that any
     /// anti-lockout change made alongside them still reaches the datapath.
+    ///
+    /// The set replaces every rule, whoever wrote it: a rule the API wrote
+    /// that the set no longer holds is forgotten, so it does not come back
+    /// at the next configuration reload.
     pub fn reload_rules(&mut self, rules: Vec<FirewallRule>) -> Result<(), DomainError> {
         if self.deny_all.is_some() {
             self.stage_rules(rules)?;
             let posture = self.posture_rules();
-            return self.install_rules(posture);
+            self.install_rules(posture)?;
+        } else {
+            self.install_rules(rules)?;
         }
-        self.install_rules(rules)
+        if !self.api_rule_ids.is_empty() {
+            let present: HashSet<RuleId> =
+                self.configured_rules().into_iter().map(|r| r.id).collect();
+            self.api_rule_ids.retain(|id| present.contains(id));
+        }
+        Ok(())
+    }
+
+    /// Install the rules a configuration reload read from the file, keeping
+    /// the rules the API wrote beside them.
+    ///
+    /// The file's rules replace the ones the file gave before. A rule the API
+    /// wrote stays, unless the file now names a rule with the same identifier:
+    /// the file's rule is installed and the API's is forgotten, because the
+    /// file is what the next restart runs. With the firewall turned off the
+    /// caller passes `keep_api: false` and nothing stays.
+    ///
+    /// Under the deny-all posture the merged set is what the posture puts back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine refuses the merged set, in which case
+    /// the rules in force and their origins are unchanged.
+    pub fn reload_config_rules(
+        &mut self,
+        rules: Vec<FirewallRule>,
+        keep_api: bool,
+    ) -> Result<(), DomainError> {
+        let api: Vec<FirewallRule> = if keep_api {
+            self.configured_rules()
+                .into_iter()
+                .filter(|r| self.api_rule_ids.contains(&r.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let merged = merge_on_reload(rules, api);
+        self.reload_rules(merged.rules)?;
+        for id in &merged.superseded {
+            tracing::warn!(
+                id = id.0,
+                "firewall rule written through the API replaced by the configuration rule with the same id"
+            );
+        }
+        if !keep_api && !self.api_rule_ids.is_empty() {
+            tracing::info!(
+                rules = self.api_rule_ids.len(),
+                "firewall disabled, rules written through the API dropped"
+            );
+        }
+        self.api_rule_ids = merged.kept.into_iter().collect();
+        Ok(())
     }
 
     /// The rules the deny-all posture will put back, or none outside it.
@@ -2435,5 +2522,159 @@ mod tests {
         svc.set_interface_scope(moved);
 
         assert_eq!(map.v4.lock().unwrap()[0].group_mask, 0b1000);
+    }
+
+    fn rule_ids(svc: &FirewallAppService) -> Vec<String> {
+        let mut ids: Vec<String> = svc.configured_rules().into_iter().map(|r| r.id.0).collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_rule_written_through_the_api_survives_a_reload() {
+        let mut svc = make_service();
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+        svc.add_api_rule(make_rule("api-a", 20)).unwrap();
+
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+
+        assert_eq!(rule_ids(&svc), ["api-a", "file-a"]);
+        assert_eq!(svc.origin_of(&RuleId("api-a".into())), RuleOrigin::Api);
+        assert_eq!(svc.origin_of(&RuleId("file-a".into())), RuleOrigin::Config);
+    }
+
+    #[test]
+    fn a_whole_set_replacing_an_api_rule_forgets_it() {
+        let mut svc = make_service();
+        svc.add_api_rule(make_rule("api-gone", 20)).unwrap();
+        svc.add_api_rule(make_rule("api-kept", 30)).unwrap();
+
+        svc.reload_rules(vec![make_rule("api-kept", 30), make_rule("peer", 40)])
+            .unwrap();
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+
+        assert_eq!(rule_ids(&svc), ["api-kept", "file-a"]);
+        assert_eq!(
+            svc.origin_of(&RuleId("api-gone".into())),
+            RuleOrigin::Config
+        );
+    }
+
+    #[test]
+    fn a_reload_replaces_the_rules_the_file_gave() {
+        let mut svc = make_service();
+        svc.reload_config_rules(vec![make_rule("file-old", 10)], true)
+            .unwrap();
+        svc.add_api_rule(make_rule("api-a", 20)).unwrap();
+
+        svc.reload_config_rules(vec![make_rule("file-new", 10)], true)
+            .unwrap();
+
+        assert_eq!(rule_ids(&svc), ["api-a", "file-new"]);
+    }
+
+    #[test]
+    fn a_rule_added_the_old_way_is_the_files_and_goes_at_reload() {
+        let mut svc = make_service();
+        svc.add_rule(make_rule("plain", 20)).unwrap();
+        assert_eq!(svc.origin_of(&RuleId("plain".into())), RuleOrigin::Config);
+
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+
+        assert_eq!(rule_ids(&svc), ["file-a"]);
+    }
+
+    #[test]
+    fn the_file_wins_when_it_names_a_rule_the_api_wrote() {
+        let mut svc = make_service();
+        svc.add_api_rule(make_rule("shared", 99)).unwrap();
+
+        let mut from_file = make_rule("shared", 10);
+        from_file.action = FirewallAction::Allow;
+        svc.reload_config_rules(vec![from_file], true).unwrap();
+
+        let rules = svc.configured_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].priority, 10);
+        assert_eq!(rules[0].action, FirewallAction::Allow);
+        assert_eq!(svc.origin_of(&RuleId("shared".into())), RuleOrigin::Config);
+        // The file dropping it later takes it away: the API's version is
+        // forgotten, not waiting underneath.
+        svc.reload_config_rules(Vec::new(), true).unwrap();
+        assert!(rule_ids(&svc).is_empty());
+    }
+
+    #[test]
+    fn an_api_rule_deleted_does_not_come_back_at_reload() {
+        let mut svc = make_service();
+        svc.add_api_rule(make_rule("api-a", 20)).unwrap();
+        svc.remove_rule(&RuleId("api-a".into())).unwrap();
+
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+
+        assert_eq!(rule_ids(&svc), ["file-a"]);
+        assert_eq!(svc.origin_of(&RuleId("api-a".into())), RuleOrigin::Config);
+    }
+
+    #[test]
+    fn a_config_rule_deleted_through_the_api_comes_back_at_reload() {
+        let mut svc = make_service();
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+        svc.remove_rule(&RuleId("file-a".into())).unwrap();
+        assert!(rule_ids(&svc).is_empty());
+
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+
+        assert_eq!(rule_ids(&svc), ["file-a"]);
+    }
+
+    #[test]
+    fn turning_the_firewall_off_drops_the_api_rules_too() {
+        let mut svc = make_service();
+        svc.add_api_rule(make_rule("api-a", 20)).unwrap();
+
+        svc.reload_config_rules(Vec::new(), false).unwrap();
+        assert!(rule_ids(&svc).is_empty());
+
+        // Turned back on, the rule written before is not resurrected.
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+        assert_eq!(rule_ids(&svc), ["file-a"]);
+    }
+
+    #[test]
+    fn a_refused_reload_keeps_the_rules_and_their_origins() {
+        let mut svc = make_service();
+        svc.add_api_rule(make_rule("api-a", 20)).unwrap();
+
+        let refused =
+            svc.reload_config_rules(vec![make_rule("dup", 10), make_rule("dup", 11)], true);
+
+        assert!(refused.is_err());
+        assert_eq!(rule_ids(&svc), ["api-a"]);
+        assert_eq!(svc.origin_of(&RuleId("api-a".into())), RuleOrigin::Api);
+    }
+
+    #[test]
+    fn under_deny_all_an_api_rule_is_kept_for_when_the_posture_lifts() {
+        let mut svc = make_service_without_management_ports();
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+        svc.enter_deny_all().unwrap();
+        svc.add_api_rule(make_rule("api-a", 20)).unwrap();
+
+        svc.reload_config_rules(vec![make_rule("file-b", 10)], true)
+            .unwrap();
+        svc.exit_deny_all().unwrap();
+
+        assert_eq!(rule_ids(&svc), ["api-a", "file-b"]);
+        assert_eq!(svc.origin_of(&RuleId("api-a".into())), RuleOrigin::Api);
     }
 }
