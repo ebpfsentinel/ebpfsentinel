@@ -104,6 +104,29 @@ pub fn key_for_kid(keys: &[Jwk], kid: &str) -> Option<MlDsaKey> {
         .find_map(MlDsaKey::from_jwk)
 }
 
+/// Whether a JWKS publishes an ML-DSA-65 key under any key id: what turns a
+/// configured `prefer` into `require` for every token verified against it.
+///
+/// Reads the `AKP` entries by their kind and encoded length rather than
+/// decoding each key, since it runs on every token.
+#[must_use]
+pub fn publishes_ml_dsa(keys: &[Jwk]) -> bool {
+    keys.iter().any(|jwk| {
+        let AlgorithmParameters::Other(other) = &jwk.algorithm else {
+            return false;
+        };
+        let field = |name: &str| other.fields.get(name).and_then(|v| v.as_str());
+        field("kty") == Some(JWK_KTY)
+            && field("pub").is_some_and(|text| {
+                let text = text.trim();
+                STANDARD
+                    .decode(text)
+                    .or_else(|_| URL_SAFE_NO_PAD.decode(text.trim_end_matches('=')))
+                    .is_ok_and(|raw| raw.len() == PUBLIC_KEY_BYTES)
+            })
+    })
+}
+
 /// What a token's cosignature amounts to under `policy`, given the key the
 /// agent holds for the token's key id.
 #[must_use]
@@ -191,6 +214,17 @@ mod tests {
         let key = key_for_kid(&set.keys, "k1").expect("the ML-DSA key under k1");
         assert!(key.verifies("t", &signer.cosign("t")));
         assert!(key_for_kid(&set.keys, "k2").is_none());
+        assert!(publishes_ml_dsa(&set.keys));
+        assert!(!publishes_ml_dsa(&set.keys[..1]));
+    }
+
+    #[test]
+    fn an_akp_entry_of_the_wrong_length_publishes_no_ml_dsa_key() {
+        let set: jsonwebtoken::jwk::JwkSet = serde_json::from_value(serde_json::json!({
+            "keys": [{"kty": "AKP", "alg": "ML-DSA-44", "kid": "k1", "pub": "AAAA"}]
+        }))
+        .expect("an AKP entry parses");
+        assert!(!publishes_ml_dsa(&set.keys));
     }
 
     #[test]

@@ -293,6 +293,20 @@ sudo apt-get install -y python3-jwt python3-cryptography >/dev/null 2>&1 || true
 echo "  jwt: $(python3 -c 'import jwt; print(jwt.__version__)' 2>&1)" \
      "| cryptography: $(python3 -c 'import cryptography; print(cryptography.__version__)' 2>&1)"
 
+# ── ML-DSA-65 token cosignature (suite 169) ────────────────────────
+# 169-agent-token-cosignature publishes an ML-DSA-65 key beside the Ed25519
+# one and cosigns its tokens with it. The system cryptography has no ML-DSA,
+# so the same helper scripts run from a venv that sees the apt modules above
+# (--system-site-packages) and adds dilithium-py, a pure-Python FIPS 204
+# implementation. The suite resolves EBPF_PQC_PY=/opt/pqc-venv/bin/python3.
+echo "=== Installing ML-DSA venv (dilithium-py) ==="
+sudo apt-get install -y python3-venv >/dev/null 2>&1 || true
+if [ ! -x /opt/pqc-venv/bin/python3 ]; then
+    sudo python3 -m venv --system-site-packages /opt/pqc-venv
+fi
+sudo /opt/pqc-venv/bin/pip install --quiet "dilithium-py==1.5.1"
+echo "  dilithium-py: $(/opt/pqc-venv/bin/python3 -c 'import dilithium_py.ml_dsa; print("ok")' 2>&1)"
+
 # ── Scapy venv (agent-local netns suites) ──────────────────────────
 # The agent-local (netns) suites - VIP-announcer ARP probes, byte-level
 # scrub, DSR/Maglev - craft raw frames with scapy on the agent itself.

@@ -2,7 +2,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use domain::auth::cosignature::{self, CosignaturePolicy};
+use domain::auth::cosignature::{self, CosignaturePolicy, CosignaturePosture};
 use domain::auth::entity::JwtClaims;
 use domain::auth::error::AuthError;
 use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet};
@@ -51,10 +51,13 @@ pub struct OidcAuthProvider {
     /// concurrent requests (prevents a thundering herd of simultaneous
     /// refreshes when many unknown-`kid` requests arrive at once).
     last_refresh: RwLock<Option<Instant>>,
-    /// What a token must carry beside its classical signature. Off for an
-    /// identity provider's tokens, which no ML-DSA key cosigns; set from
-    /// `auth.pq_tokens` for the dashboard's.
+    /// What a token must carry beside its classical signature, as
+    /// configured (`auth.pq_tokens`). The policy a token is held to is
+    /// derived from it and from whether the cached set publishes an
+    /// ML-DSA-65 key, so a rotation that adds or removes one moves it.
     cosignature: CosignaturePolicy,
+    /// How the posture names this key source: `oidc` or `jwt-jwks`.
+    source: &'static str,
 }
 
 /// Default minimum interval between two inline JWKS refreshes.
@@ -128,15 +131,40 @@ impl OidcAuthProvider {
             refresh_cooldown: DEFAULT_JWKS_REFRESH_COOLDOWN,
             last_refresh: RwLock::new(None),
             cosignature: CosignaturePolicy::Disable,
+            source: "oidc",
         }
     }
 
     /// Hold tokens to `policy` for their ML-DSA-65 cosignature, checked
     /// against the `AKP` key this JWKS publishes under the token's `kid`.
+    /// `prefer` is held as `require` while the set publishes such a key.
     #[must_use]
     pub fn with_cosignature_policy(mut self, policy: CosignaturePolicy) -> Self {
         self.cosignature = policy;
         self
+    }
+
+    /// Name the key source in the posture (`jwt-jwks` for `auth.jwt`'s
+    /// JWKS; `oidc` otherwise).
+    #[must_use]
+    pub fn with_source_name(mut self, source: &'static str) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Where this verifier stands on the post-quantum half, read off the set
+    /// it holds now.
+    #[must_use]
+    pub fn posture(&self) -> CosignaturePosture {
+        let published = self
+            .jwk_set
+            .read()
+            .is_ok_and(|set| cosign::publishes_ml_dsa(&set.keys));
+        CosignaturePosture {
+            source: self.source,
+            configured: self.cosignature,
+            ml_dsa_key_published: published,
+        }
     }
 
     /// Wire an inline JWKS refresher. The provider will call
@@ -185,12 +213,28 @@ impl OidcAuthProvider {
     }
 
     /// Atomically replace the cached JWKS (for periodic key rotation).
+    ///
+    /// A rotation that adds or removes the ML-DSA-65 key moves the policy
+    /// tokens are held to; the move is logged with both policies.
     pub fn rotate_keys(&self, jwk_set: JwkSet) {
+        let published = cosign::publishes_ml_dsa(&jwk_set.keys);
         let mut keys = self.jwk_set.write().unwrap_or_else(|e| {
             tracing::error!("OIDC JWKS RwLock poisoned on write: {e}");
             e.into_inner()
         });
+        let was = cosign::publishes_ml_dsa(&keys.keys);
         *keys = jwk_set;
+        drop(keys);
+        if was != published {
+            tracing::info!(
+                source = self.source,
+                configured = self.cosignature.as_str(),
+                was = self.cosignature.effective(was).as_str(),
+                now = self.cosignature.effective(published).as_str(),
+                ml_dsa_key_published = published,
+                "token cosignature policy moved with the key set"
+            );
+        }
     }
 }
 
@@ -246,13 +290,16 @@ impl OidcAuthProvider {
                     AuthError::TokenInvalid("invalid token".to_string())
                 }
             })?;
+        let policy = self
+            .cosignature
+            .effective(cosign::publishes_ml_dsa(&jwk_set.keys));
         let found = cosign::inspect(
-            self.cosignature,
+            policy,
             cosign::key_for_kid(&jwk_set.keys, kid).as_ref(),
             token,
             cosignature,
         );
-        cosignature::admit(self.cosignature, found).inspect_err(|e| {
+        cosignature::admit(policy, found).inspect_err(|e| {
             tracing::debug!(kid, error = %e, "token refused for its post-quantum cosignature");
         })?;
         Ok(token_data.claims)
@@ -263,6 +310,10 @@ impl OidcAuthProvider {
 impl AuthProvider for OidcAuthProvider {
     async fn validate_token(&self, token: &str) -> Result<JwtClaims, AuthError> {
         self.validate_cosigned(token, None).await
+    }
+
+    fn cosignature_posture(&self) -> Option<CosignaturePosture> {
+        Some(self.posture())
     }
 
     async fn validate_cosigned(
@@ -1067,7 +1118,11 @@ mod tests {
         assert_eq!(claims.sub, "dashboard");
 
         let refused = provider.validate_token(&token).await.unwrap_err();
-        assert!(refused.to_string().contains("auth.pq_tokens: require"));
+        assert!(
+            refused
+                .to_string()
+                .contains("post-quantum half of the token is missing")
+        );
 
         let other = admin_token("k1");
         let swapped = provider
@@ -1078,14 +1133,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefer_admits_a_classical_token_and_refuses_a_forged_cosignature() {
+    async fn prefer_is_require_once_the_set_publishes_an_ml_dsa_key() {
         use crate::auth::cosign::test_signer::Signer;
         let signer = Signer::from_seed(4);
         let provider = OidcAuthProvider::new(cosigned_set("k1", &signer), None, None)
             .unwrap()
-            .with_cosignature_policy(CosignaturePolicy::Prefer);
+            .with_cosignature_policy(CosignaturePolicy::Prefer)
+            .with_source_name("jwt-jwks");
         let token = admin_token("k1");
-        assert!(provider.validate_token(&token).await.is_ok());
+
+        let stripped = provider.validate_token(&token).await.unwrap_err();
+        assert!(cosignature::is_cosignature_refusal(&stripped));
+        assert!(
+            stripped
+                .to_string()
+                .contains("post-quantum half of the token is missing")
+        );
         let forged = Signer::from_seed(5).cosign(&token);
         assert!(
             provider
@@ -1093,6 +1156,66 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(
+            provider
+                .validate_cosigned(&token, Some(&signer.cosign(&token)))
+                .await
+                .is_ok()
+        );
+
+        let posture = provider.posture();
+        assert_eq!(posture.source, "jwt-jwks");
+        assert_eq!(posture.configured, CosignaturePolicy::Prefer);
+        assert!(posture.ml_dsa_key_published);
+        assert_eq!(posture.effective(), CosignaturePolicy::Require);
+    }
+
+    #[tokio::test]
+    async fn prefer_admits_a_classical_token_where_no_ml_dsa_key_is_published() {
+        let provider = OidcAuthProvider::new(build_test_jwk_set("k1"), None, None)
+            .unwrap()
+            .with_cosignature_policy(CosignaturePolicy::Prefer);
+        let token = admin_token("k1");
+        assert!(provider.validate_token(&token).await.is_ok());
+        assert_eq!(provider.posture().effective(), CosignaturePolicy::Prefer);
+    }
+
+    #[tokio::test]
+    async fn a_rotation_adding_or_removing_the_ml_dsa_key_moves_the_policy() {
+        use crate::auth::cosign::test_signer::Signer;
+        let signer = Signer::from_seed(6);
+        let provider = OidcAuthProvider::new(build_test_jwk_set("k1"), None, None)
+            .unwrap()
+            .with_cosignature_policy(CosignaturePolicy::Prefer);
+        let token = admin_token("k1");
+        assert!(provider.validate_token(&token).await.is_ok());
+
+        provider.rotate_keys(cosigned_set("k1", &signer));
+        assert_eq!(provider.posture().effective(), CosignaturePolicy::Require);
+        assert!(provider.validate_token(&token).await.is_err());
+        assert!(
+            provider
+                .validate_cosigned(&token, Some(&signer.cosign(&token)))
+                .await
+                .is_ok()
+        );
+
+        provider.rotate_keys(build_test_jwk_set("k1"));
+        assert_eq!(provider.posture().effective(), CosignaturePolicy::Prefer);
+        assert!(provider.validate_token(&token).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_disable_holds_through_a_rotation_publishing_the_key() {
+        use crate::auth::cosign::test_signer::Signer;
+        let signer = Signer::from_seed(8);
+        let provider = OidcAuthProvider::new(build_test_jwk_set("k1"), None, None)
+            .unwrap()
+            .with_cosignature_policy(CosignaturePolicy::Disable);
+        provider.rotate_keys(cosigned_set("k1", &signer));
+        let token = admin_token("k1");
+        assert!(provider.validate_token(&token).await.is_ok());
+        assert_eq!(provider.posture().effective(), CosignaturePolicy::Disable);
     }
 
     #[tokio::test]

@@ -70,6 +70,7 @@ pub async fn cmd_firewall_list(client: &ApiClient, output: OutputFormat) -> Resu
         ("SCOPE", Align::Left),
         ("INTERFACES", Align::Left),
         ("MODE", Align::Left),
+        ("ORIGIN", Align::Left),
         ("ENABLED", Align::Left),
     ]);
 
@@ -86,6 +87,7 @@ pub async fn cmd_firewall_list(client: &ApiClient, output: OutputFormat) -> Resu
             rule.scope,
             interface_scope(&rule.interfaces),
             rule.mode,
+            rule.origin,
             yes_no(rule.enabled)
         ]);
     }
@@ -418,6 +420,9 @@ pub async fn cmd_firewall_add(client: &ApiClient, json: &str, output: OutputForm
     println!(
         "Rule created: {} (priority={}, action={}, protocol={})",
         rule.id, rule.priority, rule.action, rule.protocol
+    );
+    println!(
+        "Kept by a configuration reload; a restart starts from the configuration file without it."
     );
     Ok(())
 }
@@ -6634,6 +6639,12 @@ pub async fn cmd_tls_links(client: &ApiClient, output: OutputFormat) -> Result<(
         if let Some(why) = &signing.not_enforced_because {
             println!("  Not enforced: {why}");
         }
+    }
+    for token in &resp.tokens {
+        println!(
+            "Token cosignature ({}): {} (configured {}): {}",
+            token.source, token.effective, token.configured, token.reason
+        );
     }
     if resp.links.is_empty() {
         println!("No link has been built yet.");

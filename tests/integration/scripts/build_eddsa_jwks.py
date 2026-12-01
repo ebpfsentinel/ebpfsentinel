@@ -2,11 +2,17 @@
 """Generate an Ed25519 keypair and a matching single-key JWKS document.
 
 Usage:
-    build_eddsa_jwks.py <jwks_out.json> <private_out.pem> <kid>
+    build_eddsa_jwks.py <jwks_out.json> <private_out.pem> <kid> [<ml_dsa_private_out>]
 
 Writes the private key as an unencrypted PKCS#8 PEM and emits a JWKS whose
-sole entry is the corresponding Ed25519 public key in OKP form, ready to be
+entry is the corresponding Ed25519 public key in OKP form, ready to be
 consumed by the agent's `DecodingKey::from_jwk` path.
+
+With a fourth argument, it also generates an ML-DSA-65 keypair, writes the
+raw private key there, and publishes the public key beside the Ed25519 one
+as an `AKP` entry under the same kid, as the dashboard's JWKS does. A key
+set publishing that entry holds every token to its cosignature (see
+cosign_token.py). The ML-DSA half needs `dilithium-py`.
 """
 
 import base64
@@ -22,13 +28,15 @@ def b64url(raw: bytes) -> str:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 4:
+    if len(argv) not in (4, 5):
         sys.stderr.write(
-            "usage: build_eddsa_jwks.py <jwks_out.json> <private_out.pem> <kid>\n"
+            "usage: build_eddsa_jwks.py <jwks_out.json> <private_out.pem> <kid>"
+            " [<ml_dsa_private_out>]\n"
         )
         return 2
 
     jwks_out, private_out, kid = argv[1], argv[2], argv[3]
+    ml_dsa_out = argv[4] if len(argv) == 5 else None
 
     private_key = Ed25519PrivateKey.generate()
 
@@ -57,6 +65,21 @@ def main(argv: list[str]) -> int:
             }
         ]
     }
+    if ml_dsa_out is not None:
+        from dilithium_py.ml_dsa import ML_DSA_65
+
+        ml_dsa_public, ml_dsa_private = ML_DSA_65.keygen()
+        with open(ml_dsa_out, "wb") as fh:
+            fh.write(ml_dsa_private)
+        jwks["keys"].append(
+            {
+                "kty": "AKP",
+                "use": "sig",
+                "alg": "ML-DSA-65",
+                "kid": kid,
+                "pub": b64url(ml_dsa_public),
+            }
+        )
     with open(jwks_out, "w", encoding="utf-8") as fh:
         json.dump(jwks, fh)
 

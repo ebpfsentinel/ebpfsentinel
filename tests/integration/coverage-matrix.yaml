@@ -86,7 +86,6 @@ routes_gap_ceiling: 0
 # the same change.
 matrix_gap_ceiling: 0
 routes:
-  POST /api/v1/agent/stop: {suites: [], elsewhere: ["ebpfsentinel-enterprise/62"]}
   GET /api/v1/ebpf/hidden-ports: {suites: ["79"]}
   GET /api/v1/ebpf/hidden-processes: {suites: ["79"]}
 
@@ -256,6 +255,9 @@ suite_profiles:
   "164": pr
   "165": nightly
   "166": nightly
+  "167": datapath
+  "168": nightly
+  "169": pr
   # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
@@ -940,11 +942,11 @@ coverage:
 
   - kind: domain_module
     feature: auth
-    suites: ["07", "36"]
+    suites: ["07", "36", "169"]
     topology: none
     kernel_min: "n/a"
     profile: pr
-    notes: "JWT/OIDC/JWKS/API-key + RBAC"
+    notes: "JWT/OIDC/JWKS/API-key + RBAC; a key set publishing ML-DSA-65 holds every token to its cosignature"
 
   - kind: domain_module
     feature: capture
@@ -1792,6 +1794,15 @@ attack_suites:
     profile: nightly
     surfaces: ["ransom", "file_watch"]
     notes: "The attacker VM encrypting a Samba share the agent's machine serves: the verdict names the client by its address through smbd, and neither the session nor smbd is stopped"
+
+  - suite: "168"
+    name: alert-channels
+    topology: 2vm
+    lanes: ["2vm"]
+    kernel_min: "6.18"
+    profile: nightly
+    surfaces: ["alert", "firewall", "ids", "dns", "ratelimit"]
+    notes: "Packets from the attacker VM raise a firewall deny, an IDS match, a DNS blocklist hit and a rate limit; each alert is followed by its identifier to the REST query, the gRPC stream (ebpfsentinel.v1.AlertStreamService/StreamAlerts), the Server-Sent Events stream, the webhook and email routes (sinks on the agent VM) and the log route, and each program's kernel counter moves by the packets sent. A gRPC subscription filtered on high severity carries the two high alerts and not the medium firewall alert raised before them"
 
   - suite: "130"
     name: podman-attribution

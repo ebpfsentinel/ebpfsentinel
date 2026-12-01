@@ -10,7 +10,7 @@ use adapters::auth::bootstrap_key::{BOOTSTRAP_KEY_NAME, BootstrapKeyFile, KeyOri
 use adapters::auth::cosign::MlDsaKey;
 use adapters::auth::jwt_provider::JwtAuthProvider;
 use adapters::auth::oidc_provider::{self, OidcAuthProvider};
-use domain::auth::cosignature::CosignaturePolicy;
+use domain::auth::cosignature::{CosignaturePolicy, CosignaturePosture};
 use infrastructure::config::{AuthConfig, PqMode};
 use ports::secondary::auth_provider::AuthProvider;
 use tracing::{info, warn};
@@ -91,6 +91,7 @@ pub async fn build_auth_stack(auth: &AuthConfig) -> anyhow::Result<AuthStack> {
 
 /// Build the token half of the stack: OIDC, or JWT from a static PEM key or a
 /// JWKS endpoint. Yields `(None, None)` when no token source is configured.
+#[allow(clippy::too_many_lines)]
 async fn build_token_provider(auth: &AuthConfig) -> anyhow::Result<TokenProvider> {
     if let Some(ref oidc) = auth.oidc {
         let jwk_set = oidc_provider::fetch_jwks(&oidc.jwks_url)
@@ -98,8 +99,10 @@ async fn build_token_provider(auth: &AuthConfig) -> anyhow::Result<TokenProvider
             .map_err(|e| anyhow::anyhow!("failed to fetch JWKS: {e}"))?;
         let provider =
             OidcAuthProvider::new(jwk_set, oidc.issuer.as_deref(), oidc.audience.as_deref())
-                .map_err(|e| anyhow::anyhow!("failed to initialize OIDC auth provider: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("failed to initialize OIDC auth provider: {e}"))?
+                .with_cosignature_policy(cosignature_policy(auth));
         info!(jwks_url = %oidc.jwks_url, "OIDC authentication enabled");
+        log_cosignature_posture(&provider.posture());
         if oidc.audience.is_none() {
             // A provider signs tokens for every application it serves. With no
             // audience pinned, a token minted for any of them is accepted here.
@@ -143,6 +146,9 @@ async fn build_token_provider(auth: &AuthConfig) -> anyhow::Result<TokenProvider
                 pq_tokens = auth.pq_tokens.as_str(),
                 "JWT authentication enabled (static PEM)"
             );
+            if let Some(posture) = provider.cosignature_posture() {
+                log_cosignature_posture(&posture);
+            }
             let arc = Arc::new(provider);
             Ok((
                 Some(AuthProviderHandle::Jwt(Arc::clone(&arc))),
@@ -174,7 +180,8 @@ async fn build_token_provider(auth: &AuthConfig) -> anyhow::Result<TokenProvider
                 Arc::new(oidc_provider::HttpJwksRefresher::new(url.clone()));
             let provider = provider
                 .with_refresher(refresher, refresh_on_unknown_kid)
-                .with_cosignature_policy(cosignature_policy(auth));
+                .with_cosignature_policy(cosignature_policy(auth))
+                .with_source_name("jwt-jwks");
             info!(
                 algorithm = ?auth.jwt.algorithm,
                 pq_tokens = auth.pq_tokens.as_str(),
@@ -182,6 +189,7 @@ async fn build_token_provider(auth: &AuthConfig) -> anyhow::Result<TokenProvider
                 refresh_on_unknown_kid,
                 "JWT authentication enabled (JWKS)"
             );
+            log_cosignature_posture(&provider.posture());
             let arc = Arc::new(provider);
             Ok((
                 Some(AuthProviderHandle::Oidc(Arc::clone(&arc))),
@@ -192,7 +200,22 @@ async fn build_token_provider(auth: &AuthConfig) -> anyhow::Result<TokenProvider
     }
 }
 
-/// What `auth.pq_tokens` asks of a token verified through `auth.jwt`.
+/// Say at startup what a token from `posture.source` must carry: the policy
+/// configured, the one in force once the key set is read, and why.
+fn log_cosignature_posture(posture: &CosignaturePosture) {
+    info!(
+        source = posture.source,
+        configured = posture.configured.as_str(),
+        effective = posture.effective().as_str(),
+        ml_dsa_key_published = posture.ml_dsa_key_published,
+        reason = posture.reason(),
+        "token cosignature posture"
+    );
+}
+
+/// What `auth.pq_tokens` asks of a token verified through `auth.jwt` or
+/// `auth.oidc`. `prefer` becomes `require` wherever the key set publishes an
+/// ML-DSA-65 key.
 pub(crate) fn cosignature_policy(auth: &AuthConfig) -> CosignaturePolicy {
     match auth.pq_tokens {
         PqMode::Prefer => CosignaturePolicy::Prefer,

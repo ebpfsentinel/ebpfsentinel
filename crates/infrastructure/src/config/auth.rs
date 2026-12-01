@@ -24,10 +24,16 @@ pub struct AuthConfig {
     /// `X-Ebpfsentinel-Token-Cosignature`, checked against the key published
     /// under the token's key id.
     ///
-    /// `prefer` (default) checks it when present and refuses one that does
-    /// not verify; `require` also refuses a token without one; `disable`
-    /// never reads it. Tokens from an identity provider under `auth.oidc` are
-    /// signed by that provider alone and are not held to this.
+    /// `prefer` (default) is `require` as soon as the key set publishes an
+    /// ML-DSA-65 key (an `AKP` entry, as the dashboard's JWKS does): a token
+    /// without its cosignature, or with one that does not verify, is refused.
+    /// Where no such key is published, as with a customer identity provider
+    /// under `auth.oidc`, `prefer` checks a cosignature when one is sent and
+    /// admits the classical signature alone otherwise. A rotation that adds or
+    /// removes the key moves the policy with it. `require` refuses a token
+    /// without a cosignature whatever the set publishes; `disable` never reads
+    /// it and is only ever set here. `/api/v1/crypto/posture` reports the
+    /// policy in force per key source.
     #[serde(default)]
     pub pq_tokens: super::PqMode,
 

@@ -97,10 +97,19 @@ pub struct RuleResponse {
     /// has enforces.
     #[serde(default = "enforce_mode")]
     pub mode: String,
+    /// `config` (the configuration file) or `api` (written through the API:
+    /// kept by a reload, gone after a restart). An older agent sends none,
+    /// and every rule it lists came from its file as far as a reload goes.
+    #[serde(default = "config_origin")]
+    pub origin: String,
 }
 
 fn enforce_mode() -> String {
     "enforce".to_string()
+}
+
+fn config_origin() -> String {
+    "config".to_string()
 }
 
 /// What every shadow rule would have done.
@@ -1999,6 +2008,20 @@ pub struct CryptoPostureResponse {
     /// Absent from an agent that predates the signing block.
     #[serde(default)]
     pub signing: Option<SigningPostureBody>,
+    /// Absent from an agent that predates the token block.
+    #[serde(default)]
+    pub tokens: Vec<TokenCosignatureBody>,
+}
+
+/// What a token from one key source must carry beside its classical
+/// signature.
+#[derive(Deserialize, Serialize)]
+pub struct TokenCosignatureBody {
+    pub source: String,
+    pub configured: String,
+    pub effective: String,
+    pub ml_dsa_key_published: bool,
+    pub reason: String,
 }
 
 /// Whether the kernel verifies the agent's programs, and what the agent does

@@ -1046,8 +1046,10 @@ impl AgentConfig {
 
             // `require` refuses every token without a cosignature that
             // verifies. With no key to verify one against, that is every
-            // token, and with no `auth.jwt` it governs nothing: both are a
-            // configuration that does not say what its author meant.
+            // token, and an identity provider under `auth.oidc` publishes
+            // none: both are a configuration that does not say what its
+            // author meant. `prefer` already holds a token to `require`
+            // wherever the key set publishes an ML-DSA-65 key.
             if self.auth.pq_tokens == PqMode::Require {
                 let no_key = matches!(jwt_source, JwtKeySource::Pem { .. })
                     && self

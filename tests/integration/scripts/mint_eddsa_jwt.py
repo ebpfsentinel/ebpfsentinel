@@ -2,10 +2,12 @@
 """Mint an EdDSA-signed JWT from an Ed25519 private key.
 
 Usage:
-    mint_eddsa_jwt.py <private.pem> <kid> <sub> <iss> <aud>
+    mint_eddsa_jwt.py <private.pem> <kid> <sub> <iss> <aud> [<role>]
 
 Prints the compact-serialized token to stdout. The `kid` header lets the
 agent select the matching JWKS entry; iss/aud must match the agent config.
+The optional role lands in the `role` claim; without it the agent reads the
+token as a viewer's.
 """
 
 import sys
@@ -15,9 +17,9 @@ import jwt
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 6:
+    if len(argv) not in (6, 7):
         sys.stderr.write(
-            "usage: mint_eddsa_jwt.py <private.pem> <kid> <sub> <iss> <aud>\n"
+            "usage: mint_eddsa_jwt.py <private.pem> <kid> <sub> <iss> <aud> [<role>]\n"
         )
         return 2
 
@@ -34,6 +36,8 @@ def main(argv: list[str]) -> int:
         "iat": now,
         "exp": now + 3600,
     }
+    if len(argv) == 7:
+        claims["role"] = argv[6]
 
     token = jwt.encode(
         claims,

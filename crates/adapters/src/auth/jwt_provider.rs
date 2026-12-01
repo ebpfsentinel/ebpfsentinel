@@ -2,7 +2,7 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use domain::auth::cosignature::{self, CosignaturePolicy};
+use domain::auth::cosignature::{self, CosignaturePolicy, CosignaturePosture};
 use domain::auth::entity::JwtClaims;
 use domain::auth::error::AuthError;
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation};
@@ -213,7 +213,7 @@ impl JwtAuthProvider {
     }
 
     /// Hold tokens to `policy` for their ML-DSA-65 cosignature, checked
-    /// against `key`.
+    /// against `key`. `prefer` is held as `require` while a key is set.
     #[must_use]
     pub fn with_cosignature(mut self, policy: CosignaturePolicy, key: Option<MlDsaKey>) -> Self {
         self.cosignature = policy;
@@ -263,6 +263,14 @@ impl AuthProvider for JwtAuthProvider {
         self.validate_cosigned(token, None).await
     }
 
+    fn cosignature_posture(&self) -> Option<CosignaturePosture> {
+        Some(CosignaturePosture {
+            source: "jwt-pem",
+            configured: self.cosignature,
+            ml_dsa_key_published: self.ml_dsa.read().is_ok_and(|key| key.is_some()),
+        })
+    }
+
     async fn validate_cosigned(
         &self,
         token: &str,
@@ -292,8 +300,9 @@ impl AuthProvider for JwtAuthProvider {
             tracing::error!("ML-DSA key RwLock poisoned: {e}");
             AuthError::TokenInvalid("internal auth error".to_string())
         })?;
-        let found = cosign::inspect(self.cosignature, ml_dsa.as_ref(), token, cosignature);
-        cosignature::admit(self.cosignature, found).inspect_err(|e| {
+        let policy = self.cosignature.effective(ml_dsa.is_some());
+        let found = cosign::inspect(policy, ml_dsa.as_ref(), token, cosignature);
+        cosignature::admit(policy, found).inspect_err(|e| {
             tracing::debug!(error = %e, "token refused for its post-quantum cosignature");
         })?;
 
@@ -609,5 +618,43 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn prefer_beside_an_ml_dsa_key_refuses_a_token_without_its_cosignature() {
+        use crate::auth::cosign::test_signer::Signer;
+        let signer = Signer::from_seed(13);
+        let token = sign_token(
+            &TestClaims {
+                sub: "user-1".to_string(),
+                exp: future_exp(),
+                iat: 1_000_000,
+                iss: None,
+                aud: None,
+            },
+            TEST_RSA_PRIVATE_KEY,
+        );
+
+        let without_key = JwtAuthProvider::new(TEST_RSA_PUBLIC_KEY, None, None)
+            .unwrap()
+            .with_cosignature(CosignaturePolicy::Prefer, None);
+        assert!(without_key.validate_token(&token).await.is_ok());
+        let posture = without_key.cosignature_posture().unwrap();
+        assert_eq!(posture.effective(), CosignaturePolicy::Prefer);
+
+        let with_key = JwtAuthProvider::new(TEST_RSA_PUBLIC_KEY, None, None)
+            .unwrap()
+            .with_cosignature(CosignaturePolicy::Prefer, Some(signer.public()));
+        let refused = with_key.validate_token(&token).await.unwrap_err();
+        assert!(cosignature::is_cosignature_refusal(&refused));
+        assert!(
+            with_key
+                .validate_cosigned(&token, Some(&signer.cosign(&token)))
+                .await
+                .is_ok()
+        );
+        let posture = with_key.cosignature_posture().unwrap();
+        assert_eq!(posture.source, "jwt-pem");
+        assert_eq!(posture.effective(), CosignaturePolicy::Require);
     }
 }

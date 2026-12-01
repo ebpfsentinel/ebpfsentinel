@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use domain::auth::cosignature::CosignaturePosture;
 use domain::auth::entity::JwtClaims;
 use domain::auth::error::AuthError;
 
@@ -27,6 +28,13 @@ pub trait AuthProvider: Send + Sync {
     ) -> Result<JwtClaims, AuthError> {
         let _ = cosignature;
         self.validate_token(token).await
+    }
+
+    /// Where this provider stands on the post-quantum half of a token, for
+    /// the crypto posture and the start-up log. `None` for a provider whose
+    /// credentials are not signed tokens.
+    fn cosignature_posture(&self) -> Option<CosignaturePosture> {
+        None
     }
 }
 
