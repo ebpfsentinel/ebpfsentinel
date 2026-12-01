@@ -45,9 +45,8 @@
       "properties": {
         "interfaces": {
           "type": "array",
-          "minItems": 1,
           "items": { "type": "string" },
-          "description": "Host NICs to attach eBPF programs (REQUIRED)"
+          "description": "Node interfaces to attach eBPF programs to; the render fails while empty unless configOverride is set"
         },
         "bindAddress": { "type": "string", "default": "0.0.0.0" },
         "allowUnauthenticatedApi": { "type": "boolean", "default": false },

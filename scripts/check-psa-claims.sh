@@ -20,6 +20,8 @@ RELEASE="${RELEASE:-ebpfsentinel}"
 NS_BASELINE="${NS_BASELINE:-ebpfsentinel-psa-baseline}"
 NS_PRIVILEGED="${NS_PRIVILEGED:-ebpfsentinel-psa-privileged}"
 WORK="$(mktemp -d)"
+# The chart names no interface by default and refuses to render without one.
+INTERFACES=(--set 'agent.interfaces={eth0}')
 trap 'rm -rf "$WORK"' EXIT
 
 for tool in kubectl helm python3; do
@@ -31,7 +33,7 @@ kubectl version >/dev/null 2>&1 || {
 }
 
 echo "== rendering $CHART"
-helm template "$RELEASE" "$CHART" ${HELM_ARGS:-} > "$WORK/render.yaml"
+helm template "$RELEASE" "$CHART" "${INTERFACES[@]}" ${HELM_ARGS:-} > "$WORK/render.yaml"
 
 python3 - "$WORK/render.yaml" "$WORK/pod.yaml" "$NS_BASELINE" <<'PY'
 import sys, yaml
@@ -73,7 +75,7 @@ if grep -qi "hostPID" <<<"$VERDICT"; then
 fi
 
 echo "== the chart's own list, at the same level"
-CLAIM="$(helm template "$RELEASE" "$CHART" ${HELM_ARGS:-} \
+CLAIM="$(helm template "$RELEASE" "$CHART" "${INTERFACES[@]}" ${HELM_ARGS:-} \
   --set daemonset.podSecurityAdmission=baseline 2>&1 || true)"
 echo "$CLAIM"
 

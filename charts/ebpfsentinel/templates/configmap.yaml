@@ -21,6 +21,9 @@ data:
     {{- if .Values.configOverride }}
     {{ .Values.configOverride | nindent 4 }}
     {{- else }}
+    {{- if not .Values.agent.interfaces }}
+    {{- fail "agent.interfaces is empty: name the node interfaces the eBPF programs attach to, e.g. --set agent.interfaces='{eth0}' (or give the whole file in configOverride)" }}
+    {{- end }}
     agent:
       interfaces: {{ .Values.agent.interfaces | toJson }}
       bind_address: {{ .Values.agent.bindAddress | quote }}

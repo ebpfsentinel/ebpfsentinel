@@ -1,7 +1,8 @@
 # eBPFsentinel Helm chart - default values
 #
 # Deploys one agent per node as a DaemonSet with hostNetwork access.
-# Minimal required config: set agent.interfaces to your host NIC.
+# Minimal required config: set agent.interfaces to your host NIC. The chart
+# guesses none: rendering without one fails and names the value.
 
 # -- Override the chart name used in resource names
 nameOverride: ""
@@ -34,9 +35,10 @@ commonAnnotations: {}
 
 # -- Agent configuration (generates config.yaml)
 agent:
-  # -- Network interfaces to attach eBPF programs to (REQUIRED)
-  interfaces:
-    - eth0
+  # -- Node interfaces to attach eBPF programs to, e.g. `{eth0}`. Empty by
+  # default because no name fits every node; the render fails until it is set
+  # (or `configOverride` carries the whole file).
+  interfaces: []
   # -- Listen address for HTTP/gRPC/metrics
   bindAddress: "0.0.0.0"
   # -- Allow the control API on a non-loopback bind while auth is disabled.

@@ -260,7 +260,7 @@ helm install ebpfsentinel oci://ghcr.io/ebpfsentinel/charts/ebpfsentinel --versi
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| agent | object | `{"allowPlaintextApi":true,"allowUnauthenticatedApi":false,"bindAddress":"0.0.0.0","eventWorkers":4,"grpcPort":50051,"grpcReflection":false,"httpPort":8080,"interfaces":["eth0"],"logFormat":"json","logLevel":"info","metricsPort":9090,"swaggerUi":false,"tls":{"allowTls12":false,"certPath":"","enabled":false,"keyPath":"","pqMode":"prefer"},"xdpMode":"auto"}` | Agent configuration (generates config.yaml) |
+| agent | object | `{"allowPlaintextApi":true,"allowUnauthenticatedApi":false,"bindAddress":"0.0.0.0","eventWorkers":4,"grpcPort":50051,"grpcReflection":false,"httpPort":8080,"interfaces":[],"logFormat":"json","logLevel":"info","metricsPort":9090,"swaggerUi":false,"tls":{"allowTls12":false,"certPath":"","enabled":false,"keyPath":"","pqMode":"prefer"},"xdpMode":"auto"}` | Agent configuration (generates config.yaml) |
 | agent.allowPlaintextApi | bool | `true` | Allow the control API on a non-loopback bind without TLS. On, because the pod binds 0.0.0.0 and the chart ships no certificate: the API key and the configuration travel the cluster network readable by anything on the path. Fix it properly with `agent.tls` below (a cert from cert-manager, mounted through extraVolumes) and set this to false; a service mesh carrying mTLS is the other way to earn it. |
 | agent.allowUnauthenticatedApi | bool | `false` | Allow the control API on a non-loopback bind while auth is disabled. Off, because authentication is on by default (see `auth` below) and the pod binds 0.0.0.0 only so the kubelet can reach the probes. Turning `auth.enabled` off makes this mandatory, and it leaves the firewall, IPS and config-reload routes open to anything that can reach the pod. |
 | agent.bindAddress | string | `"0.0.0.0"` | Listen address for HTTP/gRPC/metrics |
@@ -268,7 +268,7 @@ helm install ebpfsentinel oci://ghcr.io/ebpfsentinel/charts/ebpfsentinel --versi
 | agent.grpcPort | int | `50051` | gRPC streaming port |
 | agent.grpcReflection | bool | `false` | Enable gRPC reflection (disabled by default for security) |
 | agent.httpPort | int | `8080` | REST API port |
-| agent.interfaces | list | `["eth0"]` | Network interfaces to attach eBPF programs to (REQUIRED) |
+| agent.interfaces | list | `[]` | Node interfaces to attach eBPF programs to, e.g. `{eth0}`. Empty by default because no name fits every node; the render fails until it is set (or `configOverride` carries the whole file). |
 | agent.logFormat | string | `"json"` | Log format (json, text) |
 | agent.logLevel | string | `"info"` | Log level (trace, debug, info, warn, error) |
 | agent.metricsPort | int | `9090` | Prometheus metrics port |

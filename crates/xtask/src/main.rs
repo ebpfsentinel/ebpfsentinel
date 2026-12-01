@@ -53,8 +53,6 @@ enum Commands {
         #[arg(long, value_name = "IFACE")]
         dev_bound: Option<String>,
     },
-    /// Generate code from proto files
-    Codegen,
     /// Emit the agent's OpenAPI spec to JSON.
     ///
     /// Default output: `<workspace>/openapi.json`. Consumed by the
@@ -105,10 +103,6 @@ fn main() -> Result<()> {
         }
         Commands::EbpfCost => ebpf_cost::run(),
         Commands::EbpfLoad { dir, dev_bound } => ebpf_load::run(dir, dev_bound),
-        Commands::Codegen => {
-            println!("codegen: not yet implemented");
-            Ok(())
-        }
         Commands::EmitOpenapi { output } => emit_openapi(output),
         Commands::EmitCapabilities { output } => emit_capabilities(output),
         Commands::CliParity {

@@ -40,6 +40,8 @@ jobs:
         run: bash tests/integration/scripts/audit-coverage.sh --check-render
       - name: Every alert component and metric reached by a suite, or named
         run: python3 tests/integration/scripts/audit-alerts-metrics.py
+      - name: Every gRPC method called and every alert channel read by a suite, or named
+        run: python3 tests/integration/scripts/audit-alert-channels.py
       - name: Every configuration key set by a fixture a suite loads, or named
         run: python3 tests/integration/scripts/audit-config-fixtures.py
       - name: Every host path the agent reads mounted by compose and the chart, or named
@@ -287,8 +289,15 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v4.3.1
-      - run: helm lint charts/ebpfsentinel
-      - run: helm template test charts/ebpfsentinel --namespace ebpfsentinel > /dev/null
+      - run: helm lint charts/ebpfsentinel --set 'agent.interfaces={eth0}'
+      - run: helm template test charts/ebpfsentinel --namespace ebpfsentinel --set 'agent.interfaces={eth0}' > /dev/null
+      - name: The chart refuses to render without an interface
+        run: |
+          if out="$(helm template test charts/ebpfsentinel 2>&1)"; then
+            echo "the chart rendered with no agent.interfaces" >&2
+            exit 1
+          fi
+          grep -q 'agent.interfaces is empty' <<<"$out"
       - name: Compare the renders with the committed ones
         run: ./scripts/check-chart-golden.sh
 

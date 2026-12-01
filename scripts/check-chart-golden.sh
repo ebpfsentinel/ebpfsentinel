@@ -19,6 +19,9 @@ RELEASE="${RELEASE:-ebpfsentinel}"
 NAMESPACE="${NAMESPACE:-ebpfsentinel}"
 GOLDEN="${GOLDEN:-tests/chart}"
 TAILORED=(--set daemonset.tailoredSeccomp.enabled=true)
+# The chart names no interface by default and refuses to render without one;
+# the renders carry the one the README's quick start sets.
+INTERFACES=(--set 'agent.interfaces={eth0}')
 
 command -v helm >/dev/null || { echo "missing helm" >&2; exit 2; }
 cd "$(dirname "$0")/.."
@@ -27,7 +30,7 @@ cd "$(dirname "$0")/.."
 # separator, so those blank lines are dropped and only those: a blank line
 # anywhere else may sit inside a block scalar.
 render() {
-  helm template "$RELEASE" "$CHART" --namespace "$NAMESPACE" "$@" |
+  helm template "$RELEASE" "$CHART" --namespace "$NAMESPACE" "${INTERFACES[@]}" "$@" |
     awk '/^$/ { blank++; next }
          /^---$/ { blank = 0 }
          { while (blank > 0) { print ""; blank-- } print }

@@ -12,7 +12,7 @@ of the agent and the warden, and for each one asks two deployments:
   operator uncomments it for a feature that is off by default) and is printed
   for a reader to judge;
 - chart: `charts/ebpfsentinel` rendered by `helm template` with its default
-  values, so a mount behind a value that defaults off (the BIRD sidecar's
+  values (and the interface it refuses to render without), so a mount behind a value that defaults off (the BIRD sidecar's
   /run/bird) does not count; a path is mounted when a container running a
   binary that links the crate naming it has a `volumeMount` at or above it.
   The warden crates are linked by both binaries, the others by the agent
@@ -125,7 +125,11 @@ def chart_targets() -> dict[str, set[str]]:
     if not helm:
         fail(["host-paths: helm is not on PATH; the chart is read rendered, never as template text"])
     rendered = subprocess.run(
-        [helm, "template", "host-paths", str(CHART)], check=False, capture_output=True, text=True
+        # The chart names no interface by default and refuses to render without one.
+        [helm, "template", "host-paths", str(CHART), "--set", "agent.interfaces={eth0}"],
+        check=False,
+        capture_output=True,
+        text=True,
     )
     if rendered.returncode != 0:
         fail([f"host-paths: helm template failed: {rendered.stderr.strip()}"])
