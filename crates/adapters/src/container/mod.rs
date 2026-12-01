@@ -7,6 +7,8 @@ pub mod docker_enricher;
 pub mod docker_events;
 #[cfg(feature = "kubernetes")]
 pub mod k8s_enricher;
+#[cfg(feature = "kubernetes")]
+mod kube_link;
 pub mod lxc_enricher;
 #[cfg(feature = "kubernetes")]
 pub mod netpol_watch;
@@ -44,6 +46,8 @@ pub use k8s_enricher::{
 /// The API server client the cluster watchers read through.
 #[cfg(feature = "kubernetes")]
 pub use kube::Client as KubeClient;
+#[cfg(feature = "kubernetes")]
+pub use kube_link::check_kubernetes_policy;
 pub use lxc_enricher::{
     DEFAULT_INCUS_SOCKET as LXC_DEFAULT_INCUS_SOCKET,
     DEFAULT_PROXMOX_DIR as LXC_DEFAULT_PROXMOX_DIR, LxcEnricher,

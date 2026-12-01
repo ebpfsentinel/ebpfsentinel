@@ -1640,6 +1640,9 @@ pub async fn run(
     // Install the PQ-aware CryptoProvider for all outbound TLS (reqwest, lettre)
     // even when server-side TLS is disabled.
     crate::http::tls::install_pq_provider(config.agent.tls.effective_outbound_pq_mode());
+    // The links with a client of their own are dialled once here, so a peer
+    // `require` would turn away stops the start rather than an export later.
+    crate::runtime::check_outbound_links(&config).await?;
 
     let tls_config = if config.agent.tls.enabled {
         let rustls_cfg = load_rustls_config(

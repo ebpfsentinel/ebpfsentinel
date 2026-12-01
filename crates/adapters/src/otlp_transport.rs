@@ -8,18 +8,25 @@
 //! authority or a timeout to drift apart, and the drift would only show on
 //! the signal nobody was watching.
 
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::Uri;
 use domain::common::error::DomainError;
-use infrastructure::config::{OtlpExportConfig, OtlpProtocol};
+use hyper_util::rt::TokioIo;
+use infrastructure::config::{OtlpExportConfig, OtlpProtocol, PqMode};
 use opentelemetry::{InstrumentationScope, KeyValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::{LogExporter, SdkLoggerProvider};
+use tokio_rustls::rustls::ClientConfig;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
-use tonic::transport::{Certificate, ClientTlsConfig};
+use tonic::transport::{Channel, Endpoint};
 
 use crate::alert::otlp_record::{OtlpResourceEnv, resource_attributes};
+use crate::tls::{self, LINK_OTLP, PeerTrust};
 
 /// A logger provider on the collector the configuration names.
 ///
@@ -28,6 +35,10 @@ use crate::alert::otlp_record::{OtlpResourceEnv, resource_attributes};
 /// together: which of them applies depends on the other two. `destination` is
 /// the label the caller counts under, and is used here only to say which
 /// signal an unverified collector is being accepted for.
+///
+/// A collector behind `https://` is dialled through [`crate::tls`] under the
+/// `otlp` link, whichever protocol carries the records, so its handshakes
+/// are counted in the posture and held to `outbound_pq_mode`.
 ///
 /// # Errors
 ///
@@ -48,6 +59,13 @@ pub fn build_logger_provider(
         .flatten()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let collector = tls_collector(&config.endpoint);
+    if collector.is_some() && !config.verify_tls {
+        tracing::warn!(
+            destination,
+            "TLS certificate verification disabled, the collector is not authenticated"
+        );
+    }
 
     let exporter = match protocol {
         OtlpProtocol::Http => {
@@ -56,8 +74,8 @@ pub fn build_logger_provider(
                 .with_endpoint(http_logs_endpoint(&config.endpoint))
                 .with_timeout(timeout)
                 .with_headers(headers.into_iter().collect());
-            if let Some(client) = http_client(config, timeout, destination)? {
-                builder = builder.with_http_client(client);
+            if collector.is_some() {
+                builder = builder.with_http_client(http_client(config, timeout)?);
             }
             builder.build().map_err(|e| {
                 DomainError::EngineError(format!("OTLP HTTP exporter init failed: {e}"))
@@ -69,8 +87,8 @@ pub fn build_logger_provider(
                 .with_endpoint(&config.endpoint)
                 .with_timeout(timeout)
                 .with_metadata(metadata(&headers)?);
-            if let Some(tls) = grpc_tls(config)? {
-                builder = builder.with_tls_config(tls);
+            if let Some(collector) = &collector {
+                builder = builder.with_channel(grpc_channel(config, collector, timeout)?);
             }
             builder.build().map_err(|e| {
                 DomainError::EngineError(format!("OTLP gRPC exporter init failed: {e}"))
@@ -79,6 +97,95 @@ pub fn build_logger_provider(
     };
 
     Ok(build_provider(exporter))
+}
+
+/// Under `outbound_pq_mode: require`, dial the collector once and refuse
+/// when it offers no post-quantum key exchange. A collector on plain HTTP,
+/// or one that does not answer, is left to the exporter.
+///
+/// # Errors
+///
+/// Returns [`DomainError::EngineError`] naming the collector and the reason
+/// when it turned down every group offered, or when the configuration that
+/// would dial it does not load.
+pub async fn check_policy(config: &OtlpExportConfig) -> Result<(), DomainError> {
+    let mode = tls::installed_outbound_mode();
+    let Some(collector) = tls_collector(&config.endpoint) else {
+        return Ok(());
+    };
+    if mode != PqMode::Require {
+        return Ok(());
+    }
+    let protocol = config
+        .protocol()
+        .map_err(|e| DomainError::EngineError(e.to_string()))?;
+    let alpn: &[&[u8]] = match protocol {
+        OtlpProtocol::Grpc => &[b"h2"],
+        OtlpProtocol::Http => &[],
+    };
+    let tls = Arc::new(client_config(config, mode, alpn)?);
+    tls::check_link_policy(
+        LINK_OTLP,
+        tls,
+        mode,
+        &collector.host,
+        collector.port,
+        &collector.host,
+    )
+    .await
+    .map_err(|reason| {
+        DomainError::EngineError(format!(
+            "the OTLP collector at {}:{}: {reason}",
+            collector.host, collector.port
+        ))
+    })
+}
+
+/// A collector reached over TLS: the address it is dialled at.
+struct Collector {
+    host: String,
+    port: u16,
+    authority: String,
+}
+
+/// The collector an `https://` endpoint names, or `None` for any other
+/// endpoint, which the exporter dials in clear.
+fn tls_collector(endpoint: &str) -> Option<Collector> {
+    let uri: Uri = endpoint.trim().parse().ok()?;
+    if uri.scheme_str() != Some("https") {
+        return None;
+    }
+    let authority = uri.authority()?.as_str().to_owned();
+    Some(Collector {
+        host: uri.host()?.to_owned(),
+        port: uri.port_u16().unwrap_or(443),
+        authority,
+    })
+}
+
+/// The client configuration the collector is dialled with, under the `otlp`
+/// link: the platform roots and the configured authority, or any certificate
+/// where verification was turned off.
+fn client_config(
+    config: &OtlpExportConfig,
+    mode: PqMode,
+    alpn: &[&[u8]],
+) -> Result<ClientConfig, DomainError> {
+    let trust = if config.verify_tls {
+        let extra = match config.ca_cert.as_deref() {
+            Some(ca_cert) => tls::read_roots(Path::new(ca_cert)).map_err(|e| {
+                DomainError::EngineError(format!(
+                    "OTLP certificate authority '{ca_cert}' could not be read: {e}"
+                ))
+            })?,
+            None => Vec::new(),
+        };
+        PeerTrust::Platform(extra)
+    } else {
+        PeerTrust::Unverified
+    };
+    tls::client_config(LINK_OTLP, mode, trust, alpn)
+        .map_err(|e| DomainError::EngineError(format!("OTLP TLS configuration failed: {e}")))
 }
 
 /// The configured headers as gRPC metadata, since a header on this transport
@@ -99,32 +206,47 @@ pub(crate) fn metadata(headers: &[(String, String)]) -> Result<MetadataMap, Doma
     Ok(map)
 }
 
-/// The TLS settings for the gRPC transport, or `None` where the endpoint is
-/// plain HTTP and nothing about trust was configured.
+/// The gRPC channel to a collector behind `https://`, dialled under the
+/// `otlp` link and offering `h2`, as a gRPC server expects.
 ///
-/// Verification cannot be turned off here, which is why the configuration
-/// refuses that pair before this is reached: tonic offers no way to accept a
-/// certificate it could not verify, and pretending otherwise would export to
-/// a verified collector an operator believed was not one.
-fn grpc_tls(config: &OtlpExportConfig) -> Result<Option<ClientTlsConfig>, DomainError> {
-    let secure = config.endpoint.trim().starts_with("https://");
-    let Some(ca_cert) = config.ca_cert.as_deref() else {
-        return Ok(secure.then(|| ClientTlsConfig::new().with_enabled_roots()));
-    };
-    let pem = std::fs::read(ca_cert).map_err(|e| {
-        DomainError::EngineError(format!(
-            "OTLP certificate authority '{ca_cert}' could not be read: {e}"
-        ))
-    })?;
-    Ok(Some(
-        ClientTlsConfig::new()
-            .with_enabled_roots()
-            .ca_certificate(Certificate::from_pem(pem)),
-    ))
+/// The channel is lazy: nothing is dialled until the first export, and a
+/// handshake refused there says why in the exporter's error.
+fn grpc_channel(
+    config: &OtlpExportConfig,
+    collector: &Collector,
+    timeout: Duration,
+) -> Result<Channel, DomainError> {
+    let mode = tls::installed_outbound_mode();
+    let tls = Arc::new(client_config(config, mode, &[b"h2"])?);
+    let invalid =
+        |e: &dyn std::fmt::Display| DomainError::EngineError(format!("OTLP endpoint: {e}"));
+    let origin: Uri = format!("https://{}", collector.authority)
+        .parse()
+        .map_err(|e| invalid(&e))?;
+    let host = collector.host.clone();
+    let port = collector.port;
+    // The address in the endpoint is never dialled in clear: the connector
+    // decides where the bytes go, and TLS is already inside the stream it
+    // returns. The origin is what the requests name.
+    let channel = Endpoint::from_shared(format!("http://{}", collector.authority))
+        .map_err(|e| invalid(&e))?
+        .origin(origin)
+        .timeout(timeout)
+        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+            let tls = Arc::clone(&tls);
+            let host = host.clone();
+            async move {
+                tls::connect(tls, &host, port, &host)
+                    .await
+                    .map(TokioIo::new)
+                    .map_err(|e| io::Error::new(e.kind(), tls::explain_handshake_failure(mode, &e)))
+            }
+        }));
+    Ok(channel)
 }
 
-/// The HTTP client the exporter posts through, or `None` where the built-in
-/// one already does what the configuration asked for.
+/// The HTTP client the exporter posts through to a collector behind
+/// `https://`, its TLS built under the `otlp` link.
 ///
 /// It is a blocking client on purpose. The batch processor exports from a
 /// dedicated thread of its own, which carries no Tokio reactor, so an async
@@ -134,38 +256,13 @@ fn grpc_tls(config: &OtlpExportConfig) -> Result<Option<ClientTlsConfig>, Domain
 fn http_client(
     config: &OtlpExportConfig,
     timeout: Duration,
-    destination: &str,
-) -> Result<Option<reqwest::blocking::Client>, DomainError> {
-    if config.verify_tls && config.ca_cert.is_none() {
-        return Ok(None);
-    }
-
-    let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
-    if let Some(ca_cert) = config.ca_cert.as_deref() {
-        let pem = std::fs::read(ca_cert).map_err(|e| {
-            DomainError::EngineError(format!(
-                "OTLP certificate authority '{ca_cert}' could not be read: {e}"
-            ))
-        })?;
-        let certificate = reqwest::Certificate::from_pem(&pem).map_err(|e| {
-            DomainError::EngineError(format!(
-                "OTLP certificate authority '{ca_cert}' is not a PEM certificate: {e}"
-            ))
-        })?;
-        builder = builder.add_root_certificate(certificate);
-    }
-    if !config.verify_tls {
-        tracing::warn!(
-            destination,
-            "TLS certificate verification disabled, the collector is not authenticated"
-        );
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-
-    builder
+) -> Result<reqwest::blocking::Client, DomainError> {
+    let tls = client_config(config, tls::installed_outbound_mode(), &[])?;
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .tls_backend_preconfigured(tls)
         .build()
         .map_err(|e| DomainError::EngineError(format!("OTLP HTTP client init failed: {e}")))
-        .map(Some)
 }
 
 /// The scope every record this agent exports is written under.

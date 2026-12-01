@@ -3,13 +3,18 @@
 //! negotiated. This is about the agent's own connections, not the traffic it
 //! watches; that is `/api/v1/tls/posture`.
 
+use std::sync::Arc;
+
 use axum::Json;
+use axum::extract::State;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use domain::auth::cosignature::CosignaturePosture;
 use domain::prog_signing::{SigningPosture, SigningState};
 
 use super::error::ErrorBody;
+use super::state::AppState;
 
 /// Handshakes one link completed on one group.
 #[derive(Debug, Serialize, ToSchema)]
@@ -25,8 +30,8 @@ pub struct LinkGroupCount {
 /// One link.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LinkPostureBody {
-    /// `api`, `grpc`, `outbound`, `flow-export`, or a link the enterprise
-    /// layer adds (`ha-peer`, `federation`, `siem-syslog`, ...).
+    /// `api`, `grpc`, `outbound`, `flow-export`, `otlp`, `kubernetes`, or a
+    /// link the enterprise layer adds (`ha-peer`, `federation`, `siem-syslog`, ...).
     pub link: String,
     /// `prefer`, `require` or `disable`; `null` when the link counted a
     /// handshake but its policy was not recorded.
@@ -129,6 +134,37 @@ impl From<SigningPosture> for SigningPostureBody {
     }
 }
 
+/// What a token from one key source must carry beside its classical
+/// signature: the ML-DSA-65 cosignature, in `X-Ebpfsentinel-Token-Cosignature`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TokenCosignatureBody {
+    /// `jwt-pem` (`auth.jwt.public_key_path`), `jwt-jwks` (`auth.jwt.jwks_url`)
+    /// or `oidc` (`auth.oidc`).
+    pub source: String,
+    /// `auth.pq_tokens` as configured: `prefer`, `require` or `disable`.
+    pub configured: String,
+    /// The policy in force: `prefer` is `require` while the key set publishes
+    /// an ML-DSA-65 key.
+    pub effective: String,
+    /// Whether the key set holds an ML-DSA-65 key (an `AKP` entry in a JWKS,
+    /// `auth.jwt.ml_dsa_public_key_path` beside a static key).
+    pub ml_dsa_key_published: bool,
+    /// The policy in one sentence.
+    pub reason: String,
+}
+
+impl From<CosignaturePosture> for TokenCosignatureBody {
+    fn from(posture: CosignaturePosture) -> Self {
+        Self {
+            source: posture.source.to_string(),
+            configured: posture.configured.as_str().to_string(),
+            effective: posture.effective().as_str().to_string(),
+            ml_dsa_key_published: posture.ml_dsa_key_published,
+            reason: posture.reason().to_string(),
+        }
+    }
+}
+
 /// The agent's own links, and whether the kernel verifies its programs.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CryptoPostureResponse {
@@ -142,6 +178,9 @@ pub struct CryptoPostureResponse {
     /// Whether the kernel verifies BPF program signatures here, whether the
     /// BPF LSM is active, and what the agent does about it.
     pub signing: SigningPostureBody,
+    /// The cosignature policy per token key source; empty when the agent
+    /// verifies no token (authentication off, or API keys alone).
+    pub tokens: Vec<TokenCosignatureBody>,
 }
 
 /// `GET /api/v1/crypto/posture` - the key exchange each of the agent's own
@@ -151,7 +190,7 @@ pub struct CryptoPostureResponse {
     get, path = "/api/v1/crypto/posture",
     tag = "TLS",
     responses(
-        (status = 200, description = "Each link, its key exchange policy and the group it last negotiated, and the program signing posture", body = CryptoPostureResponse),
+        (status = 200, description = "Each link, its key exchange policy and the group it last negotiated, the program signing posture, and the token cosignature policy per key source", body = CryptoPostureResponse),
         (status = 401, description = "Authentication required", body = ErrorBody),
         (status = 403, description = "Insufficient permissions", body = ErrorBody),
     ),
@@ -160,12 +199,26 @@ pub struct CryptoPostureResponse {
         ("api_key" = []),
     )
 )]
-pub async fn crypto_posture() -> Json<CryptoPostureResponse> {
-    Json(posture_body(
+pub async fn crypto_posture(State(state): State<Arc<AppState>>) -> Json<CryptoPostureResponse> {
+    let mut body = posture_body(
         adapters::tls::installed_outbound_mode(),
         &adapters::tls::link_posture(),
         host_signing_posture(),
-    ))
+    );
+    body.tokens = token_postures(&state);
+    Json(body)
+}
+
+/// The cosignature posture of the token verifier the agent holds, read off
+/// its key set as it stands now, so a rotation shows on the next call.
+fn token_postures(state: &AppState) -> Vec<TokenCosignatureBody> {
+    state
+        .auth_provider
+        .as_ref()
+        .and_then(|p| p.cosignature_posture())
+        .map(TokenCosignatureBody::from)
+        .into_iter()
+        .collect()
 }
 
 /// The signing posture from what start-up probed, the BPF LSM as the host
@@ -216,6 +269,7 @@ fn posture_body(
         all_required,
         links,
         signing: signing.into(),
+        tokens: Vec::new(),
     }
 }
 
@@ -366,6 +420,38 @@ mod tests {
         assert_eq!(signing["load_guard_attached"], serde_json::json!(true));
         assert_eq!(signing["refused_programs"], serde_json::json!(1));
         assert_eq!(signing["not_enforced_because"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn each_token_source_says_the_policy_in_force_and_why() {
+        use domain::auth::cosignature::CosignaturePolicy;
+
+        let derived = TokenCosignatureBody::from(CosignaturePosture {
+            source: "jwt-jwks",
+            configured: CosignaturePolicy::Prefer,
+            ml_dsa_key_published: true,
+        });
+        let json = serde_json::to_value(&derived).expect("serializes");
+        assert_eq!(json["source"], serde_json::json!("jwt-jwks"));
+        assert_eq!(json["configured"], serde_json::json!("prefer"));
+        assert_eq!(json["effective"], serde_json::json!("require"));
+        assert_eq!(json["ml_dsa_key_published"], serde_json::json!(true));
+        assert!(
+            json["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("ML-DSA-65"))
+        );
+
+        let idp = TokenCosignatureBody::from(CosignaturePosture {
+            source: "oidc",
+            configured: CosignaturePolicy::Prefer,
+            ml_dsa_key_published: false,
+        });
+        assert_eq!(idp.effective, "prefer");
+
+        let body = posture_body(PqMode::Prefer, &[], SigningPosture::derive(None, false));
+        let json = serde_json::to_value(&body).expect("serializes");
+        assert_eq!(json["tokens"], serde_json::json!([]));
     }
 
     #[test]

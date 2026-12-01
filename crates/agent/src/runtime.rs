@@ -3627,6 +3627,42 @@ pub async fn start_dns_allowlist(
     startup::spawn_dns_allowlist_resolver(config, &services.metrics, alerts, cancel.clone()).await
 }
 
+/// Under `outbound_pq_mode: require`, dial the peers of the links the agent
+/// opens through clients of their own once before it starts serving: the
+/// OTLP collector and the Kubernetes API server. A peer that offers no
+/// post-quantum key exchange refuses the start with the link and the reason;
+/// a peer that cannot be reached is left to the link's own retries.
+///
+/// Call after the process-default provider is installed, whose mode the
+/// links dial with.
+///
+/// # Errors
+///
+/// Returns the refusal, naming the link and the peer.
+pub async fn check_outbound_links(config: &AgentConfig) -> anyhow::Result<()> {
+    if config.agent.tls.effective_outbound_pq_mode() != infrastructure::config::PqMode::Require {
+        return Ok(());
+    }
+    if let Some(otlp) = config.alerting.otlp.as_ref() {
+        adapters::otlp_transport::check_policy(otlp)
+            .await
+            .map_err(|error| anyhow::anyhow!("link otlp refused: {error}"))?;
+    }
+    #[cfg(feature = "kubernetes")]
+    {
+        let kubernetes = &config.container.kubernetes;
+        if kubernetes.enabled
+            || kubernetes.cluster_ip.enabled
+            || kubernetes.network_policy.mode != infrastructure::config::NetworkPolicyMode::Off
+        {
+            adapters::container::check_kubernetes_policy()
+                .await
+                .map_err(|error| anyhow::anyhow!("link kubernetes refused: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The pods this node runs, read from the Kubernetes API, for the pod
 /// coverage a status route reports and the pods a pod profile attaches in.
 ///

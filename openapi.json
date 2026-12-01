@@ -131,6 +131,15 @@
         "responses": {
           "202": {
             "description": "The agent is stopping, or the stop is armed for the container runtime's",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -547,6 +556,15 @@
         "responses": {
           "200": {
             "description": "Which alerts changed and which the store no longer holds",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -717,6 +735,15 @@
         "responses": {
           "200": {
             "description": "Alert marked as false positive",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -817,6 +844,15 @@
         "responses": {
           "200": {
             "description": "The alert's triage after the change",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -977,6 +1013,15 @@
         "responses": {
           "200": {
             "description": "Content loaded",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
+                "example": "until-restart"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1379,6 +1424,15 @@
         "responses": {
           "201": {
             "description": "Capture started",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
+                "example": "until-restart"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1469,6 +1523,15 @@
         "responses": {
           "200": {
             "description": "Capture stopped",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1587,6 +1650,15 @@
         "responses": {
           "200": {
             "description": "The agent runs the file, or the reload is still in progress (`pending`); `pending_restart` names what waits for a restart",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1677,6 +1749,15 @@
         "responses": {
           "200": {
             "description": "Section written; `ok` once the agent runs it, `pending` while the reload is still in progress; `pending_restart` names what waits for a restart",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `config-file`, written to the configuration file: a reload and a restart both apply it.",
+                "example": "config-file"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1886,6 +1967,15 @@
         "responses": {
           "200": {
             "description": "Connections flushed",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -2013,7 +2103,7 @@
         "operationId": "crypto_posture",
         "responses": {
           "200": {
-            "description": "Each link, its key exchange policy and the group it last negotiated, and the program signing posture",
+            "description": "Each link, its key exchange policy and the group it last negotiated, the program signing posture, and the token cosignature policy per key source",
             "content": {
               "application/json": {
                 "schema": {
@@ -2269,6 +2359,15 @@
         "responses": {
           "201": {
             "description": "Policy created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -2348,7 +2447,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Policy deleted"
+            "description": "Policy deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -2825,6 +2933,15 @@
         "responses": {
           "200": {
             "description": "Cache flushed",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -3002,6 +3119,15 @@
         "responses": {
           "200": {
             "description": "Domain added to blocklist",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
+                "example": "until-restart"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -3082,6 +3208,15 @@
         "responses": {
           "200": {
             "description": "Domain removed from blocklist",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
+                "example": "until-restart"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -3926,6 +4061,15 @@
         "responses": {
           "201": {
             "description": "L7 rule created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -4005,7 +4149,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Rule deleted"
+            "description": "Rule deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -4117,7 +4270,16 @@
         },
         "responses": {
           "201": {
-            "description": "Rule created",
+            "description": "Rule created, with origin `api`: a configuration reload keeps it, a restart starts from the configuration file without it (header `ebpfsentinel-lifetime: until-restart`)",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
+                "example": "until-restart"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -4207,7 +4369,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Rule deleted"
+            "description": "Rule deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -5284,6 +5455,15 @@
         "responses": {
           "201": {
             "description": "IP added to blacklist",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-expiry`, written down with its time to live: a reload keeps it, a restart puts it back for the time it has left when the agent has a storage path, and it ends when its time runs out.",
+                "example": "until-expiry"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -5363,7 +5543,16 @@
         ],
         "responses": {
           "204": {
-            "description": "IP removed from blacklist"
+            "description": "IP removed from blacklist",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            }
           },
           "400": {
             "description": "Invalid IP address",
@@ -5551,6 +5740,15 @@
         "responses": {
           "200": {
             "description": "Rule updated",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -5690,6 +5888,15 @@
         "responses": {
           "201": {
             "description": "Service created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -5837,7 +6044,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Service deleted"
+            "description": "Service deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -6016,6 +6232,15 @@
         "responses": {
           "200": {
             "description": "Configuration applied",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -6155,6 +6380,15 @@
         "responses": {
           "200": {
             "description": "Grant applied",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
+                "example": "until-restart"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -6294,6 +6528,15 @@
         "responses": {
           "200": {
             "description": "The window that is now open",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -6674,6 +6917,15 @@
         "responses": {
           "200": {
             "description": "The window, now closed",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -6862,6 +7114,15 @@
         "responses": {
           "201": {
             "description": "NPTv6 rule created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -6941,7 +7202,16 @@
         ],
         "responses": {
           "204": {
-            "description": "NPTv6 rule deleted"
+            "description": "NPTv6 rule deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -7126,6 +7396,15 @@
         "responses": {
           "200": {
             "description": "What the proposal would have refused, by pod",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -7420,6 +7699,15 @@
         "responses": {
           "201": {
             "description": "Classifier created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -7499,7 +7787,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Classifier deleted"
+            "description": "Classifier deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -7612,6 +7909,15 @@
         "responses": {
           "201": {
             "description": "Pipe created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -7691,7 +7997,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Pipe deleted"
+            "description": "Pipe deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -7804,6 +8119,15 @@
         "responses": {
           "201": {
             "description": "Queue created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -7883,7 +8207,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Queue deleted"
+            "description": "Queue deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -8104,6 +8437,15 @@
         "responses": {
           "201": {
             "description": "Rule created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -8183,7 +8525,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Rule deleted"
+            "description": "Rule deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -8305,6 +8656,15 @@
         "responses": {
           "201": {
             "description": "Response action created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-expiry`, written down with its time to live: a reload keeps it, a restart puts it back for the time it has left when the agent has a storage path, and it ends when its time runs out.",
+                "example": "until-expiry"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -8385,6 +8745,15 @@
         "responses": {
           "200": {
             "description": "Action revoked",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -8524,6 +8893,15 @@
         "responses": {
           "201": {
             "description": "Gateway created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -8613,7 +8991,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Gateway deleted"
+            "description": "Gateway deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "400": {
             "description": "Invalid request",
@@ -9147,6 +9534,15 @@
         "responses": {
           "200": {
             "description": "Feed refresh triggered",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -9552,6 +9948,15 @@
         "responses": {
           "200": {
             "description": "Each stage the packet crossed and where it stopped",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -9711,6 +10116,15 @@
         "responses": {
           "201": {
             "description": "Zone created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -9860,6 +10274,15 @@
         "responses": {
           "201": {
             "description": "Zone policy created",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -9939,7 +10362,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Zone policy deleted"
+            "description": "Zone policy deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "400": {
             "description": "Invalid policy id",
@@ -10071,7 +10503,16 @@
         ],
         "responses": {
           "204": {
-            "description": "Zone deleted"
+            "description": "Zone deleted",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
+                "example": "until-reload"
+              }
+            }
           },
           "401": {
             "description": "Authentication required",
@@ -12352,7 +12793,8 @@
           "outbound_mode",
           "all_required",
           "links",
-          "signing"
+          "signing",
+          "tokens"
         ],
         "properties": {
           "all_required": {
@@ -12373,6 +12815,13 @@
           "signing": {
             "$ref": "#/components/schemas/SigningPostureBody",
             "description": "Whether the kernel verifies BPF program signatures here, whether the\nBPF LSM is active, and what the agent does about it."
+          },
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenCosignatureBody"
+            },
+            "description": "The cosignature policy per token key source; empty when the agent\nverifies no token (authentication off, or API keys alone)."
           }
         }
       },
@@ -16134,7 +16583,7 @@
           },
           "link": {
             "type": "string",
-            "description": "`api`, `grpc`, `outbound`, `flow-export`, or a link the enterprise\nlayer adds (`ha-peer`, `federation`, `siem-syslog`, ...)."
+            "description": "`api`, `grpc`, `outbound`, `flow-export`, `otlp`, `kubernetes`, or a\nlink the enterprise layer adds (`ha-peer`, `federation`, `siem-syslog`, ...)."
           },
           "mode": {
             "type": [
@@ -19420,6 +19869,7 @@
           "id",
           "enabled",
           "mode",
+          "origin",
           "priority",
           "action",
           "protocol",
@@ -19540,6 +19990,11 @@
           },
           "negate_src": {
             "type": "boolean"
+          },
+          "origin": {
+            "type": "string",
+            "description": "Who gave the agent the rule. `config`: the configuration file, which\na reload reads again and a restart starts from. `api`: written\nthrough this API, kept by a configuration reload and gone after a\nrestart, which reads the file alone. When the file names a rule with\nthe same id, the reload installs the file's and the API's is dropped.",
+            "example": "api"
           },
           "priority": {
             "type": "integer",
@@ -20846,6 +21301,39 @@
           "tls": {
             "type": "boolean",
             "description": "Whether this request arrived over TLS."
+          }
+        }
+      },
+      "TokenCosignatureBody": {
+        "type": "object",
+        "description": "What a token from one key source must carry beside its classical\nsignature: the ML-DSA-65 cosignature, in `X-Ebpfsentinel-Token-Cosignature`.",
+        "required": [
+          "source",
+          "configured",
+          "effective",
+          "ml_dsa_key_published",
+          "reason"
+        ],
+        "properties": {
+          "configured": {
+            "type": "string",
+            "description": "`auth.pq_tokens` as configured: `prefer`, `require` or `disable`."
+          },
+          "effective": {
+            "type": "string",
+            "description": "The policy in force: `prefer` is `require` while the key set publishes\nan ML-DSA-65 key."
+          },
+          "ml_dsa_key_published": {
+            "type": "boolean",
+            "description": "Whether the key set holds an ML-DSA-65 key (an `AKP` entry in a JWKS,\n`auth.jwt.ml_dsa_public_key_path` beside a static key)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The policy in one sentence."
+          },
+          "source": {
+            "type": "string",
+            "description": "`jwt-pem` (`auth.jwt.public_key_path`), `jwt-jwks` (`auth.jwt.jwks_url`)\nor `oidc` (`auth.oidc`)."
           }
         }
       },

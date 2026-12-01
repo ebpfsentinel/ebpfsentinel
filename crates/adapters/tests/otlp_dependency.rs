@@ -75,14 +75,28 @@ fn the_http_exporter_links_the_blocking_client() {
 }
 
 #[test]
-fn https_does_not_depend_on_another_crates_feature_set() {
+fn https_is_built_by_the_agent_and_by_no_backend_of_the_exporter() {
     let line = declaration(&workspace_manifest(), "opentelemetry-otlp");
+    for backend in [
+        "\"tls\"",
+        "\"tls-aws-lc\"",
+        "\"tls-ring\"",
+        "\"tls-roots\"",
+        "\"tls-webpki-roots\"",
+    ] {
+        assert!(
+            !line.contains(backend),
+            "the exporter's TLS comes from `adapters::tls` under the otlp link, \
+             so a backend of its own is a second configuration the posture \
+             cannot see: {line}"
+        );
+    }
+    let transport = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/otlp_transport.rs"),
+    )
+    .expect("the OTLP transport source");
     assert!(
-        line.contains("\"tls-aws-lc\"") || line.contains("\"tls\""),
-        "the exporter must declare its own TLS backend rather than inherit one: {line}"
-    );
-    assert!(
-        line.contains("\"tls-roots\"") || line.contains("\"tls-webpki-roots\""),
-        "the exporter must declare where its trust anchors come from: {line}"
+        transport.contains("tls::client_config(LINK_OTLP"),
+        "the OTLP transport builds its TLS from adapters::tls under its own link"
     );
 }

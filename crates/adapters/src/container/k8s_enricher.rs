@@ -458,13 +458,22 @@ fn pod_uid_of_path(path: &str) -> Option<String> {
     path.rsplit('/').find_map(super::pod_cgroups::pod_uid)
 }
 
-/// Build a [`kube::Client`] from the in-cluster config. Returns `None` when
+/// Build a [`kube::Client`] from the in-cluster config, dialling under the
+/// `kubernetes` link with the agent's outbound policy. Returns `None` when
 /// no cluster is reachable (non-K8s deployment).
 pub async fn try_build_client() -> Option<Client> {
     if !is_running_in_kubernetes() {
         return None;
     }
-    match Client::try_default().await {
+    // The in-cluster configuration is read from the service-account files.
+    let built = tokio::task::spawn_blocking(kube::Config::incluster)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|loaded| loaded.map_err(|e| e.to_string()))
+        .and_then(|config| {
+            super::kube_link::client(&config, crate::tls::installed_outbound_mode())
+        });
+    match built {
         Ok(c) => Some(c),
         Err(err) => {
             warn!(error = %err, "failed to build kube client - enricher disabled");

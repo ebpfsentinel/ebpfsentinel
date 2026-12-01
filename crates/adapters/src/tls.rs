@@ -12,18 +12,29 @@
 //! the last group each link negotiated.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use infrastructure::config::PqMode;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::client::WebPkiServerVerifier;
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
 use tokio_rustls::rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
-    aws_lc_rs,
+    aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
 };
 use tokio_rustls::rustls::ffdhe_groups::FfdheGroup;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
-    AlertDescription, Error, NamedGroup, PeerIncompatible, ProtocolVersion,
-    SupportedProtocolVersion,
+    AlertDescription, ClientConfig, DigitallySignedStruct, Error, NamedGroup, PeerIncompatible,
+    ProtocolVersion, RootCertStore, SignatureScheme, SupportedProtocolVersion,
 };
 
 /// The link every client built without a provider of its own is counted
@@ -35,6 +46,11 @@ pub const LINK_API: &str = "api";
 pub const LINK_GRPC: &str = "grpc";
 /// Flow records shipped to a text collector.
 pub const LINK_FLOW_EXPORT: &str = "flow-export";
+/// Alerts and flow records exported to an OpenTelemetry collector.
+pub const LINK_OTLP: &str = "otlp";
+/// The Kubernetes API server the enrichers, the pod inventory and the
+/// network-policy and service watchers read.
+pub const LINK_KUBERNETES: &str = "kubernetes";
 
 /// Install the PQ-aware [`CryptoProvider`] as the process-wide default.
 ///
@@ -411,6 +427,387 @@ impl ActiveKeyExchange for RecordedExchange {
 
     fn group(&self) -> NamedGroup {
         self.inner.group()
+    }
+}
+
+/// Whom a client built by [`client_config`] trusts to answer for the name it
+/// dials.
+#[derive(Debug, Clone)]
+pub enum PeerTrust {
+    /// The platform's certificate store, as an HTTP client trusts by default,
+    /// with the authorities the configuration names added to it.
+    Platform(Vec<CertificateDer<'static>>),
+    /// These authorities and no other.
+    Roots(Vec<CertificateDer<'static>>),
+    /// The authorities in a file, read again once a minute so a rotated
+    /// bundle is taken without a restart. `initial` is what the file held
+    /// when the client was built; a read that fails keeps the previous set.
+    RootsFile {
+        /// The PEM bundle.
+        path: PathBuf,
+        /// The authorities it held when the client was built.
+        initial: Vec<CertificateDer<'static>>,
+    },
+    /// Any certificate. The handshake signature is still checked against the
+    /// certificate presented. Turning verification off changes who is
+    /// trusted, never which groups are offered or which link counts them.
+    Unverified,
+}
+
+/// A client configuration for `link`, its groups ordered by `mode` and
+/// counted under `link`, trusting what `trust` names and offering `alpn`.
+///
+/// The one way a client that cannot take the process default, a gRPC channel
+/// or the Kubernetes client, gets a TLS configuration: it is then held to the
+/// same policy and shows in the posture under a name of its own.
+///
+/// # Errors
+///
+/// Returns the rustls error when an authority is not a usable root or the
+/// platform store cannot be opened.
+pub fn client_config(
+    link: &'static str,
+    mode: PqMode,
+    trust: PeerTrust,
+    alpn: &[&[u8]],
+) -> Result<ClientConfig, Error> {
+    let provider = client_provider(link, mode);
+    let verifier = peer_verifier(trust, &provider)?;
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    Ok(config)
+}
+
+/// As [`client_config`], presenting `chain` and proving it with `key` to a
+/// peer that asks for a client certificate (mutual TLS).
+///
+/// # Errors
+///
+/// As [`client_config`], and when `key` does not match the leaf of `chain`
+/// or is of a kind the provider cannot sign with.
+pub fn mutual_client_config(
+    link: &'static str,
+    mode: PqMode,
+    trust: PeerTrust,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: &[&[u8]],
+) -> Result<ClientConfig, Error> {
+    let provider = client_provider(link, mode);
+    let verifier = peer_verifier(trust, &provider)?;
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(chain, key)?;
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    Ok(config)
+}
+
+/// The verifier that holds a peer to `trust`.
+fn peer_verifier(
+    trust: PeerTrust,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, Error> {
+    let provider = Arc::clone(provider);
+    let verifier: Arc<dyn ServerCertVerifier> = match trust {
+        PeerTrust::Platform(extra) => Arc::new(
+            rustls_platform_verifier::Verifier::new_with_extra_roots(extra, provider)?,
+        ),
+        PeerTrust::Roots(roots) => webpki_verifier(&roots, &provider)?,
+        PeerTrust::RootsFile { path, initial } => Arc::new(ReloadingRoots {
+            current: Mutex::new((Instant::now(), webpki_verifier(&initial, &provider)?)),
+            path,
+            provider,
+        }),
+        PeerTrust::Unverified => Arc::new(UnverifiedPeer { provider }),
+    };
+    Ok(verifier)
+}
+
+/// The certificates in a PEM bundle on disk.
+///
+/// # Errors
+///
+/// Returns an error naming the file when it does not read, is not PEM or
+/// holds no certificate.
+pub fn read_roots(path: &Path) -> Result<Vec<CertificateDer<'static>>, Error> {
+    let fail = |e: &dyn std::fmt::Display| Error::General(format!("{}: {e}", path.display()));
+    let roots = CertificateDer::pem_file_iter(path)
+        .map_err(|e| fail(&e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| fail(&e))?;
+    if roots.is_empty() {
+        return Err(fail(&"holds no certificate"));
+    }
+    Ok(roots)
+}
+
+/// A client identity on disk: the certificate chain in `cert_path` and the
+/// private key in `key_path`, both PEM.
+///
+/// # Errors
+///
+/// Returns an error naming the file that does not read, is not PEM, holds no
+/// certificate or holds no private key.
+pub fn read_identity(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Error> {
+    let chain = read_roots(cert_path)?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| Error::General(format!("{}: {e}", key_path.display())))?;
+    Ok((chain, key))
+}
+
+/// The certificates in a PEM bundle already in memory.
+///
+/// # Errors
+///
+/// Returns an error when the bundle is not PEM or holds no certificate.
+pub fn pem_roots(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, Error> {
+    let roots = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Error::General(e.to_string()))?;
+    if roots.is_empty() {
+        return Err(Error::General("holds no certificate".to_owned()));
+    }
+    Ok(roots)
+}
+
+fn webpki_verifier(
+    roots: &[CertificateDer<'static>],
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, Error> {
+    let mut store = RootCertStore::empty();
+    for root in roots {
+        store.add(root.clone())?;
+    }
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(store), Arc::clone(provider))
+            .build()
+            .map_err(|e| Error::General(e.to_string()))?;
+    Ok(verifier)
+}
+
+/// How long a set of authorities read from a file is trusted before the file
+/// is read again.
+const ROOTS_RELOAD: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct ReloadingRoots {
+    path: PathBuf,
+    provider: Arc<CryptoProvider>,
+    current: Mutex<(Instant, Arc<dyn ServerCertVerifier>)>,
+}
+
+impl ReloadingRoots {
+    fn verifier(&self) -> Arc<dyn ServerCertVerifier> {
+        // The pair is replaced whole, so a poisoned lock still holds a
+        // verifier built from a complete bundle.
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.0.elapsed() >= ROOTS_RELOAD {
+            current.0 = Instant::now();
+            match read_roots(&self.path).and_then(|roots| webpki_verifier(&roots, &self.provider)) {
+                Ok(fresh) => current.1 = fresh,
+                Err(error) => tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "the trusted authorities did not reload, the previous ones are kept"
+                ),
+            }
+        }
+        Arc::clone(&current.1)
+    }
+}
+
+impl ServerCertVerifier for ReloadingRoots {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.verifier().verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Accepts any certificate and still checks that the peer holds the key of
+/// the one it presented.
+#[derive(Debug)]
+struct UnverifiedPeer {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for UnverifiedPeer {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Open a TCP connection to `host:port` and complete a handshake with
+/// `config`, checking the certificate against `server_name`. A bracketed IPv6
+/// literal is taken as written in a URL.
+///
+/// # Errors
+///
+/// Returns the connection or handshake error as `tokio-rustls` gives it, so
+/// [`refused_for_want_of_a_shared_group`] and [`explain_handshake_failure`]
+/// can read it.
+pub async fn connect(
+    config: Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    server_name: &str,
+) -> io::Result<TlsStream<TcpStream>> {
+    let unbracket = |s: &str| s.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let name = ServerName::try_from(unbracket(server_name))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let tcp = TcpStream::connect((unbracket(host).as_str(), port)).await?;
+    // Latency matters more than segment count on a request-response link.
+    let _ = tcp.set_nodelay(true);
+    TlsConnector::from(config).connect(name, tcp).await
+}
+
+/// How long a start-up policy check waits for a peer before leaving the
+/// decision to the first real connection.
+const POLICY_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Under `require`, dial a link's peer once at start and refuse when it
+/// offers no post-quantum key exchange.
+///
+/// A peer that cannot be reached, or fails for any other reason, is logged
+/// and left to the link's own retries: the start is refused only for the one
+/// thing `require` exists to refuse. Under `prefer` or `disable` nothing is
+/// dialled.
+///
+/// # Errors
+///
+/// Returns the explanation [`explain_handshake_failure`] gives when the peer
+/// turned down every group offered.
+pub async fn check_link_policy(
+    link: &'static str,
+    config: Arc<ClientConfig>,
+    mode: PqMode,
+    host: &str,
+    port: u16,
+    server_name: &str,
+) -> Result<(), String> {
+    if mode != PqMode::Require {
+        return Ok(());
+    }
+    match tokio::time::timeout(
+        POLICY_CHECK_TIMEOUT,
+        connect(config, host, port, server_name),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) if refused_for_want_of_a_shared_group(&error) => {
+            Err(explain_handshake_failure(mode, &error))
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                link,
+                %error,
+                "the peer could not be checked at start; the policy is enforced on the first connection"
+            );
+            Ok(())
+        }
+        Err(_) => {
+            tracing::warn!(
+                link,
+                "the peer did not answer in time at start; the policy is enforced on the first connection"
+            );
+            Ok(())
+        }
     }
 }
 
