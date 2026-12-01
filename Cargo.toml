@@ -69,6 +69,7 @@ object = { version = "0.40", default-features = false, features = ["elf", "read_
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tokio-rustls = "0.26"
+rustls-platform-verifier = "0.7"
 socket2 = "0.6"
 async-trait = "0.1"
 
@@ -107,7 +108,7 @@ clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
 
 # Email
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder", "hostname"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "builder", "hostname"] }
 
 # File watching
 notify = "8"
@@ -126,7 +127,7 @@ hmac = "0.13.0"
 # blocking one, which has no place inside an asynchronous agent.
 opentelemetry = { version = "0.32.0", default-features = false, features = ["logs", "internal-logs"] }
 opentelemetry_sdk = { version = "0.32.1", default-features = false, features = ["logs", "internal-logs", "rt-tokio"] }
-opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["logs", "internal-logs", "grpc-tonic", "http-proto", "reqwest-blocking-client", "tls-aws-lc", "tls-roots"] }
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["logs", "internal-logs", "grpc-tonic", "http-proto", "reqwest-blocking-client"] }
 
 # Config & Serialization
 serde = { version = "1", features = ["derive"] }
@@ -156,7 +157,7 @@ aho-corasick = "1.1.5"
 lru = "0.18.3"
 
 # Kubernetes (optional, behind `kubernetes` feature in adapters)
-kube = { version = "4.2", default-features = false, features = ["client", "runtime", "rustls-tls"] }
+kube = { version = "4.2", default-features = false, features = ["client", "runtime"] }
 k8s-openapi = "0.28"
 
 # Async utilities
@@ -173,7 +174,11 @@ anyhow = "1"
 # Testing & Benchmarking
 tempfile = "3"
 base64 = "0.23"
-ml-dsa = { version = "=0.1.1", default-features = false }
+# ML-DSA-65 for the dashboard's agent-token cosignature, verified under a
+# FIPS 204 context string the dashboard signs with this same crate; aws-lc-rs
+# exposes no context string yet. Exact pin because the crate is pre-1.0;
+# `adapters/tests/ml_dsa_acvp.rs` holds it to NIST's ACVP vectors.
+ml-dsa = { version = "=0.1.2", default-features = false }
 criterion = { version = "0.8", features = ["html_reports"] }
 # Throwaway certificates for the tests that complete a real TLS handshake and
 # read the group it negotiated. aws-lc-rs only, so no second provider enters.

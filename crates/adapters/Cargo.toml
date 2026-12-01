@@ -39,6 +39,7 @@ redb = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
 socket2 = { workspace = true }
 tracing = { workspace = true }
 prometheus-client = { workspace = true }
@@ -68,7 +69,14 @@ futures-util = { workspace = true, optional = true }
 [features]
 default = ["kubernetes"]
 pcap-capture = ["pcap"]
-kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:futures-util"]
+kubernetes = [
+    "dep:kube",
+    "dep:k8s-openapi",
+    "dep:futures-util",
+    "hyper-util/client-legacy",
+    "hyper-util/http1",
+    "tower/retry",
+]
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

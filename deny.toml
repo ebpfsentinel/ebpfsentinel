@@ -50,6 +50,10 @@ allow = [
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# Every TLS link and every signature is built on aws-lc-rs, the provider the
+# post-quantum key exchange comes from. A second provider in the graph is a
+# client that could negotiate outside that policy, so ring is refused.
+deny = [{ crate = "ring", reason = "aws-lc-rs is the only crypto provider; ring has no hybrid key exchange" }]
 # Every entry below is one crate that the dependency graph carries at two or
 # more semver-incompatible versions, each pulled by a different upstream crate
 # mid-migration (syn 2 and 3, rand 0.9 and 0.10, digest 0.10 and 0.11, ...).
