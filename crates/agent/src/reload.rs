@@ -602,6 +602,31 @@ pub fn pending_restart(boot: &AgentConfig, now: &AgentConfig) -> Vec<String> {
         }
     }
 
+    // The opaque `enterprise` block is never serialized, so the comparison
+    // above cannot see it, and this reload never reads it: the edition that
+    // does reads it once, at start. A change to it waits for a restart and
+    // is named key by key.
+    if boot.enterprise != now.enterprise {
+        match (&boot.enterprise, &now.enterprise) {
+            (
+                Some(serde_norway::Value::Mapping(before)),
+                Some(serde_norway::Value::Mapping(after)),
+            ) => {
+                for key in before.keys().chain(after.keys()) {
+                    if before.get(key) != after.get(key) {
+                        pending.insert(key.as_str().map_or_else(
+                            || "enterprise".to_string(),
+                            |key| format!("enterprise.{key}"),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                pending.insert("enterprise".to_string());
+            }
+        }
+    }
+
     pending.into_iter().collect()
 }
 
@@ -1758,5 +1783,23 @@ mod tests {
         )
         .unwrap();
         assert!(pending_restart(&boot, &dropping).is_empty());
+    }
+
+    #[test]
+    fn a_changed_enterprise_block_waits_for_a_restart_named_by_its_key() {
+        let base = "agent:\n  interfaces: [eth0]\nenterprise:\n  dns_entropy:\n    entropy_threshold: 3.5\n  ha:\n    enabled: false\n";
+        let boot = AgentConfig::from_yaml(base).unwrap();
+        let same = AgentConfig::from_yaml(base).unwrap();
+        assert!(pending_restart(&boot, &same).is_empty());
+        let moved = AgentConfig::from_yaml(&base.replace("3.5", "3.6")).unwrap();
+        assert_eq!(
+            pending_restart(&boot, &moved),
+            vec!["enterprise.dns_entropy".to_string()]
+        );
+        let gone = AgentConfig::from_yaml("agent:\n  interfaces: [eth0]\n").unwrap();
+        assert_eq!(
+            pending_restart(&boot, &gone),
+            vec!["enterprise".to_string()]
+        );
     }
 }
