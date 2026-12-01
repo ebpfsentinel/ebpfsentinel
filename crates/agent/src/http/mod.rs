@@ -19,6 +19,8 @@ pub mod firewall_handler;
 pub mod flow_handler;
 pub mod geoip_handler;
 pub mod guest_handler;
+#[cfg(test)]
+mod handler_body_tests;
 pub mod health_handler;
 pub mod hidden_port_handler;
 pub mod hidden_process_handler;
@@ -56,6 +58,7 @@ pub mod tls_handler;
 pub mod trace_handler;
 pub(crate) mod validation;
 pub mod workload_dto;
+pub mod write_lifetime;
 pub mod zone_handler;
 
 pub use router::build_router;

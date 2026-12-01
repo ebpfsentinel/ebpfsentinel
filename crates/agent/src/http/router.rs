@@ -145,6 +145,7 @@ use super::threatintel_handler::{
 };
 use super::tls_handler::{tls_handshakes, tls_posture, tls_status};
 use super::trace_handler::trace_packet;
+use super::write_lifetime;
 use super::zone_handler::{
     create_zone, create_zone_policy, delete_zone, delete_zone_policy, list_zone_policies,
     list_zones, zone_status,
@@ -454,6 +455,7 @@ pub fn build_router(
             .route("/api/v1/responses/{id}", delete(revoke_response_action))
             .route("/api/v1/captures/manual", post(start_capture))
             .route("/api/v1/captures/{id}", delete(stop_capture))
+            .layer(middleware::from_fn(write_lifetime::stamp))
             .layer(middleware::from_fn(enforce_write_roles))
             .layer(middleware::from_fn(record_policy_write))
             .layer(middleware::from_fn(
@@ -1248,6 +1250,80 @@ mod tests {
                 "WRITE_ROLES names {method} {path}, which the router does not mount"
             );
         }
+    }
+
+    /// Every write says how long what it changed lasts, and the table that
+    /// decides it names nothing the router does not mount.
+    #[test]
+    fn every_write_has_one_lifetime_and_every_lifetime_names_a_write() {
+        use super::super::write_lifetime::WRITE_LIFETIMES;
+
+        let write_block = write_block_range();
+        let mounted: Vec<(String, String)> = parse_mounted_routes()
+            .into_iter()
+            .filter(|route| write_block.contains(&route.offset))
+            .map(|route| (route.method.to_uppercase(), route.path))
+            .collect();
+        for (method, path) in &mounted {
+            let rows = WRITE_LIFETIMES
+                .iter()
+                .filter(|(m, p, _)| m == method && p == path)
+                .count();
+            assert_eq!(
+                rows, 1,
+                "{method} {path} has {rows} rows in WRITE_LIFETIMES"
+            );
+        }
+        for (method, path, _) in WRITE_LIFETIMES {
+            assert!(
+                mounted.iter().any(|(m, p)| m == method && p == path),
+                "WRITE_LIFETIMES names {method} {path}, which the router does not mount"
+            );
+        }
+    }
+
+    /// The answer to an accepted write carries its lifetime; a refused write
+    /// changed nothing and carries none. A rule written through the API is
+    /// listed as the API's.
+    #[tokio::test]
+    async fn an_accepted_write_answers_with_its_lifetime() {
+        use super::super::write_lifetime::HEADER;
+        use tower::ServiceExt;
+
+        let router = build_router(
+            Arc::new(base_test_state()),
+            false,
+            false,
+            ApiRateLimitConfig::default(),
+        );
+        let post = |body: &'static str| {
+            let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/firewall/rules")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(peer))
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        };
+        let body = r#"{"id":"fw-life","priority":10,"action":"deny","dst_port":22}"#;
+
+        let created = router.clone().oneshot(post(body)).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(created.headers()[HEADER], "until-restart");
+
+        let refused = router.clone().oneshot(post(body)).await.unwrap();
+        assert!(!refused.status().is_success());
+        assert!(refused.headers().get(HEADER).is_none());
+
+        let listed = json_of(&router, "GET", "/api/v1/firewall/rules", "").await;
+        let rule = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "fw-life")
+            .unwrap();
+        assert_eq!(rule["origin"], "api", "{rule}");
     }
 
     /// The table is what the router enforces: an operator is refused every
