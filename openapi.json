@@ -1817,6 +1817,206 @@
         ]
       }
     },
+    "/api/v1/config/{section}/schema": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "The JSON Schema of one section of the agent configuration.",
+        "operationId": "get_config_section_schema",
+        "parameters": [
+          {
+            "name": "section",
+            "in": "path",
+            "description": "Configuration key, dotted for a nested one",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON Schema (draft 2020-12) of the section, with the definitions it refers to under `$defs`; a section whose content the agent does not read is the schema that accepts anything",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed section name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No section of the configuration has this name (`UNKNOWN_SECTION`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/v1/config/{section}/validate": {
+      "post": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Check one section of the agent configuration file without writing it.",
+        "description": "The section is merged into the file the way a write merges it and the\nresult is put through the checks start-up runs, then dropped: nothing is\nstaged, written or reloaded, whatever the answer. Allowed where writes\nare refused, since it changes nothing.",
+        "operationId": "validate_config_section",
+        "parameters": [
+          {
+            "name": "section",
+            "in": "path",
+            "description": "Configuration key, dotted for a nested one",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigSectionWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The configuration start-up would run with this section in place",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigValidity"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed section name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not write the configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No section of the configuration has this name (`UNKNOWN_SECTION`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "This agent was not started from a configuration file (`NO_CONFIG_FILE`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The section is refused; `error.errors` lists each reason (`INVALID_YAML`, `SECTION_MISSING`, `UNRESOLVED_MASK`, `INVALID_SECTION`, `INVALID_CONFIG`) with its `path`, `line` and `column` where known",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The file could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/v1/conntrack/connections": {
       "get": {
         "tags": [
@@ -11706,6 +11906,47 @@
           }
         }
       },
+      "ConfigIssue": {
+        "type": "object",
+        "description": "One reason a configuration document is refused, placed in the document\nwhere that can be known.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Machine-readable reason (e.g. `INVALID_YAML`, `INVALID_CONFIG`)."
+          },
+          "column": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "1-based column of the submitted text the reason points at.",
+            "minimum": 0
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "1-based line of the submitted text the reason points at.",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable description of the reason."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key the reason is about, dotted from the document root, with a\nlist index in brackets (e.g. `firewall.rules[2].action`)."
+          }
+        }
+      },
       "ConfigProvenanceDto": {
         "type": "object",
         "description": "Which configuration document the agent is running, and the policy writes\nits API accepted outside that document since the process started.\n\nWhoever wrote the document compares `document_sha256` with the digest of\nwhat they wrote: a difference is a node still on an older document. A\nnon-zero `runtime_writes` is a node whose policy was changed by hand; a\nreload does not clear it, a restart does.",
@@ -11761,6 +12002,19 @@
           }
         },
         "additionalProperties": false
+      },
+      "ConfigValidity": {
+        "type": "object",
+        "description": "The answer of a check that found nothing to refuse.",
+        "required": [
+          "valid"
+        ],
+        "properties": {
+          "valid": {
+            "type": "boolean",
+            "description": "Always `true`: a refused section is answered with `422` instead."
+          }
+        }
       },
       "ConnTrackStatusResponse": {
         "type": "object",
@@ -13724,6 +13978,13 @@
           "code": {
             "type": "string",
             "description": "Machine-readable error code (e.g. `RULE_NOT_FOUND`)."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigIssue"
+            },
+            "description": "Each thing a checked document is refused for, when the refusal is a\ncheck that found more than one place to point at."
           },
           "message": {
             "type": "string",
