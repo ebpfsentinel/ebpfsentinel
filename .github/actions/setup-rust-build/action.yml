@@ -14,10 +14,17 @@ inputs:
     description: "Shared key for Swatinem/rust-cache"
     required: false
     default: ""
+  free-disk:
+    description: "Remove the runner's unused toolchains first (jobs that build images or regenerate OpenAPI)"
+    required: false
+    default: "false"
 
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/free-disk
+      if: inputs.free-disk == 'true'
+
     - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       if: inputs.toolchain-components == ''
 

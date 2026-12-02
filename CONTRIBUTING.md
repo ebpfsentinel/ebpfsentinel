@@ -319,17 +319,23 @@ one unit: they are the load path.
 
 ## CI Pipeline
 
+A pull request is answered by the workflows marked PR below, in under twenty
+minutes; everything that boots a guest, starts the real agent or runs for an
+hour is on a schedule, and a scheduled lane that fails opens or updates its own
+issue (label `ci-lane`) and closes it when it passes again.
+
 | Workflow | Trigger | Jobs |
 |----------|---------|------|
-| `ci.yml` | Push and PR to main | Coverage matrix audit, format, clippy, tests, MSRV check, tests on aarch64, OpenAPI drift, cargo-deny, coverage floors, Helm lint, release build |
-| `integration.yml` | Push and PR to main | Build agent and eBPF objects, API and Docker bats suites, the eBPF lane that loads every program into a kernel; every job that starts the agent runs its suites in a guest booting the floor kernel (`tests/integration/scripts/run-in-floor-vm.sh`). The nightly attack and perf profile is dispatched by hand onto a self-hosted Vagrant runner |
-| `docker.yml` | Push and PR touching the crates or a Dockerfile | Image builds |
-| `benchmarks.yml` | PR to main, weekly | Compile check, full run, regression detection |
-| `security.yml` | Daily | Audit, deny, unsafe code audit, SBOM generation |
-| `mutation.yml` | Weekly | cargo-mutants on the critical crates |
-| `ebpf.yml` | Manual | Build the kernel programs alone |
+| `ci.yml` | PR, push to main | Coverage matrix audit and surface gates, format, clippy (which also compiles the benchmarks), tests, MSRV check, tests on aarch64, OpenAPI drift, cargo-deny, coverage floors, Helm lint, release build, package lifecycle, NixOS module evaluation |
+| `docker.yml` | PR and push touching the crates or a Dockerfile | Image builds (the image is the artefact) |
+| `ebpf.yml` | PR, push to main | Build the kernel programs and run them against the verifier and crafted packets in the runner's kernel |
+| `integration.yml` | Nightly, manual (`profile`: pr, datapath, nightly, full) | Build agent and eBPF objects; API suites, Docker suite and the datapath suites (12 shards) in a guest booting the floor kernel (`tests/integration/scripts/run-in-floor-vm.sh`); the multi-host suites, the soak and the transit run on a self-hosted Vagrant runner, skipped with a notice until the repository variable `VAGRANT_RUNNER` is `true` |
+| `security.yml` | Daily, manual | Emerging Threats Open against Suricata, audit, deny, unsafe code audit, Miri, careful tests, fuzzing, SBOM generation |
+| `kernel-matrix.yml` | Weekly, manual; the list check on PRs touching the kernel list | One job per listed kernel on the Vagrant runner (skipped with a notice without one) |
+| `benchmarks.yml` | Weekly, manual (`base`) | One job per domain benchmark target, head against the main commit of a week ago |
+| `mutation.yml` | Weekly, manual | cargo-mutants on the critical engines, 6 shards, one score |
 
-All CI jobs must pass before merging.
+The PR workflows must pass before merging.
 
 ## Pull Request Process
 

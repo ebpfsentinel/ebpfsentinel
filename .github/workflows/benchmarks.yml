@@ -1,11 +1,27 @@
 name: Benchmarks
 
+# A weekly lane, not a pull request gate: one run of every domain benchmark
+# took 40 minutes, and the pull request run measured base and head, so twice
+# that, on a runner too noisy to call anything under 20% a regression. The
+# benchmarks still compile on every pull request (ci.yml's clippy builds every
+# target).
+#
+# Each benchmark target is its own job, measuring the base and then the head
+# on the same runner: on the schedule the base is the main commit of a week
+# ago, so the lane answers "did last week make anything slower"; a dispatch
+# names its own base. A regression is the lower bound of criterion's
+# confidence interval on the mean above 20%: a change that might be 20%
+# slower is noise, one that is at least 20% slower fails.
+
 on:
-  pull_request:
-    branches: [main]
   schedule:
     - cron: "0 3 * * 1" # Weekly Monday 03:00 UTC
   workflow_dispatch:
+    inputs:
+      base:
+        description: "Ref to compare against (default: the main commit of 7 days ago)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -18,73 +34,118 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ── Compile benchmarks ───────────────────────────────────────────────
-  bench-compile:
-    name: Compile benchmarks
+  # ── The targets and the base ────────────────────────────────────────
+  plan:
+    name: Benchmark targets
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
+    outputs:
+      benches: ${{ steps.list.outputs.benches }}
+      base: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: bench
-      - run: cargo bench --no-run -p ebpfsentinel-domain
+          fetch-depth: 0
 
-  # ── Run domain benchmarks ───────────────────────────────────────────
-  bench-domain:
-    name: Domain benchmarks
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: [bench-compile]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: bench
-
-      # On a pull request the base is measured first, on this same runner,
-      # and saved as a criterion baseline; the head is then compared against
-      # it. A hosted runner is noisy, so a regression is the lower bound of
-      # criterion's confidence interval on the mean above 20%: a change that
-      # might be 20% slower is noise, one that is at least 20% slower fails.
-      - name: Measure the base
-        if: github.event_name == 'pull_request'
+      # Read from the manifest, so a benchmark added there is measured with
+      # no edit here.
+      - name: List the domain benchmark targets
+        id: list
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
-          git worktree add ../base FETCH_HEAD
-          (cd ../base && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
-            cargo bench -p ebpfsentinel-domain -- --save-baseline base)
+          benches="$(python3 -c '
+          import json, tomllib
+          with open("crates/domain/Cargo.toml", "rb") as f:
+              doc = tomllib.load(f)
+          print(json.dumps([b["name"] for b in doc.get("bench", [])]))
+          ')"
+          if [ "$benches" = "[]" ]; then
+            echo "::error::crates/domain/Cargo.toml declares no [[bench]] target"
+            exit 1
+          fi
+          echo "benches=$benches" >> "$GITHUB_OUTPUT"
+          echo "targets: $benches"
 
-      - name: Run benchmarks
+      - name: Resolve the base
+        id: base
+        env:
+          BASE_INPUT: ${{ inputs.base }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            cargo bench -p ebpfsentinel-domain -- --baseline base 2>&1 | tee bench-output.txt
+          if [ -n "${BASE_INPUT:-}" ]; then
+            sha="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
           else
-            cargo bench -p ebpfsentinel-domain 2>&1 | tee bench-output.txt
+            sha="$(git rev-list -1 --before='7 days ago' origin/main)"
+          fi
+          if [ -z "$sha" ]; then
+            echo "::error::no base commit resolved"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "base: $sha, head: $GITHUB_SHA"
+
+  # ── One job per benchmark target ────────────────────────────────────
+  bench:
+    name: Bench ${{ matrix.bench }}
+    needs: [plan]
+    runs-on: ubuntu-latest
+    # The whole set took 40.5 min in one job, measuring the head only. One
+    # target, base and head, each compiled once, stays well inside the hour.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        bench: ${{ fromJSON(needs.plan.outputs.benches) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-rust-build
+        with:
+          cache-shared-key: bench
+
+      # A target the base does not have yet is measured, not compared.
+      - name: Measure the base
+        id: base
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+          BENCH: ${{ matrix.bench }}
+        run: |
+          set -euo pipefail
+          git worktree add ../base "$BASE"
+          if [ ! -f "../base/crates/domain/benches/${BENCH}.rs" ]; then
+            echo "::notice::${BENCH} is not in the base ${BASE}: measured, not compared"
+            echo "compared=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          (cd ../base && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo bench -p ebpfsentinel-domain --bench "$BENCH" -- --save-baseline base)
+          echo "compared=true" >> "$GITHUB_OUTPUT"
+
+      - name: Measure the head
+        env:
+          BENCH: ${{ matrix.bench }}
+          COMPARED: ${{ steps.base.outputs.compared }}
+        run: |
+          set -euo pipefail
+          if [ "$COMPARED" = true ]; then
+            cargo bench -p ebpfsentinel-domain --bench "$BENCH" -- --baseline base 2>&1 | tee bench-output.txt
+          else
+            cargo bench -p ebpfsentinel-domain --bench "$BENCH" 2>&1 | tee bench-output.txt
           fi
 
       - name: Upload benchmark results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: criterion-reports
-          path: target/criterion/
+          name: criterion-${{ matrix.bench }}
+          path: |
+            target/criterion/
+            bench-output.txt
           retention-days: 30
 
-      - name: Upload raw output
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bench-output
-          path: bench-output.txt
-          retention-days: 30
-
-      - name: Fail on a regression (PR only)
-        if: github.event_name == 'pull_request'
+      - name: Fail on a regression
+        if: steps.base.outputs.compared == 'true'
         run: |
           python3 - <<'PY'
           import json, pathlib, sys
@@ -101,3 +162,21 @@ jobs:
               print("\n".join(slower))
               sys.exit(f"{len(slower)} benchmark(s) regressed by more than 20%")
           PY
+
+  # ── One issue for this lane ─────────────────────────────────────────
+  lane-issue:
+    name: Lane issue
+    needs: [plan, bench]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/lane-issue
+        with:
+          lane: benchmarks
+          result: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}

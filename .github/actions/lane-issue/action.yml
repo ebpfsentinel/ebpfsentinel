@@ -1,0 +1,64 @@
+name: Lane issue
+description: >-
+  Keep one issue per scheduled lane in step with its last run. A failed run
+  opens the lane's issue, or comments on it when it is already open, naming
+  the jobs that failed; a passing run closes it. The issue is the lane's red
+  light: a scheduled run nobody watches never fails in silence.
+
+inputs:
+  lane:
+    description: "Lane name, the issue title's last words (one issue per lane)"
+    required: true
+  result:
+    description: "success, failure or skipped (a lane that did not run this time: the issue is left as it is)"
+    required: true
+  token:
+    description: "Token with issues: write and actions: read"
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Open, update or close the lane issue
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        LANE: ${{ inputs.lane }}
+        RESULT: ${{ inputs.result }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        case "$RESULT" in
+          success|failure) ;;
+          *) echo "lane ${LANE} did not run (${RESULT}): its issue is left as it is"; exit 0 ;;
+        esac
+        title="scheduled lane failing: ${LANE}"
+        label="ci-lane"
+        open="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label "$label" \
+          --limit 100 --json number,title \
+          | jq -r --arg t "$title" 'map(select(.title == $t))[0].number // empty')"
+
+        if [ "$RESULT" = "success" ]; then
+          if [ -n "$open" ]; then
+            gh issue close "$open" --repo "$GITHUB_REPOSITORY" \
+              --comment "The lane passed again: ${RUN_URL}"
+            echo "closed #${open}"
+          fi
+          exit 0
+        fi
+
+        failed="$(gh run view "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs \
+          --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "* \(.name): \(.conclusion)"')"
+        body="$(printf 'The scheduled run of %s did not pass.\n\n%s\n\nRun: %s\n' \
+          "$LANE" "${failed:-* (no job reported a failure; see the run)}" "$RUN_URL")"
+
+        if [ -n "$open" ]; then
+          gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          echo "commented on #${open}"
+        else
+          gh label create "$label" --repo "$GITHUB_REPOSITORY" --force \
+            --color B60205 --description "A scheduled CI lane is failing" >/dev/null
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+            --label "$label" --body "$body"
+        fi

@@ -1,15 +1,12 @@
-# The dependency and secret policy held in ebpfsentinel-release, applied here.
+# Starts the shared security floor (security-policy-central.yml) once the
+# release repository has published the tag it is called at.
 #
-# security.yml (where this repository has one) runs the lanes particular to
-# this tree. This one runs the floor every product repository shares: the
-# deny.toml checked against the central baseline before cargo-deny reads it,
-# cargo audit, a full-history secret scan and dependency review on pull
-# requests. Weakening any of it is a pull request against the release
-# repository, not against this one. Every input is written out, so a default
-# changed upstream is a visible diff rather than a silent one.
-#
-# This repository is public, so CodeQL and Scorecard run; Scorecard results stay
-# in the Security tab and are not published to the OpenSSF API.
+# The floor is a reusable workflow in ebpfsentinel-release called at `@v1`.
+# GitHub resolves that call before any job runs, so while the tag does not
+# exist every run of a file holding the call fails in zero seconds with a
+# workflow file issue, whatever the code. This gate asks for the tag first:
+# absent, it says so in a notice and passes; present, it starts the floor on
+# the same ref.
 name: security-policy
 
 on:
@@ -27,19 +24,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  central:
+  anchor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: read
-      security-events: write
-      pull-requests: read
-      id-token: write
-    uses: ebpfsentinel/ebpfsentinel-release/.github/workflows/security-scan.yml@v1
-    with:
-      workspace: .
-      toolchain: stable
-      deny-config: deny.toml
-      secret-scan: true
-      dependency-review: true
-      codeql: true
-      scorecard: true
-      scorecard-publish: false
+      actions: write
+    steps:
+      - name: Start the shared floor when its tag exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          FORK: ${{ github.event.pull_request.head.repo.fork || false }}
+        run: |
+          if ! gh api repos/ebpfsentinel/ebpfsentinel-release/git/ref/tags/v1 --silent 2>/dev/null; then
+            echo "::notice title=security floor not run::ebpfsentinel/ebpfsentinel-release has no tag v1, which security-policy-central.yml calls security-scan.yml at. The shared floor (deny baseline, cargo audit, secret scan, CodeQL, Scorecard) starts here once the owner publishes it."
+            exit 0
+          fi
+          if [ "${EVENT}" = "pull_request" ] && [ "${FORK}" = "true" ]; then
+            echo "::notice title=security floor not run::a pull request from a fork cannot start a workflow; the floor runs on main after the merge."
+            exit 0
+          fi
+          gh workflow run security-policy-central.yml --repo "${GITHUB_REPOSITORY}" --ref "${REF}"
+          echo "::notice title=security floor started::security-policy-central.yml on ${REF}"

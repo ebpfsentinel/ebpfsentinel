@@ -1,0 +1,84 @@
+name: Suite host
+description: >-
+  Everything a bats lane of integration.yml sets up before its suites run:
+  the agent build (and the eBPF objects when the lane loads them), bats,
+  grpcurl, the lane's tools, the TLS certificates and JWT keys the suites
+  read, and the floor kernel guest they run in. One place, so the PR lane and
+  the datapath lane cannot drift apart on what a suite finds.
+
+inputs:
+  ebpf-objects:
+    description: "Also download the eBPF objects (true for lanes that load programs)"
+    required: false
+    default: "false"
+  tools:
+    description: "pr: the API lane's tools; datapath: provision-datapath-host.sh; none"
+    required: false
+    default: "pr"
+
+runs:
+  using: composite
+  steps:
+    - name: Download agent binary
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ebpfsentinel-agent
+        path: target/release/
+
+    - name: Make the agent and the warden executable
+      shell: bash
+      run: chmod +x target/release/ebpfsentinel-agent target/release/warden
+
+    # Without the objects a suite's environment check finds no local eBPF
+    # build; under strict skips that is a failure, not a quiet lane.
+    - name: Download eBPF programs
+      if: inputs.ebpf-objects == 'true'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ebpfsentinel-ebpf-objects
+        path: target/bpfel-unknown-none/release/
+
+    - uses: ./.github/actions/install-bats
+
+    - name: Install grpcurl
+      if: inputs.tools != 'none'
+      shell: bash
+      run: |
+        set -euo pipefail
+        GRPCURL_VERSION="1.9.1"
+        GRPCURL_SHA256="588c9c429476d9ed66cd3b2ae32283a6da36e0cfbb7e446f5d6a1b68dc770214"
+        curl -sSL -o /tmp/grpcurl.tar.gz \
+          "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
+        echo "${GRPCURL_SHA256}  /tmp/grpcurl.tar.gz" | sha256sum -c -
+        sudo tar -xzf /tmp/grpcurl.tar.gz -C /usr/local/bin grpcurl
+        rm -f /tmp/grpcurl.tar.gz
+
+    # Suite 169 cosigns its tokens with ML-DSA-65 from the venv.
+    - name: Install the API lane's tools
+      if: inputs.tools == 'pr'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y jq openssl stress-ng
+        sudo bash tests/integration/scripts/install-pqc-venv.sh
+
+    # The list the agent VM is provisioned from, so a tool a suite needs is
+    # here as soon as it is there. bpftool is required: this kernel is final.
+    - name: Provision the datapath host
+      if: inputs.tools == 'datapath'
+      shell: bash
+      run: sudo bash tests/integration/scripts/provision-datapath-host.sh --require-bpftool
+
+    - name: Generate TLS certificates and JWT keys
+      if: inputs.tools != 'none'
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash tests/integration/scripts/generate-certs.sh
+        bash tests/integration/scripts/generate-jwt-keys.sh
+
+    # The runner image boots a kernel below the agent's floor. The suites run
+    # in a guest booting the floor release, on the host's root filesystem, so
+    # what the steps above installed is what they find there.
+    - uses: ./.github/actions/floor-vm

@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  SHARDS: 6
 
 concurrency:
   group: mutation-${{ github.ref }}
@@ -17,15 +18,24 @@ concurrency:
 
 jobs:
   # ── Mutation testing on critical domain paths ──────────────────────
+  # One job ran every mutant of the six engines and was cancelled at its
+  # 60-minute limit before it wrote a score. cargo-mutants splits the same
+  # list by position (`--shard k/n`), so six shards each test a sixth of it,
+  # and the score is computed once over all of them below.
   mutants:
-    name: Mutation testing
+    name: Mutation testing (shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust-build
-      - name: Install cargo-mutants
-        run: cargo install cargo-mutants
+        with:
+          cache-shared-key: mutants
+      - uses: taiki-e/install-action@439dd2e022a75ea4473529346ecbd8595de7f1b5 # cargo-mutants
       - name: Run mutation tests on domain crate
         run: |
           cargo mutants --package ebpfsentinel-domain \
@@ -35,24 +45,50 @@ jobs:
             --file 'crates/domain/src/alert/engine.rs' \
             --file 'crates/domain/src/ips/engine.rs' \
             --file 'crates/domain/src/ratelimit/engine.rs' \
+            --shard "${{ matrix.shard }}/${SHARDS}" \
             --timeout 120 \
             --jobs 4 \
             2>&1 | tee mutants-output.txt || rc=$?
-          # 2 = some mutants missed, 3 = some timed out: the score step judges
+          # 2 = some mutants missed, 3 = some timed out: the score job judges
           # those. Anything else (1 usage, 4 baseline tests failed) is a failure.
           case "${rc:-0}" in 0|2|3) ;; *) echo "::error::cargo mutants exited ${rc}"; exit "${rc}";; esac
-      - name: Check mutation score
-        run: |
-          # cargo-mutants writes its counts to mutants.out/outcomes.json.
-          # Caught and timed-out mutants are killed; unviable ones never ran.
-          out=mutants.out/outcomes.json
-          if [ ! -s "$out" ]; then
+          if [ ! -s mutants.out/outcomes.json ]; then
             echo "::error::cargo-mutants wrote no outcomes.json"
             exit 1
           fi
-          caught=$(jq '.caught // 0' "$out")
-          timeout=$(jq '.timeout // 0' "$out")
-          missed=$(jq '.missed // 0' "$out")
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report-${{ matrix.shard }}
+          path: |
+            mutants.out/
+            mutants-output.txt
+          retention-days: 30
+
+  # ── One score over every shard ─────────────────────────────────────
+  score:
+    name: Mutation score
+    needs: [mutants]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-report-*
+          path: reports
+      - name: Check mutation score
+        run: |
+          set -euo pipefail
+          # Caught and timed-out mutants are killed; unviable ones never ran.
+          files=(reports/*/mutants.out/outcomes.json)
+          if [ "${#files[@]}" -ne "$SHARDS" ] || [ ! -s "${files[0]}" ]; then
+            echo "::error::expected ${SHARDS} outcomes.json, found ${#files[@]}"
+            exit 1
+          fi
+          read -r caught timeout missed < <(jq -s -r \
+            '[map(.caught // 0) | add, map(.timeout // 0) | add, map(.missed // 0) | add] | @tsv' \
+            "${files[@]}")
           killed=$((caught + timeout))
           total=$((killed + missed))
           if [ "$total" -eq 0 ]; then
@@ -62,15 +98,26 @@ jobs:
           score=$(echo "scale=1; $killed * 100 / $total" | bc -l)
           echo "Mutation score: ${score}% (${killed}/${total})"
           echo "## Mutation Testing" >> "$GITHUB_STEP_SUMMARY"
-          echo "Score: **${score}%** (${killed}/${total} mutants killed)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Score: **${score}%** (${killed}/${total} mutants killed, ${SHARDS} shards)" >> "$GITHUB_STEP_SUMMARY"
           if [ "$(echo "$score < 70" | bc -l)" = "1" ]; then
             echo "::error::Mutation score ${score}% is below the 70% threshold"
             exit 1
           fi
-      - name: Upload mutation report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+
+  # ── One issue for this lane ────────────────────────────────────────
+  lane-issue:
+    name: Lane issue
+    needs: [mutants, score]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/lane-issue
         with:
-          name: mutation-report
-          path: mutants.out/
-          retention-days: 30
+          lane: mutation
+          result: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}

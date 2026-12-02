@@ -95,9 +95,9 @@ routes:
 # cannot land in no job.
 #
 #   pr       - userspace REST/gRPC suites, no root, no eBPF: the pr-suites job
-#              on every pull request and push. 09 (Docker) runs in pr-docker.
+#              on the nightly schedule. 09 (Docker) runs in pr-docker.
 #   datapath - one host, root, the programs loaded into the runner's kernel:
-#              the datapath job on every pull request and push, on hosted
+#              the datapath job on the nightly schedule, on hosted
 #              runners provisioned by scripts/provision-datapath-host.sh, with
 #              EBPFSENTINEL_STRICT_SKIPS=1.
 #   nightly  - a second or third machine, a container runtime other than

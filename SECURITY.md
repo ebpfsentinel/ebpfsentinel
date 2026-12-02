@@ -73,8 +73,8 @@ We will coordinate disclosure with the reporter. Credit is given to reporters un
 
 | Workflow | Schedule | Checks |
 |----------|----------|--------|
-| `security.yml` | Daily + push to main | `cargo audit`, `cargo deny`, unsafe code audit, SBOM |
-| `ci.yml` | Every PR | Format, clippy (`-D warnings`), full test suite |
+| `security.yml` | Daily, manual | `cargo audit`, `cargo deny`, unsafe code audit, Miri, careful tests, fuzzing, SBOM; a failing run opens the lane's issue |
+| `ci.yml` | Every PR and push to main | Format, clippy (`-D warnings`), full test suite, `cargo deny` |
 
 ## File Permissions
 

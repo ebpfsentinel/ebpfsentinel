@@ -6,17 +6,20 @@ name: Kernel Matrix
 #   list     on a hosted runner: the list held to the agent's floor and to
 #            kernel.org (a stable or longterm release missing from it fails),
 #            and every listed release built on kernel.ubuntu.com.
-#   matrix   on the [self-hosted, linux, vagrant] runner, one kernel after the
-#            other on one agent VM: the in-kernel harness and the local lane on
-#            every kernel, the 2-VM and transit lanes on the full tier; each
-#            release booted on its newest point release.
+#   matrix   on the [self-hosted, linux, vagrant] runner, one job per kernel
+#            on an agent VM: the in-kernel harness and the local lane on every
+#            kernel, the 2-VM and transit lanes on the full tier; each release
+#            booted on its newest point release. One job per kernel so a
+#            kernel that hangs costs its own timeout, not the whole matrix's.
 #   preview  the release candidate, the same way, reported and never failing
 #            the run.
 #
 # Weekly, since a kernel release lands every nine weeks and a point release
 # changes no capability; workflow_dispatch runs it on demand, on a subset with
-# `kernels`. Until a vagrant runner is registered the two VM jobs queue, as the
-# nightly jobs of integration.yml do.
+# `kernels`. The VM jobs need a vagrant runner and the repository variable
+# VAGRANT_RUNNER set to true once one is registered; until then they are
+# skipped with a notice naming the missing runner. A failing scheduled run
+# opens or updates the lane's issue (label ci-lane).
 
 on:
   schedule:
@@ -46,30 +49,59 @@ jobs:
     name: Kernel list against kernel.org and kernel.ubuntu.com
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      kernels: ${{ steps.kernels.outputs.kernels }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Held to the agent's floor and to the published releases
         run: python3 tests/integration/scripts/check-kernel-matrix.py --online
 
-  matrix:
-    name: Agent on every kernel
-    needs: list
-    if: github.event_name != 'pull_request'
-    runs-on: [self-hosted, linux, vagrant]
-    timeout-minutes: 1440
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Run the matrix
+      - name: The kernels this run boots
+        id: kernels
         env:
           KERNELS: ${{ inputs.kernels }}
         run: |
           set -euo pipefail
           if [ -n "${KERNELS:-}" ]; then
-            bash tests/integration/scripts/run-kernel-matrix.sh --kernels "$KERNELS" --out "$RUNNER_TEMP/kernel-matrix"
+            list="$(tr ',' ' ' <<<"$KERNELS")"
           else
-            bash tests/integration/scripts/run-kernel-matrix.sh --tiers full,load --out "$RUNNER_TEMP/kernel-matrix"
+            list="$(python3 tests/integration/scripts/check-kernel-matrix.py --list full,load)"
           fi
+          json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$list")"
+          echo "kernels=$json" >> "$GITHUB_OUTPUT"
+          echo "kernels: $json"
+
+  runner-missing:
+    name: Kernel matrix skipped (no Vagrant runner)
+    needs: list
+    if: github.event_name != 'pull_request' && vars.VAGRANT_RUNNER != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Name what is missing
+        run: |
+          echo "::notice title=kernel matrix skipped::no runner labelled [self-hosted, linux, vagrant] is declared: register one and set the repository variable VAGRANT_RUNNER=true to boot the agent on every listed kernel"
+
+  matrix:
+    name: Agent on ${{ matrix.kernel }}
+    needs: list
+    if: github.event_name != 'pull_request' && vars.VAGRANT_RUNNER == 'true'
+    runs-on: [self-hosted, linux, vagrant]
+    # Not measured yet: no vagrant runner has run it. A full-tier kernel runs
+    # the harness, the local lane, the 2-VM and the transit lanes on one VM
+    # set; two hours each, to be resized from the first recorded runs.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # One vagrant runner, one VM set: the kernels run one after the other.
+      max-parallel: 1
+      matrix:
+        kernel: ${{ fromJSON(needs.list.outputs.kernels) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run ${{ matrix.kernel }}
+        run: bash tests/integration/scripts/run-kernel-matrix.sh --kernels "${{ matrix.kernel }}" --out "$RUNNER_TEMP/kernel-matrix"
 
       - name: Matrix in the run summary
         if: always()
@@ -79,7 +111,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kernel-matrix
+          name: kernel-matrix-${{ matrix.kernel }}
           path: ${{ runner.temp }}/kernel-matrix
           retention-days: 30
 
@@ -93,9 +125,12 @@ jobs:
   preview:
     name: Agent on the release candidate
     needs: [list, matrix]
-    if: always() && github.event_name != 'pull_request' && inputs.kernels == ''
+    if: >-
+      always() && github.event_name != 'pull_request' && inputs.kernels == '' &&
+      vars.VAGRANT_RUNNER == 'true'
     runs-on: [self-hosted, linux, vagrant]
-    timeout-minutes: 240
+    # Not measured yet; the load tier of one kernel, as a matrix job above.
+    timeout-minutes: 120
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,3 +155,23 @@ jobs:
         run: |
           cd tests/integration/vagrant
           vagrant destroy -f agent attacker || true
+
+  # ── One issue for this lane (the preview never fails it) ───────────
+  lane-issue:
+    name: Lane issue
+    needs: [list, matrix]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/lane-issue
+        with:
+          lane: kernel matrix
+          result: >-
+            ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' ||
+                (needs.matrix.result == 'success' && 'success' || 'skipped') }}

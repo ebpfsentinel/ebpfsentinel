@@ -147,9 +147,9 @@ Require **root** and **kernel >= 6.18** (or 2-VM mode). Measure agent overhead u
 
 **Profiles** (consumed by `.github/workflows/integration.yml`):
 
-- `pr` - runs on every pull request + push to `main` (≤30 s/suite p95, ≤15 min total budget). The userspace REST/gRPC suites, no root.
-- `datapath` - runs on every pull request + push to `main`, as root on hosted runners inside a guest booting the floor kernel, sharded eight ways. Every single-host suite that loads the programs into a kernel.
-- `nightly` - runs on the 02:00 UTC cron schedule on the self-hosted Vagrant runner. Suites needing a second or third machine, a cluster or the container runtimes VM, plus the soak job.
+- `pr` - runs on the 02:00 UTC schedule and on dispatch (≤30 s/suite p95, ≤15 min total budget). The userspace REST/gRPC suites against the real agent, no root. The name is the lane's history: every lane here boots a guest and starts the agent, so none of them answers a pull request; `ci.yml`, `docker.yml` and `ebpf.yml` do, in minutes.
+- `datapath` - runs on the 02:00 UTC schedule and on dispatch, as root on hosted runners inside a guest booting the floor kernel, sharded twelve ways, with the Docker suite 09 beside it. Every single-host suite that loads the programs into a kernel.
+- `nightly` - runs on the 02:00 UTC schedule on the self-hosted Vagrant runner. Suites needing a second or third machine, a cluster or the container runtimes VM, plus the soak job. Skipped with a notice until the repository variable `VAGRANT_RUNNER` is `true`.
 - `manual` - pinned to no job; a suite there is reached by hand only, and the audit names it.
 
 Per-suite mapping lives in the `suite_profiles:` block of `coverage-matrix.yaml`, keyed by the suite's number whatever its width. `scripts/list-suites-by-profile.sh` fails when a suite on disk has no entry, and the audit gate (`scripts/audit-coverage.sh`) fails when a suite's profile is one no job of `integration.yml` lists, or when the workflow skips suites by number. The workflow reads this block via `scripts/list-suites-by-profile.sh`, so adding a new suite needs **no** workflow edit.
@@ -171,9 +171,9 @@ What scoping cannot remove is a suite written for more than one lane whose indiv
 
 | Trigger | Profile resolved | Jobs that run |
 |---|---|---|
-| `pull_request`, `push` to main | `pr` | `pr-suites`, `pr-docker`, `datapath-suites` (8 shards) |
-| `schedule` (02:00 UTC) | `nightly` | `nightly-suites` (matrix per suite, each through the runner of its lane), `nightly-soak` (8 h), `nightly-triage` on failure. Needs a `[self-hosted, linux, vagrant]` runner registered on the repository; until then the jobs wait in the queue |
-| `workflow_dispatch` profile=`pr`/`nightly`/`full` | as input | corresponding jobs (`full` runs all three) |
+| `schedule` (02:00 UTC) | `full` | `pr-suites`, `pr-docker`, `datapath-suites` (12 shards), `nightly-suites` (matrix per suite, each through the runner of its lane), `nightly-soak` (8 h), `lane-issues`. The nightly jobs need a `[self-hosted, linux, vagrant]` runner and the repository variable `VAGRANT_RUNNER=true`; without them `vagrant-runner-missing` prints a notice and they are skipped |
+| `workflow_dispatch` profile=`pr`/`datapath`/`nightly`/`full` | as input | the jobs of that lane (`full` runs all three, and the 3-VM transit run) |
+| `pull_request`, `push` | none | this workflow does not run: a pull request is answered by `ci.yml`, `docker.yml` and `ebpf.yml` |
 
 **Every lane runs with `EBPFSENTINEL_STRICT_SKIPS=1`**, and the runner scripts default to it too (`EBPFSENTINEL_STRICT_SKIPS=0` downgrades a degraded dev box). A missing tool (`require_tool`), a kernel under the floor (`require_kernel`) or a prerequisite the suite owns fails the suite on a lane that is supposed to provide it; only `env_skip` - a capability the lane genuinely lacks, such as a second machine - still skips. A capability some lanes promise and others cannot is skipped through `lane_skip <claim>`: it skips where the lane's `EBPFSENTINEL_LANE_CLAIMS` does not name the claim and fails where it does (the claims, and the lanes that make them, are listed at the top of `skip-policy.yaml`).
 
@@ -202,7 +202,7 @@ tests/integration/scripts/run-in-floor-vm.sh run -- uname -r
 
 **Soak job** - `nightly-soak` invokes `scripts/perf-test-host-to-vm.sh --soak-duration N`. On a schedule run, `N` defaults to **28800 s (8 h)**; `workflow_dispatch` accepts a `soak_duration_secs` override. The script asserts RSS growth < `THRESH_SOAK_RSS_GROWTH` (10 % short, scaled for long runs) **and** FD-count growth < `THRESH_SOAK_FD_GROWTH` (25 % over 8 h). Reports are archived as the `nightly-soak-report` artifact for 30 days.
 
-**Auto-issue** - `nightly-triage` opens a `nightly-regression` issue on soak failure or `nightly-flake` on suite-only failure when the cron run is red. Same UTC day → one issue + comment, fresh day → new issue. Logs are linked via artifact names.
+**Lane issues** - on a scheduled run, `lane-issues` keeps one issue per lane (`scheduled lane failing: integration pr`, `... datapath`, `... nightly`, label `ci-lane`) through `.github/actions/lane-issue`: a failed or cancelled lane opens its issue, or comments on it with the jobs that failed; a lane that passes closes it; a lane skipped this time leaves it as it is. `nightly-watch` fails the run when the Vagrant runner is declared but none of its jobs started within the hour.
 
 <!-- coverage:start -->
 <!-- AUTO-GENERATED by tests/integration/scripts/audit-coverage.sh --render. Do not edit by hand. -->

@@ -106,6 +106,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The image stages compile the whole workspace inside BuildKit.
+      - uses: ./.github/actions/free-disk
+
       # Both images: the agent copies the objects, and both copy the
       # certificate the loaders are signed for (the committed test key here).
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
