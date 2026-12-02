@@ -92,7 +92,10 @@ impl Lifetime {
 pub const WRITE_LIFETIMES: &[(&str, &str, Lifetime)] = &[
     // A rule written through the API is kept by a reload beside the file's
     // rules. Deleting a rule the file gave lasts until the next reload, which
-    // installs the file's rules again; deleting one the API wrote is final.
+    // installs the file's rules again; deleting one the API wrote is not
+    // undone by a reload or a restart, so the handler answers that one with
+    // `until-restart` itself. The row holds the file rule's lifetime, the
+    // shorter of the two.
     ("POST", "/api/v1/firewall/rules", Lifetime::UntilRestart),
     (
         "DELETE",

@@ -134,8 +134,8 @@ impl AutoResponseHandler {
             let mut rl = self.rate_limit_service.write().await;
             // Re-arming an existing throttle: drop it first so the source gets
             // one bucket with a fresh TTL instead of two policies on one IP.
-            let _ = rl.remove_policy(&rule_id);
-            rl.add_policy(entry).map_err(|e| e.to_string())?;
+            let _ = rl.remove_containment(&rule_id);
+            rl.add_containment(entry).map_err(|e| e.to_string())?;
         }
 
         // Scheduled unconditionally, so a zero TTL lapses at once the way a
@@ -143,8 +143,11 @@ impl AutoResponseHandler {
         let service = Arc::clone(&self.rate_limit_service);
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
-            match service.write().await.remove_policy(&rule_id) {
-                Ok(()) => tracing::info!(%src_ip, "auto-response: throttle expired"),
+            match service.write().await.remove_containment(&rule_id) {
+                Ok(true) => tracing::info!(%src_ip, "auto-response: throttle expired"),
+                Ok(false) => {
+                    tracing::debug!(%src_ip, "auto-response: expired throttle already gone");
+                }
                 Err(e) => {
                     tracing::warn!(%src_ip, error = %e, "auto-response: expired throttle not removed");
                 }
@@ -2519,6 +2522,11 @@ mod tests {
         );
         // Throttling shapes the source; blacklisting it would cut it off.
         assert!(!ips.load().is_blacklisted(IpAddr::from([192, 168, 0, 1])));
+        // A containment: a configuration reload keeps it until it expires.
+        let id = policies[0].id.clone();
+        drop(installed);
+        rl.write().await.reload_policies(Vec::new()).unwrap();
+        assert!(rl.read().await.is_containment(&id));
     }
 
     #[tokio::test]

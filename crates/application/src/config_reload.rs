@@ -2250,6 +2250,42 @@ mod tests {
         assert_eq!(metrics.success_count.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test]
+    async fn ratelimit_reload_keeps_a_response_bucket_on_or_off() {
+        let (fw_svc, ids_svc, ips_svc, l7_svc, rl_svc, ddos_svc, ti_svc, audit_svc, metrics) =
+            make_services();
+        rl_svc
+            .write()
+            .await
+            .add_containment(make_rl_policy("response-held", 50, 50))
+            .unwrap();
+        let reload = ConfigReloadService::new(
+            Arc::clone(&fw_svc),
+            Arc::clone(&ids_svc),
+            Arc::clone(&ips_svc),
+            Arc::clone(&l7_svc),
+            Arc::clone(&rl_svc),
+            Arc::clone(&ddos_svc),
+            Arc::clone(&ti_svc),
+            Arc::clone(&audit_svc),
+            metrics.clone(),
+        );
+
+        reload
+            .reload_ratelimit(vec![make_rl_policy("rl-001", 1000, 2000)], true, (0, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(rl_svc.read().await.policy_count(), 2);
+
+        reload
+            .reload_ratelimit(Vec::new(), false, (0, 0, 0))
+            .await
+            .unwrap();
+        let svc = rl_svc.read().await;
+        assert_eq!(svc.policy_count(), 1);
+        assert!(svc.is_containment(&RuleId("response-held".to_string())));
+    }
+
     /// Records the defaults each full sync writes.
     struct DefaultsRecorder(Arc<std::sync::Mutex<Vec<(u64, u64, u8)>>>);
 

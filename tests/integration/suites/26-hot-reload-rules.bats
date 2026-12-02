@@ -8,7 +8,8 @@
 #   3. Corrupt config and SIGHUP -> rules unchanged (rollback)
 #   4. A rule naming an undeclared schedule -> reload refused, rules unchanged
 #   5. Agent stays healthy after failed reload
-#   6. A rule written through the API states its lifetime and survives a reload
+#   6. A rule written through the API states its lifetime and survives a
+#      reload, in the listing and in the kernel
 #   7. The file's rules still reload beside it
 #   8. The file wins when it names a rule the API wrote
 
@@ -363,6 +364,7 @@ _rule_field() {
 
 @test "a rule written through the API says it lasts until a restart and survives a reload" {
     [ "${EBPF_2VM_MODE:-false}" = "true" ] || require_root
+    require_tool ncat
 
     local headers="${DATA_DIR}/api-rule-headers.txt"
     local body
@@ -398,6 +400,20 @@ _rule_field() {
     }
     [ "$(_rule_field "$rules" fw-api-kept priority)" = "70" ]
     [ "$(_rule_field "$rules" fw-reload-allow-ssh origin)" = "config" ]
+
+    # Listed is not enforced: the kernel must still drop what the rule names
+    # after the reload rebuilt the firewall map.
+    wait_for_ebpf_counters FIREWALL_METRICS
+    local before after
+    before="$(ebpf_counter FIREWALL_METRICS dropped)"
+    send_tcp_from_ns "$EBPF_HOST_IP" 7070 "API-RULE-AFTER-RELOAD" 2
+    send_tcp_from_ns "$EBPF_HOST_IP" 7070 "API-RULE-AFTER-RELOAD" 2
+    after="$(ebpf_counter_above FIREWALL_METRICS dropped "${before:-0}")"
+    [ "${after:-0}" -gt "${before:-0}" ] || {
+        echo "the API rule is listed after the reload but the kernel did not drop tcp/7070 (before ${before:-0}, after ${after:-0})" >&2
+        dump_ebpf_counters FIREWALL_METRICS >&2
+        return 1
+    }
 }
 
 @test "the configuration still reloads beside a rule written through the API" {

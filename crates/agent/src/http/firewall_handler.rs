@@ -5,7 +5,7 @@ use application::workload_policy_service::FqdnRuleState;
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use domain::auth::entity::JwtClaims;
 use domain::common::entity::{Protocol, RuleId};
@@ -26,6 +26,7 @@ use super::state::AppState;
 use super::validation::{
     MAX_ID_LENGTH, MAX_PATTERN_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length,
 };
+use super::write_lifetime::{self, Lifetime};
 
 // ── Request / Response DTOs ─────────────────────────────────────────
 
@@ -618,7 +619,7 @@ pub async fn create_rule(
     tag = "Firewall",
     params(("id" = String, Path, description = "Rule identifier")),
     responses(
-        (status = 204, description = "Rule deleted"),
+        (status = 204, description = "Rule deleted. A rule the configuration file gave comes back at the next reload (header `ebpfsentinel-lifetime: until-reload`); a rule the API wrote is gone for a reload and a restart alike (header `ebpfsentinel-lifetime: until-restart`)"),
         (status = 404, description = "Rule not found", body = ErrorBody),
         (status = 401, description = "Authentication required", body = ErrorBody),
         (status = 403, description = "Insufficient permissions", body = ErrorBody),
@@ -650,11 +651,13 @@ pub async fn delete_rule(
             .and_then(|r| serde_json::to_string(r).ok())
     };
 
-    state
-        .firewall_service
-        .write()
-        .await
-        .remove_rule(&RuleId(id.clone()))?;
+    let origin = {
+        let mut svc = state.firewall_service.write().await;
+        let rule_id = RuleId(id.clone());
+        let origin = svc.origin_of(&rule_id);
+        svc.remove_rule(&rule_id)?;
+        origin
+    };
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Firewall,
@@ -665,7 +668,26 @@ pub async fn delete_rule(
         None,
     );
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(
+            HeaderName::from_static(write_lifetime::HEADER),
+            HeaderValue::from_static(deletion_lifetime(origin).as_str()),
+        )],
+    ))
+}
+
+/// How long deleting a rule lasts, which depends on who gave the rule.
+///
+/// A reload installs the file's rules again, so a deleted file rule comes
+/// back then. A rule the API wrote is named by no file: a reload keeps the
+/// deletion, and a restart, which starts from the file, does not bring it
+/// back either.
+fn deletion_lifetime(origin: RuleOrigin) -> Lifetime {
+    match origin {
+        RuleOrigin::Config => Lifetime::UntilReload,
+        RuleOrigin::Api => Lifetime::UntilRestart,
+    }
 }
 
 // ── Workload reach ──────────────────────────────────────────────────
@@ -1232,6 +1254,12 @@ fn facts_from_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_file_rule_lasts_until_a_reload_and_an_api_rule_for_good() {
+        assert_eq!(deletion_lifetime(RuleOrigin::Config), Lifetime::UntilReload);
+        assert_eq!(deletion_lifetime(RuleOrigin::Api), Lifetime::UntilRestart);
+    }
 
     #[test]
     fn a_resolved_name_is_written_on_the_wall_clock_and_a_lapsed_one_carries_no_expiry() {
