@@ -25,6 +25,8 @@ agent:
 
   # Whether PUT /api/v1/config/{section} may rewrite this file: refused
   # (default) or allowed. Leave it refused where the operator renders the file.
+  # POST /api/v1/config/{section}/validate checks a section and writes nothing,
+  # so it is answered either way.
   config_writes: refused
 
   # What a graceful exit does with the pinned XDP, TC and cgroup links: keep

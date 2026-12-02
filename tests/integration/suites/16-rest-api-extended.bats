@@ -461,6 +461,92 @@ teardown_file() {
     assert_http_status "200" "$HTTP_STATUS"
 }
 
+# ── Checking a section, and its schema ────────────────────────────
+
+@test "Ops: POST config section validate answers valid and writes nothing" {
+    # What an editor asks before it offers to save: the same checks a write
+    # runs, and the file left exactly as it was.
+    local body before after
+    before="$(sha256sum "$PREPARED_CONFIG" | cut -d' ' -f1)"
+    body="$(api_post /api/v1/config/conntrack/validate \
+        '{"yaml":"conntrack:\n  enabled: false\n"}' --max-time 30)"
+    assert_http_status "200" "$HTTP_STATUS"
+    echo "$body" | jq -e '. == {"valid": true}' >/dev/null || {
+        echo "expected {valid: true}: ${body}" >&2
+        return 1
+    }
+    after="$(sha256sum "$PREPARED_CONFIG" | cut -d' ' -f1)"
+    [ "$before" = "$after" ] || {
+        echo "a check rewrote the configuration file" >&2
+        return 1
+    }
+    body="$(api_get /api/v1/config)"
+    echo "$body" | jq -e '.conntrack.enabled == true' >/dev/null || {
+        echo "a check changed the running configuration: ${body}" >&2
+        return 1
+    }
+}
+
+@test "Ops: POST config section validate places a refusal at its line and column" {
+    local body before after
+    before="$(sha256sum "$PREPARED_CONFIG" | cut -d' ' -f1)"
+    body="$(api_post /api/v1/config/firewall.rules/validate \
+        '{"yaml":"firewall:\n  rules:\n    - id: it-chk\n      priority: high\n      action: deny\n"}' \
+        --max-time 30)"
+    assert_http_status "422" "$HTTP_STATUS"
+    echo "$body" | jq -e '.error.code == "INVALID_CONFIG"
+                          and .error.errors[0].path == "firewall.rules[0].priority"
+                          and .error.errors[0].line == 4
+                          and .error.errors[0].column == 17' >/dev/null || {
+        echo "expected the refusal placed at line 4, column 17: ${body}" >&2
+        return 1
+    }
+    after="$(sha256sum "$PREPARED_CONFIG" | cut -d' ' -f1)"
+    [ "$before" = "$after" ] || {
+        echo "a refused check rewrote the configuration file" >&2
+        return 1
+    }
+}
+
+@test "Ops: POST config section validate refuses YAML that does not parse, at its line" {
+    local body
+    body="$(api_post /api/v1/config/conntrack/validate '{"yaml":"conntrack: [unterminated"}')"
+    assert_http_status "422" "$HTTP_STATUS"
+    echo "$body" | jq -e '.error.errors[0].code == "INVALID_YAML"
+                          and (.error.errors[0].line | type == "number")' >/dev/null || {
+        echo "expected INVALID_YAML with a line: ${body}" >&2
+        return 1
+    }
+}
+
+@test "Ops: a section the configuration does not have is not found" {
+    local body
+    body="$(api_post /api/v1/config/no_such_section/validate '{"yaml":"no_such_section: {}\n"}')"
+    assert_http_status "404" "$HTTP_STATUS"
+    echo "$body" | jq -e '.error.code == "UNKNOWN_SECTION"' >/dev/null || {
+        echo "expected UNKNOWN_SECTION: ${body}" >&2
+        return 1
+    }
+    body="$(api_get /api/v1/config/no_such_section/schema)"
+    assert_http_status "404" "$HTTP_STATUS"
+    echo "$body" | jq -e '.error.code == "UNKNOWN_SECTION"' >/dev/null || {
+        echo "expected UNKNOWN_SECTION: ${body}" >&2
+        return 1
+    }
+}
+
+@test "Ops: GET config section schema serves a JSON Schema with its definitions" {
+    local body
+    body="$(api_get /api/v1/config/firewall/schema)"
+    assert_http_status "200" "$HTTP_STATUS"
+    echo "$body" | jq -e '(."$schema" | type == "string")
+        and ((if ."$ref" then ."$defs"[(."$ref" | ltrimstr("#/$defs/"))] else . end)
+             | .properties.rules != null)' >/dev/null || {
+        echo "expected the firewall section's schema: ${body}" >&2
+        return 1
+    }
+}
+
 # ── IPS extended ──────────────────────────────────────────────────
 
 @test "IPS: GET domain-blocks returns 200" {

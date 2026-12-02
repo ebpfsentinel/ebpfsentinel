@@ -38,7 +38,9 @@ agent:
   # default: where this file is rendered by the Kubernetes operator from a
   # custom resource, a write accepted here is reverted at the next reconcile
   # and nobody is told why the setting went back. Set to `allowed` only where
-  # the file on disk is what decides what this agent does.
+  # the file on disk is what decides what this agent does. Checking a section
+  # (POST /api/v1/config/{section}/validate) writes nothing and is answered
+  # either way.
   # config_writes: refused
 
   # What the XDP, TC and cgroup links do when the agent exits. `keep` leaves

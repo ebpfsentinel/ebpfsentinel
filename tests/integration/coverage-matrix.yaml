@@ -789,11 +789,11 @@ coverage:
 
   - kind: cli_subcommand
     feature: config
-    suites: ["16", "17", "23", "25", "35", "52"]
+    suites: ["16", "17", "23", "25", "35", "52", "148"]
     topology: 2vm
     kernel_min: "6.18"
     profile: pr
-    notes: "Effective configuration and reload through /api/v1/config; reload asserted under sustained load in 52 and against the operator-managed flag in 35"
+    notes: "Effective configuration and reload through /api/v1/config; reload asserted under sustained load in 52 and against the operator-managed flag in 35; a section checked without being written, its refusal placed at a line and column, and its JSON Schema served, in 16, and through `config check` and `config schema` in 148"
 
   - kind: cli_subcommand
     feature: dlp
