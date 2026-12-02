@@ -95,12 +95,13 @@ except OSError as e:
 PY
 }
 
-# _binary_identity - the identity the kernel reads for the interpreter: its
-# inode, and the device of its superblock as /proc/self/mountinfo prints it.
+# _binary_identity [path] - the identity the kernel reads for an executable,
+# the interpreter unless named: its inode, and the device of its superblock as
+# /proc/self/mountinfo prints it.
 # stat answers with another device on btrfs and on an overlay whose layers sit
 # on two filesystems (the datapath lane's floor guest).
 _binary_identity() {
-    "$PYTHON_BIN" - "$PYTHON_BIN" <<'PY'
+    "$PYTHON_BIN" - "${1:-$PYTHON_BIN}" <<'PY'
 import os, sys
 fd = os.open(sys.argv[1], os.O_PATH)
 ino = os.fstat(fd).st_ino
@@ -134,13 +135,16 @@ PY
     assert_contains "$output" "would refuse"
     assert_contains "$output" "$identity"
 
-    # curl is listed: its calls to the agent raise nothing.
-    local curl_alerts
-    curl_alerts="$(api_get /api/v1/alerts | jq \
-        '[.alerts // . | .[] | select(.rule_id == "network-executables")] | length')"
+    # curl is listed: its calls to the agent raise nothing. Read by curl's
+    # own identity rather than by a count, since the helper's connect is a
+    # second event of its own that may land after any count taken here.
+    local curl_identity
+    curl_identity="$(_binary_identity "$CURL_BIN")"
     api_get /healthz >/dev/null
     sleep 2
-    [ "$(api_get /api/v1/alerts | jq '[.alerts // . | .[] | select(.rule_id == "network-executables")] | length')" = "$curl_alerts" ]
+    [ "$(api_get /api/v1/alerts | jq --arg id "$curl_identity" \
+        '[.alerts // . | .[] | select(.rule_id == "network-executables"
+            and (.message | contains($id)))] | length')" = 0 ]
 }
 
 @test "in enforce an unlisted executable is refused, and the listed one and the agent keep working" {
