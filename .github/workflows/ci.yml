@@ -334,6 +334,9 @@ jobs:
           for dir in crates/ebpf-programs/*/; do
             [ -f "${dir}Cargo.toml" ] && : > "ebpf-stand-ins/$(basename "${dir}")"
           done
+          # The build writes the loaders' signing certificate beside them,
+          # and the packages install it on its own path.
+          : > ebpf-stand-ins/loader-signing.der
           dist/packaging/test-packages.sh --bin-dir bin --ebpf-dir ebpf-stand-ins
 
   # The NixOS module and the package derivation have no host to boot here, so
