@@ -17,7 +17,7 @@ const MAX_SCAN_WINDOW_SECS: u64 = 3_600;
 const DEFAULT_SCAN_RESETS: u64 = 100;
 
 /// The TCP health counter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct TcpHealthConfig {
     /// Whether the counter is loaded.
@@ -38,7 +38,7 @@ pub struct TcpHealthConfig {
 }
 
 /// A source drawing too many resets over a window raises a scan alert.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ResetScanConfig {
     /// Whether the alert is raised.

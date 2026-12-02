@@ -15,7 +15,7 @@ const PIDS_PER_SECOND: std::ops::RangeInclusive<u32> = 10_000..=10_000_000;
 
 /// Comparisons of two readings of the same kernel state, where an entry the
 /// kernel holds and its own listing leaves out is reported.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct HiddenChecksConfig {
     /// Sockets the listings omit while the port refuses a bind.
@@ -25,7 +25,7 @@ pub struct HiddenChecksConfig {
 }
 
 /// The hidden process sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct HiddenProcessesConfig {
     /// Whether the sweep runs at all.
@@ -50,7 +50,7 @@ impl Default for HiddenProcessesConfig {
 }
 
 /// The hidden port sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct HiddenPortsConfig {
     /// Whether the sweep runs at all.

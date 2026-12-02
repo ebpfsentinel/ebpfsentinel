@@ -12,7 +12,7 @@ use super::conntrack::DdosConnTrackConfig;
 /// Maximum number of `DDoS` policies.
 pub(super) const MAX_DDOS_POLICIES: usize = 100;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DdosConfig {
     #[serde(default)]
@@ -88,7 +88,7 @@ impl DdosConfig {
 
 // ── SYN Protection ──────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SynProtectionConfig {
     #[serde(default)]
@@ -119,7 +119,7 @@ impl Default for SynProtectionConfig {
 
 // ── ICMP Protection ─────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IcmpProtectionConfig {
     #[serde(default)]
@@ -154,7 +154,7 @@ impl Default for IcmpProtectionConfig {
 
 // ── Amplification Protection ────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AmpProtectionConfig {
     #[serde(default)]
@@ -164,7 +164,7 @@ pub struct AmpProtectionConfig {
     pub ports: Vec<AmpPortConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AmpPortConfig {
     pub port: u16,
@@ -216,7 +216,7 @@ impl AmpPortConfig {
 
 // ── DDoS Policy Config ─────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DdosPolicyConfig {
     pub id: String,

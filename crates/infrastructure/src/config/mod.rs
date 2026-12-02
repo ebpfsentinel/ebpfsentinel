@@ -155,7 +155,7 @@ use zone::MAX_ZONES;
 
 // ── Top-level config ───────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub agent: AgentInfo,
@@ -340,6 +340,7 @@ pub struct AgentConfig {
     /// being rejected and silently falling back to defaults. Captured opaquely
     /// and never serialized back out by the OSS agent.
     #[serde(default, skip_serializing)]
+    #[schemars(with = "Option<serde_json::Value>")]
     pub enterprise: Option<serde_norway::Value>,
 }
 
@@ -350,7 +351,7 @@ const MAX_INTERFACE_GROUPS: u32 = 31;
 const GROUP_FLAG_INVERT: u32 = 0x8000_0000;
 
 /// Interface group configuration for multi-interface rule scoping.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceGroupConfig {
     /// List of interface names in this group.
@@ -358,7 +359,7 @@ pub struct InterfaceGroupConfig {
 }
 
 /// A namespace and the addresses its traffic uses.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NamespaceConfig {
     /// CIDRs owned by this namespace, IPv4 or IPv6.
@@ -2105,7 +2106,7 @@ pub(super) fn is_tcp_or_any(protocol: &str) -> bool {
 /// Auto-capture configuration: start a PCAP capture when a high-severity
 /// alert fires. OSS is limited to 1 policy. Enterprise adds ring buffer
 /// captures, multi-capture, flow timeline, and forensics API.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AutoCaptureConfig {
     #[serde(default)]
@@ -2156,7 +2157,7 @@ pub const MAX_AUTO_CAPTURE_DURATION: u64 = 60;
 /// Automatically blocks or throttles source IPs when alerts match
 /// severity-based policies. Limited to 3 policies. Enterprise adds
 /// MITRE tactic matching, SOAR webhooks, cooldowns, and audit trail.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AutoResponseConfig {
     /// Enable auto-response. Default: false.
@@ -2170,7 +2171,7 @@ pub struct AutoResponseConfig {
 }
 
 /// A single auto-response policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AutoResponsePolicyConfig {
     /// Policy name (for logging).
@@ -2244,7 +2245,7 @@ pub const AUTO_REACTION_COMPONENTS: [&str; 8] = [
 /// carries. It is two named variants in Rust because these flags lower a
 /// security fence, and `if !flags.something` at a call site reads the wrong
 /// way round often enough to be worth the type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(from = "bool", into = "bool")]
 pub enum RiskAcceptance {
     /// The agent refuses, which is what an absent setting means.
@@ -2278,7 +2279,7 @@ impl From<RiskAcceptance> for bool {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentInfo {
     /// The node's uplinks under the `node` profile; empty under `pod`, which
@@ -2406,7 +2407,7 @@ pub struct AgentInfo {
 }
 
 /// What an exiting agent does with the hooks it attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OnExit {
     /// The links stay pinned, so the datapath keeps enforcing.
@@ -2427,7 +2428,7 @@ pub enum OnExit {
 ///
 /// Two named states rather than a boolean, because `config_writes: allowed`
 /// says in the file what a bare `true` beside a long name only implies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigWrites {
     #[default]
@@ -2444,7 +2445,7 @@ pub enum ConfigWrites {
 /// raise the read ceiling, and so the limits can be exercised in tests;
 /// loopback can be exempted so local tooling and same-host bulk loads are
 /// never throttled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ApiRateLimitConfig {
     /// Sustained refill rate for the write-API bucket, in requests per second
@@ -2519,7 +2520,7 @@ impl ApiRateLimitConfig {
 
 /// BPF token delegation configuration. eBPF loading is token-only, so
 /// the sole knob is where the delegated bpffs lives.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BpfTokenConfig {
     /// Filesystem path of the delegated bpffs mount. Used as the
@@ -2542,7 +2543,7 @@ fn default_bpf_token_path() -> String {
 }
 
 /// TLS configuration for HTTP and gRPC servers (NFR9).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Enable TLS on HTTP and gRPC listeners.
@@ -2603,7 +2604,7 @@ impl TlsConfig {
 /// - `native`: force driver-mode XDP (fastest, requires driver support)
 /// - `generic`: force SKB-mode XDP (universal, slower)
 /// - `offloaded`: hardware offload to `SmartNIC` (requires NIC support)
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum XdpMode {
     /// Let the kernel pick the best available mode (default).
@@ -2629,7 +2630,7 @@ impl XdpMode {
 }
 
 /// TC program attach mode for network interfaces.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AttachMode {
     /// Auto-detect: use netkit if the interface is a netkit device,
@@ -2643,7 +2644,7 @@ pub enum AttachMode {
 }
 
 /// Post-quantum TLS key exchange policy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PqMode {
     /// Prefer PQ hybrid, fall back to classical (default).
@@ -2691,7 +2692,7 @@ fn default_bind_address() -> String {
 
 // ── Log level ──────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     Error,
@@ -2748,7 +2749,7 @@ impl std::str::FromStr for LogLevel {
 
 // ── Log format ────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LogFormat {
     Json,

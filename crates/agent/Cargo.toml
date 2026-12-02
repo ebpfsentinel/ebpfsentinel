@@ -49,6 +49,8 @@ tokio-stream = { workspace = true }
 tokio-rustls = { workspace = true }
 jsonwebtoken = { workspace = true }
 serde_norway = { workspace = true }
+schemars = { workspace = true }
+serde_path_to_error = { workspace = true }
 thiserror = { workspace = true }
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }

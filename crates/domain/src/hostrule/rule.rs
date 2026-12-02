@@ -83,7 +83,7 @@ enum Op {
 /// It is shaped like the configuration file rather than like the rule, so
 /// that a misplaced map or list reaches the check that names the mistake,
 /// instead of failing in the deserialiser with a message about variants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum RawValue {
     Boolean(bool),
@@ -111,7 +111,10 @@ impl RawValue {
 /// raises the alert every rule raises anyway and is the default, and
 /// `kill_process` stops the process behind the event through the same kill
 /// the process detections and an IPS rule ask for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum HostRuleAction {
     Alert,
@@ -142,7 +145,11 @@ fn default_then() -> Vec<HostRuleAction> {
 // Unknown keys are collected rather than refused by the deserialiser, so that a
 // key reaching for a limit of the syntax, such as `not_followed_by`, is refused
 // with the limit it hit and what to write instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+//
+// The schema lists the keys a rule takes and no other, since every other key is
+// refused at compile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct HostRuleSpec {
     /// Identifier, unique among the rules, carried by every alert.
     pub id: String,
@@ -172,6 +179,7 @@ pub struct HostRuleSpec {
     pub mode: RuleMode,
     /// Every other key written, each refused at compile.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(skip)]
     pub unknown: BTreeMap<String, RawValue>,
 }
 

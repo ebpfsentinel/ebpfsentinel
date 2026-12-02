@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{ConfigError, default_mode, default_true, parse_domain_mode};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreatIntelConfig {
     #[serde(default = "default_true")]
@@ -44,7 +44,7 @@ pub struct ThreatIntelConfig {
 /// Reading is the bouncer half: the agent pulls the bans in force and loads
 /// each banned address as an indicator, the way any other feed is loaded.
 /// Writing is the machine half, off unless `report.enabled` is set too.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CrowdsecConfig {
     #[serde(default)]
@@ -77,7 +77,7 @@ pub struct CrowdsecConfig {
 }
 
 /// Writing the agent's blocks back to the local API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CrowdsecReportConfig {
     #[serde(default)]
@@ -312,7 +312,7 @@ impl Default for ThreatIntelConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreatIntelFeedConfig {
     pub id: String,

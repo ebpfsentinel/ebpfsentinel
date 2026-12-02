@@ -94,7 +94,7 @@ impl DlpScopeMode {
 }
 
 /// Whether a selector brings a workload into scope or takes it out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DlpScopeAction {
     /// Read this workload's plaintext. The default, because a selector list
@@ -136,7 +136,7 @@ impl DlpScopeAction {
 /// None of them being set is not a selector and is refused: the rule it
 /// would make is "every workload", which is what `mode: all` already says in
 /// one word.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DlpScopeSelector {
     /// What to call this rule in a log, the API and the command line. The
     /// matchers themselves stand in when it is absent, so naming a rule is

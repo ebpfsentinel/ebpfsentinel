@@ -68,7 +68,7 @@ pub const CONTAINER_ID_MIN_PREFIX: usize = 12;
 /// selector at all and is refused by the constructor, because the rule it
 /// would make is "every workload", which is the address-only rule the
 /// language already has.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkloadSelector {
     /// Absolute path of the executable, compared exactly.
     ///

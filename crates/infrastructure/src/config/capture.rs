@@ -39,7 +39,7 @@ pub const DEFAULT_CAPTURE_MAX_TOTAL_MB: u64 = 1024;
 pub const MAX_CAPTURE_TOTAL_MB: u64 = 1_048_576;
 
 /// Manual packet-capture configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct CaptureConfig {
     /// Longest capture the agent accepts, in seconds. A request above this

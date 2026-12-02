@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::common::ConfigError;
 
 /// `GeoIP` database provisioning configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "mode", deny_unknown_fields)]
 pub enum GeoIpSource {
     /// `MaxMind` account: auto-download via account ID + license key.
@@ -48,7 +48,7 @@ fn default_db_dir() -> String {
 }
 
 /// Top-level `GeoIP` configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GeoIpConfig {
     #[serde(default)]

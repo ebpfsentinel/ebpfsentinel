@@ -518,7 +518,7 @@ pub struct FirewallRule {
 /// counts the packets and flows it would have allowed or denied, and keeps a
 /// bounded sample of the flows it would have decided otherwise, so a rule can
 /// be watched against real traffic before it is trusted with any.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleMode {
     /// The rule decides the packets it matches.

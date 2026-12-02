@@ -8,7 +8,7 @@ use super::common::ConfigError;
 /// The flood thresholds and the kernel connection table belong to the `DDoS`
 /// guard and are written under `ddos.connection_tracking`
 /// ([`DdosConnTrackConfig`]); either key here is refused at load.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnTrackConfig {
     #[serde(default)]
@@ -50,7 +50,7 @@ impl Default for ConnTrackConfig {
 ///
 /// The per-source connection ceilings belong to the top-level `conntrack`
 /// section ([`ConnTrackConfig`]); any of them here is refused at load.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DdosConnTrackConfig {
     #[serde(default)]

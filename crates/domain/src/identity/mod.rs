@@ -40,7 +40,10 @@ use crate::guest::{GuestNaming, kubevirt_guest};
 pub const IDENTITY_REMOVALS_KEPT: usize = 4096;
 
 /// What sits behind an address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityKind {
     /// The node itself: its own addresses, named by the services listening

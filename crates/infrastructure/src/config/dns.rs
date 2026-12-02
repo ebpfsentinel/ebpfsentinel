@@ -11,7 +11,7 @@ const MAX_BLOCKLIST_DOMAINS: usize = 50_000;
 /// Maximum blocklist feeds.
 const MAX_BLOCKLIST_FEEDS: usize = 10;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfig {
     #[serde(default = "default_true")]
@@ -41,7 +41,7 @@ const MAX_ALLOWLIST_UPSTREAMS: usize = 8;
 
 /// The agent's own resolver and the names each container may resolve
 /// through it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsAllowListConfig {
     #[serde(default)]
@@ -61,7 +61,7 @@ pub struct DnsAllowListConfig {
     pub containers: Vec<DnsAllowListContainerConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsAllowListContainerConfig {
     /// Container name, or full id.
@@ -147,7 +147,7 @@ impl Default for DnsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReputationSectionConfig {
     #[serde(default)]
@@ -318,7 +318,7 @@ impl DnsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsBlocklistSectionConfig {
     #[serde(default)]
@@ -408,7 +408,7 @@ impl DnsBlocklistSectionConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsBlocklistFeedConfig {
     pub name: String,
@@ -478,7 +478,7 @@ fn default_feed_refresh_interval() -> u64 {
     3600
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsCacheConfig {
     #[serde(default = "default_dns_max_entries")]

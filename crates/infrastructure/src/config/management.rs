@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::ConfigError;
 
 /// Management metadata exposed via `GET /api/v1/agent/identity`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ManagementConfig {
     /// `true` when the agent is reconciled by the Kubernetes operator.

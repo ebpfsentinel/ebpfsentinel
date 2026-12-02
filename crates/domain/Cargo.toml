@@ -17,6 +17,7 @@ name = "domain"
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true }
+schemars = { workspace = true }
 regex = { workspace = true }
 pcre2 = { workspace = true }
 memchr = { workspace = true }

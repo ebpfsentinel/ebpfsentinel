@@ -12,7 +12,7 @@ use super::common::{
 };
 use super::ids::{SamplingConfig, ThresholdRuleConfig};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IpsConfig {
     #[serde(default = "default_true")]
@@ -88,7 +88,7 @@ impl IpsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IpsRuleConfig {
     pub id: String,

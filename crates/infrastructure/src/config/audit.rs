@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::default_true;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     #[serde(default = "default_true")]

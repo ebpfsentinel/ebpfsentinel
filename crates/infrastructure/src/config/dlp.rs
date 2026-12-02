@@ -10,7 +10,7 @@ use super::common::{
     ConfigError, default_mode, default_true, parse_domain_mode, parse_severity, validate_regex,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DlpConfig {
     #[serde(default = "default_true")]
@@ -84,7 +84,7 @@ impl DlpConfig {
 /// so a document that aims the fence has had to say that everything else is
 /// outside it. An empty selector list leaves that same `mode` in charge, with
 /// the configured `cgroups` as the whole of the scope.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DlpScopeConfig {
     #[serde(default = "default_scope_mode")]
@@ -250,7 +250,7 @@ impl DlpScopeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DlpPatternConfig {
     pub id: String,

@@ -11,7 +11,7 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 10;
 const MAX_POLL_INTERVAL_SECS: u64 = 3_600;
 
 /// The kernel drop counter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct KernelDropsConfig {
     /// Whether the counter is loaded.

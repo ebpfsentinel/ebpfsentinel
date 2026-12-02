@@ -49,7 +49,7 @@ fn match_cidr_family(value: &str) -> Option<bool> {
 }
 
 /// Full NAT configuration section.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NatConfig {
     #[serde(default)]
@@ -75,7 +75,7 @@ pub struct NatConfig {
 /// Allows internal clients to access internal services via the external IP.
 /// The firewall applies DNAT + SNAT so return traffic routes back through
 /// tc-nat-ingress instead of being routed directly (asymmetric routing).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HairpinNatConfig {
     #[serde(default)]
@@ -208,7 +208,7 @@ impl HairpinNatConfig {
 }
 
 /// YAML representation of a single NAT rule.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NatRuleConfig {
     pub id: String,
@@ -302,7 +302,7 @@ pub struct NatRuleConfig {
 }
 
 /// The `xfrmi` device a NAT rule steers through or matches on.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NatIpsecConfig {
     /// The `if_id` the `xfrmi` device was created with; not 0.
@@ -313,7 +313,7 @@ pub struct NatIpsecConfig {
 }
 
 /// The FOU or GUE header a source translation adds.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NatFouConfig {
     /// UDP destination port of the tunnel; not 0.
@@ -327,7 +327,7 @@ pub struct NatFouConfig {
 }
 
 /// Which header [`NatFouConfig`] adds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FouEncapsulation {
     #[default]
@@ -340,7 +340,7 @@ fn default_priority() -> u32 {
 }
 
 /// YAML representation of an `NPTv6` (RFC 6296) prefix translation rule.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NptV6RuleConfig {
     pub id: String,

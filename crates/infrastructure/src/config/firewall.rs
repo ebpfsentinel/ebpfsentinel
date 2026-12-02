@@ -24,7 +24,7 @@ use super::common::{
     parse_protocol,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallConfig {
     #[serde(default = "default_true")]
@@ -79,7 +79,7 @@ pub struct FirewallConfig {
 /// a list missing something, and the reports are how it is found before the
 /// kernel starts refusing it. Strict for the reason the workload block is: a
 /// misspelled `executables` is an enforcing list that allows nothing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkExecutablesConfig {
     #[serde(default)]
@@ -135,7 +135,7 @@ impl NetworkExecutablesConfig {
 /// starts there: the first list misses the probe nobody remembered. Strict
 /// because a misspelled `clients` is an enforcing block that lets nobody
 /// resolve.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DnsClientsConfig {
     #[serde(default)]
@@ -248,7 +248,7 @@ impl DnsClientsConfig {
 ///
 /// Strict for the same reason the workload block is: a misspelled
 /// `resolvers` is a policy whose every name stays closed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadDnsConfig {
     /// Resolver addresses or networks, such as the cluster DNS Service.
@@ -347,7 +347,7 @@ impl Default for FirewallConfig {
 
 // ── Anti-lockout config ─────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AntiLockoutConfig {
     #[serde(default = "default_true")]
@@ -378,7 +378,7 @@ impl Default for AntiLockoutConfig {
 // ── Scrub config ────────────────────────────────────────────────────
 
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScrubConfig {
     #[serde(default)]
@@ -418,13 +418,13 @@ pub struct ScrubConfig {
 
 // ── Schedule config ─────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
     pub entries: Vec<ScheduleEntryConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleEntryConfig {
     pub days: Vec<String>,
@@ -501,7 +501,7 @@ impl FirewallConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultPolicy {
     #[default]
@@ -511,7 +511,7 @@ pub enum DefaultPolicy {
 
 // ── Firewall rule config (YAML-friendly) ───────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallRuleConfig {
     pub id: String,
@@ -642,7 +642,7 @@ pub struct FirewallRuleConfig {
 /// matches every workload or none, depending on which key was lost. That is
 /// exactly the hole the strictness is for, and it is affordable on a block
 /// nothing has written yet.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadMatchConfig {
     /// Absolute path of the executable.
@@ -1068,7 +1068,7 @@ impl FirewallRuleConfig {
 
 // ── Port range config ──────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum PortRangeConfig {
     Single(u16),
@@ -1143,14 +1143,14 @@ impl PortRangeConfig {
 ///   scope: global
 ///   scope: { interface: "eth0" }
 ///   scope: { namespace: "prod" }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ScopeConfig {
     Simple(String),
     Map(ScopeMap),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeMap {
     pub interface: Option<String>,

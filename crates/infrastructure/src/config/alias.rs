@@ -19,7 +19,7 @@ pub(super) const MAX_ALIASES: usize = 1000;
 ///   type: ip_set
 ///   values: ["192.168.0.0/16", "10.0.0.0/8"]
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AliasConfig {
     #[serde(rename = "type")]
@@ -27,6 +27,7 @@ pub struct AliasConfig {
 
     /// Values for `ip_set` (CIDRs) or `port_set` (ports/ranges).
     #[serde(default)]
+    #[schemars(with = "Vec<serde_json::Value>")]
     pub values: Vec<serde_norway::Value>,
 
     /// Child alias names for `nested` type.

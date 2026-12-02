@@ -105,6 +105,7 @@ pub const WRITE_REFUSAL_REPLY_BUDGET_MS: u64 = 20;
 /// Which mechanism refuses.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum WriteRefusalRoute {
@@ -235,7 +236,10 @@ impl WriteOpenCounter {
 }
 
 /// What a writer is counted as.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum CountBy {
     /// One count per thread group.

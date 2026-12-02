@@ -32,7 +32,7 @@ fn accepted(names: &[&str]) -> String {
     names.join(", ")
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoadBalancerConfig {
     #[serde(default)]
@@ -204,7 +204,7 @@ pub(super) const MAX_VIPS: usize = 256;
 /// `POST /api/v1/lb/vips/grant` names it speaker for a bounded time, and
 /// falls silent again when that grant lapses unrenewed. The Kubernetes
 /// operator is that elector. `disabled` (default) turns the announcer off.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnnounceConfig {
     /// `disabled` (default), `primary`, `standby`, or `elected`.
@@ -229,7 +229,7 @@ pub struct AnnounceConfig {
 /// The agent writes the daemon's whole configuration to `config_path` and
 /// loads it over the control socket at `socket`. Every node keeps its
 /// sessions up; only the speaker exports a route for each VIP.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BgpAnnounceConfig {
     #[serde(default)]
@@ -275,7 +275,7 @@ impl Default for BgpAnnounceConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BgpPeerConfig {
     /// Lowercase letters, digits and underscores; the `{peer}` metric label.
@@ -377,7 +377,7 @@ impl BgpAnnounceConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VipConfig {
     /// Stable label used as the Prometheus `{vip}` dimension.
@@ -482,7 +482,7 @@ impl AnnounceConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LbServiceConfig {
     pub id: String,
@@ -518,7 +518,7 @@ pub struct LbServiceConfig {
     pub health_check: Option<LbHealthCheckConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LbBackendConfig {
     pub id: String,
@@ -544,7 +544,7 @@ pub struct LbBackendConfig {
 /// the service's backend list describes what to probe. A backend that
 /// fails `unhealthy_threshold` probes in a row stops receiving traffic
 /// until it passes `healthy_threshold` in a row.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LbHealthCheckConfig {
     /// Protocol: see [`LB_HC_PROTOCOL_NAMES`].

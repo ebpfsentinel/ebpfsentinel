@@ -18,7 +18,7 @@ pub const BACKEND_BUDGET: usize = CLUSTERIP_MAX_BACKENDS as usize / 2;
 
 /// The pods whose connections are resolved here: those matching `pods` in
 /// a namespace matching `namespaces`, each optional, both when both are set.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadSelector {
     #[serde(default)]

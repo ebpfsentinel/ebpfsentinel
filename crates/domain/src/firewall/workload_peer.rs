@@ -37,7 +37,7 @@ use super::workload::{
 ///
 /// Every matcher that is set has to match, and an identity that does not
 /// carry the fact a matcher asks for is a mismatch, as for the source half.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PeerSelector {
     /// What sits behind the address: a host, a container, a pod or a guest.

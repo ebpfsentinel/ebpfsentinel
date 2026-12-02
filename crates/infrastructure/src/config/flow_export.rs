@@ -133,7 +133,7 @@ impl FlowTransport {
 }
 
 /// One collector.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlowTargetConfig {
     /// `host:port`. A name is resolved at connection time rather than at
@@ -211,7 +211,7 @@ pub(super) fn validate_address(address: &str, field: &str) -> Result<(), ConfigE
 }
 
 /// IPFIX, over UDP or TCP.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IpfixSinkConfig {
     /// Off by default, like every sink.
@@ -300,7 +300,7 @@ impl IpfixSinkConfig {
 /// carries: the transports, the framing, the facility and the host name in
 /// the header are the same decisions, and an operator who configured one has
 /// nothing new to learn for the other.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SyslogSinkConfig {
     /// Off by default, like every sink.
@@ -395,7 +395,7 @@ impl SyslogSinkConfig {
 /// way nobody is watching. The sink reopens its path when the file it holds
 /// is no longer the file at that path, so `create` and `copytruncate` both
 /// work and no record is written into a rotated-away handle.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JsonLinesSinkConfig {
     /// Off by default, like every sink.
@@ -442,7 +442,7 @@ impl JsonLinesSinkConfig {
 /// moment, that the two copies disagree. Turning flows on is one switch, and
 /// turning that switch on without an `alerting.otlp` block to read is
 /// refused rather than quietly inert.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpFlowSinkConfig {
     /// Send flow records to the collector the alerting section already
@@ -452,7 +452,7 @@ pub struct OtlpFlowSinkConfig {
 }
 
 /// The whole section.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlowExportConfig {
     /// Build flow records at all. Off by default.

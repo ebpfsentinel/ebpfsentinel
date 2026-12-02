@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::common::{ConfigError, default_true, parse_action, parse_cidr};
 use super::firewall::PortRangeConfig;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct L7Config {
     #[serde(default)]
@@ -36,7 +36,7 @@ pub struct L7Config {
 
 /// Port-promise checking: the first payload of each connection on a listed
 /// port is compared with the protocols that port promises.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PortMismatchConfig {
     #[serde(default = "default_true")]
@@ -90,7 +90,7 @@ impl PortMismatchConfig {
 }
 
 /// JA4 fingerprint cache persistence configuration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FingerprintsConfig {
     /// Optional filesystem path for the redb store. When set, the JA4
@@ -101,7 +101,7 @@ pub struct FingerprintsConfig {
 }
 
 /// Userspace L7 stream reassembly configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReassemblyConfig {
     /// Enables per-flow reassembly. When `false`, each `PacketEvent`
@@ -197,7 +197,7 @@ fn default_reassembly_sweep_interval_secs() -> u64 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct L7RuleConfig {
     pub id: String,

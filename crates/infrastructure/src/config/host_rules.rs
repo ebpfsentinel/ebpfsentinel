@@ -40,7 +40,7 @@ pub fn shipped_rules() -> Result<Vec<HostRuleSpec>, ConfigError> {
 }
 
 /// The host rules block.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct HostRulesConfig {
     /// The rules, each evaluated alone against every event of the

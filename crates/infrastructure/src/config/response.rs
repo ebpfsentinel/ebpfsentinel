@@ -36,7 +36,7 @@ pub const MAX_KILL_WINDOW_MS: u64 = 30_000;
 /// production process is a rule whose blast radius an operator has to have
 /// read first. Turning it on arms nothing by itself either - the capability
 /// becomes reachable, and an action still has to ask for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct KillProcessConfig {
     /// Whether the signal program is loaded at all.
@@ -119,7 +119,7 @@ pub const MAX_QUARANTINE_FLOWS_SCANNED: usize = 1_048_576;
 /// system, though the blast radius is narrower than stopping a process: the
 /// workload stays up, keeps its memory and keeps serving anything that does
 /// not need the network.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct QuarantineConfig {
     /// Whether the capability is reachable at all.
@@ -231,7 +231,7 @@ impl QuarantineConfig {
 }
 
 /// Manual response-action configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ResponseConfig {
     /// Longest TTL the agent accepts on a response action, in seconds. A

@@ -24,7 +24,7 @@ const MIN_CAPACITY: usize = 256;
 /// an operator should write down rather than reach by typing a large number.
 const MAX_CAPACITY: usize = 262_144;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessTableConfig {
     /// Attach the exec and exit tracepoints and keep the table. On by
@@ -104,7 +104,7 @@ fn default_servers() -> Vec<String> {
 /// On by default, raising alerts and stopping nothing: the three are rare on
 /// an ordinary node and each is worth an operator's look, while killing a
 /// process on a list somebody else wrote is the operator's decision.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessDetectionConfig {
     #[serde(default = "default_true")]
@@ -154,7 +154,7 @@ impl Default for ProcessDetectionConfig {
 }
 
 /// One switch per detection, each on by default.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessDetectionKinds {
     /// A shell or interpreter talking to the network, through its own

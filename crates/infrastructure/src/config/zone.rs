@@ -8,7 +8,7 @@ use super::common::ConfigError;
 pub(super) use domain::zone::entity::MAX_ZONES;
 
 /// Top-level zone section config.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ZoneSectionConfig {
     #[serde(default)]
@@ -100,7 +100,7 @@ impl ZoneSectionConfig {
 }
 
 /// YAML representation of a security zone.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ZoneEntryConfig {
     pub id: String,
@@ -157,7 +157,7 @@ impl ZoneEntryConfig {
 }
 
 /// YAML representation of a zone pair policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ZonePairConfig {
     pub from: String,

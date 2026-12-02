@@ -30,7 +30,7 @@ pub const DEFAULT_MAX_BASELINES: u64 = 500_000;
 pub const MAX_HASH_BYTES_CEILING: u64 = 64 * 1024 * 1024;
 
 /// The file watch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct FileWatchConfig {
     /// Whether the watch is opened.
@@ -72,7 +72,7 @@ pub struct FileWatchConfig {
 /// not; with neither the agent says so and refuses nothing. It fails open: an agent that stops refuses
 /// nothing, and the files written before the threshold are lost in every
 /// case.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct WriteRefusalConfig {
     /// Whether the program is loaded. Off by default.
@@ -161,7 +161,7 @@ impl WriteRefusalConfig {
 }
 
 /// The composed mass encryption verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct MassEncryptionConfig {
     /// `shadow`, the default, counts each verdict by workload and keeps the
@@ -187,7 +187,7 @@ impl Default for MassEncryptionConfig {
 
 /// Canary files: names no legitimate process has a reason to open, planted
 /// into the directories a run walks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct CanaryConfig {
     /// Whether canaries are planted. Off by default: planting writes files

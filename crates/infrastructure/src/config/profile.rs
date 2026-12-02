@@ -16,7 +16,7 @@ use super::common::ConfigError;
 /// link the host side refused are visible. It runs beside a node agent, never
 /// instead of one, so everything that belongs to the node is refused rather
 /// than silently loaded twice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProfile {
     #[default]
@@ -42,7 +42,7 @@ impl AgentProfile {
 /// least one of the two must say something, because a selector naming nothing
 /// would put a program in every pod on the node, which is the node agent's
 /// job done at a far higher cost.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PodSelectorConfig {
     #[serde(default)]

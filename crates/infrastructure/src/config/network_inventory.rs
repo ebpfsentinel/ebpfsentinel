@@ -13,7 +13,7 @@ const DEFAULT_INTERVAL_SECS: u64 = 30;
 const MAX_INTERVAL_SECS: u64 = 3_600;
 
 /// The inventory of the node's packet sockets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct NetworkInventoryConfig {
     /// Whether the inventory is read at all.

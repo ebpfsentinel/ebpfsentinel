@@ -34,7 +34,7 @@ const FSVERITY_PREFIX: &str = "fsverity-sha256:";
 const CONTENT_PREFIX: &str = "sha256:";
 
 /// How a digest was obtained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DigestSource {
     /// The kernel's fs-verity measurement of a file that has verity on.
@@ -56,7 +56,7 @@ impl DigestSource {
 }
 
 /// The digest of an executable, and how it was obtained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct ExeHash {
     source: DigestSource,

@@ -42,7 +42,7 @@ fn default_horizon_ms() -> u32 {
 
 // ── Section config ──────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QosSectionConfig {
     #[serde(default)]
@@ -66,7 +66,7 @@ pub struct QosSectionConfig {
 
 /// One workload's egress traffic held to a rate. The first rule whose
 /// workload matches a cgroup is the one it is held to.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QosCgroupShapingConfig {
     pub id: String,
@@ -106,7 +106,7 @@ impl QosCgroupShapingConfig {
 
 // ── Pipe config ─────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QosPipeConfig {
     pub id: String,
@@ -148,7 +148,7 @@ pub struct QosPipeConfig {
 
 // ── Queue config ────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QosQueueConfig {
     pub id: String,
@@ -168,7 +168,7 @@ pub struct QosQueueConfig {
 
 // ── Classifier config ───────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QosClassifierConfig {
     pub id: String,
@@ -199,7 +199,7 @@ pub struct QosClassifierConfig {
 
 // ── Match config ────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QosMatchConfig {
     /// Source host, as a bare address or a `/32`. Shorter prefixes and IPv6

@@ -7,7 +7,7 @@ const MIN_INTERVAL_SECS: u64 = 60;
 const MAX_INTERVAL_SECS: u64 = 86_400;
 
 /// What the package managers say is installed, read in every root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct PackageInventoryConfig {
     /// Whether the databases are read at all.

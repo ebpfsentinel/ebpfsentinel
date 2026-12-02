@@ -24,7 +24,7 @@ const MAX_COUNTRY_CODES: usize = 250;
 // ── Sampling config ───────────────────────────────────────────────
 
 /// Event sampling configuration for IDS/IPS.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SamplingConfig {
     /// Sampling mode: "none", "random", "hash", "`country_based`".
@@ -123,7 +123,7 @@ impl SamplingConfig {
 // ── Threshold config ──────────────────────────────────────────────
 
 /// Per-rule threshold/rate detection configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThresholdRuleConfig {
     /// Threshold type: "limit", "threshold", "both".
@@ -225,7 +225,7 @@ impl ThresholdRuleConfig {
 
 // ── IDS config ────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IdsConfig {
     #[serde(default = "default_true")]
@@ -294,7 +294,7 @@ fn default_max_refused_share() -> f64 {
 }
 
 /// Suricata rulesets to compile into detection rules.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SuricataImportConfig {
     /// Ruleset files, read in this order. A sid is one rule across all of
@@ -325,7 +325,7 @@ pub struct SuricataImportConfig {
 }
 
 /// Suricata's `reputation-categories-file` and `reputation-files`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReputationConfig {
     /// `id,short name,description` per line.
@@ -336,7 +336,7 @@ pub struct ReputationConfig {
 }
 
 /// A set, as Suricata's `datasets` section names one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DatasetConfig {
     /// `string`, `md5` or `sha256`.
@@ -348,7 +348,7 @@ pub struct DatasetConfig {
 }
 
 /// Variable overrides, by name without the `$`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SuricataVarsConfig {
     #[serde(default)]
@@ -552,7 +552,7 @@ fn read_set(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(unreadable)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IdsRuleConfig {
     pub id: String,
@@ -622,7 +622,7 @@ pub struct IdsRuleConfig {
 /// link belongs to a cgroup rather than to one binary in it, and an IDS rule
 /// has its own mode. `deny_unknown_fields` for the firewall's reason, a
 /// misspelled key would otherwise widen the rule to every workload.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IdsWorkloadConfig {
     /// systemd unit name, such as `nginx.service`.

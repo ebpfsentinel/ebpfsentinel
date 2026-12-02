@@ -14,7 +14,7 @@ const MAX_MIN_NEW_PEERS: usize = 256;
 ///
 /// Read off the flow records the conntrack table yields, so it needs that
 /// table and runs whether or not flow export is configured.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ShareWritesConfig {
     /// Whether the writes are followed at all.

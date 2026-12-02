@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{ConfigError, default_true, parse_severity};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AlertingConfig {
     #[serde(default = "default_true")]
@@ -70,7 +70,7 @@ impl OtlpProtocol {
 }
 
 /// OTLP export configuration for alert delivery via OpenTelemetry Protocol.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpExportConfig {
     /// OTLP collector endpoint (e.g. `http://otel-collector:4317`).
@@ -178,7 +178,7 @@ fn default_otlp_timeout_ms() -> u64 {
 }
 
 /// SMTP server configuration for email alert delivery.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SmtpConfig {
     pub host: String,
@@ -232,7 +232,7 @@ impl Default for AlertingConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AlertRouteConfig {
     pub name: String,

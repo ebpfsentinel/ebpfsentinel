@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{ConfigError, default_true, parse_cidr};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitSectionConfig {
     #[serde(default)]
@@ -119,7 +119,7 @@ impl RateLimitSectionConfig {
 }
 
 /// YAML configuration for a country-tier rate limit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CountryTierConfigYaml {
     /// Tier ID (1-15).
@@ -218,7 +218,7 @@ impl CountryTierConfigYaml {
 /// rule names get the section defaults, each with its own bucket. To limit a
 /// whole country, use `country_tiers`, which resolves country codes to CIDRs
 /// and matches them with an LPM trie.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitRuleConfig {
     pub id: String,

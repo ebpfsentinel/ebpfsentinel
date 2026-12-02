@@ -27,7 +27,7 @@ const DEFAULT_STATE_PATH: &str = "/var/lib/ebpfsentinel/telemetry/installation";
 const DEFAULT_MACHINE_ID_PATH: &str = "/etc/machine-id";
 
 /// Anonymous usage telemetry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct TelemetryConfig {
     /// Whether this agent says it exists. On unless it is turned off.
