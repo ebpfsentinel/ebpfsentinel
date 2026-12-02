@@ -673,6 +673,9 @@ pub fn place_in(submitted: &str, path: &str) -> Option<(usize, usize)> {
     if steps.is_empty() {
         return None;
     }
+    // A text the parser cannot read fails the walk with its own position,
+    // which says where the syntax broke and nothing about where the key is.
+    serde_norway::from_str::<IgnoredAny>(submitted).ok()?;
     let deserializer = serde_norway::Deserializer::from_str(submitted);
     let error = Seek { steps: &steps }.deserialize(deserializer).err()?;
     error.location().map(|at| (at.line(), at.column()))
