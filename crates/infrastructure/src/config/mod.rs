@@ -380,10 +380,26 @@ impl AgentConfig {
     /// so a caller recording which document is running never reads the
     /// file a second time and risks digesting a newer one.
     pub fn load_with_digest(path: &Path) -> Result<(Self, String), ConfigError> {
-        reject_if_world_readable(path, "config file")?;
-        let content = std::fs::read_to_string(path)?;
+        let content = Self::read_file(path)?;
         let digest = provenance::document_digest(&content);
-        let config = Self::from_yaml(&content)?;
+        let config = Self::from_file_text(&content)?;
+        Ok((config, digest))
+    }
+
+    /// The text of a configuration file, refused when anyone can read it.
+    pub fn read_file(path: &Path) -> Result<String, ConfigError> {
+        reject_if_world_readable(path, "config file")?;
+        Ok(std::fs::read_to_string(path)?)
+    }
+
+    /// What [`AgentConfig::load`] does with the text of the file once it has
+    /// read it: [`AgentConfig::from_yaml`], then the refusal of a TLS private
+    /// key or JWT public key anyone can read.
+    ///
+    /// A document checked here without ever being written is held to every
+    /// rule the file it would become is held to at start-up.
+    pub fn from_file_text(content: &str) -> Result<Self, ConfigError> {
+        let config = Self::from_yaml(content)?;
 
         // Reject if TLS key file is world-readable
         if config.agent.tls.enabled && !config.agent.tls.key_path.is_empty() {
@@ -398,7 +414,7 @@ impl AgentConfig {
             )?;
         }
 
-        Ok((config, digest))
+        Ok(config)
     }
 
     /// Maximum config YAML size (10 MiB). Prevents `DoS` via oversized payloads.
@@ -2245,7 +2261,9 @@ pub const AUTO_REACTION_COMPONENTS: [&str; 8] = [
 /// carries. It is two named variants in Rust because these flags lower a
 /// security fence, and `if !flags.something` at a call site reads the wrong
 /// way round often enough to be worth the type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(from = "bool", into = "bool")]
 pub enum RiskAcceptance {
     /// The agent refuses, which is what an absent setting means.
@@ -2407,7 +2425,9 @@ pub struct AgentInfo {
 }
 
 /// What an exiting agent does with the hooks it attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum OnExit {
     /// The links stay pinned, so the datapath keeps enforcing.
@@ -2428,7 +2448,9 @@ pub enum OnExit {
 ///
 /// Two named states rather than a boolean, because `config_writes: allowed`
 /// says in the file what a bare `true` beside a long name only implies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigWrites {
     #[default]
@@ -2604,7 +2626,9 @@ impl TlsConfig {
 /// - `native`: force driver-mode XDP (fastest, requires driver support)
 /// - `generic`: force SKB-mode XDP (universal, slower)
 /// - `offloaded`: hardware offload to `SmartNIC` (requires NIC support)
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum XdpMode {
     /// Let the kernel pick the best available mode (default).
@@ -2630,7 +2654,9 @@ impl XdpMode {
 }
 
 /// TC program attach mode for network interfaces.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum AttachMode {
     /// Auto-detect: use netkit if the interface is a netkit device,
@@ -2644,7 +2670,9 @@ pub enum AttachMode {
 }
 
 /// Post-quantum TLS key exchange policy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum PqMode {
     /// Prefer PQ hybrid, fall back to classical (default).

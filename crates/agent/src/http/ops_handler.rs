@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use infrastructure::config::AgentConfig;
+use infrastructure::config::{AgentConfig, ConfigError};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -761,12 +761,41 @@ pub async fn reload_config(
     Ok(Json(trigger_and_confirm_reload(&state).await?))
 }
 
+/// Why a configuration document is refused.
+#[derive(Debug)]
+pub(crate) enum DocumentRefusal {
+    /// The loader refused it: not YAML, a key or a value the schema refuses,
+    /// a check of the configuration itself, or a file anyone can read.
+    Load(ConfigError),
+    /// It loads, and a conversion start-up runs on the loaded configuration
+    /// refuses it.
+    Startup(String),
+}
+
+impl std::fmt::Display for DocumentRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Load(e) => write!(f, "{e}"),
+            Self::Startup(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Parse the file at `path` and run on it the checks start-up runs.
 ///
 /// Reads files and compiles every rule regex: call it off the runtime.
-pub(crate) fn load_and_validate(path: &Path) -> Result<AgentConfig, String> {
-    let config = AgentConfig::load(path).map_err(|e| e.to_string())?;
-    crate::reload::validate_config(&config)?;
+pub(crate) fn load_and_validate(path: &Path) -> Result<AgentConfig, DocumentRefusal> {
+    let text = AgentConfig::read_file(path).map_err(DocumentRefusal::Load)?;
+    validate_text(&text)
+}
+
+/// Run on the text of a configuration file the checks start-up runs on the
+/// file, without the file existing.
+///
+/// Compiles every rule regex: call it off the runtime.
+pub(crate) fn validate_text(text: &str) -> Result<AgentConfig, DocumentRefusal> {
+    let config = AgentConfig::from_file_text(text).map_err(DocumentRefusal::Load)?;
+    crate::reload::validate_config(&config).map_err(DocumentRefusal::Startup)?;
     Ok(config)
 }
 
