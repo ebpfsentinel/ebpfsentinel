@@ -473,7 +473,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/qos/queues` | 28 |
 | `GET /api/v1/qos/shaping` | 103 |
 | `GET /api/v1/qos/status` | 28 |
-| `GET /api/v1/ratelimit/rules` | 04, 14, 55 |
+| `GET /api/v1/ratelimit/rules` | 04, 14, 48, 55 |
 | `GET /api/v1/responses` | 48 |
 | `GET /api/v1/routing/gateways` | 16, 165, 32, 53 |
 | `GET /api/v1/routing/routes` | 32 |

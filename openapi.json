@@ -4369,7 +4369,7 @@
         ],
         "responses": {
           "204": {
-            "description": "Rule deleted",
+            "description": "Rule deleted. A rule the configuration file gave comes back at the next reload (header `ebpfsentinel-lifetime: until-reload`); a rule the API wrote is gone for a reload and a restart alike (header `ebpfsentinel-lifetime: until-restart`)",
             "headers": {
               "ebpfsentinel-lifetime": {
                 "schema": {
