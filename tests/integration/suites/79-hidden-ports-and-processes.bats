@@ -16,8 +16,9 @@
 #   * Neither sweep reports a port or a process on that host, twice in a row,
 #     and no alert is raised under either component.
 #   * The process sweep stays inside its budget: a full pass of the pid space
-#     ends well inside its interval, and the agent averages a small share of
-#     one core across a minute holding a sweep.
+#     ends well inside its interval, and what the pass adds to the agent's
+#     cost under the host's churn averages a small share of one core across
+#     a minute holding it.
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -208,9 +209,21 @@ _cpu_ticks() {
 }
 
 @test "the process sweep stays inside its budget" {
-    local before after ticks_before ticks_after hz wall_ns space pace
+    local before after hz wall_ns space pace
+    local ticks_before ticks_quiet ticks_after quiet_start quiet_end
     before="$(_wait_swept_after hidden-processes 0 90)"
+
+    # The busy host's process churn costs the agent on its own: every fork,
+    # exec and exit it is told about. That is not the sweep, so a quiet
+    # stretch right after a pass, well before the next one is due, measures
+    # it under the same load, and only what the pass adds on top of it is
+    # held to the budget.
+    quiet_start="$(date +%s%N)"
     ticks_before="$(_cpu_ticks)"
+    sleep 30
+    ticks_quiet="$(_cpu_ticks)"
+    quiet_end="$(date +%s%N)"
+
     after="$(_wait_swept_after hidden-processes "$before" 120)"
     ticks_after="$(_cpu_ticks)"
     hz="$(getconf CLK_TCK)"
@@ -224,9 +237,13 @@ _cpu_ticks() {
     wall_ns=$((after - before))
     [ "$wall_ns" -le $(( (60 + 15) * 1000000000 )) ]
 
-    # Under a quarter of one core, averaged across a minute holding a pass.
-    local cpu_ms=$(( (ticks_after - ticks_before) * 1000 / hz ))
+    # What the pass adds over the churn's own rate stays under a quarter of
+    # one core, averaged across the minute holding it.
+    local quiet_ms=$(( (quiet_end - quiet_start) / 1000000 ))
     local wall_ms=$(( wall_ns / 1000000 ))
-    echo "agent cpu ${cpu_ms} ms over ${wall_ms} ms" >&3
-    [ $((cpu_ms * 4)) -le "$wall_ms" ]
+    local cpu_ms=$(( (ticks_after - ticks_before) * 1000 / hz ))
+    local churn_ms=$(( (ticks_quiet - ticks_before) * 1000 / hz * wall_ms / quiet_ms ))
+    local sweep_ms=$(( cpu_ms - churn_ms ))
+    echo "agent cpu ${cpu_ms} ms over ${wall_ms} ms, churn alone ${churn_ms} ms, sweep ${sweep_ms} ms" >&3
+    [ $((sweep_ms * 4)) -le "$wall_ms" ]
 }
