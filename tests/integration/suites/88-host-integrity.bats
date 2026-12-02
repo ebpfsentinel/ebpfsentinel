@@ -122,12 +122,20 @@ _agent_xdp_link() {
     prog="$(bpftool -j prog show 2>/dev/null \
         | jq -r '[.[] | select(.name == "xdp_firewall") | .id] | first // empty')"
     [ -n "$prog" ] || return 1
-    awk -v p="$prog" '
-        FNR == 1 { id = ""; xdp = 0 }
-        $1 == "link_type:" && $2 == "xdp" { xdp = 1 }
-        $1 == "link_id:" { id = $2 }
-        $1 == "prog_id:" && $2 == p && xdp && id != "" { print id; exit }
-    ' /proc/[0-9]*/fdinfo/* 2>/dev/null
+    # grep, not awk over the glob: a process that exits between the glob and
+    # the read takes its fdinfo with it, and awk stops on the first file it
+    # cannot open where grep reports it and reads on.
+    grep -H -E '^(link_type|link_id|prog_id):' /proc/[0-9]*/fdinfo/* 2>/dev/null \
+        | awk -v p="$prog" '
+            {
+                split($0, part, ":")
+                file = part[1]; key = part[2]; value = $NF
+                if (file != seen) { seen = file; id = ""; xdp = 0 }
+            }
+            key == "link_type" && value == "xdp" { xdp = 1 }
+            key == "link_id" { id = value }
+            key == "prog_id" && value == p && xdp && id != "" { print id; exit }
+        '
 }
 
 @test "a packet socket opened after start-up is listed with its holder and alerts once" {
