@@ -185,6 +185,12 @@ l7:
     - 443
   rules: []
 
+# The signal program, with its immediate-signal companion: offered to the
+# kernel only while stopping a process is on. No rule here asks to stop one.
+response:
+  kill_process:
+    enabled: true
+
 alerting:
   enabled: false
 

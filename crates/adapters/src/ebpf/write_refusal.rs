@@ -134,11 +134,11 @@ pub fn resolve_offsets() -> Result<WriteRefusalConfig, String> {
 /// Returns the I/O error of the `stat`, or one saying the path is neither a
 /// directory nor a regular file.
 pub fn path_key(path: &str) -> std::io::Result<WriteRefusalDir> {
-    let meta = std::fs::metadata(path)?;
+    let (meta, dev) = super::superblock::identity(path)?;
     if !meta.is_dir() && !meta.is_file() {
         return Err(std::io::Error::other("neither a directory nor a file"));
     }
-    Ok(key_from_stat(meta.dev(), meta.ino()))
+    Ok(key_from_stat(dev, meta.ino()))
 }
 
 /// The key the kernel compares for the executable at `path`, following
@@ -149,11 +149,11 @@ pub fn path_key(path: &str) -> std::io::Result<WriteRefusalDir> {
 /// Returns the I/O error of the `stat`, or one saying the path is not a
 /// regular file.
 pub fn executable_key(path: &str) -> std::io::Result<WriteRefusalDir> {
-    let meta = std::fs::metadata(path)?;
+    let (meta, dev) = super::superblock::identity(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    Ok(key_from_stat(meta.dev(), meta.ino()))
+    Ok(key_from_stat(dev, meta.ino()))
 }
 
 /// Convert the `stat(2)` device encoding into the kernel's.

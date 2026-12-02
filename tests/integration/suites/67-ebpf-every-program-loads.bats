@@ -61,8 +61,8 @@ teardown_file() {
     rm -f "$PREPARED_CONFIG"
 }
 
-# The programs this fixture asks for, by the name the gauge publishes. Sixteen
-# names for nineteen objects: xdp-firewall-reject, xdp-ratelimit-syncookie and
+# The programs this fixture asks for, by the name the gauge publishes. Fewer
+# names than objects: xdp-firewall-reject, xdp-ratelimit-syncookie and
 # xdp-pass are not loaded on their own - the first two are tail-call targets of
 # the program that installs them, and the last is test scaffolding for a veth
 # peer. The last two names are the attribution objects, which this fixture does
@@ -87,6 +87,7 @@ EXPECTED_PROGRAMS=(
     cgroup-attribution
     cgroup-workload-firewall
     tracepoint-process
+    tracepoint_signal
 )
 
 _metrics_body() {

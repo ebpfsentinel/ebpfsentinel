@@ -28,6 +28,10 @@ setup_file() {
     # Create netns + veth pair
     create_test_netns
 
+    # A process mapping libssl before the agent starts, so the probes have
+    # a library to attach to from the first scan.
+    start_ssl_resident "${DATA_DIR}/ssl-resident.pid"
+
     # Prepare config
     PREPARED_CONFIG="$(prepare_ebpf_config "${FIXTURE_DIR}/config-ebpf-dlp.yaml")"
     export PREPARED_CONFIG
@@ -46,6 +50,7 @@ setup_file() {
 }
 
 teardown_file() {
+    stop_ssl_resident "${DATA_DIR}/ssl-resident.pid"
     # Stop TLS echo server if running
     [ -f "$DATA_DIR/tls_server.pid" ] && kill "$(cat "$DATA_DIR/tls_server.pid")" 2>/dev/null || true
     stop_ebpf_agent 2>/dev/null || true

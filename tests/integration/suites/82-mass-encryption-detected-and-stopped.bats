@@ -157,7 +157,9 @@ PY
     run "${DATA_DIR}/me-encrypt" - "${victim}" "${PACE_SECONDS}" <<'PY'
 import os, sys, time
 root, pace = sys.argv[1], float(sys.argv[2])
-workers = []
+# Each worker is written down as it is forked: the stop can land before the
+# last fork, and a list written after the loop would never be written at all.
+listing = open(os.path.join(os.path.dirname(root), "workers"), "w", buffering=1)
 for directory in sorted(os.listdir(root)):
     pid = os.fork()
     if pid == 0:
@@ -171,11 +173,13 @@ for directory in sorted(os.listdir(root)):
             os.rename(path, path + ".lockd")
             time.sleep(pace)
         os._exit(0)
-    workers.append(pid)
-with open(os.path.join(os.path.dirname(root), "workers"), "w") as f:
-    f.write("\n".join(str(p) for p in workers))
-for pid in workers:
-    os.waitpid(pid, 0)
+    listing.write(f"{pid}\n")
+listing.close()
+while True:
+    try:
+        os.wait()
+    except ChildProcessError:
+        break
 PY
     [ "$status" -eq 137 ]
     local alert

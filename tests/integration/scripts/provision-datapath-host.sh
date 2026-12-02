@@ -100,6 +100,14 @@ if ! /opt/scapy-venv/bin/python3 -c 'import scapy.all' 2>/dev/null; then
     /opt/scapy-venv/bin/pip install --quiet "scapy==2.7.0"
 fi
 
+# ML-DSA-65 for the token cosignature suite (169). Vagrant uploads this file
+# alone, so on the agent VM the script beside it is absent and
+# vagrant/provision/setup-agent.sh installs the same venv instead.
+pqc_venv_script="$(dirname "$0")/install-pqc-venv.sh"
+if [ -f "${pqc_venv_script}" ]; then
+    bash "${pqc_venv_script}"
+fi
+
 systemctl enable --now iperf3 2>/dev/null || iperf3 -s -D
 
 # OpenSSL 3.5 beside the distribution's, for the X25519MLKEM768 handshakes:

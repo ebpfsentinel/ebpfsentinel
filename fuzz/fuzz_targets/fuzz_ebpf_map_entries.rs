@@ -4,8 +4,9 @@
 //! programs fill, turned into domain values by the adapter's own functions
 //! and then fed to the domain engines that consume them:
 //!
-//! - tracepoint-tcp-health: a per-CPU edge counter and its round-trip
-//!   histogram, through `raw_edge`, the delta ledger and the reset scan;
+//! - tracepoint-tcp-health: a per-CPU edge counter with its round-trip and
+//!   write-latency histograms, through `raw_edge`, the delta ledger and the
+//!   reset scan;
 //! - tracepoint-drop-reason: a device name off the counter key, through the
 //!   reading fold and its delta ledger;
 //! - cgroup-attribution: a listening socket entry, through `bound_socket`;
@@ -21,7 +22,7 @@ use domain::tcp_health::reset_scan::{ResetRates, observations};
 use ebpf_common::attribution::ListeningSocket;
 use ebpf_common::drop_reason::DropReasonKey;
 use ebpf_common::redirect::RedirectOrigin;
-use ebpf_common::tcp_health::{TcpEdgeCounts, TcpEdgeKey, TcpEdgeRtt};
+use ebpf_common::tcp_health::{TcpEdgeCounts, TcpEdgeKey, TcpEdgeRtt, TcpEdgeSend};
 use libfuzzer_sys::fuzz_target;
 
 /// Take one `T` off the front of `bytes`.
@@ -55,7 +56,13 @@ fuzz_target!(|data: &[u8]| {
                 break;
             };
             let rtt = take::<TcpEdgeRtt>(&mut bytes);
-            edges.push(tcp_health::raw_edge(&key, &[a, b], rtt.as_ref()));
+            let send = take::<TcpEdgeSend>(&mut bytes);
+            edges.push(tcp_health::raw_edge(
+                &key,
+                &[a, b],
+                rtt.as_ref(),
+                send.as_ref(),
+            ));
         }
         let uncounted = take::<u64>(&mut bytes).unwrap_or(0);
         let moved = deltas.advance(&edges, uncounted);

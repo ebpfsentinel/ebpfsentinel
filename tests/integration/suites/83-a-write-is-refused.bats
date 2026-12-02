@@ -57,12 +57,10 @@ setup_file() {
     export DATA_DIR="/var/tmp/ebpfsentinel-test-data-write-refusal-$$"
     mkdir -p "${DATA_DIR}/watched" "${DATA_DIR}/outside" "${DATA_DIR}/system" "${DATA_DIR}/bin"
     # The expected writer is a copy, so it is a file of its own and the
-    # original stays an executable nobody expects. It is called through a
-    # link named `tee`: where coreutils is one binary that picks the tool by
-    # the name it was called under (uutils), the copy called as itself would
-    # be no tool at all. The kernel names the file the link resolves to.
-    install -m 0755 "$(readlink -f "$(command -v tee)")" "${DATA_DIR}/bin/expected-writer"
-    ln -s expected-writer "${DATA_DIR}/bin/tee"
+    # original stays an executable nobody expects. A copy of perl, not of a
+    # coreutils tool: where coreutils is one binary (uutils), it refuses to run
+    # under any name but its own, so a renamed copy of tee is no tool at all.
+    install -m 0755 "$(readlink -f "$(command -v perl)")" "${DATA_DIR}/bin/expected-writer"
     echo original >"${DATA_DIR}/held.conf"
 
     stop_ebpf_agent 2>/dev/null || true
@@ -204,11 +202,21 @@ _kill_agent_while_writing() {
     [ "$(cat "${DATA_DIR}/held.conf")" = "original" ]
 }
 
+# _expected_write <file> - write stdin to <file> as the expected writer,
+# failing when the open or the write is refused, as tee would.
+_expected_write() {
+    "${DATA_DIR}/bin/expected-writer" -e '
+        open(my $f, ">", $ARGV[0]) or die "$!\n";
+        print {$f} <STDIN> or die "$!\n";
+        close($f) or die "$!\n";
+    ' "$1"
+}
+
 @test "the expected writer writes under a system path, and a file beside the held one is free" {
-    run "${DATA_DIR}/bin/tee" "${DATA_DIR}/system/unit.conf" <<<"expected"
+    run _expected_write "${DATA_DIR}/system/unit.conf" <<<"expected"
     [ "$status" -eq 0 ]
     [ "$(cat "${DATA_DIR}/system/unit.conf")" = "expected" ]
-    run "${DATA_DIR}/bin/tee" "${DATA_DIR}/held.conf" <<<"updated"
+    run _expected_write "${DATA_DIR}/held.conf" <<<"updated"
     [ "$status" -eq 0 ]
     [ "$(cat "${DATA_DIR}/held.conf")" = "updated" ]
     run tee "${DATA_DIR}/beside.conf" <<<"free"

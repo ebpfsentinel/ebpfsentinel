@@ -137,25 +137,32 @@ PY
 # sample that found no XDP program at all and ids is how many distinct
 # program ids the window saw. The window follows the swap rather than a fixed
 # clock: a reload rebuilds every engine before it touches the chain, which
-# takes longer on a shared runner than on a quiet VM.
+# takes longer on a shared runner than on a quiet VM. A guest that spawns
+# processes slowly takes far fewer than 50 samples in those two seconds, so
+# once the id changed the window also stays open until 50 samples are in,
+# up to 60 s from the start.
 _sample_across_reload() {
     local pid="${1:?usage: _sample_across_reload <pid>}"
     local snippet
     snippet=$(cat <<SNIPPET
 out=\$(mktemp)
 deadline=\$(( \$(date +%s) + 30 ))
+hard=\$(( \$(date +%s) + 60 ))
 hupped=0
 first=
+swapped=0
 started=\$(date +%s)
-while [ "\$(date +%s)" -lt "\$deadline" ]; do
+while [ "\$(date +%s)" -lt "\$deadline" ] \\
+    || { [ "\$swapped" -eq 1 ] && [ "\$(wc -l <"\$out")" -lt 50 ] && [ "\$(date +%s)" -lt "\$hard" ]; }; do
     id=\$(ip link show dev ${EBPF_VETH_HOST} 2>/dev/null \
         | grep -oE '${_XDP_ID_PATTERN}' | head -1 | grep -oE '[0-9]+\$')
     echo "\${id:-none}" >>"\$out"
     if [ -n "\$id" ]; then
         if [ -z "\$first" ]; then
             first=\$id
-        elif [ "\$id" != "\$first" ] && [ "\$deadline" -gt \$(( \$(date +%s) + 2 )) ]; then
-            deadline=\$(( \$(date +%s) + 2 ))
+        elif [ "\$id" != "\$first" ] && [ "\$swapped" -eq 0 ]; then
+            swapped=1
+            [ "\$deadline" -gt \$(( \$(date +%s) + 2 )) ] && deadline=\$(( \$(date +%s) + 2 ))
         fi
     fi
     if [ "\$hupped" -eq 0 ] && [ "\$(date +%s)" -gt "\$started" ]; then

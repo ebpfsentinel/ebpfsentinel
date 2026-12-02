@@ -95,8 +95,21 @@ except OSError as e:
 PY
 }
 
+# _binary_identity - the identity the kernel reads for the interpreter: its
+# inode, and the device of its superblock as /proc/self/mountinfo prints it.
+# stat answers with another device on btrfs and on an overlay whose layers sit
+# on two filesystems (the datapath lane's floor guest).
 _binary_identity() {
-    "$PYTHON_BIN" -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"executable dev {s.st_dev} inode {s.st_ino}")' "$PYTHON_BIN"
+    "$PYTHON_BIN" - "$PYTHON_BIN" <<'PY'
+import os, sys
+fd = os.open(sys.argv[1], os.O_PATH)
+ino = os.fstat(fd).st_ino
+with open(f"/proc/self/fdinfo/{fd}") as f:
+    mnt = next(l.split()[1] for l in f if l.startswith("mnt_id:"))
+with open("/proc/self/mountinfo") as f:
+    major, minor = next(l.split()[2] for l in f if l.split()[0] == mnt).split(":")
+print(f"executable dev {os.makedev(int(major), int(minor))} inode {ino}")
+PY
 }
 
 @test "in observe an unlisted executable keeps its socket and is reported by pid and inode" {

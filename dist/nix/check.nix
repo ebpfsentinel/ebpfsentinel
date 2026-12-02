@@ -53,7 +53,8 @@ let
             enable = true;
             inherit package;
           };
-          boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_6_12;
+          # The floor the agent computes: a host on it must evaluate clean.
+          boot.kernelPackages = lib.mkDefault pkgs.linuxKernel.packages.linux_6_18;
           system.stateVersion = "26.05";
         }
         extra

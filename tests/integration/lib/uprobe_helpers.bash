@@ -53,3 +53,25 @@ wait_for_uprobe_link() {
     api_get /api/v1/ebpf/uprobes >&2 2>/dev/null || true
     return 1
 }
+
+# start_ssl_resident <pidfile> - keep one process mapping libssl for as long as
+# the suite runs. The probes attach to the libraries mapped on the host, and a
+# host where nothing maps libssl at start (the datapath lane's floor guest runs
+# the suites and nothing else) has no library to attach to until a test starts
+# a TLS client. Python's ssl module maps the system libssl. On the remote
+# lanes the agent runs on its own VM, whose services already map it, so
+# nothing is started there.
+start_ssl_resident() {
+    local pidfile="${1:?usage: start_ssl_resident <pidfile>}"
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] && return 0
+    python3 -c 'import ssl, time; time.sleep(86400)' </dev/null >/dev/null 2>&1 3>&- &
+    echo "$!" >"${pidfile}"
+}
+
+# stop_ssl_resident <pidfile> - stop what start_ssl_resident started.
+stop_ssl_resident() {
+    local pidfile="${1:?usage: stop_ssl_resident <pidfile>}"
+    [ -f "${pidfile}" ] && kill "$(cat "${pidfile}")" 2>/dev/null
+    rm -f "${pidfile}"
+    return 0
+}

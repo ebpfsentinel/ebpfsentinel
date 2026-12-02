@@ -91,6 +91,10 @@ setup_file() {
 
     create_test_netns
 
+    # A process mapping libssl before the agent starts, so the probes have
+    # a library to attach to from the first scan.
+    start_ssl_resident "${DATA_DIR}/ssl-resident.pid"
+
     PREPARED_CONFIG="$(prepare_ebpf_config "${FIXTURE_DIR}/config-ebpf-dlp-container.yaml")"
     export PREPARED_CONFIG
 
@@ -105,6 +109,7 @@ setup_file() {
 }
 
 teardown_file() {
+    stop_ssl_resident "${DATA_DIR}/ssl-resident.pid"
     _docker_cmd rm -f "ebpfsentinel-dlp-neighbour-$$" >/dev/null 2>&1 || true
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true

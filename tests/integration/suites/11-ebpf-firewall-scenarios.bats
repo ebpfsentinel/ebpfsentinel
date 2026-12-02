@@ -630,10 +630,15 @@ _ns_connect() {
 @test "firewall metrics increment on packet processing" {
     require_root
 
+    # The firewall's own counter: the first packets_total line of the scrape
+    # is whichever program sorts first, which may see no packet in this test.
+    local before after
+    wait_for_ebpf_counters FIREWALL_METRICS || true
+    before="$(ebpf_counter FIREWALL_METRICS total_seen)"
     send_icmp_from_ns "$EBPF_HOST_IP" 5 5 >/dev/null 2>&1 || true
-    sleep 2
-
-    local value
-    value="$(wait_for_metric 'ebpfsentinel_packets' 1 15)" || true
-    [ -n "$value" ]
+    after="$(ebpf_counter_above FIREWALL_METRICS total_seen "${before:-0}")"
+    [ "$after" -gt "${before:-0}" ] || {
+        dump_ebpf_counters FIREWALL_METRICS >&3
+        false
+    }
 }

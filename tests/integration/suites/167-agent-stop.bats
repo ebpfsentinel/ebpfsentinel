@@ -184,6 +184,10 @@ _warden_pid() {
 @test "under a systemd unit the stop ends the agent with status 79 and the next start reads it as commanded" {
     command -v systemd-run >/dev/null 2>&1 ||
         env_skip "systemd-run not installed - cannot run the agent under a unit"
+    # The datapath lane's floor guest boots the suites as its init, so
+    # systemd-run is installed but has no manager to ask.
+    [ -d /run/systemd/system ] ||
+        env_skip "systemd is not PID 1 here - cannot run the agent under a unit"
     local sock="/tmp/ebpfsentinel-warden-${EBPF_VETH_HOST:-local}.sock"
     [ -S "$sock" ] || {
         echo "the warden's socket is gone after the agent's stop: ${sock}" >&2

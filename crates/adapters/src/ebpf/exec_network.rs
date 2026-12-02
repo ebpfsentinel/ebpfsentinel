@@ -10,8 +10,9 @@
 //! `socket_create` and not `connect` would be an allow-list a parent process
 //! walks around by handing a socket down.
 //!
-//! The identity written is the `(device, inode)` the agent reads by stat-ing
-//! each path from its own mount view. An agent in a container sees the host's
+//! The identity written is the `(device, inode)` the agent reads for each
+//! path from its own mount view, the device being the superblock's
+//! (`superblock`), as the kernel reads it. An agent in a container sees the host's
 //! binaries only through what is mounted into it, so a path that resolves to
 //! another file there names another file to the kernel too.
 
@@ -123,14 +124,16 @@ pub fn resolve_offsets() -> Result<ExecNetConfig, String> {
     })
 }
 
-/// The key the kernel compares for the file at `path`, following symlinks.
+/// The key the kernel compares for the file at `path`, following symlinks:
+/// its inode and the device of its superblock, which is not always the one
+/// `stat` reports (`superblock`).
 ///
 /// # Errors
 ///
 /// Returns the I/O error of the `stat`, a missing file being the common one.
 pub fn key_of(path: &str) -> std::io::Result<ExecNetKey> {
-    let meta = std::fs::metadata(path)?;
-    Ok(key_from_stat(meta.dev(), meta.ino()))
+    let (meta, dev) = super::superblock::identity(path)?;
+    Ok(key_from_stat(dev, meta.ino()))
 }
 
 /// Convert the `stat(2)` device encoding into the kernel's.

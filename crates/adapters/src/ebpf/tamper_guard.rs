@@ -163,8 +163,8 @@ pub struct ProtectedInode {
 }
 
 fn inode_of(path: &Path, kind: u8) -> std::io::Result<ProtectedInode> {
-    let meta = std::fs::metadata(path)?;
-    let key = key_from_stat(meta.dev(), meta.ino());
+    let (meta, dev) = super::superblock::identity(path)?;
+    let key = key_from_stat(dev, meta.ino());
     Ok(ProtectedInode {
         key: TamperGuardInode {
             ino: key.ino,

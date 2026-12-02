@@ -52,7 +52,9 @@ setup_file() {
     # set: a directory created later is marked at the next refresh.
     mkdir -p "${DATA_DIR}/watched/run" "${DATA_DIR}/watched/read" \
         "${DATA_DIR}/outside" "${DATA_DIR}/system" "${DATA_DIR}/bin"
-    install -m 0755 "$(command -v tee)" "${DATA_DIR}/bin/expected-writer"
+    # A copy of perl, not of tee: where coreutils is one binary (uutils), it
+    # refuses to run under any name but its own.
+    install -m 0755 "$(readlink -f "$(command -v perl)")" "${DATA_DIR}/bin/expected-writer"
     echo original >"${DATA_DIR}/held.conf"
     for n in 0 1 2 3 4; do echo "kept" >"${DATA_DIR}/watched/read/doc${n}.txt"; done
 
@@ -193,11 +195,21 @@ _kill_agent_while_writing() {
     [ "$status" -eq 0 ]
 }
 
+# _expected_write <file> - write stdin to <file> as the expected writer,
+# failing when the open or the write is refused, as tee would.
+_expected_write() {
+    "${DATA_DIR}/bin/expected-writer" -e '
+        open(my $f, ">", $ARGV[0]) or die "$!\n";
+        print {$f} <STDIN> or die "$!\n";
+        close($f) or die "$!\n";
+    ' "$1"
+}
+
 @test "the expected writer writes under a system path, and a file beside the held one is free" {
-    run "${DATA_DIR}/bin/expected-writer" "${DATA_DIR}/system/unit.conf" <<<"expected"
+    run _expected_write "${DATA_DIR}/system/unit.conf" <<<"expected"
     [ "$status" -eq 0 ]
     [ "$(cat "${DATA_DIR}/system/unit.conf")" = "expected" ]
-    run "${DATA_DIR}/bin/expected-writer" "${DATA_DIR}/held.conf" <<<"updated"
+    run _expected_write "${DATA_DIR}/held.conf" <<<"updated"
     [ "$status" -eq 0 ]
     [ "$(cat "${DATA_DIR}/held.conf")" = "updated" ]
     run tee "${DATA_DIR}/beside.conf" <<<"free"

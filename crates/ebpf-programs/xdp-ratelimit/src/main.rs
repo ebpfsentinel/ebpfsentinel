@@ -48,8 +48,7 @@ use ebpf_common::{
         RATELIMIT_METRIC_EVENTS_DROPPED, RATELIMIT_METRIC_MTU_EXCEEDED, RATELIMIT_METRIC_PASSED,
         RATELIMIT_METRIC_THROTTLED, RATELIMIT_METRIC_THROTTLED_PASSED, RATELIMIT_METRIC_TOTAL_SEEN,
         RateLimitBucketUnion, RateLimitConfig, RateLimitKey, RateLimitKeyV6, RateLimitTierValue,
-        RateLimitValue,
-        SLIDING_WINDOW_NUM_SLOTS, SlidingWindowValue,
+        RateLimitValue, SLIDING_WINDOW_NUM_SLOTS, SlidingWindowValue,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };

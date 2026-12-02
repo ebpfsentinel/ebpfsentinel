@@ -85,6 +85,7 @@ env:
   - "suite 163 places its clients in cgroups beside the agent (local lane only)"
   - "suite 167 stops the agent from beside it (local lane only)"
   - "systemd-run not installed - cannot run the agent under a unit"
+  - "systemd is not PID 1 here - cannot run the agent under a unit"
   - "this lane claims the tamper guard; the refusals below are its assertions"
   - "this lane claims the connect redirect; the selected client lands on the listener"
   - "IMA is not among this host's security modules"
