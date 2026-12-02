@@ -24,19 +24,30 @@
 //!   never half-written. Writes are taken one at a time, and the answer is
 //!   the reload's own: a file the agent refuses to run is an error, and the
 //!   settings that wait for a restart are named.
+//!
+//! Two routes stand beside the write. `POST .../validate` runs the same
+//! merge and the same checks on the same section and stops short of the
+//! file: nothing is staged, written or reloaded, and each reason a document
+//! is refused for is answered with the key it is about and, where that key
+//! is in the submitted text, its line and column. `GET .../schema` serves
+//! the JSON Schema of a section, generated from the types the loader reads
+//! it into, so an editor can check a key before anything is sent.
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use axum::Json;
 use axum::extract::{Path, State};
-use infrastructure::config::{ConfigWrites, url_host_only};
-use serde::Deserialize;
+use infrastructure::config::{AgentConfig, ConfigError, ConfigWrites, url_host_only};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_norway::Value;
 use utoipa::ToSchema;
 
-use super::error::{ApiError, ErrorBody};
-use super::ops_handler::{ReloadResponse, load_and_validate, trigger_and_confirm_reload};
+use super::error::{ApiError, ConfigIssue, ErrorBody};
+use super::ops_handler::{
+    DocumentRefusal, ReloadResponse, load_and_validate, trigger_and_confirm_reload, validate_text,
+};
 use super::state::AppState;
 
 /// What the served configuration writes where a secret is.
@@ -62,6 +73,13 @@ pub struct ConfigSectionWrite {
     /// route renders it, so the text an operator edited is the text that
     /// comes back.
     pub yaml: String,
+}
+
+/// The answer of a check that found nothing to refuse.
+#[derive(Serialize, ToSchema)]
+pub struct ConfigValidity {
+    /// Always `true`: a refused section is answered with `422` instead.
+    pub valid: bool,
 }
 
 /// The same rules the dashboard applies before a section name reaches a
@@ -242,49 +260,479 @@ pub async fn put_config_section(
     };
     let path = PathBuf::from(path);
 
-    let submitted: Value =
-        serde_norway::from_str(&body.yaml).map_err(|e| ApiError::BadRequest {
-            code: "INVALID_YAML",
-            message: format!("section is not valid YAML: {e}"),
-        })?;
-    let Some(incoming) = at(&submitted, &section) else {
-        return Err(ApiError::BadRequest {
-            code: "SECTION_MISSING",
-            message: format!("the document does not carry `{section}`"),
-        });
-    };
-    let incoming = incoming.clone();
-
     // Held until the reload has answered: the file read, the merge, the
     // replace and the verdict belong to this write alone.
     let _write = WRITE_LOCK.lock().await;
-    let text = tokio::fs::read_to_string(&path)
+    let rendered = merge_section(&path, &section, &body.yaml)
         .await
-        .map_err(|e| ApiError::Internal {
-            message: format!("configuration file unreadable: {e}"),
-        })?;
-    let mut document: Value = serde_norway::from_str(&text).map_err(|e| ApiError::Internal {
-        message: format!("configuration file is not valid YAML: {e}"),
-    })?;
-
-    let merged = keep_masked(incoming, at(&document, &section), &section).map_err(|message| {
-        ApiError::BadRequest {
-            code: "UNRESOLVED_MASK",
-            message,
-        }
-    })?;
-    put_at(&mut document, &section, merged).map_err(|message| ApiError::BadRequest {
-        code: "INVALID_SECTION",
-        message,
-    })?;
-    let rendered = serde_norway::to_string(&document).map_err(|e| ApiError::Internal {
-        message: format!("merged configuration could not be written: {e}"),
-    })?;
+        .map_err(Refusal::for_write)?;
 
     write_validated(&path, rendered).await?;
 
     tracing::info!(section = %section, "agent configuration section written");
     Ok(Json(trigger_and_confirm_reload(&state).await?))
+}
+
+/// Why a submitted section goes no further than the merge.
+enum Refusal {
+    /// Something about the section itself: the sender can fix it.
+    Invalid(ConfigIssue),
+    /// Something about this agent: the file could not be read or rendered.
+    Failed(ApiError),
+}
+
+impl Refusal {
+    /// The answer a write gives: `400` with the reason's code.
+    fn for_write(self) -> ApiError {
+        match self {
+            Self::Invalid(issue) => ApiError::BadRequest {
+                code: issue.code,
+                message: issue.message,
+            },
+            Self::Failed(error) => error,
+        }
+    }
+
+    /// The answer a check gives: `422` listing the reason.
+    fn for_check(self) -> ApiError {
+        match self {
+            Self::Invalid(issue) => refused(issue),
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+/// A check's refusal of a document, for one reason.
+fn refused(issue: ConfigIssue) -> ApiError {
+    ApiError::Unprocessable {
+        code: issue.code,
+        message: issue.message.clone(),
+        errors: vec![issue],
+    }
+}
+
+/// The configuration file at `path` as it reads with the section `yaml`
+/// carries at `section` put in place: the merge a write performs, a masked
+/// value taken from the file, rendered and not yet checked.
+async fn merge_section(path: &FsPath, section: &str, yaml: &str) -> Result<String, Refusal> {
+    let submitted: Value = serde_norway::from_str(yaml).map_err(|e| {
+        let place = e.location();
+        Refusal::Invalid(ConfigIssue {
+            line: place.as_ref().map(serde_norway::Location::line),
+            column: place.as_ref().map(serde_norway::Location::column),
+            ..ConfigIssue::new("INVALID_YAML", format!("section is not valid YAML: {e}"))
+        })
+    })?;
+    let Some(incoming) = at(&submitted, section) else {
+        return Err(Refusal::Invalid(ConfigIssue {
+            path: Some(section.to_string()),
+            ..ConfigIssue::new(
+                "SECTION_MISSING",
+                format!("the document does not carry `{section}`"),
+            )
+        }));
+    };
+    let text = tokio::fs::read_to_string(path).await.map_err(|e| {
+        Refusal::Failed(ApiError::Internal {
+            message: format!("configuration file unreadable: {e}"),
+        })
+    })?;
+    let mut document: Value = serde_norway::from_str(&text).map_err(|e| {
+        Refusal::Failed(ApiError::Internal {
+            message: format!("configuration file is not valid YAML: {e}"),
+        })
+    })?;
+    let merged = keep_masked(incoming.clone(), at(&document, section), section)
+        .map_err(|message| Refusal::Invalid(ConfigIssue::new("UNRESOLVED_MASK", message)))?;
+    put_at(&mut document, section, merged)
+        .map_err(|message| Refusal::Invalid(ConfigIssue::new("INVALID_SECTION", message)))?;
+    serde_norway::to_string(&document).map_err(|e| {
+        Refusal::Failed(ApiError::Internal {
+            message: format!("merged configuration could not be written: {e}"),
+        })
+    })
+}
+
+/// Check one section of the agent configuration file without writing it.
+///
+/// The section is merged into the file the way a write merges it and the
+/// result is put through the checks start-up runs, then dropped: nothing is
+/// staged, written or reloaded, whatever the answer. Allowed where writes
+/// are refused, since it changes nothing.
+#[utoipa::path(
+    post, path = "/api/v1/config/{section}/validate",
+    tag = "Operations",
+    params(
+        ("section" = String, Path, description = "Configuration key, dotted for a nested one"),
+    ),
+    request_body = ConfigSectionWrite,
+    responses(
+        (status = 200, description = "The configuration start-up would run with this section in place", body = ConfigValidity),
+        (status = 400, description = "Malformed section name", body = ErrorBody),
+        (status = 401, description = "Authentication required", body = ErrorBody),
+        (status = 403, description = "The caller may not write the configuration", body = ErrorBody),
+        (status = 404, description = "No section of the configuration has this name (`UNKNOWN_SECTION`)", body = ErrorBody),
+        (status = 409, description = "This agent was not started from a configuration file (`NO_CONFIG_FILE`)", body = ErrorBody),
+        (status = 422, description = "The section is refused; `error.errors` lists each reason (`INVALID_YAML`, `SECTION_MISSING`, `UNRESOLVED_MASK`, `INVALID_SECTION`, `INVALID_CONFIG`) with its `path`, `line` and `column` where known", body = ErrorBody),
+        (status = 500, description = "The file could not be read", body = ErrorBody),
+    ),
+    security(
+        ("bearer_auth" = []),
+        ("api_key" = []),
+    )
+)]
+pub async fn validate_config_section(
+    State(state): State<Arc<AppState>>,
+    Path(section): Path<String>,
+    Json(body): Json<ConfigSectionWrite>,
+) -> Result<Json<ConfigValidity>, ApiError> {
+    if !valid_section(&section) {
+        return Err(ApiError::BadRequest {
+            code: "INVALID_SECTION",
+            message: "malformed section name".to_string(),
+        });
+    }
+    if section_schema(config_schema(), &section).is_none() {
+        return Err(unknown_section(&section));
+    }
+    let Some(path) = state.config_path.as_deref() else {
+        return Err(ApiError::Conflict {
+            code: "NO_CONFIG_FILE",
+            message: "this agent was not started from a configuration file, so there is no \
+                      document to check a section in"
+                .to_string(),
+        });
+    };
+    let rendered = merge_section(FsPath::new(path), &section, &body.yaml)
+        .await
+        .map_err(Refusal::for_check)?;
+    let submitted = body.yaml;
+    tokio::task::spawn_blocking(move || check_document(&rendered, &section, &submitted))
+        .await
+        .map_err(|e| ApiError::Internal {
+            message: format!("config validation task failed: {e}"),
+        })?
+        .map(|()| Json(ConfigValidity { valid: true }))
+        .map_err(refused)
+}
+
+/// The JSON Schema of one section of the agent configuration.
+#[utoipa::path(
+    get, path = "/api/v1/config/{section}/schema",
+    tag = "Operations",
+    params(
+        ("section" = String, Path, description = "Configuration key, dotted for a nested one"),
+    ),
+    responses(
+        (status = 200, description = "JSON Schema (draft 2020-12) of the section, with the definitions it refers to under `$defs`; a section whose content the agent does not read is the schema that accepts anything", body = Object),
+        (status = 400, description = "Malformed section name", body = ErrorBody),
+        (status = 401, description = "Authentication required", body = ErrorBody),
+        (status = 404, description = "No section of the configuration has this name (`UNKNOWN_SECTION`)", body = ErrorBody),
+    ),
+    security(
+        ("bearer_auth" = []),
+        ("api_key" = []),
+    )
+)]
+pub async fn get_config_section_schema(
+    Path(section): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !valid_section(&section) {
+        return Err(ApiError::BadRequest {
+            code: "INVALID_SECTION",
+            message: "malformed section name".to_string(),
+        });
+    }
+    section_schema(config_schema(), &section)
+        .map(Json)
+        .ok_or_else(|| unknown_section(&section))
+}
+
+/// A section name that is well formed and names nothing.
+fn unknown_section(section: &str) -> ApiError {
+    ApiError::NotFound {
+        code: "UNKNOWN_SECTION",
+        message: format!("`{section}` is not a section of the configuration"),
+    }
+}
+
+/// The JSON Schema of the whole configuration file, generated once from the
+/// types the loader reads it into.
+pub fn config_schema() -> &'static serde_json::Value {
+    static SCHEMA: LazyLock<serde_json::Value> =
+        LazyLock::new(|| schemars::schema_for!(AgentConfig).to_value());
+    &SCHEMA
+}
+
+/// How deep a walk follows `$ref` and combinators before it gives up, well
+/// past the nesting of any configuration type.
+const SCHEMA_WALK_LIMIT: usize = 64;
+
+/// The schema of the dotted `section` inside the schema `root`, standing on
+/// its own: the definitions it refers to come with it under `$defs`.
+///
+/// `None` when a key on the way is not one the schema has. A node that says
+/// nothing about its content (`true`, or `{}`) accepts any key below it,
+/// since the loader reads such a value without looking inside it.
+pub fn section_schema(root: &serde_json::Value, section: &str) -> Option<serde_json::Value> {
+    let node = section
+        .split('.')
+        .try_fold(root, |node, key| schema_child(root, node, key, 0))?;
+    let mut out = match node {
+        serde_json::Value::Object(map) => map.clone(),
+        serde_json::Value::Bool(true) => serde_json::Map::new(),
+        _ => return None,
+    };
+    if let Some(dialect) = root.get("$schema") {
+        out.insert("$schema".to_string(), dialect.clone());
+    }
+    if let Some(defs) = root.get("$defs") {
+        out.insert("$defs".to_string(), defs.clone());
+    }
+    Some(serde_json::Value::Object(out))
+}
+
+/// The keywords that give a schema node a shape of its own; a node with none
+/// of them accepts anything.
+const SHAPED: [&str; 8] = [
+    "type",
+    "properties",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "enum",
+    "const",
+    "items",
+];
+
+/// The node a `$ref` into `$defs` stands for, followed to its end.
+fn schema_deref<'a>(
+    root: &'a serde_json::Value,
+    mut node: &'a serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    for _ in 0..SCHEMA_WALK_LIMIT {
+        let Some(reference) = node.get("$ref").and_then(serde_json::Value::as_str) else {
+            return Some(node);
+        };
+        let name = reference.strip_prefix("#/$defs/")?;
+        node = root.get("$defs")?.get(name)?;
+    }
+    None
+}
+
+/// The schema of `key` below `node`, through `$ref`, `anyOf`, `oneOf` and
+/// `allOf`, then a map's value schema.
+fn schema_child<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+    key: &str,
+    depth: usize,
+) -> Option<&'a serde_json::Value> {
+    if depth > SCHEMA_WALK_LIMIT {
+        return None;
+    }
+    let node = schema_deref(root, node)?;
+    let map = match node {
+        serde_json::Value::Bool(true) => return Some(node),
+        serde_json::Value::Object(map) => map,
+        _ => return None,
+    };
+    if let Some(found) = map.get("properties").and_then(|p| p.get(key)) {
+        return Some(found);
+    }
+    for combinator in ["anyOf", "oneOf", "allOf"] {
+        if let Some(serde_json::Value::Array(branches)) = map.get(combinator)
+            && let Some(found) = branches
+                .iter()
+                .find_map(|branch| schema_child(root, branch, key, depth + 1))
+        {
+            return Some(found);
+        }
+    }
+    match map.get("additionalProperties") {
+        Some(serde_json::Value::Bool(false)) => return None,
+        Some(value) => return Some(value),
+        None => {}
+    }
+    if SHAPED.iter().any(|word| map.contains_key(*word)) {
+        None
+    } else {
+        Some(node)
+    }
+}
+
+/// Run on `rendered` the checks start-up runs, and when it is refused, say
+/// where: the key the refusal is about, and its line and column in
+/// `submitted` when that key is inside `section`.
+///
+/// Compiles every rule regex: call it off the runtime.
+fn check_document(rendered: &str, section: &str, submitted: &str) -> Result<(), ConfigIssue> {
+    let Err(refusal) = validate_text(rendered) else {
+        return Ok(());
+    };
+    let (message, path) = match &refusal {
+        DocumentRefusal::Load(ConfigError::Yaml(_)) => {
+            // The loader's message places the error in the merged document,
+            // which the sender never saw; the path is asked of the same parse
+            // again, and the place is found in what was sent.
+            let path = serde_path_to_error::deserialize::<_, AgentConfig>(
+                serde_norway::Deserializer::from_str(rendered),
+            )
+            .err()
+            .map(|e| e.path().to_string());
+            (
+                format!(
+                    "configuration rejected: {}",
+                    without_place(&refusal.to_string())
+                ),
+                path,
+            )
+        }
+        DocumentRefusal::Load(
+            ConfigError::Validation { field, .. } | ConfigError::InvalidValue { field, .. },
+        ) => (
+            format!("configuration rejected: {refusal}"),
+            Some(field.clone()),
+        ),
+        _ => (format!("configuration rejected: {refusal}"), None),
+    };
+    let mut issue = ConfigIssue::new("INVALID_CONFIG", message);
+    if let Some(path) = path.filter(|p| is_config_path(p)) {
+        // The sender's text carries the section and nothing else, so a key
+        // outside it has no line there.
+        if path_steps(&path).starts_with(&path_steps(section))
+            && let Some((line, column)) = place_in(submitted, &path)
+        {
+            issue.line = Some(line);
+            issue.column = Some(column);
+        }
+        issue.path = Some(path);
+    }
+    Err(issue)
+}
+
+/// `message` without the ` at line N column M` the YAML parser ends it with.
+fn without_place(message: &str) -> &str {
+    message
+        .rfind(" at line ")
+        .filter(|&i| {
+            message[i + " at line ".len()..]
+                .split(" column ")
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map_or(message, |i| &message[..i])
+}
+
+/// Whether `path` starts at a key the configuration has, rather than at a
+/// name a check uses for the document as a whole.
+fn is_config_path(path: &str) -> bool {
+    matches!(
+        path_steps(path).first(),
+        Some(PathStep::Key(key))
+            if config_schema().get("properties").and_then(|p| p.get(key)).is_some()
+    )
+}
+
+/// One step of a path into a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathStep {
+    Key(String),
+    Index(usize),
+}
+
+/// The steps of a dotted path with list indices in brackets
+/// (`firewall.rules[2].action`), as far as they can be read: a `?`, which
+/// stands for a step a parser could not name, ends it.
+fn path_steps(path: &str) -> Vec<PathStep> {
+    let mut steps = Vec::new();
+    for part in path.split('.') {
+        let (key, mut indices) = part.split_once('[').unwrap_or((part, ""));
+        if key == "?" {
+            return steps;
+        }
+        if !key.is_empty() {
+            steps.push(PathStep::Key(key.to_string()));
+        }
+        while let Some((index, rest)) = indices.split_once(']') {
+            let Ok(index) = index.parse() else {
+                return steps;
+            };
+            steps.push(PathStep::Index(index));
+            indices = rest.strip_prefix('[').unwrap_or(rest);
+        }
+    }
+    steps
+}
+
+/// The 1-based line and column of the value at `path` in the YAML text
+/// `submitted`, or of the deepest node on the way to it the text holds.
+///
+/// `None` when the text is not YAML or holds nothing on the way.
+pub fn place_in(submitted: &str, path: &str) -> Option<(usize, usize)> {
+    let steps = path_steps(path);
+    if steps.is_empty() {
+        return None;
+    }
+    let deserializer = serde_norway::Deserializer::from_str(submitted);
+    let error = Seek { steps: &steps }.deserialize(deserializer).err()?;
+    error.location().map(|at| (at.line(), at.column()))
+}
+
+/// Walks a document down `steps` and fails where they end, so the parser
+/// stamps its own position on the failure.
+struct Seek<'a> {
+    steps: &'a [PathStep],
+}
+
+/// What a walk fails with once it is where it was sent.
+const ARRIVED: &str = "arrived";
+
+impl<'de> DeserializeSeed<'de> for Seek<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Seek<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a node of the document")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let Some((PathStep::Key(wanted), rest)) = self.steps.split_first() else {
+            return Err(de::Error::custom(ARRIVED));
+        };
+        while let Some(key) = map.next_key::<Value>()? {
+            let same = match &key {
+                Value::String(text) => text == wanted,
+                Value::Number(number) => number.to_string() == *wanted,
+                Value::Bool(flag) => flag.to_string() == *wanted,
+                _ => false,
+            };
+            if same {
+                return map.next_value_seed(Seek { steps: rest });
+            }
+            map.next_value::<IgnoredAny>()?;
+        }
+        Err(de::Error::custom(ARRIVED))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let Some((PathStep::Index(wanted), rest)) = self.steps.split_first() else {
+            return Err(de::Error::custom(ARRIVED));
+        };
+        for _ in 0..*wanted {
+            if seq.next_element::<IgnoredAny>()?.is_none() {
+                return Err(de::Error::custom(ARRIVED));
+            }
+        }
+        seq.next_element_seed(Seek { steps: rest })?;
+        Err(de::Error::custom(ARRIVED))
+    }
 }
 
 /// Stage, validate, and only then replace.
@@ -548,6 +996,145 @@ mod tests {
             refusal.contains("alerting.smtp.password"),
             "the refusal names the value: {refusal}",
         );
+    }
+
+    #[test]
+    fn a_path_reads_as_keys_and_list_indices() {
+        assert_eq!(
+            path_steps("firewall.rules[2].action"),
+            vec![
+                PathStep::Key("firewall".to_string()),
+                PathStep::Key("rules".to_string()),
+                PathStep::Index(2),
+                PathStep::Key("action".to_string()),
+            ]
+        );
+        assert_eq!(
+            path_steps("a[0][1]"),
+            vec![
+                PathStep::Key("a".to_string()),
+                PathStep::Index(0),
+                PathStep::Index(1),
+            ]
+        );
+        assert_eq!(
+            path_steps("ids.?.x"),
+            vec![PathStep::Key("ids".to_string())],
+            "a step the parser could not name ends the path"
+        );
+    }
+
+    #[test]
+    fn a_key_is_placed_at_its_value_in_the_text_sent() {
+        let text = "firewall:\n  rules:\n    - id: a\n      action: allow\n    - id: b\n      action: maybe\n";
+        assert_eq!(place_in(text, "firewall.rules[1].action"), Some((6, 15)));
+        assert_eq!(place_in(text, "firewall.rules[0]"), Some((3, 7)));
+    }
+
+    #[test]
+    fn a_key_the_text_does_not_hold_is_placed_at_the_deepest_node_it_does() {
+        let text = "firewall:\n  rules:\n    - id: a\n";
+        let (line, _) = place_in(text, "firewall.rules[0].action").expect("the item is there");
+        assert_eq!(line, 3);
+        let (line, _) = place_in(text, "firewall.rules[4]").expect("the list is there");
+        assert_eq!(line, 3);
+        assert_eq!(place_in("firewall: [", "firewall"), None, "not YAML");
+    }
+
+    #[test]
+    fn the_parser_place_is_cut_from_a_message_and_nothing_else_is() {
+        assert_eq!(
+            without_place("rules[0].priority: invalid type at line 12 column 17"),
+            "rules[0].priority: invalid type"
+        );
+        assert_eq!(
+            without_place("a rule at line of sight"),
+            "a rule at line of sight"
+        );
+    }
+
+    #[test]
+    fn a_section_schema_follows_references_options_and_maps() {
+        let root = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "fw": { "$ref": "#/$defs/Fw" },
+                "opt": { "anyOf": [{ "$ref": "#/$defs/Fw" }, { "type": "null" }] },
+                "named": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Fw" } },
+                "opaque": true,
+                "leaf": { "type": "string" }
+            },
+            "additionalProperties": false,
+            "$defs": {
+                "Fw": {
+                    "type": "object",
+                    "properties": { "rules": { "type": "array" } },
+                    "additionalProperties": false
+                }
+            }
+        });
+        let fw = section_schema(&root, "fw").expect("a key the root has");
+        assert_eq!(fw["$ref"], "#/$defs/Fw");
+        assert!(
+            fw["$defs"]["Fw"].is_object(),
+            "its definitions come with it"
+        );
+        assert_eq!(fw["$schema"], root["$schema"]);
+        assert!(section_schema(&root, "fw.rules").is_some());
+        assert!(section_schema(&root, "opt.rules").is_some());
+        assert!(section_schema(&root, "named.any_name.rules").is_some());
+        assert!(section_schema(&root, "opaque.anything.below").is_some());
+        assert!(section_schema(&root, "nothing").is_none());
+        assert!(section_schema(&root, "fw.nothing").is_none());
+        assert!(section_schema(&root, "leaf.below").is_none());
+    }
+
+    #[test]
+    fn the_configuration_schema_has_every_top_level_key_the_loader_reads() {
+        let schema = config_schema();
+        for key in ["agent", "firewall", "ids", "enterprise"] {
+            assert!(
+                section_schema(schema, key).is_some(),
+                "`{key}` is a section of the configuration"
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_start_up_accepts_is_not_refused_by_the_check() {
+        assert_eq!(
+            check_document(
+                "agent:\n  interfaces: [eth0]\n",
+                "agent",
+                "agent:\n  interfaces: [eth0]\n"
+            ),
+            Ok(())
+        );
+    }
+
+    /// The refusal is placed in what the sender wrote, not in the merged
+    /// document the parser read, which holds other sections above it.
+    #[test]
+    fn a_refusal_inside_the_section_is_placed_in_the_text_sent() {
+        let submitted =
+            "firewall:\n  rules:\n    - id: r1\n      priority: high\n      action: deny\n";
+        let rendered = format!("agent:\n  interfaces: [eth0]\n{submitted}");
+        let issue = check_document(&rendered, "firewall", submitted).expect_err("refused");
+        assert_eq!(issue.code, "INVALID_CONFIG");
+        assert_eq!(issue.path.as_deref(), Some("firewall.rules[0].priority"));
+        assert_eq!((issue.line, issue.column), (Some(4), Some(17)));
+    }
+
+    /// A check of the document as a whole can refuse a key the sender did
+    /// not send; it is named, and no line of the sent text is made up for it.
+    #[test]
+    fn a_refusal_outside_the_section_names_the_key_and_no_line() {
+        let rendered = "agent:\n  interfaces: [eth0]\nfirewall:\n  rules:\n    - id: r1\n      priority: high\n      action: deny\n";
+        let issue = check_document(rendered, "agent", "agent:\n  interfaces: [eth0]\n")
+            .expect_err("refused");
+        assert_eq!(issue.path.as_deref(), Some("firewall.rules[0].priority"));
+        assert_eq!((issue.line, issue.column), (None, None));
     }
 
     #[test]

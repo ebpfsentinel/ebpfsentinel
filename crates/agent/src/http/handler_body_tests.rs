@@ -741,3 +741,244 @@ async fn the_scrape_names_the_metrics_the_agent_recorded() {
         );
     }
 }
+
+// ── Configuration sections: check and schema ──────────────────────
+
+/// An agent started from a file holding `text`, readable by its owner only,
+/// as the loader requires.
+fn state_with_config_file(text: &str) -> (tempfile::TempDir, std::path::PathBuf, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.yaml");
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut state = base_state();
+    state.config_path = Some(Arc::from(path.to_string_lossy().as_ref()));
+    (dir, path, state)
+}
+
+const ON_DISK: &str = "agent:\n  interfaces: [eth0]\n";
+
+fn section_body(yaml: &str) -> String {
+    serde_json::json!({ "yaml": yaml }).to_string()
+}
+
+/// The names in `dir`, so a test can tell nothing was staged beside the file.
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_section_start_up_accepts_is_answered_valid_and_nothing_is_written() {
+    let (dir, path, state) = state_with_config_file(ON_DISK);
+    let router = router_of(state);
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/config/agent/validate",
+        &section_body("agent:\n  interfaces: [eth1]\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, serde_json::json!({ "valid": true }));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), ON_DISK);
+    assert_eq!(names_in(dir.path()), vec!["agent.yaml".to_string()]);
+}
+
+/// Writes are off on this agent (`agent.config_writes` is not `allowed`),
+/// and the check still answers: it changes nothing a write would.
+#[tokio::test]
+async fn a_check_is_answered_where_writes_are_refused() {
+    let (_dir, _path, state) = state_with_config_file(ON_DISK);
+    let router = router_of(state);
+    let (status, body) = call(
+        &router,
+        "PUT",
+        "/api/v1/config/agent",
+        &section_body("agent:\n  interfaces: [eth1]\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/config/agent/validate",
+        &section_body("agent:\n  interfaces: [eth1]\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_refused_section_names_the_key_with_its_line_and_column() {
+    let (dir, path, state) = state_with_config_file(ON_DISK);
+    let router = router_of(state);
+    let submitted = "firewall:\n  rules:\n    - id: r1\n      priority: high\n      action: deny\n";
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/config/firewall/validate",
+        &section_body(submitted),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_CONFIG");
+    let issue = &body["error"]["errors"][0];
+    assert_eq!(issue["code"], "INVALID_CONFIG");
+    assert_eq!(issue["path"], "firewall.rules[0].priority", "{issue}");
+    assert_eq!(issue["line"], 4, "{issue}");
+    assert_eq!(issue["column"], 17, "{issue}");
+    assert!(
+        !issue["message"].as_str().unwrap().contains(" at line "),
+        "the parser's place in the merged document is not the sender's: {issue}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), ON_DISK);
+    assert_eq!(names_in(dir.path()), vec!["agent.yaml".to_string()]);
+}
+
+#[tokio::test]
+async fn a_section_that_is_not_yaml_is_refused_at_its_line() {
+    let (_dir, _path, state) = state_with_config_file(ON_DISK);
+    let router = router_of(state);
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/config/firewall/validate",
+        &section_body("firewall:\n  rules: [\n    - id: r1\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let issue = &body["error"]["errors"][0];
+    assert_eq!(issue["code"], "INVALID_YAML");
+    assert!(issue["line"].as_u64().is_some(), "{issue}");
+}
+
+#[tokio::test]
+async fn a_section_the_configuration_does_not_have_is_not_found() {
+    let (_dir, _path, state) = state_with_config_file(ON_DISK);
+    let router = router_of(state);
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/config/no_such_section/validate",
+        &section_body("no_such_section: {}\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "UNKNOWN_SECTION");
+
+    let (status, body) = call(&router, "GET", "/api/v1/config/no_such_section/schema", "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "UNKNOWN_SECTION");
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/config/firewall.no_such_key/schema",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn a_check_with_no_file_to_check_in_is_a_conflict() {
+    let router = router_of(base_state());
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/config/agent/validate",
+        &section_body("agent:\n  interfaces: [eth1]\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "NO_CONFIG_FILE");
+}
+
+#[tokio::test]
+async fn the_schema_of_a_section_stands_on_its_own() {
+    let router = router_of(base_state());
+    let (status, body) = call(&router, "GET", "/api/v1/config/firewall/schema", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let node = body["$ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+        .map_or(&body, |name| &body["$defs"][name]);
+    assert!(
+        node["properties"]["rules"].is_object(),
+        "the section's keys are in the schema, through its definitions: {body}"
+    );
+    assert!(body["$schema"].is_string());
+
+    let (status, body) = call(&router, "GET", "/api/v1/config/firewall.rules/schema", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The community agent reads the enterprise block as an opaque value, so
+    // anything below it is a section whose schema accepts anything.
+    let (status, _) = call(
+        &router,
+        "GET",
+        "/api/v1/config/enterprise.anything/schema",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Hands every token the role it was built with.
+struct RoleProvider(&'static str);
+
+#[async_trait::async_trait]
+impl ports::secondary::auth_provider::AuthProvider for RoleProvider {
+    async fn validate_token(
+        &self,
+        _token: &str,
+    ) -> Result<domain::auth::entity::JwtClaims, domain::auth::error::AuthError> {
+        Ok(domain::auth::entity::JwtClaims {
+            sub: "test-user".to_string(),
+            exp: 9_999_999_999,
+            iat: 0,
+            iss: None,
+            aud: None,
+            role: Some(self.0.to_string()),
+            namespaces: None,
+            tenant_id: None,
+            roles: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_check_needs_the_role_a_write_needs_and_the_schema_is_a_read() {
+    let (dir, path, state) = state_with_config_file(ON_DISK);
+    let router = router_of(state.with_auth_provider(Arc::new(RoleProvider("operator")), false));
+    let mut req = request(
+        "POST",
+        "/api/v1/config/agent/validate",
+        &section_body("agent:\n  interfaces: [eth1]\n"),
+    );
+    req.headers_mut()
+        .insert("authorization", "Bearer token".parse().unwrap());
+    let (status, bytes) = send(&router, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "INSUFFICIENT_ROLE");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), ON_DISK);
+    assert_eq!(names_in(dir.path()), vec!["agent.yaml".to_string()]);
+
+    let viewer =
+        router_of(base_state().with_auth_provider(Arc::new(RoleProvider("viewer")), false));
+    let mut req = request("GET", "/api/v1/config/firewall/schema", "");
+    req.headers_mut()
+        .insert("authorization", "Bearer token".parse().unwrap());
+    let (status, _) = send(&viewer, req).await;
+    assert_eq!(status, StatusCode::OK);
+}

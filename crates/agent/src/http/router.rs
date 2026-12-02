@@ -62,7 +62,9 @@ use super::alert_handler::{
 use super::alias_handler::{alias_status, set_external_alias_content};
 use super::audit_handler::{list_audit_logs, rule_history};
 use super::capture_handler::{list_captures, start_capture, stop_capture};
-use super::config_handler::put_config_section;
+use super::config_handler::{
+    get_config_section_schema, put_config_section, validate_config_section,
+};
 use super::conntrack_handler::{
     conntrack_events, conntrack_status, flush_connections, list_connections,
 };
@@ -315,6 +317,10 @@ pub fn build_router(
             .route("/api/v1/audit/logs", get(list_audit_logs))
             .route("/api/v1/audit/rules/{id}/history", get(rule_history))
             .route("/api/v1/config", get(get_config))
+            .route(
+                "/api/v1/config/{section}/schema",
+                get(get_config_section_schema),
+            )
             .route("/api/v1/ebpf/status", get(get_ebpf_status))
             .route("/api/v1/ebpf/kernel-features", get(get_kernel_features))
             .route("/api/v1/ebpf/coverage", get(get_ebpf_coverage))
@@ -425,6 +431,10 @@ pub fn build_router(
             .route("/api/v1/config/reload", post(reload_config))
             .route("/api/v1/agent/stop", post(stop_agent))
             .route("/api/v1/config/{section}", put(put_config_section))
+            .route(
+                "/api/v1/config/{section}/validate",
+                post(validate_config_section),
+            )
             .route("/api/v1/conntrack/flush", post(flush_connections))
             .route("/api/v1/dns/cache", delete(flush_dns_cache))
             .route("/api/v1/domains/blocklist", post(add_to_blocklist))
@@ -559,6 +569,15 @@ fn is_policy_write(path: &str) -> bool {
     !NOT_POLICY_WRITES
         .iter()
         .any(|prefix| path == prefix.trim_end_matches('/') || path.starts_with(prefix))
+        && !is_config_check(path)
+}
+
+/// Whether `path` is the check of a configuration section, which writes
+/// nothing whatever it answers.
+fn is_config_check(path: &str) -> bool {
+    path.strip_prefix("/api/v1/config/")
+        .and_then(|rest| rest.strip_suffix("/validate"))
+        .is_some_and(|section| !section.is_empty() && !section.contains('/'))
 }
 
 /// Count every policy write the API accepted, so whoever wrote the document
@@ -1178,6 +1197,7 @@ mod tests {
         assert!(is_policy_write("/api/v1/config/firewall"));
         assert!(is_policy_write("/api/v1/ips/blacklist"));
         assert!(!is_policy_write("/api/v1/config/reload"));
+        assert!(!is_policy_write("/api/v1/config/firewall/validate"));
         assert!(!is_policy_write("/api/v1/captures/manual"));
         assert!(!is_policy_write("/api/v1/alerts/a-1/triage"));
         assert!(!is_policy_write("/api/v1/lb/vips/grant"));

@@ -144,6 +144,8 @@ use super::zone_handler;
         // Ops
         ops_handler::reload_config,
         config_handler::put_config_section,
+        config_handler::validate_config_section,
+        config_handler::get_config_section_schema,
         ops_handler::get_config,
         ops_handler::get_ebpf_status,
         ops_handler::get_kernel_features,
@@ -258,6 +260,7 @@ use super::zone_handler;
         // Error
         error::ErrorBody,
         error::ErrorDetail,
+        error::ConfigIssue,
         // Health
         health_handler::HealthResponse,
         health_handler::ReadyResponse,
@@ -371,6 +374,7 @@ use super::zone_handler;
         agent_handler::StopRequest,
         agent_handler::StopResponse,
         config_handler::ConfigSectionWrite,
+        config_handler::ConfigValidity,
         ops_handler::AttachBlockEntry,
         ops_handler::EbpfStatusResponse,
         ops_handler::ProgramStatus,

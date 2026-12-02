@@ -78,6 +78,13 @@ pub const WRITE_ROLES: &[(&str, &str, WriteRole)] = &[
     ("POST", "/api/v1/config/reload", WriteRole::Admin),
     ("POST", "/api/v1/agent/stop", WriteRole::Admin),
     ("PUT", "/api/v1/config/{section}", WriteRole::Admin),
+    // Writes nothing, and runs the whole start-up check on the caller's
+    // document: the cost is the write's, and so is the role.
+    (
+        "POST",
+        "/api/v1/config/{section}/validate",
+        WriteRole::Admin,
+    ),
     ("POST", "/api/v1/conntrack/flush", WriteRole::Admin),
     ("POST", "/api/v1/routing/gateways", WriteRole::Admin),
     ("DELETE", "/api/v1/routing/gateways/{id}", WriteRole::Admin),
@@ -283,6 +290,22 @@ mod tests {
         assert_eq!(
             write_role("PATCH", "/api/v1/alerts/{id}/triage"),
             WriteRole::Operator
+        );
+    }
+
+    #[test]
+    fn checking_a_configuration_section_needs_the_role_writing_it_needs() {
+        assert_eq!(
+            write_role("POST", "/api/v1/config/{section}/validate"),
+            write_role("PUT", "/api/v1/config/{section}"),
+        );
+        let operator = make_claims(Some("operator"), None);
+        assert!(
+            require_write_role(
+                &operator,
+                write_role("POST", "/api/v1/config/{section}/validate")
+            )
+            .is_err()
         );
     }
 

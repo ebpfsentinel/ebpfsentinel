@@ -153,6 +153,7 @@ pub const WRITE_LIFETIMES: &[(&str, &str, Lifetime)] = &[
     ("POST", "/api/v1/config/reload", Lifetime::None),
     ("POST", "/api/v1/agent/stop", Lifetime::None),
     ("PUT", "/api/v1/config/{section}", Lifetime::ConfigFile),
+    ("POST", "/api/v1/config/{section}/validate", Lifetime::None),
     ("POST", "/api/v1/conntrack/flush", Lifetime::None),
     ("DELETE", "/api/v1/dns/cache", Lifetime::None),
     // A reload rereads only whether the DNS block is on, so the blocklist
