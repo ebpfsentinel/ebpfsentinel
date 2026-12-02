@@ -94,7 +94,9 @@ impl DlpScopeMode {
 }
 
 /// Whether a selector brings a workload into scope or takes it out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DlpScopeAction {
     /// Read this workload's plaintext. The default, because a selector list

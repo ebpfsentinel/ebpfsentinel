@@ -404,7 +404,9 @@ impl ClusterIpConfig {
 }
 
 /// What the agent does with the cluster's `NetworkPolicy` objects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkPolicyMode {
     /// Not read.

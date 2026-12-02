@@ -112,8 +112,7 @@ impl RawValue {
 /// `kill_process` stops the process behind the event through the same kill
 /// the process detections and an IPS rule ask for.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
-    schemars::JsonSchema,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum HostRuleAction {

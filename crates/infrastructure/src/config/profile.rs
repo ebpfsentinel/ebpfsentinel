@@ -16,7 +16,9 @@ use super::common::ConfigError;
 /// link the host side refused are visible. It runs beside a node agent, never
 /// instead of one, so everything that belongs to the node is refused rather
 /// than silently loaded twice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProfile {
     #[default]

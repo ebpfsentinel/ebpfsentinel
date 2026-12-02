@@ -135,7 +135,9 @@ pub struct OidcConfig {
 /// `RS256` (legacy default) verifies with an RSA-2048+ public key.
 /// `EdDSA` verifies with an Ed25519 public key - required for the
 /// dashboard's short-lived per-tenant tokens with JWKS rotation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "PascalCase")]
 pub enum JwtAlgorithm {
     /// RSA + SHA-256 (legacy). Requires `public_key_path` to point at
