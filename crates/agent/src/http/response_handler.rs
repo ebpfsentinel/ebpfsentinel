@@ -12,6 +12,7 @@ use domain::audit::entity::AuditAction;
 use domain::common::entity::RuleId;
 use domain::firewall::entity::IpCidr;
 use domain::ratelimit::entity::{RateLimitAction, RateLimitAlgorithm, RateLimitPolicy};
+use domain::response::engine::ResponseEngine;
 use domain::response::entity::{ResponseAction, ResponseActionType};
 use ports::secondary::mitigation_store::MitigationStore;
 use serde::{Deserialize, Serialize};
@@ -117,7 +118,7 @@ pub async fn create_response_action(
         .try_into()
         .unwrap_or(u64::MAX);
 
-    let id = format!("resp-{}", now_ns / 1_000_000); // ms-precision ID
+    let id = response_id();
     let rule_id = format!("response-{id}");
 
     let action = ResponseAction {
@@ -149,25 +150,15 @@ pub async fn create_response_action(
         });
     }
 
-    enforce(
+    record_then_enforce(
+        response_engine,
+        state.mitigation_store.as_ref(),
         &state.ips_service,
         &state.ratelimit_service,
         &action,
         target,
     )
     .await?;
-
-    {
-        let mut engine = response_engine.write().await;
-        engine
-            .add(action.clone())
-            .map_err(|e| ApiError::BadRequest {
-                code: "INVALID_REQUEST",
-                message: e,
-            })?;
-    }
-
-    write_down(state.mitigation_store.as_ref(), &action);
 
     state.audit_service.record_response_action(
         AuditAction::RuleAdded,
@@ -287,12 +278,52 @@ pub async fn revoke_response_action(
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+/// A response identifier: time-ordered, so a list sorts by creation, and
+/// random below the millisecond, so two writes in the same millisecond never
+/// share one.
+fn response_id() -> String {
+    format!("resp-{}", uuid::Uuid::now_v7())
+}
+
+/// Record a response, write it down, then install its effect.
+///
+/// The record comes first so that a datapath effect never exists without
+/// one: a crash between the two leaves a record the restart reinstates or
+/// the sweeper lifts, never a block or a bucket nobody lists. When the
+/// datapath refuses, the record is taken back out and the refusal returned,
+/// because a response the kernel does not hold did not happen.
+async fn record_then_enforce(
+    response_engine: &RwLock<ResponseEngine>,
+    store: Option<&Arc<dyn MitigationStore>>,
+    ips_service: &ArcSwap<IpsAppService>,
+    ratelimit_service: &RwLock<RateLimitAppService>,
+    action: &ResponseAction,
+    target: IpAddr,
+) -> Result<(), ApiError> {
+    response_engine
+        .write()
+        .await
+        .add(action.clone())
+        .map_err(|e| ApiError::BadRequest {
+            code: "INVALID_REQUEST",
+            message: e,
+        })?;
+    write_down(store, action);
+    if let Err(e) = enforce(ips_service, ratelimit_service, action, target).await {
+        response_engine.write().await.remove(&action.id);
+        forget(store, &action.id);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Apply a response to the data plane.
 ///
 /// A block goes to the IPS blacklist, which drops the source and expires the
 /// entry on its own clock. A throttle installs a per-source token bucket in
 /// the XDP rate limiter, keyed by the target host in either family, which
 /// holds no expiry of its own: the sweeper lifts it when the TTL elapses.
+/// The bucket is a containment, so a configuration reload keeps it.
 async fn enforce(
     ips_service: &ArcSwap<IpsAppService>,
     ratelimit_service: &RwLock<RateLimitAppService>,
@@ -318,10 +349,11 @@ async fn enforce(
                     message,
                 })?;
             let mut rl = ratelimit_service.write().await;
-            rl.add_policy(policy).map_err(|e| ApiError::BadRequest {
-                code: "ENFORCEMENT_FAILED",
-                message: format!("throttling {target} failed: {e}"),
-            })
+            rl.add_containment(policy)
+                .map_err(|e| ApiError::BadRequest {
+                    code: "ENFORCEMENT_FAILED",
+                    message: format!("throttling {target} failed: {e}"),
+                })
         }
     }
 }
@@ -390,7 +422,7 @@ pub(crate) async fn restore(
         ResponseActionType::ThrottleIp => {
             let policy = throttle_policy(action, target)?;
             let mut rl = ratelimit_service.write().await;
-            rl.add_policy(policy)
+            rl.add_containment(policy)
                 .map_err(|e| format!("throttling {target} failed: {e}"))
         }
     }
@@ -431,7 +463,9 @@ pub(crate) fn forget(store: Option<&Arc<dyn MitigationStore>>, id: &str) {
 ///
 /// Called on an early revoke and when the sweeper finds an elapsed TTL. A
 /// blacklist entry may already have expired itself, and a throttle may have
-/// been removed by a config reload, so a missing entry is not an error.
+/// been deleted through the rate-limit API or replaced by a configuration
+/// policy carrying its identifier, which is left in place, so a missing
+/// entry is not an error.
 pub(crate) async fn withdraw(
     ips_service: &ArcSwap<IpsAppService>,
     ratelimit_service: &RwLock<RateLimitAppService>,
@@ -448,8 +482,14 @@ pub(crate) async fn withdraw(
         }
         ResponseActionType::ThrottleIp => {
             let mut rl = ratelimit_service.write().await;
-            if let Err(e) = rl.remove_policy(&RuleId(action.rule_id.clone())) {
-                tracing::debug!(rule_id = %action.rule_id, error = %e, "response: throttle entry already gone");
+            match rl.remove_containment(&RuleId(action.rule_id.clone())) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(rule_id = %action.rule_id, "response: throttle entry already gone");
+                }
+                Err(e) => {
+                    tracing::warn!(rule_id = %action.rule_id, error = %e, "response: throttle entry not lifted");
+                }
             }
         }
     }
@@ -637,6 +677,126 @@ mod tests {
         }
 
         withdraw(&ips, &rl, &action).await;
+        assert_eq!(rl.read().await.policies().len(), 0);
+    }
+
+    #[test]
+    fn two_responses_in_one_millisecond_never_share_an_id() {
+        let ids: std::collections::HashSet<String> = (0..2048).map(|_| response_id()).collect();
+        assert_eq!(ids.len(), 2048);
+        assert!(ids.iter().all(|id| id.starts_with("resp-")));
+    }
+
+    #[tokio::test]
+    async fn a_manual_throttle_survives_a_configuration_reload_until_withdrawn() {
+        let (ips, rl) = services();
+        let action = action(ResponseActionType::ThrottleIp, "1.2.3.4", Some(500));
+
+        enforce(&ips, &rl, &action, "1.2.3.4".parse().unwrap())
+            .await
+            .unwrap();
+        rl.write().await.reload_policies(Vec::new()).unwrap();
+        {
+            let guard = rl.read().await;
+            assert_eq!(guard.policies().len(), 1);
+            assert_eq!(guard.policies()[0].id.0, action.rule_id);
+        }
+
+        withdraw(&ips, &rl, &action).await;
+        assert_eq!(rl.read().await.policies().len(), 0);
+    }
+
+    /// Keeps what was written down, so a test reads the store as a restart
+    /// would.
+    #[derive(Default)]
+    struct WrittenDown(std::sync::Mutex<Vec<String>>);
+
+    impl MitigationStore for WrittenDown {
+        fn save_block(
+            &self,
+            _block: &domain::ips::entity::PersistedBlock,
+        ) -> Result<(), domain::common::error::DomainError> {
+            Ok(())
+        }
+        fn remove_block(&self, _ip: IpAddr) -> Result<(), domain::common::error::DomainError> {
+            Ok(())
+        }
+        fn clear_blocks(&self) -> Result<(), domain::common::error::DomainError> {
+            Ok(())
+        }
+        fn load_blocks(
+            &self,
+        ) -> Result<Vec<domain::ips::entity::PersistedBlock>, domain::common::error::DomainError>
+        {
+            Ok(Vec::new())
+        }
+        fn save_action(
+            &self,
+            action: &ResponseAction,
+        ) -> Result<(), domain::common::error::DomainError> {
+            self.0.lock().expect("lock").push(action.id.clone());
+            Ok(())
+        }
+        fn remove_action(&self, id: &str) -> Result<(), domain::common::error::DomainError> {
+            self.0.lock().expect("lock").retain(|kept| kept != id);
+            Ok(())
+        }
+        fn load_actions(&self) -> Result<Vec<ResponseAction>, domain::common::error::DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_is_recorded_and_written_down_with_its_effect() {
+        let (ips, rl) = services();
+        let engine = RwLock::new(ResponseEngine::new(86_400));
+        let written = Arc::new(WrittenDown::default());
+        let store: Arc<dyn MitigationStore> = written.clone();
+        let action = action(ResponseActionType::ThrottleIp, "1.2.3.4", Some(500));
+
+        record_then_enforce(
+            &engine,
+            Some(&store),
+            &ips,
+            &rl,
+            &action,
+            "1.2.3.4".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(engine.read().await.get(&action.id).is_some());
+        assert_eq!(*written.0.lock().expect("lock"), vec![action.id.clone()]);
+        assert!(
+            rl.read()
+                .await
+                .is_containment(&RuleId(action.rule_id.clone()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_effect_leaves_no_record_behind() {
+        let (ips, rl) = services();
+        let engine = RwLock::new(ResponseEngine::new(86_400));
+        let written = Arc::new(WrittenDown::default());
+        let store: Arc<dyn MitigationStore> = written.clone();
+        // No rate: the rate limiter refuses the bucket after the record exists.
+        let action = action(ResponseActionType::ThrottleIp, "1.2.3.4", None);
+
+        let err = record_then_enforce(
+            &engine,
+            Some(&store),
+            &ips,
+            &rl,
+            &action,
+            "1.2.3.4".parse().unwrap(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(format!("{err:?}").contains("rate_pps"));
+        assert!(engine.read().await.get(&action.id).is_none());
+        assert!(written.0.lock().expect("lock").is_empty());
         assert_eq!(rl.read().await.policies().len(), 0);
     }
 

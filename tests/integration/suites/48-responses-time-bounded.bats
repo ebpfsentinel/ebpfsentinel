@@ -229,3 +229,78 @@ teardown_file() {
         return 1
     }
 }
+
+# ── A throttle outlives a configuration reload ─────────────────────
+
+# _rl_dropped - the xdp-ratelimit drop counter, 0 while it has no line.
+_rl_dropped() {
+    local value
+    value="$(ebpf_counter RATELIMIT_METRICS dropped)"
+    echo "${value:-0}"
+}
+
+# _flood_host_from_ns - 300 UDP datagrams to the host, back to back, from the
+# namespace address the throttle names.
+_flood_host_from_ns() {
+    ip netns exec "${EBPF_TEST_NS}" python3 - "${EBPF_HOST_IP}" <<'PY' || true
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(300):
+    try:
+        s.sendto(b"RESPONSE-THROTTLE", (sys.argv[1], 65530))
+    except OSError:
+        pass
+PY
+}
+
+@test "a throttle response still drops in the kernel after a configuration reload" {
+    require_tool python3
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        env_skip "the flood is sent from the local namespace"
+    fi
+    wait_for_ebpf_counters RATELIMIT_METRICS
+
+    local id
+    id="$(create_response throttle_ip "${EBPF_NS_IP}" 120s 5)"
+    [ -n "${id}" ] || {
+        echo "throttle not created (HTTP ${HTTP_STATUS:-?})" >&2
+        return 1
+    }
+
+    local body
+    body="$(api_post /api/v1/config/reload '{}' --max-time 30)"
+    _load_http_status
+    [ "$HTTP_STATUS" = "200" ] || {
+        echo "reload refused (${HTTP_STATUS}): ${body}" >&2
+        revoke_response "${id}" >/dev/null 2>&1 || true
+        return 1
+    }
+
+    [ "$(response_present "${id}")" = "1" ] || {
+        echo "the throttle left the response list on reload" >&2
+        return 1
+    }
+    api_get /api/v1/ratelimit/rules | jq -e --arg rule "response-${id}" '
+        [(if type == "array" then . else (.rules // []) end)[] | select(.id == $rule)]
+        | length == 1
+    ' >/dev/null || {
+        echo "the throttle's bucket left the rate limiter on reload" >&2
+        api_get /api/v1/ratelimit/rules >&2 || true
+        revoke_response "${id}" >/dev/null 2>&1 || true
+        return 1
+    }
+
+    # Rate 5 and burst 5 let a handful of 300 back-to-back
+    # datagrams through; the rest is the kernel still holding the bucket.
+    local before after
+    before="$(_rl_dropped)"
+    _flood_host_from_ns
+    after="$(ebpf_counter_above RATELIMIT_METRICS dropped "$((before + 200))")"
+    revoke_response "${id}" >/dev/null 2>&1 || true
+
+    [ $((after - before)) -ge 200 ] || {
+        echo "after the reload the throttle dropped $((after - before)) of 300 (before ${before}, after ${after})" >&2
+        dump_ebpf_counters RATELIMIT_METRICS >&2
+        return 1
+    }
+}

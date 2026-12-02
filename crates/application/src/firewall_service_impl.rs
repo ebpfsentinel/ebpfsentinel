@@ -12,6 +12,7 @@ use domain::firewall::origin::{RuleOrigin, merge_on_reload};
 use domain::firewall::shadow::{
     ShadowCounters, ShadowFlow, ShadowReading, ShadowReport, ShadowVerdict,
 };
+use domain::response::enforcement::Enforcement;
 
 use domain::firewall::entity::IpNetwork;
 use ebpf_common::firewall::{
@@ -426,6 +427,30 @@ impl FirewallAppService {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         tracing::info!(enabled, "firewall service toggled");
+    }
+
+    /// Whether a deny rule written now is enforced by the datapath.
+    ///
+    /// With the firewall off or no program loaded there is no array for the
+    /// rule to go into, and in alert mode a deny is installed as a log. The
+    /// reason names the setting that would make it enforce.
+    pub fn enforcement(&self) -> Enforcement {
+        if !self.enabled {
+            return Enforcement::inert(
+                "firewall.enabled is false: a deny rule has no datapath to go into; set firewall.enabled: true",
+            );
+        }
+        if self.mode == DomainMode::Alert {
+            return Enforcement::inert(
+                "firewall.mode is alert: a deny rule only logs what it matches; set firewall.mode: block",
+            );
+        }
+        if self.map_port.is_none() {
+            return Enforcement::inert(
+                "the xdp-firewall program is not loaded on this host, so a deny rule reaches no datapath",
+            );
+        }
+        Enforcement::Enforces
     }
 
     /// Set the eBPF map port for kernel map synchronisation.
@@ -1572,6 +1597,30 @@ mod tests {
         fn set_source_limits(&mut self, enforced: bool) {
             *self.source_limits.lock().unwrap() = Some(enforced);
         }
+    }
+
+    #[test]
+    fn a_deny_enforces_only_enabled_in_block_mode_with_a_program_loaded() {
+        let mut svc = make_service();
+        svc.set_mode(DomainMode::Block);
+        let inert = svc.enforcement();
+        assert!(inert.reason().is_some_and(|r| r.contains("xdp-firewall")));
+
+        svc.set_map_port(Box::new(RecordingMap::default()));
+        assert_eq!(svc.enforcement(), Enforcement::Enforces);
+
+        svc.set_mode(DomainMode::Alert);
+        let inert = svc.enforcement();
+        assert!(inert.reason().is_some_and(|r| r.contains("firewall.mode")));
+
+        svc.set_mode(DomainMode::Block);
+        svc.set_enabled(false);
+        let inert = svc.enforcement();
+        assert!(
+            inert
+                .reason()
+                .is_some_and(|r| r.contains("firewall.enabled"))
+        );
     }
 
     #[test]

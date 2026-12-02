@@ -43,6 +43,14 @@ impl ResponseEngine {
         Some(action.clone())
     }
 
+    /// Take an action out of the store, as if it had never been added.
+    ///
+    /// For a record written before its datapath effect, when that effect
+    /// was then refused: the action did not happen, so nothing lists it.
+    pub fn remove(&mut self, id: &str) -> Option<ResponseAction> {
+        self.actions.remove(id)
+    }
+
     /// List all actions (active and expired).
     pub fn list(&self) -> Vec<&ResponseAction> {
         self.actions.values().collect()
@@ -132,6 +140,16 @@ mod tests {
         assert!(engine.get("a1").unwrap().revoked);
         // Second revoke returns None
         assert!(engine.revoke("a1").is_none());
+    }
+
+    #[test]
+    fn remove_forgets_an_action() {
+        let mut engine = ResponseEngine::new(86400);
+        let now = 1_000_000_000_000u64;
+        engine.add(make_action("a1", 3600, now)).unwrap();
+        assert_eq!(engine.remove("a1").map(|a| a.id), Some("a1".to_string()));
+        assert!(engine.get("a1").is_none());
+        assert!(engine.remove("a1").is_none());
     }
 
     #[test]

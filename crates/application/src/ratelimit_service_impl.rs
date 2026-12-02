@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use domain::common::entity::RuleId;
@@ -5,6 +6,7 @@ use domain::common::error::DomainError;
 use domain::firewall::entity::IpNetwork;
 use domain::ratelimit::engine::RateLimitEngine;
 use domain::ratelimit::entity::{CountryTierConfig, RateLimitPolicy};
+use domain::response::enforcement::Enforcement;
 use ports::secondary::alias_resolution_port::AliasResolutionPort;
 use ports::secondary::geoip_port::GeoIpPort;
 use ports::secondary::metrics_port::MetricsPort;
@@ -26,6 +28,10 @@ pub struct RateLimitAppService {
     default_rate: u64,
     default_burst: u64,
     default_algorithm: u8,
+    /// The buckets a response installed, which a configuration reload keeps
+    /// beside the file's policies and only their owner lifts, at expiry or
+    /// on revoke. Every other policy came from the file or the API.
+    containment_ids: HashSet<RuleId>,
 }
 
 impl RateLimitAppService {
@@ -41,6 +47,7 @@ impl RateLimitAppService {
             default_rate: 0,
             default_burst: 0,
             default_algorithm: 0,
+            containment_ids: HashSet::new(),
         }
     }
 
@@ -143,13 +150,53 @@ impl RateLimitAppService {
         self.default_algorithm = algorithm;
     }
 
-    /// Reload all policies atomically.
+    /// Reload the policies the configuration gives, keeping every containment
+    /// bucket beside them.
+    ///
+    /// The file's policies replace every other policy. A containment bucket
+    /// stays, unless the file now names a policy with the same identifier:
+    /// the file's policy is installed and the bucket is forgotten, because the
+    /// file is what the next restart runs. A bucket kept here is still lifted
+    /// by its owner when it expires.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine refuses the merged set, in which case
+    /// the policies in force and the containment buckets are unchanged.
     pub fn reload_policies(&mut self, policies: Vec<RateLimitPolicy>) -> Result<(), DomainError> {
         let count = policies.len();
-        self.engine.reload(policies)?;
+        let mut merged = policies;
+        let from_file = merged.len();
+        let mut kept = HashSet::new();
+        let mut superseded = Vec::new();
+        for held in self
+            .engine
+            .policies()
+            .iter()
+            .filter(|p| self.containment_ids.contains(&p.id))
+        {
+            if merged[..from_file].iter().any(|p| p.id == held.id) {
+                superseded.push(held.id.clone());
+            } else {
+                kept.insert(held.id.clone());
+                merged.push(held.clone());
+            }
+        }
+        self.engine.reload(merged)?;
+        for id in &superseded {
+            tracing::warn!(
+                id = id.0,
+                "containment bucket replaced by the configuration policy with the same id"
+            );
+        }
+        self.containment_ids = kept;
         self.sync_ebpf_maps();
         self.update_metrics();
-        tracing::info!(count, "rate limit policies reloaded");
+        tracing::info!(
+            count,
+            containment = self.containment_ids.len(),
+            "rate limit policies reloaded"
+        );
         Ok(())
     }
 
@@ -161,9 +208,46 @@ impl RateLimitAppService {
         Ok(())
     }
 
-    /// Remove a policy by ID.
+    /// Install a containment bucket: a policy a response wrote, which a
+    /// configuration reload keeps beside the file's policies until its owner
+    /// lifts it through [`Self::remove_containment`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the policy is invalid or its identifier is
+    /// already taken, in which case nothing is installed.
+    pub fn add_containment(&mut self, policy: RateLimitPolicy) -> Result<(), DomainError> {
+        let id = policy.id.clone();
+        self.add_policy(policy)?;
+        self.containment_ids.insert(id);
+        Ok(())
+    }
+
+    /// Lift a containment bucket. Answers whether one was lifted: `false`
+    /// when no containment bucket carries `id`, because it is already gone or
+    /// a configuration policy took its identifier, which this call leaves in
+    /// place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine refuses the removal.
+    pub fn remove_containment(&mut self, id: &RuleId) -> Result<bool, DomainError> {
+        if !self.containment_ids.contains(id) {
+            return Ok(false);
+        }
+        self.remove_policy(id)?;
+        Ok(true)
+    }
+
+    /// Whether `id` names a bucket a response installed.
+    pub fn is_containment(&self, id: &RuleId) -> bool {
+        self.containment_ids.contains(id)
+    }
+
+    /// Remove a policy by ID, whoever wrote it.
     pub fn remove_policy(&mut self, id: &RuleId) -> Result<(), DomainError> {
         self.engine.remove_policy(id)?;
+        self.containment_ids.remove(id);
         self.sync_ebpf_maps();
         self.update_metrics();
         Ok(())
@@ -188,6 +272,25 @@ impl RateLimitAppService {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         tracing::info!(enabled, "rate limit service toggled");
+    }
+
+    /// Whether a policy written now is metered by the XDP rate limiter.
+    ///
+    /// With the rate limiter off or its program not loaded, a bucket is kept
+    /// in memory and nothing drops. The reason names the setting that would
+    /// make it enforce.
+    pub fn enforcement(&self) -> Enforcement {
+        if !self.enabled {
+            return Enforcement::inert(
+                "ratelimit.enabled is false: a bucket is kept, not metered; set ratelimit.enabled: true",
+            );
+        }
+        if self.map_port.is_none() {
+            return Enforcement::inert(
+                "the xdp-ratelimit program is not loaded on this host, so a bucket reaches no datapath",
+            );
+        }
+        Enforcement::Enforces
     }
 
     /// Full-reload sync: push all engine policies to the eBPF config map.
@@ -287,6 +390,149 @@ mod tests {
         // Sorted by ID
         assert_eq!(policies[0].id.0, "rl-001");
         assert_eq!(policies[1].id.0, "rl-002");
+    }
+
+    /// Keeps the identifiers of the last full sync, so a test reads what the
+    /// kernel map would hold rather than what the engine lists.
+    #[derive(Clone, Default)]
+    struct SyncedIds(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl SyncedIds {
+        fn ids(&self) -> Vec<String> {
+            self.0.lock().expect("lock").clone()
+        }
+    }
+
+    impl RateLimitMapPort for SyncedIds {
+        fn load_policies(
+            &mut self,
+            policies: &[RateLimitPolicy],
+            _default_rate: u64,
+            _default_burst: u64,
+            _default_algorithm: u8,
+        ) -> Result<(), DomainError> {
+            *self.0.lock().expect("lock") = policies.iter().map(|p| p.id.0.clone()).collect();
+            Ok(())
+        }
+
+        fn upsert_tenant_config(
+            &mut self,
+            _key: ebpf_common::ratelimit::RateLimitKey,
+            _config: ebpf_common::ratelimit::RateLimitConfig,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn remove_tenant_config(
+            &mut self,
+            _key: ebpf_common::ratelimit::RateLimitKey,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn clear_config(&mut self) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn config_count(&self) -> Result<usize, DomainError> {
+            Ok(self.0.lock().expect("lock").len())
+        }
+    }
+
+    #[test]
+    fn a_reload_keeps_a_containment_bucket_in_the_kernel_map() {
+        let map = SyncedIds::default();
+        let mut svc = make_service();
+        svc.set_map_port(Box::new(map.clone()));
+        svc.add_policy(make_policy("rl-file", 1000, 2000)).unwrap();
+        svc.add_containment(make_policy("response-held", 50, 50))
+            .unwrap();
+
+        svc.reload_policies(vec![make_policy("rl-new", 300, 300)])
+            .unwrap();
+
+        assert_eq!(map.ids(), vec!["response-held", "rl-new"]);
+        assert!(svc.is_containment(&RuleId("response-held".to_string())));
+        assert!(!svc.is_containment(&RuleId("rl-new".to_string())));
+    }
+
+    #[test]
+    fn a_reload_with_the_limiter_off_still_keeps_a_containment_bucket() {
+        let mut svc = make_service();
+        svc.add_containment(make_policy("response-held", 50, 50))
+            .unwrap();
+        svc.add_policy(make_policy("rl-file", 1000, 2000)).unwrap();
+
+        svc.reload_policies(Vec::new()).unwrap();
+
+        let ids: Vec<&str> = svc.policies().iter().map(|p| p.id.0.as_str()).collect();
+        assert_eq!(ids, vec!["response-held"]);
+    }
+
+    #[test]
+    fn a_file_policy_with_the_same_id_supersedes_a_containment_bucket() {
+        let mut svc = make_service();
+        svc.add_containment(make_policy("shared", 50, 50)).unwrap();
+
+        svc.reload_policies(vec![make_policy("shared", 900, 900)])
+            .unwrap();
+
+        assert_eq!(svc.policies()[0].rate, 900);
+        let id = RuleId("shared".to_string());
+        assert!(!svc.is_containment(&id));
+        // Its owner's expiry leaves the file's policy where it is.
+        assert!(!svc.remove_containment(&id).unwrap());
+        assert_eq!(svc.policy_count(), 1);
+    }
+
+    #[test]
+    fn remove_containment_lifts_only_a_containment_bucket() {
+        let mut svc = make_service();
+        svc.add_containment(make_policy("response-held", 50, 50))
+            .unwrap();
+        svc.add_policy(make_policy("rl-file", 1000, 2000)).unwrap();
+
+        assert!(
+            !svc.remove_containment(&RuleId("rl-file".to_string()))
+                .unwrap()
+        );
+        assert!(
+            svc.remove_containment(&RuleId("response-held".to_string()))
+                .unwrap()
+        );
+        assert_eq!(svc.policy_count(), 1);
+        assert!(!svc.is_containment(&RuleId("response-held".to_string())));
+    }
+
+    #[test]
+    fn a_refused_reload_keeps_the_containment_buckets() {
+        let mut svc = make_service();
+        svc.add_containment(make_policy("response-held", 50, 50))
+            .unwrap();
+
+        let duplicated = vec![make_policy("dup", 10, 10), make_policy("dup", 20, 20)];
+        assert!(svc.reload_policies(duplicated).is_err());
+
+        assert!(svc.is_containment(&RuleId("response-held".to_string())));
+        assert_eq!(svc.policy_count(), 1);
+    }
+
+    #[test]
+    fn a_bucket_is_metered_only_enabled_with_the_program_loaded() {
+        let mut svc = make_service();
+        let inert = svc.enforcement();
+        assert!(inert.reason().is_some_and(|r| r.contains("xdp-ratelimit")));
+
+        svc.set_map_port(Box::new(SyncedIds::default()));
+        assert_eq!(svc.enforcement(), Enforcement::Enforces);
+
+        svc.set_enabled(false);
+        let inert = svc.enforcement();
+        assert!(
+            inert
+                .reason()
+                .is_some_and(|r| r.contains("ratelimit.enabled"))
+        );
     }
 
     #[test]

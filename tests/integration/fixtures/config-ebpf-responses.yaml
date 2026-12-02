@@ -32,8 +32,15 @@ ips:
 dlp:
   enabled: false
 
+# The rate limiter runs with no policy of its own and defaults far above
+# anything the suite sends, so the only bucket that drops is the one a
+# throttle response installs.
 ratelimit:
-  enabled: false
+  enabled: true
+  default_rate: 100000
+  default_burst: 200000
+  default_algorithm: token_bucket
+  rules: []
 
 threatintel:
   enabled: false

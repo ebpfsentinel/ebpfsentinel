@@ -1324,6 +1324,23 @@ mod tests {
             .find(|r| r["id"] == "fw-life")
             .unwrap();
         assert_eq!(rule["origin"], "api", "{rule}");
+
+        // Deleting a rule the API wrote is not undone by a reload.
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let deleted = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/firewall/rules/fw-life")
+                    .extension(ConnectInfo(peer))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(deleted.headers()[HEADER], "until-restart");
     }
 
     /// The table is what the router enforces: an operator is refused every

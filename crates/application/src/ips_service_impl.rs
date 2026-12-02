@@ -10,6 +10,7 @@ use domain::ips::entity::{
     BlacklistEntry, EnforcementAction, IpsPolicy, PersistedBlock, WhitelistEntry,
 };
 use domain::ips::error::IpsError;
+use domain::response::enforcement::Enforcement;
 use ebpf_common::firewall::{ACTION_DROP, ACTION_REJECT, FirewallLpmEntryV4, FirewallLpmEntryV6};
 use ports::secondary::geoip_port::GeoIpPort;
 use ports::secondary::lpm_coordinator_port::LpmCoordinatorPort;
@@ -158,6 +159,26 @@ impl IpsAppService {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         tracing::info!(enabled, "IPS service toggled");
+    }
+
+    /// Whether a block written now through [`Self::add_to_blacklist`] drops
+    /// the source in the datapath.
+    ///
+    /// In alert mode a block is recorded and nothing is installed, and with
+    /// no firewall program loaded there is no map for the host route to go
+    /// into. The reason names the setting that would make it enforce.
+    pub fn block_enforcement(&self) -> Enforcement {
+        if self.mode != DomainMode::Block {
+            return Enforcement::inert(
+                "ips.mode is alert: a block is recorded, not installed; set ips.mode: block",
+            );
+        }
+        if self.lpm_coordinator.is_none() {
+            return Enforcement::inert(
+                "the firewall program is not loaded, so a block has no datapath to go into; set firewall.enabled: true",
+            );
+        }
+        Enforcement::Enforces
     }
 
     /// Check if a source IP is blacklisted. Returns `true` if the IP
@@ -1014,6 +1035,26 @@ mod tests {
         svc.set_lpm_coordinator(Arc::clone(&coordinator) as Arc<dyn LpmCoordinatorPort>);
         svc.set_mode(DomainMode::Block);
         (svc, coordinator)
+    }
+
+    #[test]
+    fn a_block_enforces_only_in_block_mode_with_a_firewall_loaded() {
+        let (mut alone, _) = make_service();
+        let reason = alone.block_enforcement();
+        assert!(reason.reason().is_some_and(|r| r.contains("ips.mode")));
+
+        alone.set_mode(DomainMode::Block);
+        let reason = alone.block_enforcement();
+        assert!(
+            reason
+                .reason()
+                .is_some_and(|r| r.contains("firewall.enabled"))
+        );
+
+        let (mut svc, _) = service_with_coordinator();
+        assert_eq!(svc.block_enforcement(), Enforcement::Enforces);
+        svc.set_mode(DomainMode::Alert);
+        assert!(!svc.block_enforcement().enforces());
     }
 
     #[test]
