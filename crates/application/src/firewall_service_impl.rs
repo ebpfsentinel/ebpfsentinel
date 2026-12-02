@@ -760,6 +760,26 @@ impl FirewallAppService {
         Ok(())
     }
 
+    /// Install a whole rule set copied from another node, with the origin each
+    /// rule had there: the rules named in `api` are remembered as the API's,
+    /// so a configuration reload on this node keeps them as it keeps its own,
+    /// and every other rule is the configuration's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine refuses the set, in which case the
+    /// rules in force and their origins are unchanged.
+    pub fn reload_rules_with_api_origins(
+        &mut self,
+        rules: Vec<FirewallRule>,
+        api: impl IntoIterator<Item = RuleId>,
+    ) -> Result<(), DomainError> {
+        let present: HashSet<RuleId> = rules.iter().map(|r| r.id.clone()).collect();
+        self.reload_rules(rules)?;
+        self.api_rule_ids = api.into_iter().filter(|id| present.contains(id)).collect();
+        Ok(())
+    }
+
     /// The rules the deny-all posture will put back, or none outside it.
     fn staged_rules(&self) -> &[FirewallRule] {
         self.deny_all.as_ref().map_or(&[], |s| s.rules.as_slice())
@@ -2610,6 +2630,46 @@ mod tests {
             svc.origin_of(&RuleId("api-gone".into())),
             RuleOrigin::Config
         );
+    }
+
+    #[test]
+    fn a_copied_set_keeps_the_origin_each_rule_had_on_its_node() {
+        let mut svc = make_service();
+        svc.add_api_rule(make_rule("api-local", 50)).unwrap();
+
+        svc.reload_rules_with_api_origins(
+            vec![make_rule("peer-file", 10), make_rule("peer-api", 20)],
+            [RuleId("peer-api".into()), RuleId("not-in-set".into())],
+        )
+        .unwrap();
+
+        assert_eq!(svc.origin_of(&RuleId("peer-api".into())), RuleOrigin::Api);
+        assert_eq!(
+            svc.origin_of(&RuleId("peer-file".into())),
+            RuleOrigin::Config
+        );
+        assert_eq!(
+            svc.origin_of(&RuleId("not-in-set".into())),
+            RuleOrigin::Config
+        );
+        svc.reload_config_rules(vec![make_rule("file-a", 10)], true)
+            .unwrap();
+        assert_eq!(rule_ids(&svc), ["file-a", "peer-api"]);
+    }
+
+    #[test]
+    fn a_refused_copied_set_keeps_the_rules_and_their_origins() {
+        let mut svc = make_service();
+        svc.add_api_rule(make_rule("api-a", 20)).unwrap();
+
+        let refused = svc.reload_rules_with_api_origins(
+            vec![make_rule("dup", 10), make_rule("dup", 11)],
+            [RuleId("dup".into())],
+        );
+
+        assert!(refused.is_err());
+        assert_eq!(rule_ids(&svc), ["api-a"]);
+        assert_eq!(svc.origin_of(&RuleId("api-a".into())), RuleOrigin::Api);
     }
 
     #[test]
