@@ -1182,6 +1182,19 @@ pub enum ConfigCommand {
         #[arg(long)]
         file: Option<String>,
     },
+    /// Check one section the way a write checks it, and write nothing
+    Check {
+        /// Configuration key, dotted for a nested one
+        section: String,
+        /// YAML document rooted at that key; standard input when omitted
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Print the JSON Schema of one section of the configuration
+    Schema {
+        /// Configuration key, dotted for a nested one
+        section: String,
+    },
     /// Reload the configuration from disk
     Reload,
 }
@@ -3053,6 +3066,38 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn cli_config_check_reads_a_file_or_standard_input_and_schema_names_a_section() {
+        let cli = Cli::try_parse_from([
+            "ebpfsentinel-agent",
+            "config",
+            "check",
+            "firewall.rules",
+            "--file",
+            "rules.yaml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Config(args)) => match args.command {
+                ConfigCommand::Check { section, file } => {
+                    assert_eq!(section, "firewall.rules");
+                    assert_eq!(file.as_deref(), Some("rules.yaml"));
+                }
+                _ => panic!("expected Check"),
+            },
+            _ => panic!("expected Config command"),
+        }
+
+        let cli = Cli::try_parse_from(["ebpfsentinel-agent", "config", "schema", "ids"]).unwrap();
+        match cli.command {
+            Some(Command::Config(args)) => match args.command {
+                ConfigCommand::Schema { section } => assert_eq!(section, "ids"),
+                _ => panic!("expected Schema"),
+            },
+            _ => panic!("expected Config command"),
+        }
     }
 
     #[test]

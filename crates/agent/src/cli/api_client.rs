@@ -3210,6 +3210,39 @@ pub struct ReloadResponse {
     pub message: String,
 }
 
+/// What the agent answered about a section it was asked to check: valid, or
+/// each reason it would refuse the write, where that can be placed.
+#[derive(Deserialize, Serialize)]
+pub struct ConfigCheck {
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ConfigCheckIssue>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ConfigCheckIssue {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+}
+
+/// The body of a `422`: the refusal and its reasons.
+#[derive(Deserialize)]
+struct UnprocessableBody {
+    error: UnprocessableDetail,
+}
+
+#[derive(Deserialize)]
+struct UnprocessableDetail {
+    #[serde(default)]
+    errors: Vec<ConfigCheckIssue>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct StopResponse {
     pub status: String,
@@ -5017,6 +5050,50 @@ impl ApiClient {
         let resp = self
             .request(reqwest::Method::PUT, &format!("/api/v1/config/{section}"))
             .json(&serde_json::json!({ "yaml": yaml }))
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_response(resp).await
+    }
+
+    /// Check one section the way a write of it is checked, without writing
+    /// it. A refusal is an answer here, not a failure: it carries each
+    /// reason, placed in `yaml` where it can be.
+    pub async fn check_config_section(
+        &self,
+        section: &str,
+        yaml: &str,
+    ) -> anyhow::Result<ConfigCheck> {
+        let resp = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/api/v1/config/{section}/validate"),
+            )
+            .json(&serde_json::json!({ "yaml": yaml }))
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            let body: UnprocessableBody =
+                resp.json().await.context("failed to parse response body")?;
+            return Ok(ConfigCheck {
+                valid: false,
+                errors: body.error.errors,
+            });
+        }
+        handle_response(resp).await
+    }
+
+    /// The JSON Schema of one section of the configuration.
+    pub async fn get_config_section_schema(
+        &self,
+        section: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/api/v1/config/{section}/schema"),
+            )
             .send()
             .await
             .map_err(|e| connection_error(&self.base_url, &e))?;

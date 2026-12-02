@@ -136,6 +136,32 @@ first_alert_id() {
     refused "SECTION_MISSING"
 }
 
+@test "config check answers valid and writes nothing" {
+    local doc="${DATA_DIR}/ids-check.yaml" before
+    printf 'ids:\n  enabled: false\n' >"$doc"
+    before="$(sha256sum "$PREPARED_CONFIG")"
+    cli "$AGENT_BIN" config check ids --file "$doc"
+    ok
+    reads '.valid == true'
+    [ "$before" = "$(sha256sum "$PREPARED_CONFIG")" ]
+    cli "$AGENT_BIN" config show
+    reads '.ids.enabled == true'
+}
+
+@test "config check exits non-zero and places what it refuses" {
+    local doc="${DATA_DIR}/rules-check.yaml"
+    printf 'firewall:\n  rules:\n    - id: cli-chk\n      priority: high\n      action: deny\n' >"$doc"
+    cli "$AGENT_BIN" config check firewall.rules --file "$doc"
+    refused "INVALID_CONFIG"
+    reads '.valid == false and .errors[0].line == 4 and .errors[0].column == 17'
+}
+
+@test "config schema prints the section's JSON Schema" {
+    cli "$AGENT_BIN" config schema ids
+    ok
+    reads '(."$schema" | type == "string")'
+}
+
 @test "config reload answers ok" {
     cli "$AGENT_BIN" config reload
     ok

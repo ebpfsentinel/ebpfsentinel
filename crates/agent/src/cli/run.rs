@@ -695,6 +695,12 @@ pub(super) async fn run_oss(mut cli: Cli) -> Result<Option<Cli>> {
                 ConfigCommand::Set { section, file } => {
                     commands::cmd_config_set(&client, &section, file.as_deref(), output).await
                 }
+                ConfigCommand::Check { section, file } => {
+                    commands::cmd_config_check(&client, &section, file.as_deref(), output).await
+                }
+                ConfigCommand::Schema { section } => {
+                    commands::cmd_config_schema(&client, &section).await
+                }
                 ConfigCommand::Reload => commands::cmd_config_reload(&client, output).await,
             }
         }

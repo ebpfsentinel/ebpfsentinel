@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 
 use crate::cli::api_client::{
-    AlertResponse, ApiClient, ConnectionResponse, ConntrackEventFrame, HostRuleEntry,
+    AlertResponse, ApiClient, ConfigCheck, ConnectionResponse, ConntrackEventFrame, HostRuleEntry,
     IdsRuleResponse, IpsRuleResponse, LearningScopeBody, LearningSelector, LearningSessionResponse,
     NetpolReplayBody, NetpolReplayResponse, ProcessEntryResponse, StartLearningBody,
     StreamOpenError, SuricataKeywordCount, SuricataRefusalResponse, SuricataReportResponse,
@@ -6353,15 +6353,7 @@ pub async fn cmd_config_set(
     path: Option<&str>,
     output: OutputFormat,
 ) -> Result<()> {
-    let yaml = if let Some(path) = path {
-        std::fs::read_to_string(path)
-            .with_context(|| format!("configuration section unreadable at {path}"))?
-    } else {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-            .context("configuration section unreadable on standard input")?;
-        buf
-    };
+    let yaml = read_section(path)?;
 
     let resp = client.put_config_section(section, &yaml).await?;
 
@@ -6372,6 +6364,68 @@ pub async fn cmd_config_set(
 
     println!("Section {section} written.");
     println!("Reload {}: {}", resp.status, resp.message);
+    Ok(())
+}
+
+/// Read a section document from `path`, or from standard input where none
+/// is named.
+fn read_section(path: Option<&str>) -> Result<String> {
+    if let Some(path) = path {
+        return std::fs::read_to_string(path)
+            .with_context(|| format!("configuration section unreadable at {path}"));
+    }
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+        .context("configuration section unreadable on standard input")?;
+    Ok(buf)
+}
+
+/// Check one section the way `config set` would have it checked, and write
+/// nothing. Exits non-zero when the agent would refuse it, after printing
+/// each reason with the line and column it is about.
+pub async fn cmd_config_check(
+    client: &ApiClient,
+    section: &str,
+    path: Option<&str>,
+    output: OutputFormat,
+) -> Result<()> {
+    let yaml = read_section(path)?;
+    let check = client.check_config_section(section, &yaml).await?;
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&check)?);
+    } else {
+        print_config_check(section, &check);
+    }
+    if !check.valid {
+        let codes: Vec<&str> = check.errors.iter().map(|e| e.code.as_str()).collect();
+        bail!("section {section} would be refused ({})", codes.join(", "));
+    }
+    Ok(())
+}
+
+fn print_config_check(section: &str, check: &ConfigCheck) {
+    if check.valid {
+        println!("Section {section} is valid.");
+        return;
+    }
+    println!("Section {section} would be refused:");
+    for issue in &check.errors {
+        let place = match (issue.line, issue.column) {
+            (Some(line), Some(column)) => format!(" (line {line}, column {column})"),
+            (Some(line), None) => format!(" (line {line})"),
+            _ => String::new(),
+        };
+        let path = issue.path.as_deref().unwrap_or(section);
+        println!("  {path}{place}: {} [{}]", issue.message, issue.code);
+    }
+}
+
+/// Print the JSON Schema of one section, which an editor can validate a
+/// document against before it is sent.
+pub async fn cmd_config_schema(client: &ApiClient, section: &str) -> Result<()> {
+    let schema = client.get_config_section_schema(section).await?;
+    println!("{}", serde_json::to_string_pretty(&schema)?);
     Ok(())
 }
 
