@@ -18,6 +18,44 @@ pub(crate) struct ErrorDetail {
     code: &'static str,
     /// Human-readable description of the error.
     message: String,
+    /// Each thing a checked document is refused for, when the refusal is a
+    /// check that found more than one place to point at.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<ConfigIssue>,
+}
+
+/// One reason a configuration document is refused, placed in the document
+/// where that can be known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ConfigIssue {
+    /// Machine-readable reason (e.g. `INVALID_YAML`, `INVALID_CONFIG`).
+    #[schema(value_type = String)]
+    pub code: &'static str,
+    /// Human-readable description of the reason.
+    pub message: String,
+    /// The key the reason is about, dotted from the document root, with a
+    /// list index in brackets (e.g. `firewall.rules[2].action`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 1-based line of the submitted text the reason points at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// 1-based column of the submitted text the reason points at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+}
+
+impl ConfigIssue {
+    /// A reason that points nowhere in particular.
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            path: None,
+            line: None,
+            column: None,
+        }
+    }
 }
 
 /// Standard API error type.
@@ -27,45 +65,92 @@ pub(crate) struct ErrorDetail {
 ///
 /// `InsufficientStorage` is a valid request the kernel had no room for, such
 /// as a host route in a full LPM trie.
+///
+/// `Unprocessable` is a well-formed request whose document a check refused;
+/// its body adds `errors`, one [`ConfigIssue`] per reason.
 #[derive(Debug)]
 pub enum ApiError {
-    NotFound { code: &'static str, message: String },
-    BadRequest { code: &'static str, message: String },
-    Unauthorized { message: String },
-    Forbidden { code: &'static str, message: String },
-    Conflict { code: &'static str, message: String },
-    Internal { message: String },
-    ServiceUnavailable { message: String },
-    InsufficientStorage { code: &'static str, message: String },
+    NotFound {
+        code: &'static str,
+        message: String,
+    },
+    BadRequest {
+        code: &'static str,
+        message: String,
+    },
+    Unauthorized {
+        message: String,
+    },
+    Forbidden {
+        code: &'static str,
+        message: String,
+    },
+    Conflict {
+        code: &'static str,
+        message: String,
+    },
+    Internal {
+        message: String,
+    },
+    ServiceUnavailable {
+        message: String,
+    },
+    InsufficientStorage {
+        code: &'static str,
+        message: String,
+    },
+    Unprocessable {
+        code: &'static str,
+        message: String,
+        errors: Vec<ConfigIssue>,
+    },
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match self {
-            Self::NotFound { code, message } => (StatusCode::NOT_FOUND, code, message),
-            Self::BadRequest { code, message } => (StatusCode::BAD_REQUEST, code, message),
-            Self::Unauthorized { message } => {
-                (StatusCode::UNAUTHORIZED, "AUTHENTICATION_REQUIRED", message)
+        let (status, code, message, errors) = match self {
+            Self::NotFound { code, message } => (StatusCode::NOT_FOUND, code, message, Vec::new()),
+            Self::BadRequest { code, message } => {
+                (StatusCode::BAD_REQUEST, code, message, Vec::new())
             }
-            Self::Forbidden { code, message } => (StatusCode::FORBIDDEN, code, message),
-            Self::Conflict { code, message } => (StatusCode::CONFLICT, code, message),
-            Self::Internal { message } => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", message)
-            }
+            Self::Unauthorized { message } => (
+                StatusCode::UNAUTHORIZED,
+                "AUTHENTICATION_REQUIRED",
+                message,
+                Vec::new(),
+            ),
+            Self::Forbidden { code, message } => (StatusCode::FORBIDDEN, code, message, Vec::new()),
+            Self::Conflict { code, message } => (StatusCode::CONFLICT, code, message, Vec::new()),
+            Self::Internal { message } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                message,
+                Vec::new(),
+            ),
             Self::ServiceUnavailable { message } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SERVICE_UNAVAILABLE",
                 message,
+                Vec::new(),
             ),
             Self::InsufficientStorage { code, message } => {
-                (StatusCode::INSUFFICIENT_STORAGE, code, message)
+                (StatusCode::INSUFFICIENT_STORAGE, code, message, Vec::new())
             }
+            Self::Unprocessable {
+                code,
+                message,
+                errors,
+            } => (StatusCode::UNPROCESSABLE_ENTITY, code, message, errors),
         };
 
         (
             status,
             Json(ErrorBody {
-                error: ErrorDetail { code, message },
+                error: ErrorDetail {
+                    code,
+                    message,
+                    errors,
+                },
             }),
         )
             .into_response()
@@ -282,5 +367,53 @@ mod tests {
 
         let body = response_body(resp).await;
         assert_eq!(body["error"]["code"], "SERVICE_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn an_unprocessable_document_lists_each_reason_where_it_was_found() {
+        let err = ApiError::Unprocessable {
+            code: "INVALID_CONFIG",
+            message: "the configuration is refused".to_string(),
+            errors: vec![ConfigIssue {
+                path: Some("firewall.rules[0].action".to_string()),
+                line: Some(4),
+                column: Some(15),
+                ..ConfigIssue::new("INVALID_CONFIG", "unknown variant `maybe`")
+            }],
+        };
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let body = response_body(resp).await;
+        assert_eq!(body["error"]["code"], "INVALID_CONFIG");
+        let issue = &body["error"]["errors"][0];
+        assert_eq!(issue["code"], "INVALID_CONFIG");
+        assert_eq!(issue["path"], "firewall.rules[0].action");
+        assert_eq!(issue["line"], 4);
+        assert_eq!(issue["column"], 15);
+    }
+
+    #[tokio::test]
+    async fn an_error_with_no_reasons_to_list_carries_no_errors_key() {
+        let resp = ApiError::BadRequest {
+            code: "INVALID_SECTION",
+            message: "malformed section name".to_string(),
+        }
+        .into_response();
+        let body = response_body(resp).await;
+        assert!(body["error"].get("errors").is_none(), "{body}");
+
+        let resp = ApiError::Unprocessable {
+            code: "INVALID_CONFIG",
+            message: "refused".to_string(),
+            errors: vec![ConfigIssue::new("INVALID_CONFIG", "refused")],
+        }
+        .into_response();
+        let body = response_body(resp).await;
+        let issue = &body["error"]["errors"][0];
+        assert!(
+            issue.get("path").is_none() && issue.get("line").is_none(),
+            "a place that is not known is left out rather than null: {issue}"
+        );
     }
 }
