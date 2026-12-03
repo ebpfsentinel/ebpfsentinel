@@ -113,7 +113,14 @@ How the console uses them, which is what the terms were read against:
   **Offered.** Published under CC0 1.0 Universal
   (<https://www.cisa.gov/sites/default/files/licenses/kev/license.txt>,
   linked from <https://www.cisa.gov/known-exploited-vulnerabilities-catalog>):
-  any use, commercial included, no attribution required.
+  any use, commercial included, no attribution required. What follows for
+  the console: each console downloads the JSON feed from CISA's own address,
+  in an air gap the customer's operator uploads the same file to their own
+  console, and we rehost it nowhere. The agent never reads the catalogue: the
+  console hands it, with each scanner report, the identifiers of that
+  report's findings the catalogue lists, and the agent ranks those first
+  within their standing. CC0 asks nothing more; naming CISA as the source
+  where the console shows the flag is a choice of ours, not a term.
 - **FIRST EPSS scores** (`https://epss.empiricalsecurity.com/epss_scores-current.csv.gz`).
   **Open question, not offered until answered.** FIRST states the scores
   are "published daily, free of charge, with no registration required" and
@@ -127,6 +134,8 @@ How the console uses them, which is what the terms were read against:
   Empirical Security, and the site footer reads "All Rights Reserved"
   without saying whether it covers the data. The bulk download is the
   mechanism FIRST names for keeping a local copy; the API is not.
+  EPSS is not used, by the console or the agent, until the owner settles
+  its terms (question 1 below): no score is read, stored or shown.
 
 ### Open questions for the owner
 
