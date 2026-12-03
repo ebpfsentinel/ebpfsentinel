@@ -107,6 +107,10 @@ pub struct RootInventory {
     pub databases: Vec<DatabaseReading>,
     /// The root could not be reached at all, and why.
     pub error: Option<String>,
+    /// What the root's `os-release` names; `None` when it has none or names
+    /// no distribution the format allows.
+    #[serde(default)]
+    pub distribution: Option<super::distribution::Distribution>,
 }
 
 impl RootInventory {

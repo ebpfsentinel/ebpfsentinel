@@ -4972,6 +4972,19 @@ impl ApiClient {
         handle_response(resp).await
     }
 
+    pub async fn surface_sbom(&self, pid: u32, format: &str) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/api/v1/surface/packages/{pid}/sbom"),
+            )
+            .query(&[("format", format)])
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_response(resp).await
+    }
+
     pub async fn surface_loaded(&self) -> anyhow::Result<LoadedResponse> {
         let resp = self
             .request(reqwest::Method::GET, "/api/v1/surface/loaded")

@@ -16,6 +16,7 @@
 //! name, a version, an architecture and the files it owns.
 
 pub mod apk;
+pub mod distribution;
 pub mod dpkg;
 pub mod entity;
 pub mod error;
@@ -27,6 +28,7 @@ pub mod sqlite;
 pub mod surface;
 
 pub use apk::parse_apk_installed;
+pub use distribution::{Distribution, go_module_url, package_url, parse_os_release};
 pub use dpkg::{DpkgEntry, parse_dpkg_list, parse_dpkg_status};
 pub use entity::{
     DatabaseOutcome, DatabaseReading, GoExecutableReading, GoOutcome, InventorySweep, Package,
@@ -335,6 +337,7 @@ mod tests {
                 unreadable(PackageManager::Rpm, "/var/lib/rpm/Packages", "x"),
             ],
             error: None,
+            distribution: None,
         };
         let json = serde_json::to_string(&root)
             .unwrap_or_default()

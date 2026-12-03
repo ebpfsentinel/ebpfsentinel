@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use domain::common::error::DomainError;
 use domain::inventory::{
-    DatabaseReading, InventorySweep, MappedObject, PackageManager, ProcessObjects, RootInventory,
-    apk_reading, dpkg_reading, go_reading, loaded_objects, rpm_sqlite_reading, scope_of,
-    unreadable,
+    DatabaseReading, Distribution, InventorySweep, MappedObject, PackageManager, ProcessObjects,
+    RootInventory, apk_reading, dpkg_reading, go_reading, loaded_objects, parse_os_release,
+    rpm_sqlite_reading, scope_of, unreadable,
 };
 use ebpfsentinel_warden_client::{
     FileRoot, GoExecutableScan, MappingScan, ProcessStamp, ROOTED_CHUNK_MAX, ReconnectingClient,
@@ -36,6 +36,9 @@ const WARDEN_SOCK_ENV: &str = "EBPFSENTINEL_WARDEN_SOCK";
 pub const MAX_ROOTS: usize = 1024;
 /// The largest database read: past it, it is reported unreadable.
 pub const MAX_DATABASE_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest `os-release` read: past it, the root's distribution is
+/// unknown.
+pub const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
 
 /// The in-process listing of roots, given the procfs to read.
 pub type LocalRoots = fn(&Path) -> Vec<FileRoot>;
@@ -106,6 +109,8 @@ enum Whole {
 pub struct WardenPackageReader {
     source: Source,
     cache: Mutex<HashMap<Stamp, DatabaseReading>>,
+    /// What each root's `os-release` named, by the reading it came from.
+    releases: Mutex<HashMap<Stamp, Option<Distribution>>>,
     mapped: Mutex<HashMap<u32, Mapped>>,
 }
 
@@ -135,6 +140,7 @@ impl WardenPackageReader {
         Self {
             source,
             cache: Mutex::new(HashMap::new()),
+            releases: Mutex::new(HashMap::new()),
             mapped: Mutex::new(HashMap::new()),
         }
     }
@@ -444,6 +450,50 @@ impl WardenPackageReader {
         Ok(Some(reading))
     }
 
+    /// The distribution `root`'s `os-release` names. Not finding it, or
+    /// failing to read it, leaves the distribution unknown and costs the
+    /// root none of its databases.
+    fn distribution(
+        &self,
+        root: &FileRoot,
+        known: &HashMap<Stamp, Option<Distribution>>,
+        fresh: &mut HashMap<Stamp, Option<Distribution>>,
+    ) -> Option<Distribution> {
+        let RootedRead::Chunk {
+            path,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            ..
+        } = self.piece(root.pid, &RootedFile::OsRelease, 0, 0).ok()?
+        else {
+            return None;
+        };
+        let stamp = Stamp {
+            root: (root.dev, root.ino),
+            path,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+        };
+        if let Some(named) = known.get(&stamp) {
+            fresh.insert(stamp, named.clone());
+            return named.clone();
+        }
+        if size > MAX_OS_RELEASE_BYTES {
+            return None;
+        }
+        let Ok(Whole::Read { stamp, bytes }) = self.whole(root, &RootedFile::OsRelease, None)
+        else {
+            return None;
+        };
+        let named = parse_os_release(&String::from_utf8_lossy(&bytes));
+        fresh.insert(stamp, named.clone());
+        named
+    }
+
     /// The Alpine database of `root`.
     fn apk(
         &self,
@@ -500,6 +550,13 @@ impl PackageInventoryReader for WardenPackageReader {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let mut fresh = HashMap::new();
+        let known_releases = std::mem::take(
+            &mut *self
+                .releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut fresh_releases = HashMap::new();
         let mut out = Vec::with_capacity(roots.len());
         for root in &roots {
             let mut databases = Vec::new();
@@ -514,17 +571,23 @@ impl PackageInventoryReader for WardenPackageReader {
                     }
                 }
             }
+            let distribution = self.distribution(root, &known_releases, &mut fresh_releases);
             out.push(RootInventory {
                 scope: scope_of(root.host, &root.cgroup, root.pid),
                 pid: root.pid,
                 databases,
                 error,
+                distribution,
             });
         }
         *self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
+        *self
+            .releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh_releases;
         let (walk, mut processes) = self.walk()?;
         self.with_roots(&mut processes, &roots);
         let loaded = loaded_objects(&out, &processes);
@@ -585,6 +648,7 @@ mod tests {
     const STATUS: &[u8] = b"Package: libc6\nStatus: install ok installed\n\
         Architecture: amd64\nMulti-Arch: same\nVersion: 2.41-12\n\n\
         Package: gone\nStatus: deinstall ok config-files\nVersion: 1\n";
+    const OS_RELEASE: &[u8] = b"NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.3\n";
     const APK: &[u8] = b"P:musl\nV:1.2.5-r10\nA:x86_64\nF:lib\nR:ld-musl-x86_64.so.1\n";
 
     fn roots(_: &Path) -> Vec<FileRoot> {
@@ -633,6 +697,7 @@ mod tests {
             ),
             (1, RootedFile::RpmBerkeley) => chunk("var/lib/rpm/Packages", b"bdb", offset, len),
             (40, RootedFile::ApkInstalled) => chunk("lib/apk/db/installed", APK, offset, len),
+            (40, RootedFile::OsRelease) => chunk("etc/os-release", OS_RELEASE, offset, len),
             _ => RootedRead::Absent,
         }
     }
@@ -741,6 +806,7 @@ mod tests {
                 proc_root: PathBuf::from("/proc"),
             },
             cache: Mutex::new(HashMap::new()),
+            releases: Mutex::new(HashMap::new()),
             mapped: Mutex::new(HashMap::new()),
         }
     }
@@ -824,6 +890,15 @@ mod tests {
             container.packages().next().map(|p| p.name.as_str()),
             Some("musl")
         );
+        // The container names its distribution; the host has no os-release.
+        assert_eq!(
+            container.distribution,
+            Some(Distribution {
+                id: "alpine".into(),
+                version_id: Some("3.21.3".into()),
+            })
+        );
+        assert_eq!(host.distribution, None);
     }
 
     #[test]
@@ -867,6 +942,12 @@ mod tests {
             first.as_ref().map(|s| &s.roots),
             second.as_ref().map(|s| &s.roots)
         );
+        assert!(
+            second
+                .as_ref()
+                .is_some_and(|s| s.roots.iter().any(|r| r.distribution.is_some())),
+            "a distribution read once is still named"
+        );
         // The second sweep only stats: one call per database found, where
         // the first read every three-byte piece of every one of them.
         assert!(
@@ -882,6 +963,7 @@ mod tests {
                 "/nonexistent/warden.sock",
             ))),
             cache: Mutex::new(HashMap::new()),
+            releases: Mutex::new(HashMap::new()),
             mapped: Mutex::new(HashMap::new()),
         };
         assert_eq!(reader.source(), "warden");

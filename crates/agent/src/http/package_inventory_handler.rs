@@ -43,6 +43,17 @@ pub struct PackageDatabaseBody {
     pub packages: Vec<PackageBody>,
 }
 
+/// The distribution a root's `os-release` names.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DistributionBody {
+    /// `ID`: `debian`, `ubuntu`, `alpine`, `rhel` and the like.
+    pub id: String,
+    /// `VERSION_ID`: `12`, `24.04`, `3.21.3`; absent on a rolling
+    /// distribution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+}
+
 /// The package databases of one filesystem root.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PackageRootBody {
@@ -58,6 +69,11 @@ pub struct PackageRootBody {
     /// Why the root could not be read at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the root's `os-release` names. Absent when it has none, or
+    /// names no distribution the format allows: its packages' URLs then
+    /// carry no `distro` qualifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<DistributionBody>,
     /// One entry per database found; none means no database this reader
     /// knows of is there.
     pub databases: Vec<PackageDatabaseBody>,
@@ -310,6 +326,10 @@ fn root(r: &RootInventory) -> PackageRootBody {
         runtime,
         pid: r.pid,
         error: r.error.clone(),
+        distribution: r.distribution.as_ref().map(|d| DistributionBody {
+            id: d.id.clone(),
+            version_id: d.version_id.clone(),
+        }),
         databases: r.databases.iter().map(database).collect(),
     }
 }
@@ -435,6 +455,10 @@ mod tests {
                 ),
             ],
             error: None,
+            distribution: Some(domain::inventory::Distribution {
+                id: "alpine".into(),
+                version_id: Some("3.21.3".into()),
+            }),
         }
     }
 
@@ -443,6 +467,12 @@ mod tests {
         let b = root(&sample());
         assert_eq!((b.kind, b.pid), ("container", 4242));
         assert_eq!(b.runtime.as_deref(), Some("containerd"));
+        assert_eq!(
+            b.distribution
+                .as_ref()
+                .map(|d| (d.id.as_str(), d.version_id.as_deref())),
+            Some(("alpine", Some("3.21.3")))
+        );
         assert_eq!(b.databases[0].manager, "apk");
         assert_eq!(b.databases[0].packages[0].files, Some(1));
         assert_eq!(b.databases[0].packages[0].state, "installed");

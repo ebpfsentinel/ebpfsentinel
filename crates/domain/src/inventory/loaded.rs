@@ -242,6 +242,7 @@ mod tests {
                 outcome: DatabaseOutcome::Read { packages },
             }],
             error: None,
+            distribution: None,
         }
     }
 

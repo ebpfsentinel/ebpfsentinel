@@ -602,8 +602,9 @@ pub const ROOTED_CHUNK_MAX: u32 = 8 * 1024 * 1024;
 /// The longest dpkg list name the warden opens.
 const DPKG_LIST_NAME_MAX: usize = 128;
 
-/// A package database file, named by what it is rather than by a path, so
-/// the warden opens only the files on this list.
+/// A package database file, or the file naming the root's distribution,
+/// named by what it is rather than by a path, so the warden opens only the
+/// files on this list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RootedFile {
     /// `var/lib/dpkg/status`.
@@ -621,6 +622,9 @@ pub enum RootedFile {
     RpmNdb,
     /// The Alpine installed database.
     ApkInstalled,
+    /// `os-release`, naming the root's distribution: `etc/os-release`, else
+    /// `usr/lib/os-release`.
+    OsRelease,
 }
 
 impl RootedFile {
@@ -644,6 +648,7 @@ impl RootedFile {
                 "var/lib/rpm/Packages.db",
             ],
             Self::ApkInstalled => &["lib/apk/db/installed", "usr/lib/apk/db/installed"],
+            Self::OsRelease => &["etc/os-release", "usr/lib/os-release"],
         };
         Some(fixed.iter().map(|p| (*p).to_string()).collect())
     }
@@ -2847,6 +2852,17 @@ mod tests {
             );
         }
         assert!(!valid_dpkg_list_name(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn os_release_is_looked_for_in_etc_then_usr_lib() {
+        assert_eq!(
+            RootedFile::OsRelease.candidates(),
+            Some(vec![
+                "etc/os-release".to_string(),
+                "usr/lib/os-release".to_string(),
+            ])
+        );
     }
 
     #[test]

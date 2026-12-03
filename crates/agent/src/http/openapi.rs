@@ -49,6 +49,7 @@ use super::ratelimit_handler;
 use super::raw_socket_handler;
 use super::response_handler;
 use super::routing_handler;
+use super::sbom;
 use super::service_graph_handler;
 use super::surface_handler;
 use super::threatintel_handler;
@@ -158,6 +159,7 @@ use super::zone_handler;
         hidden_process_handler::get_hidden_processes,
         package_inventory_handler::get_packages,
         package_inventory_handler::get_loaded,
+        sbom::get_sbom,
         surface_handler::get_listening,
         surface_handler::get_surface,
         host_rule_handler::get_host_intents,
@@ -421,6 +423,7 @@ use super::zone_handler;
         hidden_process_handler::HiddenProcessCountsBody,
         package_inventory_handler::PackagesResponse,
         package_inventory_handler::PackageRootBody,
+        package_inventory_handler::DistributionBody,
         package_inventory_handler::PackageDatabaseBody,
         package_inventory_handler::PackageBody,
         package_inventory_handler::GoExecutableBody,

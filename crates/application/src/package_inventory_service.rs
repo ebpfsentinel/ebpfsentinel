@@ -125,6 +125,7 @@ mod tests {
                 pid: 1,
                 databases: Vec::new(),
                 error: None,
+                distribution: None,
             }],
             ..InventorySweep::default()
         }

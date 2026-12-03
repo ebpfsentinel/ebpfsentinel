@@ -1250,6 +1250,35 @@ pub enum SurfaceCommand {
     /// List every listener with the packages its process maps, whether it
     /// took traffic and who the policy lets reach it
     Listening,
+    /// Print one root's installed packages as a software bill of materials
+    /// a scanner reads
+    Sbom {
+        /// Process whose root is described, as listed by `surface packages`
+        pid: u32,
+        /// Document format
+        #[arg(long, value_enum, default_value = "cyclonedx")]
+        format: SbomFormat,
+    },
+}
+
+/// Software bill of materials format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SbomFormat {
+    /// `CycloneDX` 1.6 JSON
+    Cyclonedx,
+    /// SPDX 2.3 JSON
+    Spdx,
+}
+
+impl SbomFormat {
+    /// The value the route's `format` parameter takes.
+    #[must_use]
+    pub const fn as_query(self) -> &'static str {
+        match self {
+            Self::Cyclonedx => "cyclonedx",
+            Self::Spdx => "spdx",
+        }
+    }
 }
 
 // ── Host rules ──────────────────────────────────────────────────────────
@@ -2908,6 +2937,53 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn cli_surface_sbom() {
+        let cli = Cli::try_parse_from(["ebpfsentinel-agent", "surface", "sbom", "4242"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Surface(SurfaceArgs {
+                command: Some(SurfaceCommand::Sbom {
+                    pid: 4242,
+                    format: SbomFormat::Cyclonedx
+                }),
+                ..
+            }))
+        ));
+        let cli = Cli::try_parse_from([
+            "ebpfsentinel-agent",
+            "surface",
+            "sbom",
+            "7",
+            "--format",
+            "spdx",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Surface(SurfaceArgs {
+                command: Some(SurfaceCommand::Sbom {
+                    pid: 7,
+                    format: SbomFormat::Spdx
+                }),
+                ..
+            }))
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "ebpfsentinel-agent",
+                "surface",
+                "sbom",
+                "7",
+                "--format",
+                "xml"
+            ])
+            .is_err()
+        );
+        assert_eq!(SbomFormat::Spdx.as_query(), "spdx");
+        assert_eq!(SbomFormat::Cyclonedx.as_query(), "cyclonedx");
     }
 
     #[test]

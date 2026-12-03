@@ -1,4 +1,5 @@
-//! Reading package databases inside the root a process runs in.
+//! Reading package databases, and the file naming the distribution, inside
+//! the root a process runs in.
 //!
 //! A container's files are reached through `/proc/<pid>/root`, and a path
 //! taken from inside a container is the container's to point anywhere: a
@@ -251,6 +252,47 @@ mod tests {
                 "{file:?} escaped its root: {read:?}"
             );
         }
+    }
+
+    #[test]
+    fn os_release_follows_its_link_inside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("usr/lib")).unwrap();
+        fs::write(dir.path().join("usr/lib/os-release"), b"ID=host\n").unwrap();
+        let root = dir.path().join("rootfs");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(root.join("usr/lib")).unwrap();
+        fs::write(root.join("usr/lib/os-release"), b"ID=debian\n").unwrap();
+        // The link Debian and most others ship, then an absolute one: both
+        // resolve inside the root, never to the file beside it.
+        std::os::unix::fs::symlink("../usr/lib/os-release", root.join("etc/os-release")).unwrap();
+        let proc_root = fake_proc(dir.path(), 11, &root);
+        let RootedRead::Chunk { path, data, .. } =
+            read_rooted_file(&proc_root, 11, &RootedFile::OsRelease, 0, 64)
+        else {
+            panic!("os-release is read");
+        };
+        assert_eq!(
+            (path.as_str(), data.as_slice()),
+            ("etc/os-release", &b"ID=debian\n"[..])
+        );
+
+        fs::remove_file(root.join("etc/os-release")).unwrap();
+        std::os::unix::fs::symlink("/usr/lib/os-release", root.join("etc/os-release")).unwrap();
+        let RootedRead::Chunk { data, .. } =
+            read_rooted_file(&proc_root, 11, &RootedFile::OsRelease, 0, 64)
+        else {
+            panic!("os-release is read through an absolute link");
+        };
+        assert_eq!(data, b"ID=debian\n");
+
+        fs::remove_file(root.join("etc/os-release")).unwrap();
+        let RootedRead::Chunk { path, .. } =
+            read_rooted_file(&proc_root, 11, &RootedFile::OsRelease, 0, 64)
+        else {
+            panic!("the second candidate is read");
+        };
+        assert_eq!(path, "usr/lib/os-release");
     }
 
     #[test]

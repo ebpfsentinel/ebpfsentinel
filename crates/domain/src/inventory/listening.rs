@@ -235,6 +235,7 @@ mod tests {
                 },
             }],
             error: None,
+            distribution: None,
         }];
         let libc = object(2, "/usr/lib/x86_64-linux-gnu/libc.so.6");
         let libm = object(3, "/usr/lib/x86_64-linux-gnu/libm.so.6");

@@ -12,7 +12,10 @@
 #
 #   * The host's installed packages are the ones dpkg-query reports, count and
 #     version alike.
-#   * A chroot's Alpine database is read, under kind `other`.
+#   * A chroot's Alpine database is read, under kind `other`, and the
+#     distribution its os-release names is stated.
+#   * A root's packages export as CycloneDX 1.6 and SPDX 2.3, each package
+#     URL carrying the distribution, through the route and the CLI.
 #   * A link climbing out of a root does not reach the host's files.
 #   * No field of the answer names a vulnerability, a severity or a score.
 #   * The CLI prints the same packages the route answers.
@@ -87,8 +90,8 @@ os.chroot(sys.argv[1]); os.chdir("/"); time.sleep(3600)' "$1" &
     echo "$!" >> "${ROOTS_PIDS_FILE}"
 }
 
-# _make_roots - one root with an Alpine database, one whose database is a
-# link climbing out of it.
+# _make_roots - one root with an Alpine database and the os-release naming
+# its distribution, one whose database is a link climbing out of it.
 _make_roots() {
     mkdir -p "${APK_ROOT}/lib/apk/db"
     cat > "${APK_ROOT}/lib/apk/db/installed" <<'APK'
@@ -107,6 +110,13 @@ A:x86_64
 F:bin
 R:busybox
 APK
+    mkdir -p "${APK_ROOT}/etc"
+    cat > "${APK_ROOT}/etc/os-release" <<'OSR'
+NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.21.3
+PRETTY_NAME="Alpine Linux v3.21"
+OSR
     mkdir -p "${ESCAPE_ROOT}/lib/apk/db"
     ln -s ../../../../../../../../var/lib/dpkg/status "${ESCAPE_ROOT}/lib/apk/db/installed"
     _hold_root "${APK_ROOT}"
@@ -220,6 +230,56 @@ _root_of() {
     [ "$(echo "$root" | jq -r '.databases[0].manager')" = "apk" ]
     [ "$(echo "$root" | jq -r '[.databases[0].packages[].name] | sort | join(",")')" = "busybox,musl" ]
     [ "$(echo "$root" | jq -r '.databases[0].packages[] | select(.name == "musl") | .files')" -eq 3 ]
+}
+
+@test "every root names the distribution its os-release states" {
+    local body pid root want
+    body="$(_wait_read 60)"
+    pid="$(sed -n 1p "${ROOTS_PIDS_FILE}")"
+    root="$(_root_of "$body" "$pid")"
+    [ -n "$root" ]
+    [ "$(echo "$root" | jq -r '.distribution.id')" = "alpine" ]
+    [ "$(echo "$root" | jq -r '.distribution.version_id')" = "3.21.3" ]
+    # The escape root carries no os-release: it names no distribution.
+    pid="$(sed -n 2p "${ROOTS_PIDS_FILE}")"
+    root="$(_root_of "$body" "$pid")"
+    [ "$(echo "$root" | jq -r '.distribution // "none"')" = "none" ]
+    want="$(. /etc/os-release && echo "${ID}")"
+    [ "$(echo "$body" | jq -r '.roots[] | select(.kind == "host") | .distribution.id')" = "$want" ]
+}
+
+@test "a root's packages export as CycloneDX and SPDX with the distribution in each purl" {
+    local pid doc purl
+    _wait_read 60 >/dev/null
+    pid="$(sed -n 1p "${ROOTS_PIDS_FILE}")"
+    doc="$(curl -sf --max-time "${HTTP_TIMEOUT}" "${BASE_URL}/api/v1/surface/packages/${pid}/sbom")"
+    echo "$doc" | jq -e '.bomFormat == "CycloneDX" and .specVersion == "1.6"' >/dev/null
+    purl="$(echo "$doc" | jq -r '.components[] | select(.name == "musl") | .purl')"
+    [ "$purl" = "pkg:apk/alpine/musl@1.2.5-r10?arch=x86_64&distro=alpine-3.21.3" ] || {
+        echo "musl purl: ${purl}" >&2
+        return 1
+    }
+    echo "$doc" | jq -e '.components[] | select(.type == "operating-system")
+        | .name == "alpine" and .version == "3.21.3"' >/dev/null
+    doc="$(curl -sf --max-time "${HTTP_TIMEOUT}" "${BASE_URL}/api/v1/surface/packages/${pid}/sbom?format=spdx")"
+    echo "$doc" | jq -e '.spdxVersion == "SPDX-2.3"' >/dev/null
+    echo "$doc" | jq -e '[.packages[].externalRefs[]? | select(.referenceType == "purl")
+        | .referenceLocator] | index("pkg:apk/alpine/busybox@1.37.0-r18?arch=x86_64&distro=alpine-3.21.3") != null' >/dev/null
+    # No pid of a root, and no format the route knows, are refused.
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time "${HTTP_TIMEOUT}" \
+        "${BASE_URL}/api/v1/surface/packages/${pid}/sbom?format=xml")" = "400" ]
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time "${HTTP_TIMEOUT}" \
+        "${BASE_URL}/api/v1/surface/packages/4194305/sbom")" = "404" ]
+}
+
+@test "the CLI prints the bill of materials the route answers" {
+    local pid out
+    _wait_read 60 >/dev/null
+    pid="$(sed -n 1p "${ROOTS_PIDS_FILE}")"
+    out="$("$AGENT_BIN" surface --host "$AGENT_HOST" --port "$AGENT_HTTP_PORT" sbom "$pid")"
+    echo "$out" | jq -e '.bomFormat == "CycloneDX"' >/dev/null
+    out="$("$AGENT_BIN" surface --host "$AGENT_HOST" --port "$AGENT_HTTP_PORT" sbom "$pid" --format spdx)"
+    echo "$out" | jq -e '[.packages[].name] | index("musl") != null' >/dev/null
 }
 
 @test "a link climbing out of a root does not reach the host's files" {

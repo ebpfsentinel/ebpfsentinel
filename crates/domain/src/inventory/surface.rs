@@ -118,6 +118,7 @@ mod tests {
                     },
                 }],
                 error: None,
+                distribution: None,
             }],
             loaded: LoadedObjects {
                 objects: vec![

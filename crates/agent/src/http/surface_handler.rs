@@ -359,6 +359,7 @@ mod tests {
                 },
             }],
             error: None,
+            distribution: None,
         }];
         let processes = [ProcessObjects {
             pid: 80,

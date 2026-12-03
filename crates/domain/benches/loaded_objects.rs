@@ -36,6 +36,7 @@ fn node(packages: usize, processes: usize) -> (Vec<RootInventory>, Vec<ProcessOb
             outcome: DatabaseOutcome::Read { packages },
         }],
         error: None,
+        distribution: None,
     }];
     let shared: Vec<Arc<MappedObject>> = (0..40)
         .map(|i| {

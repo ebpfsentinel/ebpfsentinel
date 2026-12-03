@@ -48,6 +48,7 @@ pub(crate) mod request_bodies;
 pub mod response_handler;
 pub mod router;
 pub mod routing_handler;
+pub mod sbom;
 pub mod server;
 pub mod service_graph_handler;
 pub mod state;

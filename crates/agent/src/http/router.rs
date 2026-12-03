@@ -139,6 +139,7 @@ use super::response_handler::{
 use super::routing_handler::{
     create_gateway, delete_gateway, list_gateways, list_routes, routing_status,
 };
+use super::sbom::get_sbom;
 use super::service_graph_handler::service_graph;
 use super::state::AppState;
 use super::surface_handler::{get_listening, get_surface};
@@ -332,6 +333,7 @@ pub fn build_router(
             .route("/api/v1/ebpf/hidden-processes", get(get_hidden_processes))
             .route("/api/v1/surface", get(get_surface))
             .route("/api/v1/surface/packages", get(get_packages))
+            .route("/api/v1/surface/packages/{pid}/sbom", get(get_sbom))
             .route("/api/v1/surface/loaded", get(get_loaded))
             .route("/api/v1/surface/listening", get(get_listening))
             .route("/api/v1/host-rules", get(get_host_rules))

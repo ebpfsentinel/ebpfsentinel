@@ -9,7 +9,7 @@ use crate::cli::api_client::{
     StreamOpenError, SuricataKeywordCount, SuricataRefusalResponse, SuricataReportResponse,
     SuricataRulesetResponse, TraceBody, TraceResponse,
 };
-use crate::cli::args::OutputFormat;
+use crate::cli::args::{OutputFormat, SbomFormat};
 use crate::cli::table::{Align, Table, cells};
 
 // ── Health ──────────────────────────────────────────────────────────────
@@ -5376,6 +5376,14 @@ pub async fn cmd_surface_packages(client: &ApiClient, output: OutputFormat) -> R
         table.print();
     }
     print_go_modules(&resp);
+    Ok(())
+}
+
+/// Print one root's installed packages as a software bill of materials.
+/// The document is JSON whatever the output format, since a scanner reads it.
+pub async fn cmd_surface_sbom(client: &ApiClient, pid: u32, format: SbomFormat) -> Result<()> {
+    let doc = client.surface_sbom(pid, format.as_query()).await?;
+    println!("{}", serde_json::to_string_pretty(&doc)?);
     Ok(())
 }
 

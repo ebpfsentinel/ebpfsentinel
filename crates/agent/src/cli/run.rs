@@ -734,6 +734,9 @@ pub(super) async fn run_oss(mut cli: Cli) -> Result<Option<Cli>> {
                 Some(SurfaceCommand::Listening) => {
                     commands::cmd_surface_listening(&client, output).await
                 }
+                Some(SurfaceCommand::Sbom { pid, format }) => {
+                    commands::cmd_surface_sbom(&client, pid, format).await
+                }
             }
         }
 

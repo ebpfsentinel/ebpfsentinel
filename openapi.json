@@ -9662,6 +9662,110 @@
         ]
       }
     },
+    "/api/v1/surface/packages/{pid}/sbom": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "`GET /api/v1/surface/packages/{pid}/sbom` - the inventory of one root as\na bill of materials a scanner reads.",
+        "operationId": "get_sbom",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "description": "The process naming the root, as in the package inventory",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`cyclonedx` (`CycloneDX` 1.6 JSON, the default) or `spdx` (SPDX 2.3\nJSON).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The root's packages and Go modules as a CycloneDX 1.6 or SPDX 2.3 JSON document, each with its package URL, the distribution its os-release names in the `distro` qualifier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A format other than `cyclonedx` or `spdx` (`UNKNOWN_FORMAT`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No root of the last sweep was read through this process (`ROOT_NOT_FOUND`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The package inventory is off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/v1/threatintel/feeds": {
       "get": {
         "tags": [
@@ -13271,6 +13375,26 @@
           "reason": {
             "type": "string",
             "description": "Why, in one sentence."
+          }
+        }
+      },
+      "DistributionBody": {
+        "type": "object",
+        "description": "The distribution a root's `os-release` names.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`ID`: `debian`, `ubuntu`, `alpine`, `rhel` and the like."
+          },
+          "version_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`VERSION_ID`: `12`, `24.04`, `3.21.3`; absent on a rolling\ndistribution."
           }
         }
       },
@@ -18192,6 +18316,17 @@
               "$ref": "#/components/schemas/PackageDatabaseBody"
             },
             "description": "One entry per database found; none means no database this reader\nknows of is there."
+          },
+          "distribution": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DistributionBody",
+                "description": "What the root's `os-release` names. Absent when it has none, or\nnames no distribution the format allows: its packages' URLs then\ncarry no `distro` qualifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "error": {
             "type": [
