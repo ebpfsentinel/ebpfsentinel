@@ -31,3 +31,127 @@ What proves no licence entered the tree is that `cargo deny check` passes with
 the allow-list in [deny.toml](deny.toml) unchanged, and the tree hygiene test in
 `crates/xtask` fails if a lock file ever resolves a binding to any of these
 libraries.
+
+## What the console's vulnerability scanning reads
+
+The console (the dashboard, a separate proprietary product) runs two
+vulnerability scanners against the software inventory the agents report, and
+keeps their databases on the console's own deployment. Neither the scanners'
+code nor their databases enter this tree or the agent's image. This section
+records, for each binary and each database, the licence and the terms of use
+read at their source on 2026-12-03, and what follows for the console. A
+database whose terms forbid that use is not offered; a term that does not
+settle the question is written as an open question for the owner.
+
+How the console uses them, which is what the terms were read against:
+
+- the scanner binaries ship unmodified inside the paid console image;
+- no database is shipped in any image or rehosted by us: online, the
+  console of each customer downloads it from the publisher's own address;
+  in an air gap, the customer's operator downloads it on a connected machine
+  and uploads that same file to their own console;
+- the console shows the scanner's findings (identifiers, severities, fixed
+  versions) to the customer's own people.
+
+### Scanner binaries
+
+- **Trivy**: Apache License 2.0
+  (<https://github.com/aquasecurity/trivy/blob/main/LICENSE>). Shipping the
+  unmodified binary inside a commercial image is allowed; the image carries
+  the licence text and the project's NOTICE, if any, beside the binary.
+- **Grype**: Apache License 2.0
+  (<https://github.com/anchore/grype/blob/main/LICENSE>), same obligations.
+  Grype's logo is CC BY 4.0 and is not used.
+
+### Databases
+
+- **Trivy vulnerability database** (`ghcr.io/aquasecurity/trivy-db`, tag `2`).
+  **Offered.** The tool that builds it is Apache-2.0
+  (<https://github.com/aquasecurity/trivy-db/blob/main/LICENSE>). The
+  database is an aggregate of upstream feeds (NVD, Red Hat, Debian, Ubuntu,
+  Alpine, the GitHub Advisory Database, GitLab Advisories Community, the Go
+  vulnerability database and others, listed at
+  <https://trivy.dev/latest/docs/scanner/vulnerability/>), and Trivy's own
+  documentation marks every language-ecosystem source "Commercial Use: yes"
+  (<https://github.com/aquasecurity/trivy/blob/v0.35.0/docs/docs/vulnerability/detection/data-source.md>).
+  The terms read at the sources:
+  - GitHub Advisory Database: CC BY 4.0
+    (<https://github.com/github/advisory-database/blob/main/LICENSE.md>);
+  - Red Hat security data: CC BY 4.0, credit Red Hat and link the source
+    when distributing (<https://access.redhat.com/security/data>);
+  - NVD: public domain (Title 17 of the United States Code); a service using
+    it must not imply NVD endorsement and is asked to display "This product
+    uses the NVD API but is not endorsed or certified by the NVD"
+    (<https://nvd.nist.gov/developers/terms-of-use>,
+    <https://nvd.nist.gov/developers/start-here>);
+  - Go vulnerability database: BSD 3-Clause
+    (<https://github.com/golang/vulndb/blob/master/LICENSE>);
+  - GitLab Advisories Community: the MIT-licensed, one-month-delayed clone
+    GitLab offers third-party tools, not the GitLab Advisory Database whose
+    terms forbid third-party scanners
+    (<https://docs.gitlab.com/user/application_security/gitlab_advisory_database/>).
+  No term read forbids a commercial product from letting its customer's
+  deployment download the database and run Trivy against it. CC BY
+  attribution applies when the data is distributed; the console does not
+  distribute the database, and the screen showing findings credits the
+  scanner and its sources.
+- **Trivy Java database** (`ghcr.io/aquasecurity/trivy-java-db`).
+  **Not offered**, for a reason other than its terms: it only maps JAR
+  digests to Maven coordinates, and the console scans a software inventory
+  that already names its packages. Its terms were not reviewed and must be
+  before it is ever offered.
+- **Grype vulnerability database** (`https://grype.anchore.io/databases/v6/latest.json`
+  and the archive it names). **Offered.** The tool that builds it is
+  Apache-2.0 (<https://github.com/anchore/grype-db/blob/main/LICENSE>), its
+  feed collector too (<https://github.com/anchore/vunnel>); the providers it
+  aggregates (NVD, GitHub Security Advisories, Red Hat, Debian, Ubuntu,
+  Alpine, Amazon, Oracle, SLES, Wolfi, Chainguard, Azure Linux and others)
+  are the same family of feeds, with the same terms as above where read. No
+  term read forbids the use described.
+- **CISA Known Exploited Vulnerabilities catalogue**
+  (`https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`).
+  **Offered.** Published under CC0 1.0 Universal
+  (<https://www.cisa.gov/sites/default/files/licenses/kev/license.txt>,
+  linked from <https://www.cisa.gov/known-exploited-vulnerabilities-catalog>):
+  any use, commercial included, no attribution required.
+- **FIRST EPSS scores** (`https://epss.empiricalsecurity.com/epss_scores-current.csv.gz`).
+  **Open question, not offered until answered.** FIRST states the scores
+  are "published daily, free of charge, with no registration required" and
+  that "attribution is requested when EPSS data is used in publications or
+  products" (<https://www.first.org/epss/data>,
+  <https://www.first.org/epss/faq>); its earlier usage agreement granted
+  "the use of EPSS scores freely to the public" subject to conditions
+  (mirrored at <https://scancode-licensedb.aboutcode.org/first-epss-usage.html>,
+  pointing at <https://www.first.org/epss/#Usage-Agreement>). The current
+  pages publish no licence for the data, the scores are now generated by
+  Empirical Security, and the site footer reads "All Rights Reserved"
+  without saying whether it covers the data. The bulk download is the
+  mechanism FIRST names for keeping a local copy; the API is not.
+
+### Open questions for the owner
+
+1. **EPSS**: confirm that the usage agreement still applies to the scores
+   Empirical Security now generates, and that a paid product may read the
+   daily file on its customers' deployments with attribution. Until then,
+   the EPSS ordering is not built. Note that the Grype database v6 already
+   carries KEV and EPSS tables built by Anchore (KEV added in Grype 0.88,
+   EPSS in 0.90: <https://testdocs.anchore.com/_print/docs/releases/grype>),
+   so offering Grype brings EPSS scores onto the deployment; the console
+   reads nothing from that table until this question is answered.
+2. **The aggregate databases**: neither Aqua nor Anchore states a licence
+   for the database as a whole. The console relies on the terms of the
+   sources it aggregates; does the owner accept that, or want written
+   confirmation from either publisher?
+3. **Commercial feeds inside the Trivy database**: Trivy lists feeds from
+   Root.io, Seal Security and Echo among its sources; their terms were not
+   found at a public address. Accept on the strength of Aqua publishing
+   them in a free database, or ask?
+4. **Ubuntu and Debian data**: no licence statement was found on the
+   Ubuntu CVE tracker page (<https://ubuntu.com/security/cves>) or for the
+   Debian security tracker; both are read by every open-source scanner, but
+   the terms are unstated.
+5. **Registry use**: Trivy's documentation says it "relies on public free
+   infrastructure" and may be rate limited
+   (<https://trivy.dev/latest/docs/advanced/air-gap/>). The console fetches
+   once per refresh interval per deployment, never per scan; whether a
+   commercial product should instead point at a mirror is the owner's call.
