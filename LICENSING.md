@@ -137,6 +137,21 @@ How the console uses them, which is what the terms were read against:
   EPSS is not used, by the console or the agent, until the owner settles
   its terms (question 1 below): no score is read, stored or shown.
 
+The attribution these terms ask is shown where the findings are: the
+console's vulnerabilities screen names, for the report open, the scanner
+that wrote it and the database it read (with its schema and the date it was
+built), and a "Sources" note under the reports credits the GitHub Advisory
+Database and Red Hat security data (CC BY 4.0, with links to the source and
+the licence), the NVD notice, the CISA catalogue, and the Trivy and Grype
+databases the deployment keeps. The NVD notice is shown in the form the NVD
+gives for a product using data from its API, "This product uses data from
+the NVD API but is not endorsed or certified by the NVD.", since the console
+reads NVD data through the scanners' databases and never calls the API; it
+stays in English in every language of the console. The list is one constant,
+`VULNERABILITY_SOURCES` in the dashboard's
+`web/src/app/contexts/traffic/domain/vulnerability-sources.domain.ts`, which
+the documentation and the sales material copy rather than retype.
+
 ### Open questions for the owner
 
 1. **EPSS**: confirm that the usage agreement still applies to the scores
