@@ -235,7 +235,7 @@ impl RansomNotes {
             pid,
             at_ns,
             evidence: format!(
-                "{name} written into {} directories in {seconds} s, the last {directory}",
+                "{name} written into {} directories in {seconds} s, the last directory {directory}",
                 self.threshold
             ),
         })
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(signal.pid, 12);
         assert_eq!(
             signal.evidence,
-            "HOW_TO_DECRYPT.txt written into 3 directories in 3 s, the last /d3"
+            "HOW_TO_DECRYPT.txt written into 3 directories in 3 s, the last directory /d3"
         );
         assert!(
             notes

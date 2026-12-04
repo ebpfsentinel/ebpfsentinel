@@ -60,15 +60,15 @@ fn hash(path: &str) -> u64 {
 fn evidence(kind: SignalKind, threshold: usize, seconds: u64, path: &str) -> String {
     match kind {
         SignalKind::EntropyRise => format!(
-            "{threshold} files rewritten from ordinary to near-random content in {seconds} s, the last {path}"
+            "{threshold} files rewritten from ordinary to near-random content in {seconds} s, the last file {path}"
         ),
         SignalKind::HeaderMismatch => format!(
-            "{threshold} files left with leading bytes that do not match their extension in {seconds} s, the last {path}"
+            "{threshold} files left with leading bytes that do not match their extension in {seconds} s, the last file {path}"
         ),
         SignalKind::ReplaceSequence => format!(
-            "{threshold} files replaced by a file of their size written fresh beside them in {seconds} s, the last {path}"
+            "{threshold} files replaced by a file of their size written fresh beside them in {seconds} s, the last file {path}"
         ),
-        _ => format!("{threshold} distinct files rewritten in {seconds} s, the last {path}"),
+        _ => format!("{threshold} distinct files rewritten in {seconds} s, the last file {path}"),
     }
 }
 
@@ -292,7 +292,7 @@ mod tests {
         assert_eq!(signal.pid, 13);
         assert_eq!(
             signal.evidence,
-            "3 distinct files rewritten in 3 s, the last /d/c"
+            "3 distinct files rewritten in 3 s, the last file /d/c"
         );
         assert!(rewrites.record(&a, 13, "/d/e", 5 * S).is_none());
     }
@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(signal.kind, SignalKind::EntropyRise);
         assert_eq!(
             signal.evidence,
-            "2 files rewritten from ordinary to near-random content in 2 s, the last /b"
+            "2 files rewritten from ordinary to near-random content in 2 s, the last file /b"
         );
         assert_eq!(DistinctPaths::rewrites().kind, SignalKind::DistinctRewrites);
         assert_eq!(

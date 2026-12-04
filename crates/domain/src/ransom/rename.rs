@@ -220,7 +220,7 @@ impl MassRenames {
             at_ns,
             evidence: learned_evidence(
                 format!(
-                    "{threshold} files renamed to .{extension} in {seconds} s, the last {from} to {to}"
+                    "{threshold} files renamed to .{extension} in {seconds} s, the last file {from}, now {to}"
                 ),
                 learned.filter(|_| threshold != self.threshold),
             ),
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(signal.pid, 12);
         assert_eq!(
             signal.evidence,
-            "3 files renamed to .crypt in 2 s, the last /d/c.png to /d/c.png.crypt"
+            "3 files renamed to .crypt in 2 s, the last file /d/c.png, now /d/c.png.crypt"
         );
         assert!(
             renames
@@ -366,7 +366,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             signal.evidence,
-            "2 files renamed to .x in 0 s, the last /d/b.txt to /d/b.x, against a threshold of 2 learned for this executable"
+            "2 files renamed to .x in 0 s, the last file /d/b.txt, now /d/b.x, against a threshold of 2 learned for this executable"
         );
     }
 
