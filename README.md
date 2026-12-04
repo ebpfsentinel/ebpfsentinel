@@ -8,9 +8,11 @@
 </p>
 
 <p align="center">
-  <b>Network and host security for every Linux node, in one rootless eBPF agent.</b><br>
-  Firewall · IDS/IPS · DDoS · DLP inside TLS · threat intel · NAT · load balancing · host detection<br>
-  <i>Free and open source, decided in the kernel.</i>
+  <b>Network and host security for Linux 6.18+, in one eBPF agent that holds no root capability.</b><br>
+  <b>Network</b> · firewall · workload firewall · NetworkPolicy · DDoS · rate limiting · NAT · load balancing · QoS<br>
+  <b>Detection</b> · IDS/IPS · threat intel · DNS security · DLP inside TLS · process and file watch · mass encryption kill<br>
+  <b>Visibility</b> · service map · TCP health · kernel drop reasons · packet trace · flow export<br>
+  <i>Free and open source. Packets dropped at XDP, before the network stack.</i>
 </p>
 
 <p align="center">
