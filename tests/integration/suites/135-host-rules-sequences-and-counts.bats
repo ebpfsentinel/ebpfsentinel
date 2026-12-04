@@ -26,8 +26,11 @@ setup_file() {
     export DATA_DIR="/tmp/ebpfsentinel-test-data-sequences-$$"
     mkdir -p "${DATA_DIR}"
     cp "$(readlink -f "$(type -P bash)")" "${DATA_DIR}/seq-opener"
-    cp "$(readlink -f "$(type -P sleep)")" "${DATA_DIR}/seq-closer"
-    cp "$(readlink -f "$(type -P true)")" "${DATA_DIR}/cnt-burst"
+    # The two others are copies of dash rather than of sleep and true: where
+    # coreutils is one multicall binary, a copy under another name is asked
+    # for a program it does not know and exits before doing anything.
+    cp "$(readlink -f "$(type -P dash)")" "${DATA_DIR}/seq-closer"
+    cp "$(readlink -f "$(type -P dash)")" "${DATA_DIR}/cnt-burst"
     chmod 0755 "${DATA_DIR}"/seq-* "${DATA_DIR}/cnt-burst"
 
     stop_ebpf_agent 2>/dev/null || true
@@ -128,7 +131,7 @@ _alerts() {
 
 @test "the second step alone, with no first step before it, raises nothing" {
     _requires_starts
-    "${DATA_DIR}/seq-closer" 0.2
+    "${DATA_DIR}/seq-closer" -c 'sleep 0.2'
     run wait_for_alert '.[] | select(.rule_id == "seq-shell-then-sleep")' 3 1
     [ "$status" -ne 0 ]
 }
@@ -137,7 +140,7 @@ _alerts() {
     _requires_starts
     # The shell waits a second before starting the sleep, long enough to be
     # read as waiting.
-    "${DATA_DIR}/seq-opener" -c "sleep 2; '${DATA_DIR}/seq-closer' 0.2; true" &
+    "${DATA_DIR}/seq-opener" -c "sleep 2; '${DATA_DIR}/seq-closer' -c 'sleep 0.2'; true" &
     local opener=$! deadline=$((SECONDS + 10)) seen=0
     while [ "$SECONDS" -lt "$deadline" ]; do
         if [ "$(_host_rules | jq -r '.pending')" -ge 1 ]; then
@@ -160,13 +163,13 @@ _alerts() {
     _requires_starts
     local before
     before="$(_alerts cnt-three-starts)"
-    "${DATA_DIR}/cnt-burst"
-    "${DATA_DIR}/cnt-burst"
+    "${DATA_DIR}/cnt-burst" -c :
+    "${DATA_DIR}/cnt-burst" -c :
     sleep 2
     [ "$(_alerts cnt-three-starts)" -eq "${before}" ]
     [ "$(_host_rules | jq -r '.counting')" -ge 1 ]
 
-    "${DATA_DIR}/cnt-burst"
+    "${DATA_DIR}/cnt-burst" -c :
     local alert
     alert="$(wait_for_alert '[.[] | select(.rule_id == "cnt-three-starts")] | first' 15 1)"
     echo "${alert}" | jq -c '{rule_id, message}'
