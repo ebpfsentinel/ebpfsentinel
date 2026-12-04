@@ -16,6 +16,24 @@ pub struct ShadowCounts {
     pub sample: Vec<(ShadowFlowKey, ShadowSample)>,
 }
 
+/// What the datapath counted for one loaded rule entry since it was loaded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleHit {
+    /// Packets the entry decided, summed across CPUs.
+    pub packets: u64,
+    /// When it last decided one, in nanoseconds since the Unix epoch, to the
+    /// second; zero when it never has.
+    pub last_ns: u64,
+}
+
+/// The hit counters of the rules in force, one per entry in the order of the
+/// last load that took, `None` for an entry the datapath keeps no counter for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleHitCounts {
+    pub v4: Vec<Option<RuleHit>>,
+    pub v6: Vec<Option<RuleHit>>,
+}
+
 /// Secondary port for array-based eBPF firewall map operations.
 ///
 /// Provides a bulk-load interface to the kernel `FIREWALL_RULES` and
@@ -64,6 +82,14 @@ pub trait FirewallArrayMapPort: Send + Sync {
 
     /// Read what the shadow rules have counted since they were loaded.
     fn read_shadow(&self) -> Result<ShadowCounts, DomainError>;
+
+    /// Read what each rule in force has decided since it was loaded. A
+    /// reload starts the counters of the new set at zero, so a caller keeping
+    /// a total reads them before the reload and adds them to it. A map
+    /// without counters answers empty.
+    fn read_rule_hits(&self) -> Result<RuleHitCounts, DomainError> {
+        Ok(RuleHitCounts::default())
+    }
 
     /// Say whether a per-source connection ceiling is in force, so the
     /// datapath keeps reading the conntrack state it counts flows by. A map

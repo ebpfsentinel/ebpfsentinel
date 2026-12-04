@@ -510,6 +510,10 @@ pub struct FirewallRule {
     /// Whether the rule decides traffic or only counts what it would decide.
     #[serde(default, skip_serializing_if = "RuleMode::is_enforce")]
     pub mode: RuleMode,
+    /// Why the rule exists, in the words of whoever wrote it. Never read by
+    /// the datapath.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// Whether a rule takes part in the verdict.
@@ -1572,6 +1576,7 @@ mod tests {
             group_mask: 0,
             tenant_id: 0,
             workload: None,
+            description: None,
         }
     }
 

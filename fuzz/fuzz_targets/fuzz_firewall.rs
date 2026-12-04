@@ -126,6 +126,7 @@ fuzz_target!(|data: &[u8]| {
             tenant_id,
             workload: None,
             mode: Default::default(),
+            description: None,
         };
         rules.push(rule);
     }

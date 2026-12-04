@@ -36,6 +36,30 @@ pub const fn rule_state_slot(v6: bool, base: u32, index: u32) -> u32 {
     family + base + index
 }
 
+/// Fast-path entries of one bank that carry a hit counter of their own. An
+/// entry past this many is enforced all the same and counted nowhere.
+pub const FAST_HIT_SLOTS_PER_BANK: u32 = MAX_FIREWALL_RULES;
+
+/// The hit index a fast-path entry carries when it has no counter.
+pub const FAST_HIT_NONE: u16 = u16::MAX;
+
+/// Slots of the per-rule hit counter: the array slots of both families, as
+/// for the connection counter, then one region per bank for the fast-path
+/// entries. A reload counts its rules in the other bank, so a packet judged
+/// by the old set during the swap is never added to a rule of the new one.
+pub const RULE_HIT_SLOTS: u32 = RULE_STATE_SLOTS + FIREWALL_RULE_BANKS * FAST_HIT_SLOTS_PER_BANK;
+
+/// The hit counter slot of the fast-path entry carrying `hit` in `bank`, or
+/// `None` for an entry with no counter.
+#[must_use]
+pub const fn fast_hit_slot(bank: u32, hit: u16) -> Option<u32> {
+    if hit == FAST_HIT_NONE || hit as u32 >= FAST_HIT_SLOTS_PER_BANK || bank >= FIREWALL_RULE_BANKS
+    {
+        return None;
+    }
+    Some(RULE_STATE_SLOTS + bank * FAST_HIT_SLOTS_PER_BANK + hit as u32)
+}
+
 /// Whether a per-rule counter slot belongs to the bank starting at `base`, of
 /// either family.
 #[must_use]
@@ -273,7 +297,10 @@ pub struct FwHashKeyPort {
 pub struct FwHashValue {
     /// Action: `ACTION_PASS`, `ACTION_DROP`, `ACTION_LOG`, or `ACTION_REJECT`.
     pub action: u8,
-    pub _pad: [u8; 3],
+    pub _pad: u8,
+    /// Index of the entry's hit counter within its bank's fast-path region
+    /// (see [`fast_hit_slot`]), or [`FAST_HIT_NONE`].
+    pub hit: u16,
 }
 
 /// Array-based IPv4 firewall rule entry (64 bytes).
@@ -658,6 +685,19 @@ mod tests {
         assert_eq!(mem::size_of::<ShadowMeta>(), 32);
         assert_eq!(mem::size_of::<ShadowFlowKey>(), 40);
         assert_eq!(mem::size_of::<ShadowSample>(), 32);
+    }
+
+    #[test]
+    fn fast_path_hits_sit_past_the_array_slots_one_region_per_bank() {
+        assert_eq!(fast_hit_slot(0, 0), Some(RULE_STATE_SLOTS));
+        assert_eq!(
+            fast_hit_slot(1, 7),
+            Some(RULE_STATE_SLOTS + FAST_HIT_SLOTS_PER_BANK + 7)
+        );
+        assert_eq!(fast_hit_slot(1, 4095), Some(RULE_HIT_SLOTS - 1));
+        assert_eq!(fast_hit_slot(0, FAST_HIT_NONE), None);
+        assert_eq!(fast_hit_slot(0, 4096), None);
+        assert_eq!(fast_hit_slot(2, 0), None);
     }
 
     // ── FirewallRuleEntry (V4) ──────────────────────────────────────

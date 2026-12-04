@@ -36,9 +36,10 @@ use ebpf_common::{
         MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE, MATCH2_NEGATE_DST, MATCH2_NEGATE_SRC,
         MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES, MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT,
         MAX_IPSET_ENTRIES_V4, MAX_LPM_RULES, MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE,
-        PacketCtx, RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, SHADOW_STAT_SLOTS,
+        PacketCtx, RULE_HIT_SLOTS, RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, SHADOW_STAT_SLOTS,
         SHADOW_VERDICT_ALLOW, SHADOW_VERDICT_DENY, ShadowFlowKey, ShadowMeta, ShadowRuleStats,
-        ShadowSample, VLAN_ANY, bank_base, generation_bank, generation_count, rule_state_slot,
+        ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank, generation_count,
+        rule_state_slot,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
     zone::{
@@ -366,6 +367,16 @@ static CT_CONFIG: Array<ConnTrackConfig, 1> = Array::new();
 /// array slot. Tracks how many open connections each rule admitted.
 #[btf_map]
 static FW_RULE_STATE_COUNT: Array<u32, { RULE_STATE_SLOTS as usize }> = Array::new();
+
+/// Packets each rule decided, per CPU, by hit slot: the array slot of a rule
+/// the scan matched, or the fast-path slot its hash entry carries.
+#[btf_map]
+static FW_RULE_HITS: PerCpuArray<u64, { RULE_HIT_SLOTS as usize }> = PerCpuArray::new();
+
+/// When each hit slot last decided a packet, on the boot clock, refreshed at
+/// most once a second so a busy rule does not write a shared line per packet.
+#[btf_map]
+static FW_RULE_LAST_HIT: Array<u64, { RULE_HIT_SLOTS as usize }> = Array::new();
 
 /// Every flow a connection ceiling counted, by original tuple. Userspace
 /// drops a hold once the kernel conntrack table no longer has the connection
@@ -1410,6 +1421,7 @@ fn process_firewall_v4(
                 SrcCounterKey::from_v4(src_ip),
                 gates,
                 fast_path::LPM_SRC,
+                -1,
             );
         }
         let dst_key = Key::new(32, dst_ip.to_be_bytes());
@@ -1421,6 +1433,7 @@ fn process_firewall_v4(
                 SrcCounterKey::from_v4(src_ip),
                 gates,
                 fast_path::LPM_DST,
+                -1,
             );
         }
     }
@@ -1451,6 +1464,7 @@ fn process_firewall_v4(
                 SrcCounterKey::from_v4(src_ip),
                 gates,
                 fast_path::HASH_5TUPLE,
+                fast_hit_slot(bank, val.hit).map_or(-1, |slot| slot as i32),
             );
         }
     }
@@ -1470,6 +1484,7 @@ fn process_firewall_v4(
                 SrcCounterKey::from_v4(src_ip),
                 gates,
                 fast_path::HASH_PORT,
+                fast_hit_slot(bank, val.hit).map_or(-1, |slot| slot as i32),
             );
         }
     }
@@ -1549,6 +1564,7 @@ fn process_firewall_v4(
 
     if matched_action >= 0 {
         let action = matched_action as u8;
+        count_hit(ctx_raw, rule_slot(false, base, matched_rule_idx));
         // For PASS/LOG on NEW connections, enforce connection limits.
         if (action == ACTION_PASS || action == ACTION_LOG)
             && (ct_state == CT_STATE_NEW || ct_state == 0xFF)
@@ -2233,6 +2249,28 @@ fn rule_slot(v6: bool, base: u32, matched_rule_idx: i32) -> i32 {
     rule_state_slot(v6, base, matched_rule_idx as u32) as i32
 }
 
+/// Count a packet against the rule that decided it. A trace is not traffic,
+/// and a slot of -1 (a prefix-trie entry, a fast-path entry past the counted
+/// ones) has no counter.
+#[inline(always)]
+fn count_hit(ctx_raw: *mut core::ffi::c_void, slot: i32) {
+    if slot < 0 || traced(ctx_raw) {
+        return;
+    }
+    let slot = slot as u32;
+    if let Some(packets) = FW_RULE_HITS.get_ptr_mut(slot) {
+        unsafe { *packets += 1 };
+    }
+    if let Some(last) = FW_RULE_LAST_HIT.get_ptr_mut(slot) {
+        let now = unsafe { bpf_ktime_get_boot_ns() };
+        unsafe {
+            if now > *last + 1_000_000_000 {
+                *last = now;
+            }
+        }
+    }
+}
+
 /// Build the admitted-flow key of the packet being judged in its per-CPU
 /// scratch slot, from the tuple both address families leave in `PKT_CTX`.
 #[inline(always)]
@@ -2539,6 +2577,7 @@ fn process_firewall_v6(
             SrcCounterKey::from_v6(src_addr),
             gates,
             which,
+            -1,
         );
     }
 
@@ -2614,6 +2653,7 @@ fn process_firewall_v6(
 
     if matched_action >= 0 {
         let action = matched_action as u8;
+        count_hit(ctx_raw, rule_slot(true, base, matched_rule_idx));
         // For PASS/LOG on NEW connections, enforce connection limits.
         if (action == ACTION_PASS || action == ACTION_LOG)
             && (ct_state == CT_STATE_NEW || ct_state == 0xFF)
@@ -2785,7 +2825,9 @@ fn apply_fast_path_action(
     src_key: SrcCounterKey,
     gates: u32,
     rule_id: u32,
+    hit_slot: i32,
 ) -> Result<u32, ()> {
+    count_hit(ctx_raw, hit_slot);
     // With no per-source ceiling configured the probe below reads the config,
     // finds both ceilings at zero and answers yes, so the gate that already
     // covers the overload set covers this read too.

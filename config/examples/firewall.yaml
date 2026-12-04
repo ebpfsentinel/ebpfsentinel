@@ -341,6 +341,7 @@ firewall:
 
     # Replies from the web ports, toward one gateway MAC, logged.
     - id: fw-log-web-replies-to-gateway
+      description: Web replies leaving through the gateway, logged for the audit trail
       priority: 25
       action: log
       protocol: tcp

@@ -221,6 +221,7 @@ impl DnsClients {
                 // not a client sending DNS.
                 outbound_only: true,
             }),
+            description: None,
         }
     }
 }

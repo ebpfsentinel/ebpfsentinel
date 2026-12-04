@@ -13009,6 +13009,13 @@
             "type": "string",
             "description": "`allow`, `deny`, or `log`."
           },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the rule exists, shown beside it wherever it is listed."
+          },
           "dst_ip": {
             "type": [
               "string",
@@ -20294,6 +20301,13 @@
               "type": "string"
             }
           },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the rule exists, in the words of whoever wrote it."
+          },
           "dscp_mark": {
             "type": [
               "integer",
@@ -20343,6 +20357,15 @@
           "enabled": {
             "type": "boolean"
           },
+          "hits": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Packets the rule decided since the agent started, kept across\nreloads. Absent where the rules are not in the kernel; a rule decided\nin the socket hooks, or held in a prefix table, reads zero.",
+            "minimum": 0
+          },
           "icmp_code": {
             "type": [
               "integer",
@@ -20368,6 +20391,15 @@
               "type": "string"
             },
             "description": "The interface groups this rule is scoped to, in the words the\nconfiguration file used, `!` prefix included. Empty is a floating\nrule, which is the only thing a rule created through this API can be."
+          },
+          "last_hit_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it last decided one, in nanoseconds since the Unix epoch, to the\nsecond. Absent when it never has.",
+            "minimum": 0
           },
           "max_states": {
             "type": [

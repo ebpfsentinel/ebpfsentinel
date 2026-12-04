@@ -72,9 +72,11 @@ pub async fn cmd_firewall_list(client: &ApiClient, output: OutputFormat) -> Resu
         ("MODE", Align::Left),
         ("ORIGIN", Align::Left),
         ("ENABLED", Align::Left),
+        ("HITS", Align::Right),
     ]);
 
     for rule in &rules {
+        let hits = rule.hits.map_or_else(|| "-".to_string(), |h| h.to_string());
         table.row(cells![
             rule.id,
             rule.priority,
@@ -88,7 +90,8 @@ pub async fn cmd_firewall_list(client: &ApiClient, output: OutputFormat) -> Resu
             interface_scope(&rule.interfaces),
             rule.mode,
             rule.origin,
-            yes_no(rule.enabled)
+            yes_no(rule.enabled),
+            hits
         ]);
     }
     table.print();

@@ -24,7 +24,7 @@ use ebpf_common::interface_group::group_matches;
 use crate::firewall_aliases::AliasBindings;
 use domain::trace::FirewallTraceIndex;
 use ports::secondary::conntrack_kill_port::ConnTrackKillPort;
-use ports::secondary::ebpf_map_port::{FirewallArrayMapPort, ShadowCounts};
+use ports::secondary::ebpf_map_port::{FirewallArrayMapPort, RuleHit, RuleHitCounts, ShadowCounts};
 use ports::secondary::metrics_port::MetricsPort;
 
 /// The rule identifiers the deny-all posture installs.
@@ -195,6 +195,60 @@ impl KernelRules {
     }
 }
 
+/// What each rule has decided since the agent started. The kernel counts per
+/// loaded entry and starts a new set at zero, so before a set is replaced its
+/// counts are added here under the rule they belonged to; a rule's total is
+/// what was carried plus what its entries in force have counted since.
+#[derive(Default)]
+struct HitLedger {
+    /// The rule behind each IPv4 entry in force, in load order.
+    v4: Vec<RuleId>,
+    /// The rule behind each IPv6 entry in force, in load order.
+    v6: Vec<RuleId>,
+    carried: HashMap<RuleId, RuleHit>,
+}
+
+fn add_hit(into: &mut RuleHit, hit: RuleHit) {
+    into.packets = into.packets.saturating_add(hit.packets);
+    into.last_ns = into.last_ns.max(hit.last_ns);
+}
+
+impl HitLedger {
+    /// Add what the entries of one family counted to what is carried, then
+    /// name the rules of the set that replaced them.
+    fn replace(
+        carried: &mut HashMap<RuleId, RuleHit>,
+        ids: &mut Vec<RuleId>,
+        live: &[Option<RuleHit>],
+        next: Vec<RuleId>,
+    ) {
+        for (id, hit) in ids.iter().zip(live) {
+            if let Some(hit) = hit {
+                add_hit(carried.entry(id.clone()).or_default(), *hit);
+            }
+        }
+        *ids = next;
+    }
+
+    /// Forget the rules that no longer exist, so a rule written again under
+    /// the same name starts from nothing.
+    fn keep_only(&mut self, exists: &HashSet<&RuleId>) {
+        self.carried.retain(|id, _| exists.contains(id));
+    }
+
+    fn totals(&self, live: &RuleHitCounts) -> HashMap<RuleId, RuleHit> {
+        let mut totals = self.carried.clone();
+        for (ids, hits) in [(&self.v4, &live.v4), (&self.v6, &live.v6)] {
+            for (id, hit) in ids.iter().zip(hits) {
+                if let Some(hit) = hit {
+                    add_hit(totals.entry(id.clone()).or_default(), *hit);
+                }
+            }
+        }
+        totals
+    }
+}
+
 /// Turn a rule in shadow mode into one in force, refusing any other.
 fn enforce_shadow_rule(rule: &mut FirewallRule) -> Result<(), FirewallError> {
     if rule.mode != RuleMode::Shadow {
@@ -345,6 +399,8 @@ pub struct FirewallAppService {
     trace_index: FirewallTraceIndex,
     /// Which rule each shadow slot holds, as of the last sync.
     shadow: ShadowIndex,
+    /// What each rule has decided, across reloads.
+    hits: HitLedger,
     /// The rules written through the API, which a configuration reload keeps
     /// and a restart, reading the file alone, does not. Every other rule came
     /// from the file.
@@ -371,6 +427,7 @@ impl FirewallAppService {
             deny_all: None,
             trace_index: FirewallTraceIndex::default(),
             shadow: ShadowIndex::default(),
+            hits: HitLedger::default(),
             api_rule_ids: HashSet::new(),
         }
     }
@@ -480,6 +537,7 @@ impl FirewallAppService {
         self.map_port = None;
         self.trace_index = FirewallTraceIndex::default();
         self.shadow = ShadowIndex::default();
+        self.hits = HitLedger::default();
     }
 
     /// Set the kernel-conntrack kill port.
@@ -1099,6 +1157,7 @@ impl FirewallAppService {
             group_mask: 0,
             tenant_id: 0,
             workload: None,
+            description: None,
         }
     }
 
@@ -1161,6 +1220,7 @@ impl FirewallAppService {
             group_mask: 0,
             tenant_id: 0,
             workload: None,
+            description: None,
         })
         .collect()
     }
@@ -1258,6 +1318,7 @@ impl FirewallAppService {
                     group_mask: 0,
                     tenant_id: 0,
                     workload: None,
+                    description: None,
                 };
                 let v6 = FirewallRule {
                     id: RuleId(format!("{}-v6", v4.id.0)),
@@ -1429,10 +1490,24 @@ impl FirewallAppService {
         };
         let mut index = FirewallTraceIndex::default();
         let mut refused = None;
+        // What the set about to be replaced has counted. Packets decided
+        // between this read and the swap are not counted; none is counted
+        // against another rule.
+        let live = map.read_rule_hits().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "firewall rule hits not read before the reload");
+            RuleHitCounts::default()
+        });
+        let ledger = &mut self.hits;
 
         // Bulk-load V4
         match map.load_v4_rules(&enforce.v4) {
             Ok(placements) => {
+                HitLedger::replace(
+                    &mut ledger.carried,
+                    &mut ledger.v4,
+                    &live.v4,
+                    enforce.v4_ids.clone(),
+                );
                 for ((id, entry), placement) in
                     enforce.v4_ids.into_iter().zip(&enforce.v4).zip(placements)
                 {
@@ -1445,12 +1520,20 @@ impl FirewallAppService {
         // Bulk-load V6
         match map.load_v6_rules(&enforce.v6) {
             Ok(placements) => {
+                HitLedger::replace(
+                    &mut ledger.carried,
+                    &mut ledger.v6,
+                    &live.v6,
+                    enforce.v6_ids.clone(),
+                );
                 for (id, placement) in enforce.v6_ids.into_iter().zip(placements) {
                     index.record_v6(id, placement);
                 }
             }
             Err(e) => refused = refused.or(Some(e)),
         }
+        let exists: HashSet<&RuleId> = self.engine.rules().iter().map(|r| &r.id).collect();
+        ledger.keep_only(&exists);
         if refused.is_none() {
             self.trace_index = index;
         }
@@ -1490,6 +1573,21 @@ impl FirewallAppService {
             _ => ShadowCounts::default(),
         };
         Ok(self.shadow.report(&counts))
+    }
+
+    /// How many packets each rule in force has decided since the agent
+    /// started, and when it last decided one. `None` when the rules are not
+    /// in the kernel, where nothing counts them; a rule absent from the
+    /// answer has decided nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the kernel maps cannot be read.
+    pub fn rule_hits(&self) -> Result<Option<HashMap<RuleId, RuleHit>>, DomainError> {
+        let Some(map) = self.map_port.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(self.hits.totals(&map.read_rule_hits()?)))
     }
 
     fn update_metrics(&self) {
@@ -1542,6 +1640,7 @@ mod tests {
             group_mask: 0,
             tenant_id: 0,
             workload: None,
+            description: None,
         }
     }
 
@@ -1560,6 +1659,9 @@ mod tests {
         refuse_v4: Arc<std::sync::atomic::AtomicBool>,
         /// The last word on whether a per-source ceiling is in force.
         source_limits: Arc<std::sync::Mutex<Option<bool>>>,
+        /// What the kernel would answer for the hit counters; a load that
+        /// takes starts its family at zero, as the map manager does.
+        hits: Arc<std::sync::Mutex<RuleHitCounts>>,
     }
 
     impl FirewallArrayMapPort for RecordingMap {
@@ -1571,6 +1673,7 @@ mod tests {
                 return Err(DomainError::EngineError("map write refused".into()));
             }
             *self.v4.lock().unwrap() = rules.to_vec();
+            self.hits.lock().unwrap().v4 = vec![Some(RuleHit::default()); rules.len()];
             Ok((0..rules.len())
                 .map(|i| RulePlacement::Array(u32::try_from(i).unwrap()))
                 .collect())
@@ -1581,6 +1684,7 @@ mod tests {
             rules: &[ebpf_common::firewall::FirewallRuleEntryV6],
         ) -> Result<Vec<RulePlacement>, DomainError> {
             *self.v6.lock().unwrap() = rules.to_vec();
+            self.hits.lock().unwrap().v6 = vec![Some(RuleHit::default()); rules.len()];
             Ok((0..rules.len())
                 .map(|i| RulePlacement::Array(u32::try_from(i).unwrap()))
                 .collect())
@@ -1614,6 +1718,10 @@ mod tests {
             Ok(self.shadow_counts.lock().unwrap().clone())
         }
 
+        fn read_rule_hits(&self) -> Result<RuleHitCounts, DomainError> {
+            Ok(self.hits.lock().unwrap().clone())
+        }
+
         fn set_source_limits(&mut self, enforced: bool) {
             *self.source_limits.lock().unwrap() = Some(enforced);
         }
@@ -1641,6 +1749,43 @@ mod tests {
                 .reason()
                 .is_some_and(|r| r.contains("firewall.enabled"))
         );
+    }
+
+    #[test]
+    fn a_rule_keeps_its_hits_across_a_reload_and_loses_them_when_removed() {
+        let map = RecordingMap::default();
+        let mut svc = make_service();
+        assert_eq!(svc.rule_hits().unwrap(), None, "no kernel, no count");
+        svc.set_map_port(Box::new(map.clone()));
+        svc.add_rule(make_rule("web", 10)).unwrap();
+        svc.add_rule(make_rule("ssh", 20)).unwrap();
+        let live = |hits: &[(u64, u64)]| {
+            map.hits.lock().unwrap().v4 = hits
+                .iter()
+                .map(|&(packets, last_ns)| Some(RuleHit { packets, last_ns }))
+                .collect();
+        };
+        live(&[(5, 100), (2, 50)]);
+        let hits = svc.rule_hits().unwrap().unwrap();
+        assert_eq!(hits[&RuleId("web".into())].packets, 5);
+
+        // A third rule reloads the set: the kernel starts over, the ledger
+        // keeps what each rule had counted and adds what follows.
+        svc.add_rule(make_rule("dns", 30)).unwrap();
+        live(&[(1, 300), (0, 0), (0, 0)]);
+        let hits = svc.rule_hits().unwrap().unwrap();
+        assert_eq!(
+            hits[&RuleId("web".into())],
+            RuleHit {
+                packets: 6,
+                last_ns: 300
+            }
+        );
+        assert_eq!(hits[&RuleId("ssh".into())].packets, 2);
+
+        svc.remove_rule(&RuleId("ssh".into())).unwrap();
+        let hits = svc.rule_hits().unwrap().unwrap();
+        assert!(!hits.contains_key(&RuleId("ssh".into())), "{hits:?}");
     }
 
     #[test]

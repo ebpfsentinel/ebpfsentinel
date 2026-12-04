@@ -76,6 +76,9 @@ pub struct CreateRuleRequest {
     /// counts what the rule would have done.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Why the rule exists, shown beside it wherever it is listed.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -150,6 +153,18 @@ pub struct RuleResponse {
     /// `connect()`, `sendmsg()` or `bind()` rather than on the packet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload: Option<RuleWorkloadResponse>,
+    /// Why the rule exists, in the words of whoever wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Packets the rule decided since the agent started, kept across
+    /// reloads. Absent where the rules are not in the kernel; a rule decided
+    /// in the socket hooks, or held in a prefix table, reads zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hits: Option<u64>,
+    /// When it last decided one, in nanoseconds since the Unix epoch, to the
+    /// second. Absent when it never has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_hit_ns: Option<u64>,
 }
 
 /// The workload half of a rule, matcher by matcher.
@@ -345,6 +360,7 @@ impl CreateRuleRequest {
             group_mask: 0,
             tenant_id: 0,
             workload: None,
+            description: self.description.filter(|d| !d.trim().is_empty()),
         })
     }
 }
@@ -499,6 +515,9 @@ impl From<&FirewallRule> for RuleResponse {
             country_codes: None,
             interfaces: Vec::new(),
             workload: rule.workload.as_ref().map(RuleWorkloadResponse::from),
+            description: rule.description.clone(),
+            hits: None,
+            last_hit_ns: None,
         }
     }
 }
@@ -526,12 +545,23 @@ pub async fn list_rules(State(state): State<Arc<AppState>>) -> Json<Vec<RuleResp
     let group_bits = state.config.read().await.interface_group_bitmasks();
     let mut rules: Vec<RuleResponse> = {
         let svc = state.firewall_service.read().await;
+        // A listing without counts is still a listing: the rules are what the
+        // reader asked for, the counts are beside them.
+        let hits = svc.rule_hits().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "firewall rule hits not read");
+            None
+        });
         svc.list_rules()
             .iter()
             .map(|rule| {
                 let mut response = RuleResponse::from(rule);
                 response.origin = svc.origin_of(&rule.id).as_str();
                 response.interfaces = group_mask_words(rule.group_mask, &group_bits);
+                if let Some(hits) = hits.as_ref() {
+                    let hit = hits.get(&rule.id).copied().unwrap_or_default();
+                    response.hits = Some(hit.packets);
+                    response.last_hit_ns = (hit.last_ns > 0).then_some(hit.last_ns);
+                }
                 response
             })
             .collect()
@@ -1408,8 +1438,17 @@ mod tests {
             src_mac: None,
             dst_mac: None,
             mode: None,
+            description: Some("SSH only from the office".to_string()),
         };
         let rule = req.into_domain_rule().unwrap();
+        assert_eq!(
+            rule.description.as_deref(),
+            Some("SSH only from the office")
+        );
+        assert_eq!(
+            RuleResponse::from(&rule).description.as_deref(),
+            Some("SSH only from the office")
+        );
         assert_eq!(rule.id.0, "fw-001");
         assert_eq!(rule.priority, 100);
         assert_eq!(rule.action, FirewallAction::Deny);
@@ -1435,6 +1474,7 @@ mod tests {
             src_mac: Some("aa:bb:cc:dd:ee:ff".to_string()),
             dst_mac: None,
             mode: None,
+            description: None,
         };
         let rule = req.into_domain_rule().unwrap();
         assert_eq!(
@@ -1461,6 +1501,7 @@ mod tests {
             src_mac: Some("not-a-mac".to_string()),
             dst_mac: None,
             mode: None,
+            description: None,
         };
         assert!(req.into_domain_rule().is_err());
     }
@@ -1481,6 +1522,7 @@ mod tests {
             src_mac: None,
             dst_mac: None,
             mode: Some(mode.to_string()),
+            description: None,
         }
     }
 
@@ -1546,6 +1588,7 @@ mod tests {
             src_mac: None,
             dst_mac: None,
             mode: None,
+            description: None,
         };
         assert!(req.into_domain_rule().is_err());
     }
@@ -1567,6 +1610,7 @@ mod tests {
             src_mac: None,
             dst_mac: None,
             mode: None,
+            description: None,
         };
         assert!(req.into_domain_rule().is_err());
     }
@@ -1611,6 +1655,7 @@ mod tests {
             group_mask: 0,
             tenant_id: 0,
             workload: None,
+            description: None,
         };
         let resp = RuleResponse::from(&rule);
         assert_eq!(resp.id, "fw-001");
@@ -1639,6 +1684,7 @@ mod tests {
             src_mac: None,
             dst_mac: None,
             mode: None,
+            description: None,
         };
         let mut rule = req.into_domain_rule().unwrap();
         rule.workload = Some(WorkloadMatch {
@@ -1678,6 +1724,7 @@ mod tests {
             src_mac: None,
             dst_mac: None,
             mode: None,
+            description: None,
         };
         let rule = req.into_domain_rule().unwrap();
         let mut resp = RuleResponse::from(&rule);

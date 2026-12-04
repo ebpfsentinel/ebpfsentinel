@@ -6,13 +6,13 @@ use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuValues};
 use domain::common::error::DomainError;
 use domain::trace::RulePlacement;
 use ebpf_common::firewall::{
-    ACTION_PASS, DSCP_MARK_NONE, FirewallRuleEntry, FirewallRuleEntryV6, FwHashKey5Tuple,
-    FwHashKeyPort, FwHashValue, MATCH_CT_STATE, MATCH_DST_IP, MATCH_DST_PORT, MATCH_PROTO,
-    MATCH_SRC_IP, MATCH_SRC_PORT, MAX_FIREWALL_RULES, MAX_SHADOW_RULES, SHADOW_FAMILY_V4,
-    SHADOW_FAMILY_V6, ShadowFlowKey, ShadowRuleStats, ShadowSample, VLAN_ANY, bank_base,
-    generation_bank, rule_generation,
+    ACTION_PASS, DSCP_MARK_NONE, FAST_HIT_NONE, FirewallRuleEntry, FirewallRuleEntryV6,
+    FwHashKey5Tuple, FwHashKeyPort, FwHashValue, MATCH_CT_STATE, MATCH_DST_IP, MATCH_DST_PORT,
+    MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT, MAX_FIREWALL_RULES, MAX_SHADOW_RULES,
+    SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, ShadowFlowKey, ShadowRuleStats, ShadowSample, VLAN_ANY,
+    bank_base, fast_hit_slot, generation_bank, rule_generation, rule_state_slot,
 };
-use ports::secondary::ebpf_map_port::{FirewallArrayMapPort, ShadowCounts};
+use ports::secondary::ebpf_map_port::{FirewallArrayMapPort, RuleHit, RuleHitCounts, ShadowCounts};
 use tracing::{info, warn};
 
 /// Manages the array-based eBPF firewall maps.
@@ -69,6 +69,74 @@ pub struct FirewallMapManager {
     /// The maps of the rules read after the verdict. Absent on an object built
     /// before them, in which case loading a shadow rule is refused.
     shadow: Option<ShadowMaps>,
+    /// The per-rule hit counters. Absent on an object built before them, in
+    /// which case no rule reports a count.
+    hits: Option<RuleHitMaps>,
+    /// The hit slot of each IPv4 entry of the enforced set, in load order.
+    hit_slots_v4: Vec<Option<u32>>,
+    /// The hit slot of each IPv6 entry of the enforced set, in load order.
+    hit_slots_v6: Vec<Option<u32>>,
+}
+
+/// The maps behind the per-rule hit counters, taken together or not at all.
+struct RuleHitMaps {
+    packets: PerCpuArray<MapData, u64>,
+    last: Array<MapData, u64>,
+    cpus: usize,
+}
+
+impl RuleHitMaps {
+    fn take(ebpf: &mut dyn MapStore) -> Option<Self> {
+        let packets = PerCpuArray::try_from(ebpf.take_map("FW_RULE_HITS")?).ok()?;
+        let last = Array::try_from(ebpf.take_map("FW_RULE_LAST_HIT")?).ok()?;
+        let cpus = usize::try_from(aya::util::nr_cpus().ok()?.get()).ok()?;
+        Some(Self {
+            packets,
+            last,
+            cpus,
+        })
+    }
+
+    /// Start a slot from nothing, before the entry counted in it is written:
+    /// a slot of the bank being written last counted a rule two loads ago.
+    fn zero(&mut self, slot: u32) -> Result<(), DomainError> {
+        let zero = PerCpuValues::try_from(vec![0u64; self.cpus])
+            .map_err(|e| DomainError::EngineError(format!("rule hits: zeroing failed: {e}")))?;
+        self.packets
+            .set(slot, zero, 0)
+            .map_err(map_err(format!("zero the hits of slot {slot}")))?;
+        self.last
+            .set(slot, &0, 0)
+            .map_err(map_err(format!("zero the last hit of slot {slot}")))
+    }
+
+    fn read(&self, slot: u32) -> Result<RuleHit, DomainError> {
+        let packets = self
+            .packets
+            .get(&slot, 0)
+            .map_err(|e| DomainError::EngineError(format!("rule hits not read: {e}")))?
+            .iter()
+            .sum();
+        let last = self
+            .last
+            .get(&slot, 0)
+            .map_err(|e| DomainError::EngineError(format!("rule last hit not read: {e}")))?;
+        Ok(RuleHit {
+            packets,
+            last_ns: if last == 0 {
+                0
+            } else {
+                super::ringbuf_observer::boottime_to_epoch_ns(last)
+            },
+        })
+    }
+
+    fn read_all(&self, slots: &[Option<u32>]) -> Result<Vec<Option<RuleHit>>, DomainError> {
+        slots
+            .iter()
+            .map(|slot| slot.map(|slot| self.read(slot)).transpose())
+            .collect()
+    }
 }
 
 /// The maps behind the shadow rules, taken together or not at all.
@@ -245,6 +313,7 @@ impl FirewallMapManager {
             .take_map("FW_CT_GATE")
             .and_then(|m| Array::try_from(m).ok());
         let shadow = ShadowMaps::take(ebpf);
+        let hits = RuleHitMaps::take(ebpf);
 
         // The datapath's empty-feature mask. This manager adopts it because it
         // is the one that owns the firewall's own configuration maps; the
@@ -298,6 +367,9 @@ impl FirewallMapManager {
             policy_needs_ct: true,
             source_limits_need_ct: false,
             shadow,
+            hits,
+            hit_slots_v4: Vec::new(),
+            hit_slots_v6: Vec::new(),
         })
     }
 }
@@ -503,9 +575,9 @@ fn routing_flags(rule: &FirewallRuleEntry) -> u8 {
 /// program at that point, and one that fails, to stand in for a refused write.
 pub(crate) type ReloadStep<'a> = &'a mut dyn FnMut() -> Result<(), DomainError>;
 
-/// What a bank write left: the placements, the array count, and the
-/// five-tuple and port entry counts.
-type WrittenBank = (Vec<RulePlacement>, usize, (u32, u32));
+/// What a bank write left: the placements, the array count, the five-tuple
+/// and port entry counts, and the hit slot of each entry.
+type WrittenBank = (Vec<RulePlacement>, usize, (u32, u32), Vec<Option<u32>>);
 
 fn map_err(what: String) -> impl FnOnce(aya::maps::MapError) -> DomainError {
     move |e| DomainError::EngineError(format!("{what} failed: {e}"))
@@ -529,8 +601,9 @@ impl FirewallMapManager {
         self.drop_hash_bank(next as u8);
 
         match self.write_v4_bank(rules, next, step) {
-            Ok((placements, count, hash_counts)) => {
+            Ok((placements, count, hash_counts, hit_slots)) => {
                 self.bank_v4 = next;
+                self.hit_slots_v4 = hit_slots;
                 crate::ebpf::connection_limits::publish_live_banks(self.bank_v4, self.bank_v6);
                 self.hash_counts_v4 = hash_counts;
                 self.drop_hash_bank(current as u8);
@@ -564,6 +637,22 @@ impl FirewallMapManager {
     /// generation word to it as the last write. Returns the placements, the
     /// array count and the fast-path counts.
     #[allow(clippy::cast_possible_truncation)] // count ≤ MAX_FIREWALL_RULES (4096), bank ≤ 1
+    /// The counter of the next fast-path entry of `bank`, zeroed before the
+    /// entry exists so its first packet counts from nothing.
+    fn next_fast_hit(
+        &mut self,
+        bank: u32,
+        taken: &mut u32,
+    ) -> Result<(u16, Option<u32>), DomainError> {
+        let hit = u16::try_from(*taken).unwrap_or(FAST_HIT_NONE);
+        *taken += 1;
+        let slot = fast_hit_slot(bank, hit);
+        if let (Some(slot), Some(hits)) = (slot, self.hits.as_mut()) {
+            hits.zero(slot)?;
+        }
+        Ok((hit, slot))
+    }
+
     fn write_v4_bank(
         &mut self,
         rules: &[FirewallRuleEntry],
@@ -576,12 +665,20 @@ impl FirewallMapManager {
         let mut placements = Vec::with_capacity(rules.len());
         let mut hash_5tuple_count = 0u32;
         let mut hash_port_count = 0u32;
+        let mut hit_slots = Vec::with_capacity(rules.len());
+        let mut fast_hits = 0u32;
 
         let routes = route_v4(rules, self.hash_5tuple.is_some(), self.hash_port.is_some());
         for (rule, route) in rules.iter().zip(routes) {
+            let (hit, fast_slot) = if matches!(route, Route::FiveTuple(_) | Route::Port(_)) {
+                self.next_fast_hit(bank, &mut fast_hits)?
+            } else {
+                (FAST_HIT_NONE, None)
+            };
             let val = FwHashValue {
                 action: rule.action,
-                _pad: [0; 3],
+                _pad: 0,
+                hit,
             };
             match route {
                 Route::FiveTuple((src_ip, dst_ip, src_port, dst_port, protocol)) => {
@@ -599,6 +696,7 @@ impl FirewallMapManager {
                             .map_err(map_err("insert V4 five-tuple entry".into()))?;
                         step()?;
                         placements.push(RulePlacement::Hash5Tuple);
+                        hit_slots.push(fast_slot);
                         hash_5tuple_count += 1;
                     }
                 }
@@ -613,16 +711,23 @@ impl FirewallMapManager {
                             .map_err(map_err("insert V4 port entry".into()))?;
                         step()?;
                         placements.push(RulePlacement::HashPort);
+                        hit_slots.push(fast_slot);
                         hash_port_count += 1;
                     }
                 }
-                Route::Covered => placements.push(RulePlacement::NotInstalled),
+                Route::Covered => {
+                    placements.push(RulePlacement::NotInstalled);
+                    hit_slots.push(None);
+                }
                 Route::Array => {
-                    placements.push(if array_rules.len() < MAX_FIREWALL_RULES as usize {
-                        RulePlacement::Array(array_rules.len() as u32)
+                    if array_rules.len() < MAX_FIREWALL_RULES as usize {
+                        let index = array_rules.len() as u32;
+                        placements.push(RulePlacement::Array(index));
+                        hit_slots.push(Some(rule_state_slot(false, bank_base(bank), index)));
                     } else {
-                        RulePlacement::NotInstalled
-                    });
+                        placements.push(RulePlacement::NotInstalled);
+                        hit_slots.push(None);
+                    }
                     array_rules.push(*rule);
                 }
             }
@@ -631,6 +736,9 @@ impl FirewallMapManager {
         let count = array_rules.len().min(MAX_FIREWALL_RULES as usize);
         let base = bank_base(bank);
         for (i, rule) in array_rules.iter().take(count).enumerate() {
+            if let Some(hits) = self.hits.as_mut() {
+                hits.zero(rule_state_slot(false, base, i as u32))?;
+            }
             self.rules_v4
                 .set(base + i as u32, rule, 0)
                 .map_err(map_err(format!("set V4 rule[{i}]")))?;
@@ -640,7 +748,12 @@ impl FirewallMapManager {
             .set(0, &rule_generation(bank, count as u32), 0)
             .map_err(map_err("publish the V4 rules".into()))?;
         step()?;
-        Ok((placements, count, (hash_5tuple_count, hash_port_count)))
+        Ok((
+            placements,
+            count,
+            (hash_5tuple_count, hash_port_count),
+            hit_slots,
+        ))
     }
 
     /// Load the IPv6 rules into the bank the datapath does not read, then
@@ -656,6 +769,9 @@ impl FirewallMapManager {
         let base = bank_base(next);
         let written = (|| {
             for (i, rule) in rules.iter().take(count).enumerate() {
+                if let Some(hits) = self.hits.as_mut() {
+                    hits.zero(rule_state_slot(true, base, i as u32))?;
+                }
                 self.rules_v6
                     .set(base + i as u32, rule, 0)
                     .map_err(map_err(format!("set V6 rule[{i}]")))?;
@@ -672,6 +788,9 @@ impl FirewallMapManager {
         }
 
         self.bank_v6 = next;
+        self.hit_slots_v6 = (0..rules.len())
+            .map(|i| (i < count).then(|| rule_state_slot(true, base, i as u32)))
+            .collect();
         crate::ebpf::connection_limits::publish_live_banks(self.bank_v4, self.bank_v6);
         self.cached_v6_count = count;
         self.v6_needs_ct = rules
@@ -757,6 +876,16 @@ impl FirewallArrayMapPort for FirewallMapManager {
         self.sync_ct_gate();
         info!(v4 = v4.len(), v6 = v6.len(), "firewall shadow rules loaded");
         Ok(true)
+    }
+
+    fn read_rule_hits(&self) -> Result<RuleHitCounts, DomainError> {
+        let Some(hits) = self.hits.as_ref() else {
+            return Ok(RuleHitCounts::default());
+        };
+        Ok(RuleHitCounts {
+            v4: hits.read_all(&self.hit_slots_v4)?,
+            v6: hits.read_all(&self.hit_slots_v6)?,
+        })
     }
 
     fn read_shadow(&self) -> Result<ShadowCounts, DomainError> {
@@ -1056,6 +1185,40 @@ mod tests {
                 group_mask: 0,
                 tenant_id: 0,
             }
+        }
+
+        #[test]
+        fn a_packet_counts_against_the_rule_that_decided_it_and_a_reload_starts_over() {
+            let Some((_loaded, mut manager, fd)) = firewall() else {
+                return;
+            };
+            // Port 80 on the port fast path, port 8080 in the array behind a
+            // ranged rule, and one rule that sees nothing.
+            let rules = [
+                port_rule(80, ACTION_DROP),
+                ports(8000, 8100, ACTION_DROP),
+                port_rule(443, ACTION_PASS),
+            ];
+            manager.load_v4_rules(&rules).expect("load");
+            let Some(true) = drops(&fd, &syn(false)) else {
+                return;
+            };
+            let hits = manager.read_rule_hits().expect("hits");
+            assert_eq!(hits.v4.len(), 3);
+            assert_eq!(hits.v4[0].map(|h| h.packets), Some(1), "{hits:?}");
+            assert!(hits.v4[0].is_some_and(|h| h.last_ns > 0));
+            assert_eq!(hits.v4[2].map(|h| h.packets), Some(0));
+
+            manager.load_v4_rules(&rules).expect("reload");
+            manager
+                .load_v4_rules(&rules)
+                .expect("back to the first bank");
+            let hits = manager.read_rule_hits().expect("hits");
+            assert_eq!(
+                hits.v4[0].map(|h| h.packets),
+                Some(0),
+                "a reused slot starts at zero"
+            );
         }
 
         #[test]

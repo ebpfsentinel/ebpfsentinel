@@ -632,6 +632,11 @@ pub struct FirewallRuleConfig {
     /// counts what the rule would have allowed or denied.
     #[serde(default, skip_serializing_if = "RuleMode::is_enforce")]
     pub mode: RuleMode,
+
+    /// Why the rule exists, shown beside it wherever it is listed. Never
+    /// read by the datapath.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 // ── Workload match config ──────────────────────────────────────────
@@ -1013,6 +1018,7 @@ impl FirewallRuleConfig {
 
         let rule = FirewallRule {
             mode: self.mode,
+            description: self.description.clone(),
             id: RuleId(self.id.clone()),
             enabled: self.enabled,
             priority: self.priority,

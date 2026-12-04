@@ -102,6 +102,16 @@ pub struct RuleResponse {
     /// and every rule it lists came from its file as far as a reload goes.
     #[serde(default = "config_origin")]
     pub origin: String,
+    /// Why the rule exists, as its author wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Packets the rule decided since the agent started; absent where the
+    /// rules are not in the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hits: Option<u64>,
+    /// When the rule last decided a packet, nanoseconds since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hit_ns: Option<u64>,
 }
 
 fn enforce_mode() -> String {
