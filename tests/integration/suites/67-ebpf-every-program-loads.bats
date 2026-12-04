@@ -87,7 +87,7 @@ EXPECTED_PROGRAMS=(
     cgroup-attribution
     cgroup-workload-firewall
     tracepoint-process
-    tracepoint_signal
+    tracepoint-signal
 )
 
 _metrics_body() {
