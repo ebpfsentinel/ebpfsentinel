@@ -565,6 +565,10 @@ it to an auditor. It comes in three tiers, each containing the one before it:
 | High availability, active-active |  |  |  | Yes |
 | Multi-tenancy for providers |  |  |  | Yes |
 | Air-gapped deployment |  |  |  | Yes |
+| FIPS 140-3 build on the AWS-LC FIPS module (certificate #5596 lists its release 4.0.0) |  |  |  | Yes |
+| Four eyes: rule, response and configuration changes approved by a second person, freeze windows |  |  |  | Yes |
+| Signed configuration, refused at start and reload unless its signature verifies |  |  |  | Yes |
+| Signing and evidence keys held in your own key service (OpenBao or Vault Transit) |  |  |  | Yes |
 
 Prices are per node and published, and every paid tier is bought online:
 [ebpfsentinel.io/pricing](https://ebpfsentinel.io/pricing). The row-by-row
