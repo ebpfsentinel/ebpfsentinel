@@ -253,7 +253,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `aliases` | 16 | 2vm | 6.18 | pr | Alias status and resolved content read back through /api/v1/aliases in 16, including an alias that does not exist |
 | `audit` | 04 | none | n/a | pr | Audit log + rule history |
 | `capture` | 49 | 2vm | 6.18 | datapath | Manual packet capture (start/list/stop) with tcpdump-parseable pcap export asserted in 49 |
-| `config` | 148, 16, 17, 23, 25, 35, 52 | 2vm | 6.18 | pr | Effective configuration and reload through /api/v1/config; reload asserted under sustained load in 52 and against the operator-managed flag in 35; a section checked without being written, its refusal placed at a line and column, and its JSON Schema served, in 16, and through `config check` and `config schema` in 148 |
+| `config` | 16, 17, 23, 25, 35, 52, 148 | 2vm | 6.18 | pr | Effective configuration and reload through /api/v1/config; reload asserted under sustained load in 52 and against the operator-managed flag in 35; a section checked without being written, its refusal placed at a line and column, and its JSON Schema served, in 16, and through `config check` and `config schema` in 148 |
 | `conntrack` | 18, 16 | 2vm | 6.18 | pr | Connection tracking inspection + flush |
 | `ddos` | 15, 22, 38, 39, 40 | 2vm | 6.18 | pr | DDoS protection + scrub; MHDDoS flood matrix in 38; slow-attack T1499.002 in 39; amplification T1498.002 in 40 |
 | `dlp` | 16, 27 | 2vm | 6.18 | pr | DLP status and pattern list; the uprobe datapath behind them is asserted in 27 |
@@ -373,7 +373,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `write_refusal` | 83, 84, 100 | none | 6.18 | datapath | At the LSM hook in 83 and through the fanotify permission group in 84; in 100 the ordinary workloads writing under a counted directory at the shipped threshold, and a package upgrade by the expected writer under a held one, refuse nothing |
 | `xdp_pull_data` | 86, 153 | none | 6.18 | datapath | 153 reads it active, attaches the firewall in driver mode on a 9000-byte veth and has a jumbo datagram dropped on a refused port and delivered whole elsewhere; a veth keeps the headers in the first buffer, so the pull itself is not made to fire |
 
-#### API operations (151)
+#### API operations (154)
 
 | Operation | Suites |
 |---|---|
@@ -504,7 +504,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `POST /api/v1/alerts/triage` | 25 |
 | `POST /api/v1/alerts/{id}/false-positive` | 25 |
 | `POST /api/v1/captures/manual` | 49, 62 |
-| `POST /api/v1/config/reload` | 150, 16, 26, 35 |
+| `POST /api/v1/config/reload` | 150, 16, 26, 35, 99 |
 | `POST /api/v1/config/{section}/validate` | 16 |
 | `POST /api/v1/conntrack/flush` | 18 |
 | `POST /api/v1/ddos/policies` | 15, 22 |
