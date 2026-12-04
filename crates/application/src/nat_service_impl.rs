@@ -6,6 +6,14 @@ use domain::nat::entity::{NatRule, NptV6Rule};
 use ports::secondary::metrics_port::MetricsPort;
 use ports::secondary::nat_map_port::NatMapPort;
 
+/// The datapath scans a rule array from index 0 and stops at the first rule
+/// that matches, so the array is written lowest priority first. The sort is
+/// stable: rules sharing a priority keep the order the file lists them in,
+/// which is the order they are tried in.
+fn in_evaluation_order(rules: &mut [NatRule]) {
+    rules.sort_by_key(|rule| rule.priority);
+}
+
 /// Application-level NAT service.
 ///
 /// Orchestrates NAT rules and eBPF map synchronisation.
@@ -74,12 +82,14 @@ impl NatAppService {
         self.map_port = None;
     }
 
-    /// Reload DNAT rules. Validates and syncs to eBPF.
-    pub fn reload_dnat_rules(&mut self, rules: Vec<NatRule>) -> Result<(), DomainError> {
+    /// Reload DNAT rules. Validates, puts them in evaluation order and syncs
+    /// to eBPF.
+    pub fn reload_dnat_rules(&mut self, mut rules: Vec<NatRule>) -> Result<(), DomainError> {
         for rule in &rules {
             rule.validate()
                 .map_err(|e| DomainError::InvalidRule(e.to_string()))?;
         }
+        in_evaluation_order(&mut rules);
         let count = rules.len();
         self.dnat_rules = rules;
         self.sync_ebpf_dnat();
@@ -88,12 +98,14 @@ impl NatAppService {
         Ok(())
     }
 
-    /// Reload SNAT rules. Validates and syncs to eBPF.
-    pub fn reload_snat_rules(&mut self, rules: Vec<NatRule>) -> Result<(), DomainError> {
+    /// Reload SNAT rules. Validates, puts them in evaluation order and syncs
+    /// to eBPF.
+    pub fn reload_snat_rules(&mut self, mut rules: Vec<NatRule>) -> Result<(), DomainError> {
         for rule in &rules {
             rule.validate()
                 .map_err(|e| DomainError::InvalidRule(e.to_string()))?;
         }
+        in_evaluation_order(&mut rules);
         let count = rules.len();
         self.snat_rules = rules;
         self.sync_ebpf_snat();
@@ -764,6 +776,29 @@ mod tests {
             .unwrap();
         assert_eq!(svc.dnat_rules().len(), 1);
         assert_eq!(svc.rule_count(), 1);
+    }
+
+    #[test]
+    fn reload_puts_rules_in_priority_order_keeping_file_order_on_a_tie() {
+        let mut svc = make_service();
+        let mut late = make_snat_rule("late");
+        late.priority = 30;
+        let mut first_ten = make_snat_rule("first-ten");
+        first_ten.priority = 10;
+        let mut second_ten = make_snat_rule("second-ten");
+        second_ten.priority = 10;
+        svc.reload_snat_rules(vec![late, first_ten, second_ten])
+            .unwrap();
+        let ids: Vec<&str> = svc.snat_rules().iter().map(|r| r.id.0.as_str()).collect();
+        assert_eq!(ids, ["first-ten", "second-ten", "late"]);
+
+        let mut web = make_dnat_rule("web");
+        web.priority = 20;
+        let mut mail = make_dnat_rule("mail");
+        mail.priority = 5;
+        svc.reload_dnat_rules(vec![web, mail]).unwrap();
+        let ids: Vec<&str> = svc.dnat_rules().iter().map(|r| r.id.0.as_str()).collect();
+        assert_eq!(ids, ["mail", "web"]);
     }
 
     #[test]
