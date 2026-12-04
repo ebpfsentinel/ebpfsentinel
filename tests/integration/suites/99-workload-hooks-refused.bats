@@ -135,15 +135,13 @@ _workload_status() {
     _workload_status >/dev/null
 
     sed -i 's|mode: observe|mode: enforce|' "$cfg"
-    api_post /api/v1/config/reload '{}' --max-time 30 >/dev/null 2>&1 || true
-    local i
-    for i in $(seq 1 20); do
-        grep -q "config reload rejected" "$AGENT_LOG_FILE" && break
-        sleep 0.5
-    done
-    grep -q "config reload rejected" "$AGENT_LOG_FILE" \
-        || { tail -5 "$AGENT_LOG_FILE" >&3; false; }
-    grep "config reload rejected" "$AGENT_LOG_FILE" | grep -q "nothing enforcing it"
+    # The route runs on the file the checks start-up runs before it triggers
+    # anything, so the refusal is its answer, not a line of the agent's log.
+    local body
+    body="$(api_post /api/v1/config/reload '{}' --max-time 30 2>/dev/null)" || true
+    [ "$(cat "$_HTTP_STATUS_FILE")" = "400" ] || { echo "# ${body}" >&3; false; }
+    [ "$(jq -r '.error.code' <<<"$body")" = "INVALID_CONFIG" ] || { echo "# ${body}" >&3; false; }
+    grep -q "nothing enforcing it" <<<"$body" || { echo "# ${body}" >&3; false; }
 
     run api_get /healthz
     [ "$status" -eq 0 ]
