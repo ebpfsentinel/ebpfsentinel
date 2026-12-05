@@ -8,7 +8,8 @@
 # Usage:
 #   sudo ebpfsentinel-agent --config config/examples/dns.yaml
 #
-# Full reference: config/ebpfsentinel.example.yaml
+# Every section: config/ebpfsentinel.yaml; every key of one section:
+#   ebpfsentinel-agent config schema <section>
 
 agent:
   interfaces: [eth0]

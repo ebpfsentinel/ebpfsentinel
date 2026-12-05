@@ -529,3 +529,61 @@ fn every_config_key_is_set_by_an_example() {
         "exempt keys an example now sets or the loader no longer has: {stale:#?}"
     );
 }
+
+/// The default configuration names every top-level section the loader reads,
+/// live or commented out with its defaults, so the one file a reader is
+/// pointed at is the whole list.
+#[test]
+fn default_config_names_every_top_level_section() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let schema = ConfigSchema::read(&crate_dir.join("src/config"));
+    let sections = schema.keys("AgentConfig");
+    assert!(
+        sections.len() >= 40,
+        "read {} sections: the scanner no longer reads AgentConfig",
+        sections.len()
+    );
+
+    let path = crate_dir.join("../../config/ebpfsentinel.yaml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let named = Regex::new(r"(?m)^(?:# )?([a-z0-9_]+):").unwrap();
+    let written: BTreeSet<String> = named
+        .captures_iter(&text)
+        .map(|c| c[1].to_string())
+        .collect();
+    let missing: Vec<_> = sections.difference(&written).collect();
+    assert!(
+        missing.is_empty(),
+        "sections config/ebpfsentinel.yaml does not name, live or commented: {missing:#?}"
+    );
+}
+
+/// A comment under `config/` that points at another file of the tree points
+/// at one that exists.
+#[test]
+fn every_config_file_a_comment_names_exists() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate_dir.join("../..");
+    let root = repo.join("config");
+    let mut files = vec![root.join("ebpfsentinel.yaml")];
+    for dir in ["examples", "profiles"] {
+        files.extend(yaml_files_in(&root.join(dir).to_string_lossy()));
+    }
+    let named = Regex::new(r"\bconfig/[A-Za-z0-9_./-]+\.yaml\b").unwrap();
+    let mut dangling = Vec::new();
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        for line in text.lines().filter(|l| l.trim_start().starts_with('#')) {
+            for m in named.find_iter(line) {
+                if !repo.join(m.as_str()).is_file() {
+                    let name = f.file_name().unwrap().to_string_lossy().to_string();
+                    dangling.push(format!("{name}: {}", m.as_str()));
+                }
+            }
+        }
+    }
+    assert!(
+        dangling.is_empty(),
+        "comments naming a file that does not exist: {dangling:#?}"
+    );
+}

@@ -1,7 +1,12 @@
 # eBPFsentinel - Default Configuration
 #
 # Adapt `agent.interfaces` to your host network interface(s).
-# See config/ebpfsentinel.example.yaml for all available options.
+#
+# Every top-level section the agent reads appears below, live or commented
+# with its defaults. config/examples/ holds one worked file per feature, and
+# `ebpfsentinel-agent config schema <section>` (GET
+# /api/v1/config/{section}/schema) prints the JSON Schema of any section,
+# every key and its type.
 
 agent:
   # Network interfaces to attach eBPF programs to (REQUIRED).
@@ -147,6 +152,30 @@ agent:
 # A throttle reaches IPv4 sources only, the addresses the rate limiter's map
 # holds; contain an IPv6 source with a block policy.
 
+# ── Response ceilings ─────────────────────────────────────────────
+# The ceilings on every block, throttle or quarantine the agent installs,
+# whoever asked for it (POST /api/v1/responses/manual or a policy),
+# and the two actions on a workload: stopping the process behind a flow an
+# IPS rule with `kill_process: true` matched, and cutting a cgroup off the
+# network. Both are off by default. See config/examples/response.yaml.
+# response:
+#   max_ttl_secs: 86400          # at most 2592000 (30 days)
+#   kill_process:
+#     enabled: false
+#     signal: 9                  # 1 to 64; 9 is SIGKILL
+#     window_ms: 2000            # how long the flow's owner is looked for, 1 to 30000
+#     protected_commands: []
+#     protected_pids: []
+#   quarantine:
+#     enabled: false
+#     window_secs: 900
+#     max_window_secs: 86400     # at most 604800
+#     tear_down_flows: true      # end the flows the cgroup already holds
+#     max_flows_scanned: 65536
+#     protected_paths: []        # cgroups never quarantined, by path
+#     protected_ids: []          # and by cgroup id
+#     sweep_interval_secs: 30
+
 # ── Auto-Capture (OSS) ────────────────────────────────────────────
 # Start a PCAP capture when a high-severity alert fires.
 # 1 capture at a time, max 60s duration. Enterprise adds ring buffer,
@@ -158,6 +187,16 @@ agent:
 #   duration_secs: 30            # max 60s in OSS
 #   snap_length: 1500
 #   interface: eth0              # default: first agent interface
+
+# ── Capture ceilings ──────────────────────────────────────────────
+# The ceiling on every capture the agent runs, whoever asked for it (the
+# capture API and command, or an alert), and how long the files are kept.
+# A request longer than max_duration_secs is refused rather than clamped.
+# See config/examples/capture.yaml.
+# capture:
+#   max_duration_secs: 300       # 1 to 3600
+#   retention_days: 7            # 0 keeps every file; at most 365
+#   max_total_size_mb: 1024      # 0 is no ceiling; the oldest files go first
 
 # ── Interface Groups ──────────────────────────────────────────────
 # Named groups of interfaces for multi-interface rule scoping.
@@ -179,8 +218,28 @@ agent:
 #   prod:
 #     cidrs: ["10.1.0.0/16", "fd00:1::/64"]
 
+# ── Aliases ───────────────────────────────────────────────────────
+# Named sets shared by every domain (firewall, NAT, L7 and the others): a
+# rule names the alias instead of repeating its values. Types: ip_set,
+# port_set, mac_set, nested, url_table, url_table_json, geoip, dynamic_dns,
+# interface_group, bgp_asn and external. None by default. See
+# config/examples/firewall.yaml.
+# aliases:
+#   rfc1918:
+#     type: ip_set
+#     values: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+#   shared_blocklist:
+#     type: url_table
+#     url: "https://example.com/blocklist.txt"
+#     refresh_interval: 3600
+
 firewall:
   enabled: true
+
+# Application-layer firewall (HTTP, TLS SNI, gRPC, SMTP, FTP, SMB), off by
+# default; rules and ports: config/examples/l7.yaml.
+# l7:
+#   enabled: false
 
 ids:
   enabled: true
@@ -464,6 +523,103 @@ zones:
 qos:
   enabled: false
 
+# ── Host sensors ──────────────────────────────────────────────────
+# What the agent reads off the host beside the packets. Shown with their
+# defaults; config/examples/host-sensors.yaml, tcp-health.yaml and
+# package-inventory.yaml show each one switched on and tuned.
+#
+# Packets the kernel drops, by the reason it gives and the interface.
+# kernel_drops:
+#   enabled: true
+#   poll_interval_secs: 10       # 1 to 3600
+#
+# Retransmissions, resets and connections opened, failed and closed, per
+# edge between two services.
+# tcp_health:
+#   enabled: true
+#   poll_interval_secs: 10       # 1 to 3600
+#   send_latency: true           # time writes from the kernel's transmit timestamps
+#   reset_scan:
+#     enabled: true
+#     window_secs: 60            # 1 to 3600
+#     resets: 100                # resets over the window that raise the alert
+#
+# The packet sockets open on the node, who holds them and what filter is
+# attached. A socket opened and closed between two readings is never seen.
+# network_inventory:
+#   enabled: true
+#   interval_secs: 30            # 1 to 3600
+#
+# Kernel state its own listings leave out: a port that refuses a bind and
+# appears in no socket listing, a pid that answers a signal and is absent
+# from /proc.
+# hidden_checks:
+#   ports:
+#     enabled: true
+#     interval_secs: 300         # 60 to 86400
+#     well_known: true           # ports 1 to 1024
+#     extra_ports: []
+#   processes:
+#     enabled: true
+#     interval_secs: 900         # 60 to 86400
+#     pids_per_second: 100000    # 10000 to 10000000
+#
+# What the package managers say is installed, in the host's root and every
+# container's.
+# package_inventory:
+#   enabled: true
+#   interval_secs: 900           # 60 to 86400
+#
+# Writes pushed over SMB to file servers this host never wrote to before.
+# Read off the conntrack flow records, so conntrack must be enabled.
+# share_writes:
+#   enabled: false
+#   learning_secs: 604800        # 1 to 7776000 (90 days); held in memory
+#   window_secs: 300             # 1 to 86400
+#   min_new_peers: 5             # 2 to 256
+#   min_bytes_per_peer: 1048576
+#
+# Changes to whole filesystems and the process behind each, read through
+# fanotify by the warden. write_refusal is independent of `enabled`: it
+# refuses write-opens past a count in the kernel, through the BPF LSM where
+# `bpf` is in the kernel's `lsm=` list and a fanotify permission group
+# elsewhere. canaries plant files no legitimate process opens; their
+# default directories are /home, /root, /srv, /var/www, /opt, /mnt and
+# /media, and the backup tools and scanners that walk them by design are
+# exempt.
+# file_watch:
+#   enabled: false
+#   filesystems: [/]
+#   max_hash_bytes: 16777216     # larger files are compared by size and time
+#   max_baselines: 500000
+#   paths: []
+#   canaries:
+#     enabled: false
+#     names: [0000-archive.docx, zzzz-archive.xlsx]
+#   mass_encryption:
+#     mode: shadow               # shadow counts verdicts; enforce raises an alert
+#     stop: false                # needs enforce and response.kill_process.enabled
+#   write_refusal:
+#     enabled: false
+#     mode: shadow               # shadow counts what would be refused; enforce refuses
+#     paths: []                  # data paths, refused at the threshold
+#     system_paths: []           # system paths, refused at the first write
+#     system_writers: []         # executables expected to write there
+#     threshold: 100
+#     window_secs: 60            # 1 to 3600
+#     count_by: process          # process, or cgroup for a container or unit
+#     route: auto                # auto, bpf_lsm or fanotify
+
+# ── Attestation ───────────────────────────────────────────────────
+# The warden measures every program the agent loads into a PCR of the
+# node's TPM. Off by default; a host without a usable TPM loads every
+# program unmeasured and says so once. See config/examples/attestation.yaml.
+# attestation:
+#   tpm:
+#     enabled: false
+#     pcr: 13                    # 8, 9, 12, 13, 14 or 15
+#     device: /dev/tpmrm0
+
 # Management metadata exposed via `GET /api/v1/agent/identity`. The
 # dashboard reads these values to lock its config-edit UI on agents
 # whose configuration is owned by the Kubernetes operator (CRD-driven)
@@ -477,7 +633,8 @@ management:
 
 # Anonymous usage telemetry, on by default. Every 30 minutes the agent
 # sends three things and nothing else: an installation identifier hashed
-# one way from /etc/machine-id (random where there is none), the agent version, and the name and load state of each eBPF program.
+# one way from /etc/machine-id (random where there is none), the agent
+# version, and the name and load state of each eBPF program.
 #
 # What the agent runs goes out. What the agent is configured with never
 # does: no configuration, no rules, no addresses, no interface names, no
@@ -493,3 +650,8 @@ telemetry:
   # The machine identifier the installation identifier is derived from, so a
   # machine is counted once whatever happens to state_path. Empty reads none.
   machine_id_path: /etc/machine-id
+
+# ── Enterprise ────────────────────────────────────────────────────
+# Read by the Enterprise edition only. This agent accepts the block so one
+# file can serve both editions, and never reads it.
+# enterprise:
