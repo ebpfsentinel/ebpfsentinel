@@ -421,6 +421,31 @@ qos:
   # -- Enable QoS / traffic shaping
   enabled: false
 
+# TPM attestation (`attestation.tpm` in config.yaml): the warden measures
+# every program the agent loads into a PCR of the node's TPM and answers
+# quotes over it. The warden alone is given the TPM, never the agent. A
+# hostPath character device is refused by the device cgroup of an
+# unprivileged container, so the TPM reaches the warden as an extended
+# resource a device plugin exposes, requested in the warden's limits; the
+# render fails when this is on without one. With `configOverride` the block
+# is not written into config.yaml: carry `attestation.tpm` there yourself.
+attestation:
+  tpm:
+    # -- Measure every program load into the TPM and answer quotes. Off by
+    # default, because it co-opts a PCR. Needs a TPM 2.0 on the node and
+    # `deviceResource` naming the extended resource that carries its
+    # `/dev/tpmrm0`. Mounts the node's `/run/log/systemd` read-only (systemd's
+    # own measurement log, the directory must exist on the node) and
+    # `/run/ebpfsentinel-tpm`, created when missing, where the warden writes
+    # the measurement log.
+    enabled: false
+    # -- The PCR extended with each program load: one of 8, 9, 12, 13, 14, 15.
+    pcr: 13
+    # -- The extended resource a device plugin exposes the node's
+    # `/dev/tpmrm0` as, e.g. `squat.ai/tpm` from the generic device plugin.
+    # One is requested by the warden container alone.
+    deviceResource: ""
+
 # -- Container awareness
 container:
   kubernetes:

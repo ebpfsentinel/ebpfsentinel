@@ -60,7 +60,7 @@ services:
   warden:
     image: ghcr.io/ebpfsentinel/ebpfsentinel-warden:0.0.0-dev
     container_name: ebpfsentinel-warden
-    command: ["serve", "/run/ebpfsentinel/warden.sock", "--uid", "65534", "--policy", "/run/ebpfsentinel-policy/warden-policy.json"]
+    command: ["serve", "/run/ebpfsentinel/warden.sock", "--uid", "65534", "--policy", "/run/ebpfsentinel-policy/warden-policy.json", "--tpm-log-dir", "/run/ebpfsentinel-tpm"]
     depends_on:
       warden-policy:
         condition: service_completed_successfully
@@ -81,6 +81,14 @@ services:
       # creation. Writes are fenced by the read-only root below.
       - apparmor=unconfined
       - seccomp=unconfined
+    # TPM attestation (`attestation.tpm` in ebpfsentinel.yaml, off by
+    # default): the warden measures every program the agent loads into a PCR
+    # and answers quotes, speaking to the TPM through the kernel's resource
+    # manager. On a host with a TPM 2.0, uncomment these two lines and the two
+    # TPM volume lines below. The device is given to the warden alone, never
+    # to the agent.
+    # devices:
+    #   - /dev/tpmrm0:/dev/tpmrm0
     volumes:
       - warden-sock:/run/ebpfsentinel
       - warden-policy:/run/ebpfsentinel-policy:ro
@@ -121,6 +129,12 @@ services:
       # their sockets.
       # - /home:/home:ro
       # - /etc/passwd:/etc/passwd:ro
+      # TPM attestation, with the `devices:` lines above: systemd's own
+      # measurement log, read for a quote where systemd writes one, and the
+      # directory the warden writes the program measurement log to, on the
+      # host so a restarted warden carries on the log of the same boot.
+      # - /run/log/systemd:/run/log/systemd:ro
+      # - /run/ebpfsentinel-tpm:/run/ebpfsentinel-tpm
     restart: always
     stop_grace_period: 30s
 

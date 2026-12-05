@@ -131,7 +131,7 @@ value that produced it.
 {{- if eq (.Values.daemonset.securityContext.appArmorProfile).type "Unconfined" }}
 - daemonset.securityContext.appArmorProfile.type=Unconfined, which {{ $level }} forbids.
 {{- end }}
-- hostPath volumes are mounted (/sys/fs/bpf, /sys/kernel/debug, /sys/fs/cgroup, /proc, the state directory{{ if .Values.daemonset.tailoredSeccomp.enabled }}, the kubelet's seccomp directory{{ end }} and /etc/machine-id), and {{ $level }} admits no hostPath volume. The programs, the pinned maps and the host procfs are all read through them.
+- hostPath volumes are mounted (/sys/fs/bpf, /sys/kernel/debug, /sys/fs/cgroup, /proc, the state directory{{ if .Values.daemonset.tailoredSeccomp.enabled }}, the kubelet's seccomp directory{{ end }}{{ if .Values.attestation.tpm.enabled }}, /run/log/systemd, /run/ebpfsentinel-tpm{{ end }} and /etc/machine-id), and {{ $level }} admits no hostPath volume. The programs, the pinned maps and the host procfs are all read through them.
 {{- if .Values.daemonset.bgpDaemon.repository }}
 - daemonset.bgpDaemon.repository runs the BIRD sidecar with NET_ADMIN, NET_RAW, NET_BROADCAST, SETUID, SETGID, CHOWN and FOWNER, which {{ $level }} forbids{{ if eq $level "baseline" }} for the first three{{ end }}. BIRD opens its BGP sessions with them.
 {{- end }}
@@ -164,6 +164,24 @@ name the seccomp-profile init container writes.
 {{- $_ := set $context "seccompProfile" (dict "type" "Localhost" "localhostProfile" "ebpfsentinel/ebpfsentinel-agent.json") }}
 {{- end }}
 {{- toYaml $context }}
+{{- end -}}
+
+{{/*
+The warden container's resources: the values as written, plus one of the
+extended resource carrying the node's TPM in its limits when attestation.tpm
+is on. Only the warden requests it, so the agent container never sees the
+device.
+*/}}
+{{- define "ebpfsentinel.wardenResources" -}}
+{{- $resources := deepCopy (.Values.daemonset.warden.resources | default dict) }}
+{{- if .Values.attestation.tpm.enabled }}
+{{- $limits := deepCopy (get $resources "limits" | default dict) }}
+{{- $_ := set $limits .Values.attestation.tpm.deviceResource 1 }}
+{{- $_ := set $resources "limits" $limits }}
+{{- end }}
+{{- if $resources }}
+{{- toYaml $resources }}
+{{- end }}
 {{- end -}}
 
 {{/*

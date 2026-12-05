@@ -8,6 +8,10 @@
 {{- if and $k8s.clusterIp.enabled (not $k8s.enabled) }}
 {{- fail "container.kubernetes.clusterIp.enabled=true needs container.kubernetes.enabled=true: the agent resolves Service addresses for the pods it watches" }}
 {{- end }}
+{{- $tpm := .Values.attestation.tpm }}
+{{- if and $tpm.enabled (not $tpm.deviceResource) }}
+{{- fail "attestation.tpm.enabled=true needs attestation.tpm.deviceResource: a hostPath character device is refused by the device cgroup of an unprivileged container, so the warden is given /dev/tpmrm0 as the extended resource a device plugin exposes, e.g. --set attestation.tpm.deviceResource=squat.ai/tpm" }}
+{{- end }}
 {{- with (include "ebpfsentinel.psaViolations" . | trim) }}
 {{- fail (printf "daemonset.podSecurityAdmission=%s, but these values ask for what that level forbids:\n%s\nEither relax daemonset.podSecurityAdmission or turn the listed values off." $.Values.daemonset.podSecurityAdmission .) }}
 {{- end }}
@@ -163,15 +167,19 @@ spec:
             - "65534" # only the agent's uid is served (SO_PEERCRED gate)
             - "--policy"
             - "/run/ebpfsentinel-policy/warden-policy.json"
+            {{- if $tpm.enabled }}
+            - "--tpm-log-dir"
+            - "/run/ebpfsentinel-tpm"
+            {{- end }}
           env:
             # The DLP scan walks this procfs rather than its own /proc, which
             # is what lets the pod run without the host pid namespace: the
             # mount below carries every node process the agent asks about.
             - name: EBPFSENTINEL_HOST_PROC
               value: /host/proc
-          {{- with .Values.daemonset.warden.resources }}
+          {{- with (include "ebpfsentinel.wardenResources" . | trim) }}
           resources:
-            {{- toYaml . | nindent 12 }}
+            {{- . | nindent 12 }}
           {{- end }}
           volumeMounts:
             - name: warden-sock
@@ -206,6 +214,19 @@ spec:
               # `ebpfsentinel-agent uninstall` removes them. Without it the
               # links go with the pod.
               mountPath: /sys/fs/bpf
+            {{- end }}
+            {{- if $tpm.enabled }}
+            - name: systemd-log
+              # systemd's own measurement log, tpm2-measure.log, carried in a
+              # quote beside the firmware's so a verifier replays what
+              # systemd extended.
+              mountPath: /run/log/systemd
+              readOnly: true
+            - name: tpm-log
+              # The measurement log the warden writes, one line per program
+              # load extended into the PCR. On the node, so a restarted
+              # warden carries on the log of the same boot.
+              mountPath: /run/ebpfsentinel-tpm
             {{- end }}
             {{- range $i, $path := .Values.daemonset.warden.fileWatchHostPaths }}
             {{- if or (not (hasPrefix "/" $path)) (eq (trimSuffix "/" $path) "") }}
@@ -470,6 +491,16 @@ spec:
         - name: seccomp-profile
           hostPath:
             path: {{ include "ebpfsentinel.seccompProfileDir" . | quote }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if $tpm.enabled }}
+        - name: systemd-log
+          hostPath:
+            path: /run/log/systemd
+            type: Directory
+        - name: tpm-log
+          hostPath:
+            path: /run/ebpfsentinel-tpm
             type: DirectoryOrCreate
         {{- end }}
         {{- range $i, $path := .Values.daemonset.warden.fileWatchHostPaths }}

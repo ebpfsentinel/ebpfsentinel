@@ -29,7 +29,13 @@ const SKIPPED_DIRS: &[&str] = &["target", "node_modules", "ebpf-out", "fuzz"];
 const WARDEN_SUBCOMMANDS: &[(&str, &[&str])] = &[
     (
         "serve",
-        &["--uid", "--user", "--policy", "--max-connections"],
+        &[
+            "--uid",
+            "--user",
+            "--policy",
+            "--max-connections",
+            "--tpm-log-dir",
+        ],
     ),
     ("prepare-state", &["--uid", "--user"]),
     ("install-seccomp-profile", &[]),

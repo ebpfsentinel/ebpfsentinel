@@ -100,4 +100,67 @@ else
   status=1
 fi
 
+# TPM attestation: the device reaches the warden alone, as an extended
+# resource, and the chart refuses the feature without one.
+TPM=(--set attestation.tpm.enabled=true --set attestation.tpm.deviceResource=squat.ai/tpm)
+if out="$(render --set attestation.tpm.enabled=true 2>&1)"; then
+  echo "FAIL attestation.tpm.enabled without a deviceResource was expected to be refused" >&2
+  status=1
+elif ! grep -q "needs attestation.tpm.deviceResource" <<<"$out"; then
+  echo "FAIL attestation.tpm.enabled refused for another reason:" >&2
+  echo "$out" >&2
+  status=1
+else
+  echo "ok   attestation.tpm.enabled refused without a deviceResource"
+fi
+if render "${TPM[@]}" --set attestation.tpm.pcr=11 >/dev/null 2>&1; then
+  echo "FAIL attestation.tpm.pcr=11 was expected to be refused" >&2
+  status=1
+else
+  echo "ok   attestation.tpm.pcr outside the allowed set refused"
+fi
+
+# One container of the pod template, from its `- name:` line to the next
+# container or the next key of the pod spec.
+container() {
+  awk -v name="$1" '
+    $0 == "        - name: " name { inside = 1; print; next }
+    inside && (/^        - name: / || /^      [A-Za-z]/) { exit }
+    inside { print }'
+}
+expect() {
+  local what="$1" haystack="$2" needle="$3"
+  if grep -qF -- "$needle" <<<"$haystack"; then
+    echo "ok   $what"
+  else
+    echo "FAIL $what: no \`$needle\` in the render" >&2
+    status=1
+  fi
+}
+if tpm_render="$(render "${TPM[@]}" 2>&1)"; then
+  warden="$(container warden <<<"$tpm_render")"
+  agent="$(container agent <<<"$tpm_render")"
+  expect "the warden requests the TPM resource" "$warden" "squat.ai/tpm: 1"
+  expect "the warden writes its log where the node keeps it" "$warden" "- \"/run/ebpfsentinel-tpm\""
+  expect "the warden mounts the measurement log directory" "$warden" "mountPath: /run/ebpfsentinel-tpm"
+  expect "the warden reads systemd's measurement log" "$warden" "mountPath: /run/log/systemd"
+  expect "systemd's log directory is a read-only Directory" "$(grep -A1 'path: /run/log/systemd$' <<<"$tpm_render")" "type: Directory"
+  expect "the measurement log directory is created when missing" "$(grep -A1 'path: /run/ebpfsentinel-tpm$' <<<"$tpm_render")" "type: DirectoryOrCreate"
+  expect "the agent configuration turns the TPM on" "$(grep -A3 '^    attestation:$' <<<"$tpm_render")" "pcr: 13"
+  if [ -z "$agent" ] || grep -qiE "tpm|/run/log/systemd" <<<"$agent"; then
+    echo "FAIL the agent container names the TPM or is missing from the render" >&2
+    status=1
+  else
+    echo "ok   the agent container never sees the TPM"
+  fi
+  if [ "$(grep -c "squat.ai/tpm" <<<"$tpm_render")" != 1 ]; then
+    echo "FAIL the TPM resource is requested by more than the warden" >&2
+    status=1
+  fi
+else
+  echo "FAIL attestation.tpm.enabled with a deviceResource was refused:" >&2
+  echo "$tpm_render" >&2
+  status=1
+fi
+
 exit "$status"

@@ -191,6 +191,21 @@
     "geoip": { "$ref": "#/$defs/domainToggle" },
     "zones": { "$ref": "#/$defs/domainToggle" },
     "qos": { "$ref": "#/$defs/domainToggle" },
+    "attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tpm": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "pcr": { "type": "integer", "enum": [8, 9, 12, 13, 14, 15] },
+            "deviceResource": { "type": "string" }
+          }
+        }
+      }
+    },
     "auto_response": { "type": "object" },
     "auto_capture": { "type": "object" },
     "aliases": { "type": "object" },

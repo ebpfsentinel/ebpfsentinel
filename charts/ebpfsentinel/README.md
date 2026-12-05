@@ -211,6 +211,17 @@ The installation identifier is not random on a node that has `/etc/machine-id`: 
 --set daemonset.state.machineId=false
 ```
 
+### TPM attestation
+
+With `attestation.tpm.enabled=true` the warden measures every program the agent loads into a PCR of the node's TPM 2.0 (13 unless `attestation.tpm.pcr` names another of 8, 9, 12, 13, 14, 15) and answers quotes over it, served by the agent at `/api/v1/attestation/quote`. Off by default, because it co-opts a PCR. The warden alone is given the TPM; the agent container never sees the device.
+
+A hostPath character device is refused by the device cgroup of an unprivileged container, so the chart takes the TPM as an extended resource a device plugin exposes and requests one in the warden container's limits. The render fails when the feature is on without `attestation.tpm.deviceResource`. With the generic device plugin, for example, a device named `tpm` on the path `/dev/tpmrm0` is exposed as `squat.ai/tpm`. The warden also mounts the node's `/run/log/systemd` read-only, for systemd's own measurement log, which must exist on the node, and `/run/ebpfsentinel-tpm`, created when missing, where it writes the measurement log.
+
+```bash
+--set attestation.tpm.enabled=true \
+--set attestation.tpm.deviceResource=squat.ai/tpm
+```
+
 ### Auto-response and auto-capture
 
 `auto_response`, `auto_capture`, `aliases` and `interface_groups` are rendered verbatim into the matching sections of `config.yaml`:
@@ -282,6 +293,9 @@ helm install ebpfsentinel oci://ghcr.io/ebpfsentinel/charts/ebpfsentinel --versi
 | agent.xdpMode | string | `"auto"` | XDP attach mode (auto, native, generic, offloaded) |
 | alerting.enabled | bool | `false` | Enable alert routing (email, webhook, OTLP) |
 | aliases | object | `{}` | Named IP/port aliases for rule scoping |
+| attestation.tpm.deviceResource | string | `""` | The extended resource a device plugin exposes the node's `/dev/tpmrm0` as, e.g. `squat.ai/tpm` from the generic device plugin. One is requested by the warden container alone. |
+| attestation.tpm.enabled | bool | `false` | Measure every program load into the TPM and answer quotes. Off by default, because it co-opts a PCR. Needs a TPM 2.0 on the node and `deviceResource` naming the extended resource that carries its `/dev/tpmrm0`. Mounts the node's `/run/log/systemd` read-only (systemd's own measurement log, the directory must exist on the node) and `/run/ebpfsentinel-tpm`, created when missing, where the warden writes the measurement log. |
+| attestation.tpm.pcr | int | `13` | The PCR extended with each program load: one of 8, 9, 12, 13, 14, 15. |
 | audit.enabled | bool | `false` | Enable audit trail |
 | auth.enabled | bool | `true` | Establish a principal before the control API answers. On by default: the same routes reload configuration, write firewall rules and arm the IPS. `/healthz` and `/readyz` stay public whatever this says, which is what the kubelet probes use. |
 | auth.existingSecret | string | `""` | Name of an existing Secret holding the API key. When empty, the agent draws one for itself at first start and keeps it under the state volume, printed once in the pod log:   kubectl logs -l app.kubernetes.io/name=ebpfsentinel | grep "API key" With `daemonset.state.ephemeral: true` that state is an emptyDir, so a replaced pod draws a new key - name a Secret here instead. |

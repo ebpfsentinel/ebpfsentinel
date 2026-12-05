@@ -99,6 +99,12 @@ data:
       enabled: {{ .Values.zones.enabled }}
     qos:
       enabled: {{ .Values.qos.enabled }}
+    {{- if .Values.attestation.tpm.enabled }}
+    attestation:
+      tpm:
+        enabled: true
+        pcr: {{ int .Values.attestation.tpm.pcr }}
+    {{- end }}
     {{- if .Values.container.kubernetes.enabled }}
     container:
       kubernetes:

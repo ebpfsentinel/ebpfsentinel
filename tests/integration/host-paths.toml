@@ -244,14 +244,8 @@ reason = "the BGP announcer is off by default; the BIRD sidecar and the shared /
 [chart."/run/bird/ebpfsentinel.conf"]
 reason = "the BGP announcer is off by default; the BIRD sidecar and the shared /run/bird mount come with daemonset.bgpDaemon.repository, rendered then in both containers"
 
-[compose."/run/ebpfsentinel-tpm"]
-reason = "the measurement log the warden writes and reads back, only once attestation.tpm is enabled; off by default, so no deployment reads it until it gives the warden the TPM"
-
-[compose."/run/log/systemd/tpm2-measure.log"]
-reason = "systemd's own measurement log, read for a quote only once attestation.tpm is enabled and only where present; off by default"
-
 [chart."/run/ebpfsentinel-tpm"]
-reason = "the measurement log the warden writes and reads back, only once attestation.tpm is enabled; off by default, so no deployment reads it until it gives the warden the TPM"
+reason = "the measurement log the warden writes, only once attestation.tpm is enabled; off by default, so the default render this gate reads mounts nothing there; attestation.tpm.enabled mounts it on the warden as a DirectoryOrCreate hostPath, asserted by scripts/check-chart-golden.sh"
 
 [chart."/run/log/systemd/tpm2-measure.log"]
-reason = "systemd's own measurement log, read for a quote only once attestation.tpm is enabled and only where present; off by default"
+reason = "systemd's own measurement log, read for a quote only once attestation.tpm is enabled; off by default, so the default render this gate reads mounts nothing there; attestation.tpm.enabled mounts /run/log/systemd read-only on the warden, asserted by scripts/check-chart-golden.sh"

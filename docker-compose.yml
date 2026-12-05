@@ -93,6 +93,8 @@ services:
       - "65534"
       - "--policy"
       - "/run/ebpfsentinel-policy/warden-policy.json"
+      - "--tpm-log-dir"
+      - "/run/ebpfsentinel-tpm" # where the TPM measurement log is written
     depends_on:
       warden-policy:
         condition: service_completed_successfully
@@ -121,6 +123,14 @@ services:
     security_opt:
       - apparmor=unconfined # delegation does fsconfig
       - seccomp=unconfined # the warden installs its own filter before it serves
+    # TPM attestation (`attestation.tpm` in config/ebpfsentinel.yaml, off by
+    # default): the warden measures every program the agent loads into a PCR
+    # and answers quotes, speaking to the TPM through the kernel's resource
+    # manager. On a host with a TPM 2.0, uncomment these two lines and the two
+    # TPM volume lines below. The device is given to the warden alone, never
+    # to the agent.
+    # devices:
+    #   - /dev/tpmrm0:/dev/tpmrm0
     volumes:
       - warden-sock:/run/ebpfsentinel
       # What the warden answers, written by warden-policy; the agent never
@@ -190,6 +200,12 @@ services:
       # mount instead.
       # - /var/lib/docker:/var/lib/docker:ro
       # - /etc/ssh:/etc/ssh:ro
+      # TPM attestation, with the `devices:` lines above: systemd's own
+      # measurement log, read for a quote where systemd writes one, and the
+      # directory the warden writes the program measurement log to, on the
+      # host so a restarted warden carries on the log of the same boot.
+      # - /run/log/systemd:/run/log/systemd:ro
+      # - /run/ebpfsentinel-tpm:/run/ebpfsentinel-tpm
     restart: always
     # The agent is stopped first and can be mid-call here, so the broker gets
     # the same budget rather than a shorter one: killing it under a call in
