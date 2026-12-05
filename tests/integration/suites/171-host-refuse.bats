@@ -222,7 +222,9 @@ _promote() {
 @test "in shadow each hook counts the act it would have refused and lets it through" {
     local hooks
     hooks="$(_hooks_reported)"
-    [ -n "${hooks}" ] || env_skip "the refusal program did not load here ($(_route))"
+    local route
+    route="$(_route)"
+    [ -n "${hooks}" ] || soft_skip "the refusal program did not load here (${route})"
 
     local before_exec before_connect before_bind before_chroot
     before_exec="$(_count hr-exec would_have)"

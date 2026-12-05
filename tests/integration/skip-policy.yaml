@@ -85,6 +85,7 @@ env:
   - "suite 163 places its clients in cgroups beside the agent (local lane only)"
   - "suite 167 stops the agent from beside it (local lane only)"
   - "suite 170 runs a software TPM beside the agent (local lane only)"
+  - "suite 171 makes its calls on the agent's host (local lane only)"
   - "systemd-run not installed - cannot run the agent under a unit"
   - "systemd is not PID 1 here - cannot run the agent under a unit"
   - "this lane claims the tamper guard; the refusals below are its assertions"
@@ -217,6 +218,7 @@ masking:
   # The swtpm provisioner installs the vTPM proxy module and swtpm.
   - "the vTPM proxy module (tpm_vtpm_proxy) did not load"
   - "the software TPM did not come up behind the vTPM proxy"
+  - "the refusal program did not load here ("
   - "ebpfsentinel-agent not found on agent VM"
   - "cannot SSH to agent VM at"
   # A lane provisions every tool its suites drive and runs on a kernel at the
