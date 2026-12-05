@@ -806,13 +806,13 @@ impl FirewallRule {
         if self.action == FirewallAction::Reject {
             return Err(FirewallError::WorkloadMatcherUnsupported {
                 matcher: "action: reject",
-                reason: "a refused connect() fails with EPERM rather than being answered, so the                          action is deny",
+                reason: "a refused connect() fails with EPERM rather than being answered, so the action is deny",
             });
         }
         if self.negate_src || self.negate_dst {
             return Err(FirewallError::WorkloadMatcherUnsupported {
                 matcher: "negate",
-                reason: "a negated address on a workload rule reads as an exception and is                          written as a second rule at a lower priority",
+                reason: "a negated address on a workload rule reads as an exception and is written as a second rule at a lower priority",
             });
         }
         if !workload.fqdn.is_empty() {

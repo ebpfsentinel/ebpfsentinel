@@ -53,7 +53,6 @@ FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 0x10
 DATA = PSH | ACK
 
 
-
 def home(n):
     return bytes([10, 9, 0, n])
 

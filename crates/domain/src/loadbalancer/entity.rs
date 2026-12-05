@@ -208,7 +208,7 @@ impl LbService {
             }
             if backend.id.len() > MAX_RULE_ID_LENGTH {
                 return Err(LbError::InvalidBackend(format!(
-                    "backend ID exceeds the maximum length of {MAX_RULE_ID_LENGTH} characters                      (got {})",
+                    "backend ID exceeds the maximum length of {MAX_RULE_ID_LENGTH} characters (got {})",
                     backend.id.len()
                 )));
             }

@@ -85,7 +85,6 @@ def rule_text(n, entry):
     return f"alert {proto} any any -> any any (msg:\"stream {FIRST_SID + n}\"; {options})"
 
 
-
 def connection(packets, n, script):
     """`script` holds (seconds, side, flags, payload, offset): `offset` is
     where the payload sits in its side's stream, None for right after what

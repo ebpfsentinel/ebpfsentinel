@@ -671,7 +671,7 @@ impl DlpUprobeAttacher {
                 && expected != key
             {
                 anyhow::bail!(
-                    "{what} '{path}' is inode {}:{} now and was {}:{} when it was scanned;                      refusing to probe a file that was replaced",
+                    "{what} '{path}' is inode {}:{} now and was {}:{} when it was scanned; refusing to probe a file that was replaced",
                     key.0,
                     key.1,
                     expected.0,
@@ -684,7 +684,7 @@ impl DlpUprobeAttacher {
         if self.warden_sock.is_some() {
             let Some(key) = scope.identity else {
                 anyhow::bail!(
-                    "{what} '{path}' is in another namespace and the scan recorded no inode;                      the brokered attach has nothing to key the probe on"
+                    "{what} '{path}' is in another namespace and the scan recorded no inode; the brokered attach has nothing to key the probe on"
                 );
             };
             let pid = scope.pids[0];
@@ -722,7 +722,7 @@ impl DlpUprobeAttacher {
         }
 
         anyhow::bail!(
-            "{what} '{path}' could not be reached through any of the {} process(es) that mapped              it; the file may be gone, or its namespace unreadable from here",
+            "{what} '{path}' could not be reached through any of the {} process(es) that mapped it; the file may be gone, or its namespace unreadable from here",
             scope.pids.len()
         )
     }
