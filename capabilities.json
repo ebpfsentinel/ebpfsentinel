@@ -28,15 +28,6 @@
       "unlocks": "a task's executable, a rendered path and a file's extended attribute read in the kernel"
     },
     {
-      "condition": "a kernel built with it",
-      "fallback": "nothing changes: no shipped program rests on it yet",
-      "id": "kprobe_session",
-      "needs_lsm": false,
-      "probe": "loaded",
-      "since": "6.18",
-      "unlocks": "one program on a function's entry and return for the kernel TLS record path, instead of a kprobe, a kretprobe and a map correlating them"
-    },
-    {
       "condition": "the BPF LSM active at boot, with bpf listed in the lsm= kernel parameter",
       "fallback": "arguments are read from /proc/<pid>/cmdline after the exec, which a process that has already exited leaves empty",
       "id": "copy_from_user_str",
@@ -44,15 +35,6 @@
       "probe": "sleepable_lsm",
       "since": "6.18",
       "unlocks": "the real argument vector of a process, read at exec"
-    },
-    {
-      "condition": "a kernel built with it",
-      "fallback": "nothing changes: no shipped program rests on it yet",
-      "id": "tcp_reqsk_assign",
-      "needs_lsm": false,
-      "probe": "declared_in_btf",
-      "since": "6.18",
-      "unlocks": "a validated SYN cookie handed to the stack as a request socket, so the stack does not revalidate a cookie it did not issue"
     },
     {
       "condition": "a kernel built with it",

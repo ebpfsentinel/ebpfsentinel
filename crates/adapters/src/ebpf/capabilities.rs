@@ -52,9 +52,6 @@ impl std::fmt::Display for KernelVersion {
 /// How the running kernel is asked whether it offers a capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeKind {
-    /// The kfuncs are read from the kernel's own BTF and nothing is loaded,
-    /// so the answer is "declared", never "confirmed".
-    DeclaredInBtf,
     /// A small program calling the kfuncs is loaded through the agent's token
     /// and closed.
     Loaded,
@@ -79,7 +76,6 @@ impl ProbeKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DeclaredInBtf => "declared_in_btf",
             Self::Loaded => "loaded",
             Self::SleepableLsm => "sleepable_lsm",
             Self::ActiveSecurityModules => "active_security_modules",
@@ -141,15 +137,6 @@ pub const CATALOGUE: &[Capability] = &[
                    paths and attributes are read off the filesystem",
     },
     Capability {
-        id: "kprobe_session",
-        unlocks: "one program on a function's entry and return for the kernel TLS record path, \
-                  instead of a kprobe, a kretprobe and a map correlating them",
-        probe: ProbeKind::Loaded,
-        since: KernelVersion::FLOOR,
-        needs_lsm: false,
-        fallback: "nothing changes: no shipped program rests on it yet",
-    },
-    Capability {
         id: "copy_from_user_str",
         unlocks: "the real argument vector of a process, read at exec",
         probe: ProbeKind::SleepableLsm,
@@ -157,15 +144,6 @@ pub const CATALOGUE: &[Capability] = &[
         needs_lsm: true,
         fallback: "arguments are read from /proc/<pid>/cmdline after the exec, which a \
                    process that has already exited leaves empty",
-    },
-    Capability {
-        id: "tcp_reqsk_assign",
-        unlocks: "a validated SYN cookie handed to the stack as a request socket, so the \
-                  stack does not revalidate a cookie it did not issue",
-        probe: ProbeKind::DeclaredInBtf,
-        since: KernelVersion::FLOOR,
-        needs_lsm: false,
-        fallback: "nothing changes: no shipped program rests on it yet",
     },
     Capability {
         id: "xdp_pull_data",
@@ -364,7 +342,6 @@ impl Capability {
                     .to_owned()
             }
             ProbeKind::Loaded
-            | ProbeKind::DeclaredInBtf
             | ProbeKind::SleepableLsm
             | ProbeKind::ActiveSecurityModules
             | ProbeKind::SignedLoad => "a kernel built with it".to_owned(),
@@ -415,9 +392,7 @@ mod tests {
         "bpf_lsm",
         "bpf_prog_signing",
         "file_kfuncs",
-        "kprobe_session",
         "copy_from_user_str",
-        "tcp_reqsk_assign",
         "xdp_pull_data",
         "attribution",
         "process_tracing",
@@ -476,23 +451,29 @@ mod tests {
     }
 
     #[test]
-    fn the_probed_kfunc_facts_keep_their_consumer_and_only_the_wired_one_has_a_fallback() {
-        /// The probed facts a shipped program rests on, each with a fallback
-        /// of its own rather than "nothing changes".
-        const WIRED: &[&str] = &["copy_from_user_str"];
-        let probed = kfunc_feature_probe::entry_consumers();
-        let unused: Vec<&Capability> = CATALOGUE
-            .iter()
-            .filter(|c| c.fallback.starts_with("nothing changes"))
-            .collect();
-        assert_eq!(unused.len() + WIRED.len(), probed.len());
-        for id in WIRED {
-            let entry = find(id).expect("a wired fact is in the catalogue");
-            assert!(!entry.fallback.starts_with("nothing changes"), "{id}");
-        }
-        for (name, consumer) in probed {
+    fn every_probed_kfunc_fact_keeps_its_consumer_sentence() {
+        for (name, consumer) in kfunc_feature_probe::entry_consumers() {
             let entry = find(name).expect("every probed kfunc fact is in the catalogue");
             assert_eq!(entry.unlocks, consumer, "{name} lost its consumer sentence");
+        }
+    }
+
+    /// An entry no shipped program rests on is a probe without a consumer:
+    /// it costs a load at start-up and a line on every report, and changes
+    /// nothing either way. It joins the catalogue with the program using it.
+    #[test]
+    fn every_entry_has_a_program_resting_on_it() {
+        for c in CATALOGUE {
+            assert!(
+                !c.fallback.starts_with("nothing changes"),
+                "{} changes nothing where it is absent: drop it until a program uses it",
+                c.id
+            );
+            assert!(
+                !c.fallback.contains("no shipped program"),
+                "{} says no shipped program rests on it",
+                c.id
+            );
         }
     }
 

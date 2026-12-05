@@ -526,7 +526,6 @@ pub const DELEGATED_ATTACHS: &[&str] = &[
     "tcx_egress",
     "trace_uprobe_multi",
     "trace_kprobe_multi",
-    "trace_kprobe_session",
     "lsm_mac",
 ];
 

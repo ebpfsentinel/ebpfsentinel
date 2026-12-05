@@ -679,12 +679,12 @@ mod tests {
 
     #[test]
     fn a_kernel_that_lacks_the_kfunc_is_not_declared_not_active() {
-        let reqsk = find("tcp_reqsk_assign").expect("entry");
+        let signal = find("immediate_signal").expect("entry");
         let e = Evidence::Kfunc {
             declared: Some(false),
             load: Load::Refused("not declared".into()),
         };
-        let inactive = classify(reqsk, true, &e).expect("inactive");
+        let inactive = classify(signal, true, &e).expect("inactive");
         assert_eq!(inactive, Inactive::NotDeclared);
         assert!(
             !inactive.describe().contains("needs"),
@@ -698,8 +698,8 @@ mod tests {
             declared: Some(false),
             load: Load::NotRun("the load needs a BPF token and none was granted".into()),
         };
-        let reqsk = find("tcp_reqsk_assign").expect("entry");
-        let inactive = classify(reqsk, true, &e).expect("inactive");
+        let signal = find("immediate_signal").expect("entry");
+        let inactive = classify(signal, true, &e).expect("inactive");
         assert_eq!(inactive.code(), "not_probed");
         let said = inactive.describe();
         assert!(!said.contains("needs 6."), "{said}");
@@ -802,16 +802,6 @@ mod tests {
             classify(signing, true, &unprobed).expect("inactive").code(),
             "not_probed"
         );
-    }
-
-    #[test]
-    fn a_fact_read_from_btf_alone_is_active_when_declared() {
-        let reqsk = find("tcp_reqsk_assign").expect("entry");
-        let e = Evidence::Kfunc {
-            declared: Some(true),
-            load: Load::NotAttempted,
-        };
-        assert_eq!(classify(reqsk, false, &e), None);
     }
 
     #[test]
@@ -1025,11 +1015,11 @@ mod tests {
                     built: Some(true),
                     read: true,
                 }),
-                "tcp_reqsk_assign" => Some(Evidence::Kfunc {
+                "immediate_signal" => Some(Evidence::Kfunc {
                     declared: Some(false),
-                    load: Load::NotAttempted,
+                    load: Load::Refused("not declared".into()),
                 }),
-                "kprobe_session" => Some(Evidence::Kfunc {
+                "dlp_whole_record" => Some(Evidence::Kfunc {
                     declared: Some(true),
                     load: Load::Refused("invalid argument".into()),
                 }),
@@ -1050,12 +1040,12 @@ mod tests {
             "not probed names no change"
         );
         assert_eq!(
-            entry("tcp_reqsk_assign").hint,
+            entry("immediate_signal").hint,
             None,
             "the floor guarantees it exists, so no kernel is named"
         );
         assert_eq!(
-            entry("kprobe_session").hint,
+            entry("dlp_whole_record").hint,
             None,
             "a refusal names no change"
         );
@@ -1117,7 +1107,7 @@ mod tests {
                     declared: Some(true),
                     load: Load::Refused("sleepable programs need the BPF LSM".into()),
                 }),
-                "kprobe_session" | "tcp_reqsk_assign" => Some(Evidence::Kfunc {
+                "xdp_pull_data" | "dlp_whole_record" => Some(Evidence::Kfunc {
                     declared: Some(true),
                     load: Load::Loaded,
                 }),

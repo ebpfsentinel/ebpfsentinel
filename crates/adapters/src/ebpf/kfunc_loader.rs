@@ -1611,13 +1611,8 @@ pub(crate) struct ProbeProgram {
 
 /// `BPF_PROG_TYPE_LSM`, for the probes that build their own programs.
 pub(crate) const PROBE_PROG_TYPE_LSM: u32 = BPF_PROG_TYPE_LSM;
-/// `BPF_PROG_TYPE_KPROBE`, for the probes that build their own programs.
-pub(crate) const PROBE_PROG_TYPE_KPROBE: u32 = BPF_PROG_TYPE_KPROBE;
 /// `BPF_LSM_MAC`, for the probes that build their own programs.
 pub(crate) const PROBE_LSM_MAC: u32 = BPF_LSM_MAC;
-/// `BPF_TRACE_KPROBE_SESSION`: one program run on a function's entry and on
-/// its return, whose session kfuncs the verifier offers to it alone.
-pub(crate) const PROBE_TRACE_KPROBE_SESSION: u32 = bpf_attach_type::BPF_TRACE_KPROBE_SESSION as u32;
 /// `BPF_PROG_TYPE_SYSCALL`: a program nothing attaches, run on demand.
 pub(crate) const PROBE_PROG_TYPE_SYSCALL: u32 = bpf_prog_type::BPF_PROG_TYPE_SYSCALL as u32;
 /// `BPF_F_SLEEPABLE`, for the probes that build their own programs.
