@@ -17,17 +17,26 @@
 #   * The agent itself is never refused: a rule refusing every connect to
 #     the mail sink refuses the suite's connect while the agent's own,
 #     delivering an alert, reaches the sink.
+#   * A rule narrowed by `protocol` matches only its protocol: a TCP connect
+#     counts on the TCP rule and not on the UDP one, a UDP connect the
+#     reverse, on the route the host loads and, with `bpf` left out of the
+#     security modules the agent reads, on the sys_enter fallback, which
+#     reads the protocol from the socket the descriptor names.
 #
 # The shadow half runs wherever the refusal program loads: through the BPF
 # LSM, or through the sys_enter fallback, which reports the connect, the
 # bind and the chroot after the act. The enforce half needs the BPF LSM
-# active at boot (`bpf` in /sys/kernel/security/lsm).
+# active at boot (`bpf` in /sys/kernel/security/lsm). The last test presents
+# the agent a module list without `bpf` through a bind mount in its own
+# mount namespace, so one boot covers both routes.
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
 
 CONNECT_PORT=47101
 BIND_PORT=47102
+TCP_PORT=47103
+UDP_PORT=47104
 MAIL_PORT=47187
 
 setup_file() {
@@ -99,12 +108,12 @@ teardown_file() {
 
 # ── Helpers (suite-local) ───────────────────────────────────────────
 
-# _wait_refusals - poll until the five kernel rules are listed. The host
+# _wait_refusals - poll until the seven kernel rules are listed. The host
 # rules are loaded after the datapath reports itself up.
 _wait_refusals() {
     local attempt=0
     while [ "${attempt}" -lt 30 ]; do
-        [ "$(api_get /api/v1/host-rules/refusals 2>/dev/null | jq '.rules | length' 2>/dev/null)" = "5" ] \
+        [ "$(api_get /api/v1/host-rules/refusals 2>/dev/null | jq '.rules | length' 2>/dev/null)" = "7" ] \
             && return 0
         sleep 0.5
         attempt=$((attempt + 1))
@@ -134,7 +143,7 @@ _route() {
     api_get /api/v1/host-rules/refusals | jq -r '.route'
 }
 
-# _act <exec|connect|bind|chroot> [arg] - make the call as the suite's copy
+# _act <exec|connect|connect-udp|bind|chroot> [arg] - make the call as the suite's copy
 # of python3 and print `ok`, or the error the call returned by name.
 _act() {
     "${DATA_DIR}/hr-py" - "$@" 2>/dev/null <<'PY'
@@ -147,6 +156,10 @@ try:
         subprocess.run([arg, "-c", "true"], check=True)
     elif kind == "connect":
         s = socket.create_connection(("127.0.0.1", int(arg)), timeout=3)
+        s.close()
+    elif kind == "connect-udp":
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("127.0.0.1", int(arg)))
         s.close()
     elif kind == "bind":
         s = socket.socket()
@@ -182,6 +195,29 @@ _requires_bpf_lsm() {
     fi
 }
 
+# _protocol_narrows <refused|would_have> - each protocol rule counts the
+# connect of its protocol to its port, and not the other protocol's connect
+# to the same port.
+_protocol_narrows() {
+    local field="$1"
+    local tcp_before udp_before
+    tcp_before="$(_count hr-tcp "${field}")"
+    udp_before="$(_count hr-udp "${field}")"
+
+    # The other protocol on each rule's port first: neither rule holds.
+    _act connect-udp "${TCP_PORT}" >/dev/null
+    _act connect "${UDP_PORT}" >/dev/null
+    # Then each rule's own.
+    _act connect "${TCP_PORT}" >/dev/null
+    _act connect-udp "${UDP_PORT}" >/dev/null
+
+    _wait_count hr-tcp "${field}" $((tcp_before + 1))
+    _wait_count hr-udp "${field}" $((udp_before + 1))
+    sleep 1
+    [ "$(_count hr-tcp "${field}")" -eq $((tcp_before + 1)) ]
+    [ "$(_count hr-udp "${field}")" -eq $((udp_before + 1)) ]
+}
+
 _promote() {
     stop_ebpf_agent
     sed -i 's/^      mode: shadow$/      mode: enforce/' "${PREPARED_CONFIG}"
@@ -200,7 +236,7 @@ _promote() {
     body="$(api_get /api/v1/host-rules/refusals)"
     echo "${body}" >&2
     jq -e '.route | IN("lsm", "tracepoint", "none")' <<<"${body}"
-    jq -e '[.rules[].id] == ["hr-exec", "hr-connect", "hr-bind", "hr-chroot", "hr-agent"]' <<<"${body}"
+    jq -e '[.rules[].id] == ["hr-exec", "hr-connect", "hr-bind", "hr-chroot", "hr-tcp", "hr-udp", "hr-agent"]' <<<"${body}"
     if [ "$(jq -r '.route' <<<"${body}")" = "lsm" ]; then
         jq -e '.attached and (.reason == null) and (.fallback == null)' <<<"${body}"
     else
@@ -249,6 +285,13 @@ _promote() {
     [ "$status" -ne 0 ]
 }
 
+@test "in shadow a rule narrowed by protocol counts only its protocol" {
+    local route
+    route="$(_route)"
+    [ -n "$(_hooks_reported)" ] || soft_skip "the refusal program did not load here (${route})"
+    _protocol_narrows would_have
+}
+
 @test "in enforce each hook refuses with EPERM and counts it refused" {
     _requires_bpf_lsm
     _promote
@@ -258,6 +301,12 @@ _promote() {
     [ "$(_act connect "${CONNECT_PORT}")" = "EPERM" ]
     [ "$(_act bind "${BIND_PORT}")" = "EPERM" ]
     [ "$(_act chroot)" = "EPERM" ]
+
+    # A rule narrowed by protocol refuses its protocol only.
+    [ "$(_act connect "${TCP_PORT}")" = "EPERM" ]
+    [ "$(_act connect-udp "${UDP_PORT}")" = "EPERM" ]
+    [ "$(_act connect-udp "${TCP_PORT}")" = "ok" ]
+    [ "$(_act connect "${UDP_PORT}")" = "ECONNREFUSED" ]
 
     # The same calls by another executable are not the rules' business.
     run python3 -c "import socket; socket.create_connection(('127.0.0.1', ${CONNECT_PORT}), timeout=3).close()"
@@ -295,4 +344,24 @@ _promote() {
     done
     echo "mail log: $(cat "${MAIL_LOG}" 2>/dev/null)" >&2
     grep -q 'hr-notice' "${MAIL_LOG}"
+}
+
+@test "on the sys_enter fallback a rule narrowed by protocol counts only its protocol" {
+    [ -r /sys/kernel/security/lsm ] || env_skip "securityfs is not mounted on this host"
+    local fake="${DATA_DIR}/lsm"
+    tr ',' '\n' </sys/kernel/security/lsm | grep -vx 'bpf' | paste -sd, - | tr -d '\n' >"${fake}"
+    stop_ebpf_agent
+    export EBPF_AGENT_LSM_FILE="${fake}"
+    start_ebpf_agent "${PREPARED_CONFIG}"
+    wait_for_ebpf_loaded 30
+    _wait_refusals
+
+    local route
+    route="$(_route)"
+    [ "${route}" = "tracepoint" ] || soft_skip "the sys_enter fallback did not load here (${route})"
+    # Whatever mode the rules are in, the fallback refuses nothing: each
+    # match is counted as one it would have refused.
+    _protocol_narrows would_have
+    [ "$(_count hr-tcp refused)" -eq 0 ]
+    [ "$(_count hr-udp refused)" -eq 0 ]
 }

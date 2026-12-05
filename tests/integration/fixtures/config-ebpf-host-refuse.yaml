@@ -6,6 +6,10 @@
 # suite promotes them by rewriting `mode: shadow` to `mode: enforce` and
 # restarting, which is how an operator does it.
 #
+# hr-tcp and hr-udp narrow a connect by protocol, each on a port of its
+# own: the TCP rule must count a TCP connect and not a UDP one, the UDP rule
+# the reverse, through the BPF LSM and through the sys_enter fallback alike.
+#
 # hr-agent names no executable: it refuses every connect to the port the
 # suite's SMTP sink listens on, the port the agent itself connects to to
 # deliver an alert by mail. hr-notice raises that alert. The agent's own
@@ -54,6 +58,24 @@ host_rules:
       when:
         process.chroots:
           exe: [__DATA_DIR__/hr-py]
+      then: [refuse]
+      mode: shadow
+    - id: hr-tcp
+      description: the suite's copy of python3 connecting over TCP
+      when:
+        process.connects:
+          exe: [__DATA_DIR__/hr-py]
+          remote_port: [47103]
+          protocol: [tcp]
+      then: [refuse]
+      mode: shadow
+    - id: hr-udp
+      description: the suite's copy of python3 connecting over UDP
+      when:
+        process.connects:
+          exe: [__DATA_DIR__/hr-py]
+          remote_port: [47104]
+          protocol: [udp]
       then: [refuse]
       mode: shadow
     - id: hr-agent
