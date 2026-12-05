@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <b>Network and host security for Linux 6.18+, in one eBPF agent that holds no root capability.</b><br>
+  <b>Network and host security for Linux 6.18+, in one eBPF agent that holds no capability, beside a small broker that keeps the ones the kernel will not delegate.</b><br>
   <b>Network</b> · firewall · workload firewall · NetworkPolicy · cluster IP at connect() · DDoS · rate limiting · NAT · load balancing · QoS<br>
   <b>Detection</b> · IDS/IPS with Suricata rules · threat intel · DNS security · DLP inside TLS · host rules · process and file watch · mass encryption kill<br>
   <b>Visibility</b> · service map · TCP health · kernel drop reasons · packet trace · flow export · SBOM · TPM evidence<br>
@@ -22,8 +22,8 @@
   <a href="https://docs.ebpfsentinel.io"><img src="https://img.shields.io/badge/docs-docs.ebpfsentinel.io-7c5cff" alt="Documentation"></a>
 </p>
 
-eBPFsentinel is a network and host security agent for Linux, written in Rust. Its
-32 eBPF programs take their verdicts in the kernel: an unwanted packet is dropped
+eBPFsentinel is a network and host security agent for Linux, written in Rust. The
+31 eBPF programs a host runs take their verdicts in the kernel: an unwanted packet is dropped
 at XDP before the network stack, a TLS payload is read in the application's own
 library without a proxy or a key, and a process is named, followed and stopped
 from the kernel.
@@ -308,7 +308,7 @@ upgrade behaviour and the NixOS module are in the
 <details>
 <summary><b>Docker Compose - rootless agent and warden</b></summary>
 
-The agent loads eBPF **exclusively** through a BPF token - never `CAP_BPF`, never `--privileged`. The deployment is two containers: the privileged `warden` broker and the rootless `agent`, sharing a control socket. `docker compose up` wires both:
+The agent loads eBPF **exclusively** through a BPF token - never `CAP_BPF`, never `--privileged`. The deployment is two containers, neither run with `--privileged`: the `warden` broker, which holds a named capability set, and the rootless `agent`, sharing a control socket. `docker compose up` wires both:
 
 ```bash
 REL=<release>      # the release tag, without its v
@@ -416,7 +416,7 @@ The userspace agent builds on **stable**; the eBPF kernel programs need a **nigh
 cargo build --release        # agent + warden broker (stable)
 cargo xtask ebpf-build        # eBPF programs (the pinned nightly)
 
-# eBPF loads only through a BPF token (a user-namespace feature). The privileged
+# eBPF loads only through a BPF token (a user-namespace feature). The
 # `warden` broker (bpffs delegation, conntrack, routes, ARP, pcap) runs alongside
 # the agent, which self-unshares a user namespace and loads its own eBPF through
 # the token - never CAP_BPF, never as root: started as root it drops to 65534
@@ -525,11 +525,16 @@ Distribution by distribution, managed node images, the BPF LSM, deployment modes
 
 The **open-source agent** is complete on its own: every engine listed above, the
 REST and gRPC APIs, the CLI, authentication and observability, on as many hosts
-as you like, and nothing in it phones a licence server. A few engines stop at a
-ceiling the agent states when a configuration crosses it: three automatic response
-policies, one alert-triggered capture of at most 60 s, DLP in alert mode on its
-built-in card, national identifier and credential patterns, and three fixed roles.
-The paid tiers lift them, as the table says.
+as you like, and nothing in it phones a licence server. A release build sends
+one anonymous heartbeat every 30 minutes, on by default: an installation
+identifier (a keyed one-way hash of `/etc/machine-id`, random where there is
+none), the agent version and the load state of each eBPF program, nothing else.
+`telemetry.enabled: false` or `EBPFSENTINEL_TELEMETRY_DISABLE` set to any value
+switches it off ([what is sent](https://docs.ebpfsentinel.io/configuration/telemetry)).
+A few engines stop at a ceiling the agent states when a configuration crosses it:
+three automatic response policies, one alert-triggered capture of at most 60 s,
+DLP in alert mode on its built-in card, national identifier and credential
+patterns, and three fixed roles. The paid tiers lift them, as the table says.
 
 The **commercial layer** (`ebpfsentinel-enterprise`, the web console and the
 Kubernetes operator) is for running a fleet, investigating across it and proving

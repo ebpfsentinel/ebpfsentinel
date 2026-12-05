@@ -4,51 +4,81 @@
 
 | question | answer |
 |---|---|
-| kernel time per received packet, full stack | about **1 µs** (6 eBPF programs) |
-| packets one core can inspect | about **1 Mpps** |
-| CPU added at 90 kpps on a 4-vCPU node | under 0.1 core, host CPU unchanged within 0.01 core |
+| kernel time per received packet, benchmark configuration, OSS | about **1.5 µs** at 25 kpps, 1.1 µs at 84 kpps (7 eBPF programs on the path) |
+| kernel time per received packet, benchmark configuration, Enterprise | about **1.7 µs** at 25 kpps, 1.3 µs at 84 kpps (7 eBPF programs on the path) |
+| eBPF CPU at 84 kpps on a 4-vCPU node, the highest rate measured | **0.1 core** OSS, 0.11 core Enterprise |
 | throughput loss, native XDP on a real NIC | within noise |
 | throughput loss, generic XDP | about 23% (why `xdp_mode: auto` picks native) |
 | locked map memory, every feature on | 184 MB on 4 vCPUs, 220 MB on 8 (about 9 MB per CPU) |
 | agent RSS, every feature on | 151 MB, plus 7 MB for the warden |
 | agent container memory, every feature on | 293 MiB steady, 313 MiB peak while loading |
 
+No packet rate above 84 kpps has been measured: that is what one pktgen
+stream over this lane's virtual NIC reached with the agent on. A rate per core above it is derived from the cost per
+packet, never measured, and this file states none.
+
 ## CPU per packet
 
-The agent runs a fixture with every feature enabled; each figure is the median
-of three 15 s windows.
+The agent runs the benchmark configuration,
+`tests/perf/fixtures/config-ebpf-benchmark.yaml`: firewall, IPS, intrusion
+detection, rate limiting, connection tracking, NAT and threat intelligence,
+not every feature (no load balancer, QoS, scrub, DLP or L7 inspection). The
+Enterprise agent runs the same file with the enterprise block of
+`ebpfsentinel-enterprise/tests/perf/fixtures/enterprise-features.yaml`
+appended. Each figure is the median of three 15 s windows, in nanoseconds of
+eBPF run time per packet the NIC received.
 
 | rate | OSS | Enterprise |
 |---|---:|---:|
-| 25 kpps | 1458 ns/pkt | 1219 ns/pkt |
-| 50 kpps | 1057 ns/pkt | 1041 ns/pkt |
-| 90 kpps | 967 ns/pkt | 865 ns/pkt |
+| 25 kpps | 1548 ns | 1711 ns |
+| 50 kpps | 1231 ns | 1352 ns |
+| 84 kpps | 1145 ns | 1289 ns |
 
 Cost per packet falls as the rate rises, because the fixed part (a cold cache
-line, the first packet of a flow) is shared by more packets. The lane is
-repeatable to about 15%, so the OSS/Enterprise gap is noise: they run under
-different launchers, not different datapaths.
+line, the first packet of a flow) is shared by more packets.
+
+Enterprise costs 10 to 13% more per packet. At 25 kpps the gap is `tc_ids`
+(234 ns against 140 ns), `xdp_firewall` (952 ns against 882 ns) and the drop
+reason tracepoint (242 ns against 216 ns).
+
+Against the previous run (2026-09-21, kernel 7.0.0-28: OSS 1458, 1057 and
+967 ns at 25, 50 and 90 kpps, Enterprise 1219, 1041 and 865 ns), the chain
+gained a seventh program: `drop_reason_kfree_skb`, the kernel drop reason
+tracepoint, runs once per packet and costs 216 ns (OSS) and 242 ns
+(Enterprise) at 25 kpps. Without it the OSS chain is 1314 ns, within the
+lane's 15%; the Enterprise chain without it is 1477 ns, about 22% over its
+previous 1208 ns, almost all of it in `xdp_firewall` (952 ns against 630 ns).
+An earlier Enterprise build measured 749 ns there on the same lane the same
+day as that previous run, so the previous figure sits at the low end of the
+lane's spread. This run does not say whether the move to aya 0.3.0 caused the
+gap; a run at the previous commit, or `BPF_PROG_TEST_RUN` on `xdp_firewall`
+from both builds, would.
 
 ### Test environment
 
 | parameter | value |
 |---|---|
-| Measured | 2026-09-21 |
-| Kernel | 7.0.0-28-generic |
+| Measured | 2026-11-08 |
+| Kernel | 7.0.0-42-generic |
 | Machine | 4 vCPU / 3.9 GB |
 | Topology | two VMware guests, vmxnet3 at 10 Gbps |
 | Traffic | pktgen, 64-byte UDP frames |
+| Configuration | `tests/perf/fixtures/config-ebpf-benchmark.yaml` |
+| Builds | OSS `498ef8b9`, Enterprise `4b50c3a` |
+| Results | `ebpfsentinel-enterprise/tests/perf/results/2026-11-08-pktgen-64/` |
+| Record | `tests/integration/records/2026-11-08-datapath-matrix.md` |
 
 ### What that means in cores
 
-Taking 1 µs per packet as an upper bound:
+Derived, not measured: the highest cost per packet above, 1.7 µs, taken as an
+upper bound and multiplied by the rate. The lane measured up to 84 kpps, where
+the cost is lower.
 
 | packet rate | eBPF CPU | example |
 |---:|---:|---|
-| 100 kpps | 0.1 core | 1.2 Gbps of 1500-byte packets |
-| 400 kpps | 0.4 core | 5 Gbps of 1500-byte packets |
-| 830 kpps | 0.8 core | 10 Gbps of 1500-byte packets |
-| 1.5 Mpps | 1.5 cores | 1 Gbps of 64-byte packets |
+| 100 kpps | 0.2 core | 1.2 Gbps of 1500-byte packets |
+| 400 kpps | 0.7 core | 5 Gbps of 1500-byte packets |
+| 830 kpps | 1.4 cores | 10 Gbps of 1500-byte packets |
 
 The rate that matters is packets per second, not bits: a flood of small packets
 costs far more than the same bandwidth of full-size ones. The kernel spreads
@@ -58,17 +88,20 @@ packets over the NIC's receive queues, so this CPU is spread over as many cores.
 
 | program | OSS | Enterprise |
 |---|---:|---:|
-| `xdp_firewall`, `xdp_ratelimit`, `xdp_loadbalancer` | 712 ns | 630 ns |
-| `tc_conntrack` | 292 ns | 226 ns |
-| `tc_ids` | 215 ns | 234 ns |
-| `tc_threatintel` | 126 ns | 60 ns |
-| `tc_dns` | 41 ns | 23 ns |
-| `tc_nat_ingress` | 39 ns | 34 ns |
-| **total** | **1425 ns** | **1208 ns** |
+| `xdp_firewall` | 882 ns | 952 ns |
+| `drop_reason_kfree_skb` | 216 ns | 242 ns |
+| `tc_conntrack` | 177 ns | 175 ns |
+| `tc_ids` | 140 ns | 234 ns |
+| `tc_nat_ingress` | 41 ns | 44 ns |
+| `tc_dns` | 36 ns | 38 ns |
+| `tc_threatintel` | 35 ns | 33 ns |
+| **total** | **1530 ns** | **1719 ns** |
 
-The kernel bills a tail call to the program that was entered, so the three XDP
-programs chained by tail calls read as one row. `tc_nat_egress` is on the egress hook and costs nothing
-on a received packet.
+The kernel bills a tail call to the program that was entered, so
+`xdp_ratelimit`, chained from `xdp_firewall` by a tail call, reads inside the
+`xdp_firewall` row. `tc_nat_egress` is on the egress hook and costs nothing on
+a received packet. The total is the whole chain over the same windows, so it
+differs from the 25 kpps cell above, which is the median of three.
 
 ## Cost of each program
 
@@ -100,7 +133,7 @@ How to read it:
   nothing, and with rules it pays only for the rule shapes in use.
 - **These are lower bounds.** No rule matches and no configuration is loaded,
   so `tc_conntrack`, `tc_dns`, `tc_scrub` and `tc_threatintel` return early:
-  `tc_conntrack` is 6 ns here and 292 ns on live traffic. Use the per-packet
+  `tc_conntrack` is 6 ns here and 177 ns on live traffic. Use the per-packet
   figures above for sizing.
 - The programs that carry no packet have no row here; the next section
   covers them.
