@@ -43,7 +43,7 @@ cargo build --release               # Release build
 cargo xtask ebpf-build              # Builds all eBPF programs with the pinned nightly
 ```
 
-The eBPF programs are built for `bpfel-unknown-none` (little-endian BPF) and output to each program's `target/` directory. The `xtask` crate orchestrates this.
+The eBPF programs are built for `bpfel-unknown-none` (little-endian BPF), copied to `target/bpfel-unknown-none/release/` at the workspace root and signed there. The `xtask` crate orchestrates this.
 
 ### Full Build
 
@@ -57,29 +57,23 @@ cargo xtask ebpf-build && cargo build --release
 
 ```bash
 cargo test                          # All crates (requires protoc)
-cargo test -p ebpfsentinel-domain                # Domain crate only (930+ tests, no protoc needed)
+cargo test -p ebpfsentinel-domain  # Domain crate only (no protoc needed)
 cargo test -p infrastructure        # Config + infra tests
 cargo test -p adapters              # Adapter tests (requires protoc)
 ```
 
-The domain crate has zero external dependencies and contains the bulk of the tests. This is the fastest feedback loop during development.
+The domain crate does no I/O and depends on no framework and on no other workspace crate except `ebpf-common`; what it pulls in are parsing, matching and hashing libraries (`regex`, `pcre2`, `aho-corasick`, `sha2`, `x509-parser` and the like, listed in `crates/domain/Cargo.toml`). It contains the bulk of the tests and is the fastest feedback loop during development.
 
 ### Integration Tests
 
-67 tests across 10 BATS suites that test the agent as a running binary:
+One BATS file per suite under `tests/integration/suites/`, each testing the agent as a running binary; `ls tests/integration/suites/*.bats | wc -l` counts them. Which suites a CI profile runs (`pr`, `datapath`, `nightly`, `manual`) is read from the `suite_profiles` block of `tests/integration/coverage-matrix.yaml`, where every suite must have an entry:
 
-| Suite | Tests | Description |
-|-------|-------|-------------|
-| 01 | Agent lifecycle | Start, stop, SIGHUP reload, invalid config |
-| 02 | REST API health | healthz, readyz, status, metrics, OpenAPI |
-| 03 | Firewall CRUD | Create, list, delete rules via REST |
-| 04 | Domain APIs | IPS, L7, rate limit, threat intel, alerts, audit |
-| 05 | gRPC streaming | Health, reflection, alert subscriptions |
-| 06 | eBPF programs | veth pair setup, program attachment (needs root) |
-| 07 | Authentication | JWT, OIDC, RBAC roles, token expiry |
-| 08 | TLS | HTTPS, gRPC-TLS, certificate validation |
-| 09 | Docker | Image build, compose up/down, healthcheck |
-| 10 | Kubernetes | Minikube DaemonSet, liveness probes |
+```bash
+tests/integration/scripts/list-suites-by-profile.sh --list pr      # suite ids of one profile
+tests/integration/scripts/list-suites-by-profile.sh --lane <id>    # the lane a suite runs on (local, 2vm, 3vm, runtimes)
+```
+
+`tests/integration/README.md` describes the lanes, the fixtures and the Vagrant topologies.
 
 ```bash
 cd tests/integration
@@ -93,20 +87,20 @@ make test-suite SUITE=01-agent-lifecycle
 # Run in a Vagrant VM (full isolation)
 make vagrant-up && make test-vm
 
-# K8s tests (requires minikube)
-make test-k8s
+# Kubernetes suite (requires minikube)
+make test-suite SUITE=10-kubernetes
 ```
 
 ### Benchmarks
 
-10 criterion benchmark suites covering all domain engines:
+Criterion benchmarks for the domain engines, one `[[bench]]` target each in `crates/domain/Cargo.toml`:
 
 ```bash
 cargo bench -p ebpfsentinel-domain               # Run all benchmarks
 cargo bench -p ebpfsentinel-domain -- firewall   # Filter by name
 ```
 
-Benchmark results generate HTML reports in `target/criterion/`. The CI workflow detects regressions on PRs.
+Benchmark results generate HTML reports in `target/criterion/`. `benchmarks.yml` runs weekly and on demand, comparing head against the main commit of a week earlier.
 
 ## Code Style
 
@@ -117,7 +111,7 @@ cargo fmt --check                   # Verify
 cargo fmt                           # Fix
 ```
 
-Standard Rust formatting (no custom `rustfmt.toml` overrides).
+Rust formatting with the repository's `rustfmt.toml` (edition 2024, field-init and try shorthands), the same file every workspace of the project carries.
 
 ### Linting
 
@@ -139,10 +133,10 @@ cargo deny check -W unmaintained    # License, advisory, ban, source checks
 ```
 
 The `deny.toml` policy:
-- 9 approved dependency licenses (MIT, Apache-2.0, AGPL-3.0-only, BSD-2/3-Clause, ISC, Unicode-3.0, Unicode-DFS-2016, OpenSSL)
-- Yanked crates denied
+- Approved dependency licences are the `allow` list of its `[licenses]` section (permissive licences plus `AGPL-3.0-only`); OpenSSL is not on it
 - Unknown registries and git sources denied
-- Vulnerability advisories denied
+- Vulnerability advisories denied, none ignored; unmaintained crates printed as warnings
+- `LICENSING.md` says what the agent links, attaches to and reads, and why each licence is compatible
 
 ## Architecture
 
@@ -155,7 +149,7 @@ domain ← ports ← application
 ```
 
 **Rules:**
-- `domain` depends on **nothing** - pure business logic, `#![forbid(unsafe_code)]`
+- `domain` depends on no other layer and does no I/O - pure business logic, `#![forbid(unsafe_code)]`; its one workspace dependency is `ebpf-common`, the types shared with the kernel programs
 - `ports` defines traits consumed by adapters (primary) and implemented by adapters (secondary)
 - `application` orchestrates domain engines via port traits
 - `adapters` implements port traits (HTTP, gRPC, eBPF, redb storage)
@@ -309,11 +303,11 @@ one unit: they are the load path.
 ### Adding a New Security Domain
 
 1. Create engine in `crates/domain/src/<name>/` (entity, engine, error, mod)
-2. Add port traits in `crates/ports/src/primary/<name>.rs` and `secondary/` if needed
+2. Add the traits the service needs from outside in `crates/ports/src/secondary/` (application services are consumed as concrete types, so `primary/` stays empty)
 3. Create app service in `crates/application/src/<name>_service_impl.rs`
-4. Add HTTP handlers in `crates/adapters/src/http/<name>_handler.rs`
-5. Wire routes in `crates/adapters/src/http/router.rs`
-6. Add config section in `crates/infrastructure/src/config.rs`
+4. Add HTTP handlers in `crates/agent/src/http/<name>_handler.rs`
+5. Wire routes in `crates/agent/src/http/router.rs`, then regenerate `openapi.json` with `cargo xtask emit-openapi`
+6. Add the config block in `crates/infrastructure/src/config/<name>.rs` and its field on `AgentConfig` in `config/mod.rs`; name the section in `config/ebpfsentinel.yaml` and set its keys in a file under `config/examples/` (`crates/infrastructure/tests/config_examples_parse.rs` fails otherwise)
 7. Initialize in `crates/agent/src/startup.rs`
 8. Add tests at each layer
 

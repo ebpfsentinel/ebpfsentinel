@@ -46,7 +46,23 @@ The node kernel is the provider's choice:
 
 ## BPF LSM
 
-The refusal of an unsigned load, the network executables list and the self-protection guard also need the BPF LSM, `bpf` in the LSMs the kernel starts with. Without `lsm=` on its command line a kernel starts the list it was built with, read for each image above in [`tests/integration/records/2026-11-23-bpf-lsm-by-distribution.md`](tests/integration/records/2026-11-23-bpf-lsm-by-distribution.md) by `tests/integration/scripts/lsm-defaults.py`:
+These also need the BPF LSM, `bpf` in the LSMs the kernel starts with; where `bpf` is absent each runs the fallback written beside it in [`capabilities.json`](capabilities.json):
+
+| Capability | What it adds |
+|---|---|
+| `bpf_lsm` | programs at the security module hooks, where the kernel decides a call before it happens |
+| `file_kfuncs` | a task's executable, a rendered path and a file's extended attribute read in the kernel |
+| `copy_from_user_str` | the real argument vector of a process, read at exec |
+| `network_executables` | the list of executables allowed to reach the network, decided before the socket exists |
+| `executable_digest` | each executable's SHA-256 taken from IMA's hash at the exec |
+| `write_refusal` | a write-open refused past a count, before a byte is written |
+| `host_refuse` | a host rule refusing an exec, a connect, a bind, a chroot or an AF_ALG bind before the act |
+| `self_protection` | the agent's own maps and links refused to every other task |
+| `tamper_protection` | a signal, a trace or an unpin aimed at the agent refused unless a signed stop opened the window |
+
+The refusal of an unsigned BPF load by the warden's load guard is an LSM program too. A test fails when a catalogue entry needing the LSM is missing from this table.
+
+Without `lsm=` on its command line a kernel starts the list it was built with, read for each image above in [`tests/integration/records/2026-11-23-bpf-lsm-by-distribution.md`](tests/integration/records/2026-11-23-bpf-lsm-by-distribution.md) by `tests/integration/scripts/lsm-defaults.py`:
 
 | `bpf` at boot | Distributions and node images |
 |---|---|
@@ -62,7 +78,7 @@ A command line that sets `lsm=` overrides the list; `ebpfsentinel-agent ebpf hos
 |---|---|
 | Native package | `.deb` / `.rpm`, systemd units for the agent and the warden |
 | Signed tarball | any Linux host, same systemd units |
-| Docker Compose | rootless agent and privileged warden, `network_mode: host` |
+| Docker Compose | rootless agent and the warden broker holding a named capability set (neither `--privileged`), `network_mode: host` |
 | Kubernetes | DaemonSet from the Helm chart, warden as a native sidecar |
 | NixOS | the module in `dist/nix` |
 

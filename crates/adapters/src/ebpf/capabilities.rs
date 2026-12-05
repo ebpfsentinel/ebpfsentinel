@@ -532,6 +532,18 @@ mod tests {
     }
 
     #[test]
+    fn the_compatibility_page_lists_every_capability_needing_the_lsm() {
+        let page = include_str!("../../../../COMPATIBILITY.md");
+        for c in CATALOGUE.iter().filter(|c| c.needs_lsm) {
+            assert!(
+                page.contains(&format!("| `{}` |", c.id)),
+                "{} needs the BPF LSM and is missing from COMPATIBILITY.md",
+                c.id
+            );
+        }
+    }
+
+    #[test]
     fn a_warden_report_names_the_configuration_never_a_kernel() {
         let quote = find("tpm_quote").expect("entry");
         let ima = find("ima_executables").expect("entry");
