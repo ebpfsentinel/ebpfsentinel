@@ -23,8 +23,17 @@ firewall:
   default_policy: pass
   rules: []
 
+audit:
+  storage_path: __DATA_DIR__/audit.redb
+
 attestation:
   tpm:
     enabled: true
     pcr: 13
     device: /dev/tpmrm0
+
+# The suites drive the datapath, not the control plane's identity: the
+# agent answers unauthenticated plaintext here, which the two opt-outs
+# above are what make legal on a non-loopback bind.
+auth:
+  enabled: false
