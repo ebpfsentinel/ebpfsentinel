@@ -5,7 +5,9 @@
   // the actions the workflows pin. The dated nightly in
   // crates/ebpf-programs/rust-toolchain.toml is not a dependency Renovate can
   // read, and is moved by hand with the build it has to be proven against.
-  enabledManagers: ["cargo", "github-actions"],
+  // The Dockerfiles name their bases as `tag@sha256:digest`; the dockerfile
+  // manager moves both together, so a pinned base does not go stale.
+  enabledManagers: ["cargo", "github-actions", "dockerfile"],
 
   extends: [
     "config:recommended",

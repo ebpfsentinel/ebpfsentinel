@@ -20,3 +20,22 @@ runs:
         fi
         find . -name Cargo.toml -exec grep -l '0.0.0-dev' {} + \
           | xargs sed -i "s/^version = \"0.0.0-dev\"/version = \"${VERSION}\"/"
+        # A member whose manifest now carries the release version while its
+        # Cargo.lock entry still reads the placeholder makes every `--locked`
+        # build refuse the tree, and the images build `--locked`. So the lock
+        # entries of this tree's own packages move with their manifests; a
+        # sibling reached by path keeps the placeholder its own checkout holds.
+        own="$(find . -name Cargo.toml -not -path '*/target/*' -exec awk '
+          /^\[package\]/ { p = 1; next }
+          /^\[/ { p = 0 }
+          p && /^name *=/ { gsub(/^name *= *"|".*$/, ""); print; exit }' {} \;)"
+        find . -name Cargo.lock -not -path '*/target/*' -print0 |
+          while IFS= read -r -d '' lock; do
+            OWN="$own" awk -v version="$VERSION" '
+              BEGIN { n = split(ENVIRON["OWN"], names, "\n"); for (i = 1; i <= n; i++) mine[names[i]] = 1 }
+              /^\[\[package\]\]$/ { name = "" }
+              /^name = / { name = $3; gsub(/"/, "", name) }
+              /^version = "0\.0\.0-dev"$/ && (name in mine) { print "version = \"" version "\""; next }
+              { print }' "$lock" > "$lock.stamped"
+            mv "$lock.stamped" "$lock"
+          done

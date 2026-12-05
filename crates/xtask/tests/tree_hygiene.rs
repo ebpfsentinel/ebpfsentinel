@@ -19,6 +19,10 @@
 //! fanotify. None of that needs an implementation of any of them in this
 //! tree, and LICENSING.md says so where a licence reviewer looks; the lock files
 //! are where it would stop being true, so they are read here.
+//!
+//! What the images are built from is read here too: every `FROM` of a tracked
+//! Dockerfile names its base by digest, so a tag moved upstream cannot change
+//! a shipped image without a commit in this tree.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -753,6 +757,105 @@ fn third_party_actions_are_pinned_to_a_commit() {
         "a third-party action is pinned to a 40-hex commit with its tag in a \
          comment (`owner/repo@<sha> # vX.Y.Z`), since a tag can be moved under \
          the workflow that names it:\n{}",
+        offences.join("\n")
+    );
+}
+
+/// Whether a tracked path is a container build file.
+fn is_dockerfile(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.starts_with("Dockerfile") || n.starts_with("Containerfile") || n.ends_with(".Dockerfile")
+    })
+}
+
+/// The image a `FROM` line pulls when it is not pinned by digest.
+///
+/// `scratch` pulls nothing and a stage built earlier in the same file is not a
+/// pull, so neither is an offence; every other reference carries
+/// `@sha256:<64 hex>`, since a tag is a name its publisher can move.
+fn unpinned_base<'a>(line: &'a str, stages: &mut Vec<String>) -> Option<&'a str> {
+    let mut words = line.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("FROM") {
+        return None;
+    }
+    let image = words.find(|w| !w.starts_with("--"))?;
+    if let (Some(as_), Some(name)) = (words.next(), words.next())
+        && as_.eq_ignore_ascii_case("AS")
+    {
+        stages.push(name.to_ascii_lowercase());
+    }
+    if image.eq_ignore_ascii_case("scratch") || stages[..].contains(&image.to_ascii_lowercase()) {
+        return None;
+    }
+    let pinned = image.rsplit_once("@sha256:").is_some_and(|(_, hex)| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    (!pinned).then_some(image)
+}
+
+#[test]
+fn the_base_reading_tells_a_digest_from_a_tag() {
+    let digest = "8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
+    let mut stages = Vec::new();
+    assert_eq!(
+        unpinned_base(
+            &format!("FROM rust:bookworm@sha256:{digest} AS builder"),
+            &mut stages
+        ),
+        None
+    );
+    assert_eq!(unpinned_base("FROM builder", &mut stages), None);
+    assert_eq!(unpinned_base("FROM scratch AS out", &mut stages), None);
+    assert_eq!(unpinned_base("FROM out", &mut stages), None);
+    assert_eq!(
+        unpinned_base(
+            "FROM --platform=$BUILDPLATFORM debian:trixie-slim",
+            &mut stages
+        ),
+        Some("debian:trixie-slim")
+    );
+    assert_eq!(
+        unpinned_base("FROM gcr.io/distroless/static-debian13", &mut stages),
+        Some("gcr.io/distroless/static-debian13")
+    );
+    assert_eq!(
+        unpinned_base("FROM rust:bookworm@sha256:0123 AS short", &mut stages),
+        Some("rust:bookworm@sha256:0123")
+    );
+    assert_eq!(unpinned_base("# FROM rust:bookworm", &mut stages), None);
+}
+
+#[test]
+fn every_base_image_is_pinned_by_digest() {
+    let root = workspace_root();
+    let files: Vec<PathBuf> = tracked_files(&root)
+        .into_iter()
+        .filter(|p| is_dockerfile(p))
+        .collect();
+    assert!(
+        !files.is_empty(),
+        "the scan found no Dockerfile under {}, so it was asserting nothing",
+        root.display()
+    );
+
+    let mut offences: Vec<String> = Vec::new();
+    for path in &files {
+        let Some(text) = read_text(path) else {
+            continue;
+        };
+        let mut stages = Vec::new();
+        for (number, line) in text.lines().enumerate() {
+            if let Some(image) = unpinned_base(line, &mut stages) {
+                offences.push(format!("{}:{}: {image}", relative(&root, path), number + 1));
+            }
+        }
+    }
+
+    assert!(
+        offences.is_empty(),
+        "a base image is pinned by digest with its tag kept for the reader \
+         (`image:tag@sha256:<digest>`), since a tag can be moved under the \
+         build that names it:\n{}",
         offences.join("\n")
     );
 }
