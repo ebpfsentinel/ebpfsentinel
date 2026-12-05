@@ -236,7 +236,7 @@ fn feature_empty(gates: u32, bit: u32) -> bool {
 // ── Entry point ─────────────────────────────────────────────────────
 
 /// TC classifier entry point. Delegates to try_tc_threatintel; any error
-/// returns TC_ACT_OK (NFR15: default-to-pass on internal error).
+/// returns TC_ACT_OK (default-to-pass on internal error).
 #[classifier]
 pub fn tc_threatintel(ctx: TcContext) -> i32 {
     // A traced packet is decided like any other, moves no counter and

@@ -512,7 +512,7 @@ unsafe fn resolve_skb_cgroup_id(ctx: &TcContext) -> u64 {
 // ── Entry point ─────────────────────────────────────────────────────
 
 /// TC classifier entry point. Delegates to try_tc_ids; any error returns TC_ACT_OK
-/// (NFR15: default-to-pass on internal error).
+/// (default-to-pass on internal error: a fault in the program never cuts traffic).
 #[classifier]
 pub fn tc_ids(ctx: TcContext) -> i32 {
     // A forensics mirror copy is this program's own output, not traffic. On a

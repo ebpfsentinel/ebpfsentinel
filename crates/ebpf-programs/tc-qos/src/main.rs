@@ -294,13 +294,13 @@ unsafe fn resolve_tenant_id_v6(ifindex: u32, vlan_id: u16, src_addr: &[u32; 4]) 
 
 // ── Entry point ─────────────────────────────────────────────────────
 
-/// TC classifier entry point for egress QoS. Default-to-pass on error (NFR15).
+/// TC classifier entry point for egress QoS. Default-to-pass on error.
 #[classifier]
 pub fn tc_qos(ctx: TcContext) -> i32 {
     dispatch(&ctx, false)
 }
 
-/// TC classifier entry point for ingress QoS. Default-to-pass on error (NFR15).
+/// TC classifier entry point for ingress QoS. Default-to-pass on error.
 ///
 /// The hook a packet arrives on cannot be read from the context: `skb_iif`
 /// stays set to the incoming device while a forwarded packet travels the

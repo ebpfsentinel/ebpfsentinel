@@ -453,7 +453,7 @@ unsafe fn resolve_tenant_id_v6(ifindex: u32, vlan_id: u16, src_addr: &[u32; 4], 
 
 // ── Entry point ─────────────────────────────────────────────────────
 
-/// XDP entry point. Default-to-pass on internal error (NFR15).
+/// XDP entry point. Default-to-pass on internal error.
 ///
 /// `#[xdp]` wraps this body in a separate function, and `#[inline(always)]`
 /// is what keeps it inside the program's own section. Left to the compiler,
@@ -502,7 +502,7 @@ pub fn xdp_ratelimit(ctx: XdpContext) -> u32 {
         let mut mtu: u32 = 0;
         let mtu_ret = unsafe { bpf_check_mtu(ctx.ctx as *mut _, 0, &mut mtu as *mut u32, 0, 0) };
         // Only drop on a genuine MTU violation (positive BPF_MTU_CHK_RET_*);
-        // a negative return is a helper error → pass (NFR15), otherwise
+        // a negative return is a helper error → pass, otherwise
         // forwarded IPv6 transit packets get silently blackholed.
         if mtu_ret > 0 {
             record(&ctx, xdp_action::XDP_DROP, reason::MALFORMED);

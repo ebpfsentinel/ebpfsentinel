@@ -396,7 +396,7 @@ fn process_v4(
     let mut mtu: u32 = 0;
     let mtu_ret = unsafe { bpf_check_mtu(ctx.ctx as *mut _, 0, &mut mtu as *mut u32, 0, 0) };
     // Only drop on a genuine MTU violation (positive BPF_MTU_CHK_RET_*); a
-    // negative return is a helper error → pass (NFR15), otherwise forwarded
+    // negative return is a helper error → pass, otherwise forwarded
     // IPv6 transit packets get silently blackholed.
     if mtu_ret > 0 {
         increment_metric(traced, LB_METRIC_MTU_EXCEEDED);
@@ -582,7 +582,7 @@ fn process_v6(
     let mut mtu: u32 = 0;
     let mtu_ret = unsafe { bpf_check_mtu(ctx.ctx as *mut _, 0, &mut mtu as *mut u32, 0, 0) };
     // Only drop on a genuine MTU violation (positive BPF_MTU_CHK_RET_*); a
-    // negative return is a helper error → pass (NFR15), otherwise forwarded
+    // negative return is a helper error → pass, otherwise forwarded
     // IPv6 transit packets get silently blackholed.
     if mtu_ret > 0 {
         increment_metric(traced, LB_METRIC_MTU_EXCEEDED);
@@ -794,7 +794,7 @@ fn try_dsr_forward(
     let mut mtu: u32 = 0;
     let mtu_ret = unsafe { bpf_check_mtu(ctx.ctx as *mut _, 0, &mut mtu as *mut u32, 0, 0) };
     // Only drop on a genuine MTU violation (positive BPF_MTU_CHK_RET_*); a
-    // negative return is a helper error → pass (NFR15), otherwise forwarded
+    // negative return is a helper error → pass, otherwise forwarded
     // IPv6 transit packets get silently blackholed.
     if mtu_ret > 0 {
         increment_metric(traced, LB_METRIC_MTU_EXCEEDED);

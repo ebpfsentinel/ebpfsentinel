@@ -899,7 +899,7 @@ unsafe extern "C" fn scan_rule_v6(index: u32, ctx: *mut c_void) -> i64 {
 // ── Entry point ─────────────────────────────────────────────────────
 
 /// XDP entry point. Delegates to try_xdp_firewall; on error the configured
-/// default policy is applied (default-allow passes per NFR15, default-deny
+/// default policy is applied (default-allow passes on internal error, default-deny
 /// drops so unparseable packets cannot bypass inspection).
 ///
 /// The program declares itself able to see frames larger than one buffer
@@ -934,7 +934,7 @@ pub fn xdp_firewall(ctx: XdpContext) -> u32 {
             // instead of passing unconditionally: under a default-deny posture
             // the operator expects unparseable traffic to be dropped, which
             // closes a fail-open inspection bypass. Default-allow still passes
-            // on error (NFR15). No event is emitted because PKT_CTX may be
+            // on error. No event is emitted because PKT_CTX may be
             // unpopulated on an early parse failure - only metrics are bumped.
             increment_metric(ctx_raw, METRIC_ERRORS);
             if read_default_policy() == DEFAULT_POLICY_DROP {
@@ -997,8 +997,8 @@ pub fn xdp_firewall(ctx: XdpContext) -> u32 {
         // actual MTU violation (FRAG_NEEDED / SEGS_TOOBIG) and a *negative*
         // errno when the helper itself cannot run (e.g. on some drivers/XDP
         // modes the ingress device lookup fails for forwarded IPv6 transit
-        // packets). Dropping on the error case violated NFR15 (default-to-pass
-        // on internal error) and silently blackholed forwarded IPv6 traffic
+        // packets). Dropping on the error case violated default-to-pass
+        // on internal error and silently blackholed forwarded IPv6 traffic
         // (e.g. NPTv6 transit). Only drop on a real violation; pass on error.
         let mut mtu: u32 = 0;
         let mtu_ret = unsafe { bpf_check_mtu(ctx.ctx as *mut _, 0, &mut mtu as *mut u32, 0, 0) };
