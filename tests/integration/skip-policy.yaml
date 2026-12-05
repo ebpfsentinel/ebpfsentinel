@@ -84,6 +84,7 @@ env:
   - "suite 162 signals the agent from beside it (local lane only)"
   - "suite 163 places its clients in cgroups beside the agent (local lane only)"
   - "suite 167 stops the agent from beside it (local lane only)"
+  - "suite 170 runs a software TPM beside the agent (local lane only)"
   - "systemd-run not installed - cannot run the agent under a unit"
   - "systemd is not PID 1 here - cannot run the agent under a unit"
   - "this lane claims the tamper guard; the refusals below are its assertions"
@@ -212,6 +213,10 @@ env:
 masking:
   - "no eBPF environment (no local build, no Docker image '"
   - "suite 167 reads the run record beside a local agent, not the Docker fallback"
+  - "suite 170 measures through the local warden, not the Docker fallback"
+  # The swtpm provisioner installs the vTPM proxy module and swtpm.
+  - "the vTPM proxy module (tpm_vtpm_proxy) did not load"
+  - "the software TPM did not come up behind the vTPM proxy"
   - "ebpfsentinel-agent not found on agent VM"
   - "cannot SSH to agent VM at"
   # A lane provisions every tool its suites drive and runs on a kernel at the

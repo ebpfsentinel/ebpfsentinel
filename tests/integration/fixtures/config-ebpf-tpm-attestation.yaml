@@ -1,0 +1,30 @@
+# config-ebpf-tpm-attestation.yaml - TPM attestation over a software TPM.
+#
+# The warden measures every program the agent loads into PCR 13 of the TPM
+# the suite starts behind the vTPM proxy. The suite rewrites `device` to the
+# resource manager the proxy created when it is not /dev/tpmrm0; a firewall
+# with no rule gives the warden programs to measure.
+
+agent:
+  interfaces:
+    - __INTERFACE__
+  bind_address: "0.0.0.0"
+  allow_unauthenticated_api: true
+  allow_plaintext_api: true
+  log_level: debug
+  log_format: json
+  http_port: 8080
+  grpc_port: 50051
+  metrics_port: 9090
+
+firewall:
+  enabled: true
+  mode: block
+  default_policy: pass
+  rules: []
+
+attestation:
+  tpm:
+    enabled: true
+    pcr: 13
+    device: /dev/tpmrm0

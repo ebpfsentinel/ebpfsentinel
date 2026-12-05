@@ -106,6 +106,55 @@ jobs:
       # build it for the BPF target, so the workspace command never reaches it.
       - run: cargo test --manifest-path crates/ebpf-helpers/Cargo.toml
 
+  # ── Software TPM ──────────────────────────────────────────────────
+  # The TPM commands and the warden's node against swtpm on a socket, then
+  # the parsers against evidence tpm2-tools takes from a fresh swtpm. swtpm
+  # and libtpms are built at the versions generate.sh was confirmed with;
+  # the distribution's swtpm lags them. No hardware TPM is opened.
+  tpm-swtpm:
+    name: Software TPM
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      LIBTPMS_VERSION: v0.10.1
+      SWTPM_VERSION: v0.10.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust-build
+      - name: Install the build dependencies and tpm2-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y automake autoconf libtool pkg-config gawk \
+            libssl-dev libtasn1-6-dev libjson-glib-dev libseccomp-dev \
+            libgnutls28-dev gnutls-bin socat expect \
+            tpm2-tools libtss2-tcti-swtpm0t64 python3
+      - name: Build libtpms and swtpm
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 --branch "$LIBTPMS_VERSION" https://github.com/stefanberger/libtpms.git
+          (cd libtpms && ./autogen.sh --prefix=/usr --with-openssl --with-tpm2 && make -j"$(nproc)" && sudo make install)
+          git clone --depth 1 --branch "$SWTPM_VERSION" https://github.com/stefanberger/swtpm.git
+          (cd swtpm && ./autogen.sh --prefix=/usr --with-openssl --with-gnutls && make -j"$(nproc)" && sudo make install)
+          sudo ldconfig
+          swtpm --version
+      - name: Commands and the warden's node against swtpm
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/swtpm-state"
+          swtpm socket --tpm2 --tpmstate "dir=$RUNNER_TEMP/swtpm-state" \
+            --server "type=unixio,path=$RUNNER_TEMP/swtpm.sock" \
+            --ctrl "type=unixio,path=$RUNNER_TEMP/swtpm.ctrl" \
+            --flags not-need-init,startup-clear --daemon
+          # One TPM, one connection at a time.
+          TPM_TEST_SWTPM_SOCKET="$RUNNER_TEMP/swtpm.sock" \
+            cargo test -p ebpfsentinel-tpm -p ebpfsentinel-warden -- --test-threads=1 swtpm
+      - name: Parsers against evidence taken from a fresh swtpm
+        run: |
+          set -eu
+          crates/tpm/tests/fixtures/generate.sh "$RUNNER_TEMP/fixtures"
+          TPM_FIXTURE_DIR="$RUNNER_TEMP/fixtures" cargo test -p ebpfsentinel-tpm --test fixtures
+
   # ── Minimum supported Rust version ────────────────────────────────
   # Every other job builds on `stable`, so the day the workspace leans on
   # something newer than its declared `rust-version`, nothing would say so.

@@ -64,7 +64,6 @@ owners:
   kernel-network: "Network features the kernel decides: flow export, FQDN egress, NetworkPolicy, labels, segmentation, TLS redirect, drop reasons, RED metrics, the service graph, cgroup shaping, cluster addresses, exposure"
   host-integrity: "Host integrity: foreign programs, raw sockets, the guard on the agent's own objects, file watch on the host and in containers, entropy blind spots"
   restart-state: "State that survives a restart and the reports read from it: learning, the RCF baseline, MITRE coverage, eBPF coverage, crypto posture, trace, TLS probe coverage, DLP scope"
-  tpm-evidence: "TPM evidence a remote verifier reads, against a software TPM: the quote, the enrolment keys and credential activation, suite 170-tpm-quote.bats"
   unplanned: "No suite is planned yet; listed so the gap reads as one"
 
 # Every operation of openapi.json, its method and its path, is asserted by a
@@ -80,18 +79,15 @@ owners:
 # as the suites land. The routes waiting on an owner are the gaps, and their
 # count must equal `routes_gap_ceiling`: a new one fails, and closing one
 # lowers the ceiling in the same change.
-routes_gap_ceiling: 3
+routes_gap_ceiling: 0
 
 # Rows whose surface is covered but one behaviour of which no suite runs,
 # each in its `gap` field. A new one fails, closing one lowers the ceiling in
 # the same change.
-matrix_gap_ceiling: 0
+matrix_gap_ceiling: 1
 routes:
   GET /api/v1/ebpf/hidden-ports: {suites: ["79"]}
   GET /api/v1/ebpf/hidden-processes: {suites: ["79"]}
-  GET /api/v1/attestation/quote: {owner: tpm-evidence}
-  GET /api/v1/attestation/enrolment: {owner: tpm-evidence}
-  POST /api/v1/attestation/activate-credential: {owner: tpm-evidence}
 
 # Suite-level CI profile (consumed by scripts/list-suites-by-profile.sh
 # which drives .github/workflows/integration.yml). Every suite on disk carries
@@ -262,6 +258,7 @@ suite_profiles:
   "167": datapath
   "168": nightly
   "169": pr
+  "170": nightly
   # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
@@ -1301,11 +1298,10 @@ coverage:
 
   - kind: cli_subcommand
     feature: attestation
-    suites: ["TBD"]
-    owner: tpm-evidence
+    suites: ["170"]
     topology: none
     kernel_min: "6.18"
-    profile: datapath
+    profile: nightly
     notes: "quote, enrolment and activate-credential against the TPM the warden holds"
 
   # ── Capabilities above the kernel floor ──────────────────────────────
@@ -1315,21 +1311,20 @@ coverage:
 
   - kind: capability
     feature: tpm_quote
-    suites: ["TBD"]
-    owner: tpm-evidence
+    suites: ["170"]
     topology: none
     kernel_min: "6.18"
-    profile: datapath
+    profile: nightly
     notes: "program loads measured into the TPM PCR by the warden, read back through a quote on a software TPM lane"
 
   - kind: capability
     feature: ima_executables
-    suites: ["TBD"]
-    owner: tpm-evidence
+    suites: ["170"]
     topology: none
     kernel_min: "6.18"
-    profile: datapath
-    notes: "the warden's executable found with a SHA-256 digest in the IMA list a quote carries"
+    profile: nightly
+    notes: "the capability's state against the warden's executable in the IMA list a quote pages out, in 170"
+    gap: "the capability active, which needs a kernel booted with an IMA policy measuring executables with SHA-256; the agent VM boots without one"
 
   - kind: capability
     feature: bpf_lsm

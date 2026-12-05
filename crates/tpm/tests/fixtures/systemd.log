@@ -1,0 +1,1 @@
+{"pcr": 11, "digests": [{"hashAlg": "sha256", "digest": "4a8145e0975a9d0ae88aca264ab2567fc6d485be8b3b8aa2cd3dcbd2f1713348"}], "content_type": "systemd", "content": {"string": "fixture-phase"}}

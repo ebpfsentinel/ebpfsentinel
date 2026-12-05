@@ -412,6 +412,29 @@ SYSCTL
     SHELL
 
     # ----------------------------------------------------------
+    # Provisioner: swtpm
+    # A software TPM for the attestation suite, which the suite starts
+    # behind the kernel's vTPM proxy so the warden meets it as a
+    # /dev/tpmrmN like any other, and tpm2-tools to check what the agent
+    # hands out (the quote's signature, an activated credential). The
+    # proxy is a module some kernels ship in the extra package; nothing
+    # here loads it or starts a TPM, the suite does both for itself.
+    # ----------------------------------------------------------
+    agent.vm.provision "shell", name: "swtpm", inline: <<-SHELL
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      if ! command -v swtpm &>/dev/null || ! command -v tpm2_quote &>/dev/null; then
+        apt-get update
+        apt-get install -y --no-install-recommends swtpm swtpm-tools tpm2-tools
+      fi
+      if ! modinfo tpm_vtpm_proxy &>/dev/null; then
+        apt-get update
+        apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+      fi
+    SHELL
+
+    # ----------------------------------------------------------
     # Provisioner: kubernetes-tools (kubectl + minikube + helm)
     # The binaries the Kubernetes suites need, pinned in the script, which
     # the enterprise node runs too.

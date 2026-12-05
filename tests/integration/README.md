@@ -251,7 +251,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 |---|---|---|---|---|---|
 | `alerts` | 04, 25, 34 | 2vm | 6.18 | pr | Alert list + e2e + SSE stream |
 | `aliases` | 16 | 2vm | 6.18 | pr | Alias status and resolved content read back through /api/v1/aliases in 16, including an alias that does not exist |
-| `attestation` | No suite yet (tpm-evidence) | none | 6.18 | datapath | quote, enrolment and activate-credential against the TPM the warden holds |
+| `attestation` | 170 | none | 6.18 | nightly | quote, enrolment and activate-credential against the TPM the warden holds |
 | `audit` | 04 | none | n/a | pr | Audit log + rule history |
 | `capture` | 49 | 2vm | 6.18 | datapath | Manual packet capture (start/list/stop) with tcpdump-parseable pcap export asserted in 49 |
 | `config` | 16, 17, 23, 25, 35, 52, 148 | 2vm | 6.18 | pr | Effective configuration and reload through /api/v1/config; reload asserted under sustained load in 52 and against the operator-managed flag in 35; a section checked without being written, its refusal placed at a line and column, and its JSON Schema served, in 16, and through `config check` and `config schema` in 148 |
@@ -360,7 +360,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `dlp_whole_record` | 150 | none | 6.18 | datapath | A secret 12,000 bytes into one SSL_write raises an alert where the probes read the whole record; skipped where the kernel leaves them on the bounded copy, which the route and the start-up log both name |
 | `executable_digest` | 154 | none | 6.18 | datapath | 154 reads the capability active where the BPF LSM and IMA run, then the process table's digest of a started binary against sha256sum, a second exec answered from the kept entry and an append dropping it; skipped where either LSM is missing at boot |
 | `file_kfuncs` | 77 | none | 6.18 | datapath | Probed and reported in 77 |
-| `ima_executables` | No suite yet (tpm-evidence) | none | 6.18 | datapath | the warden's executable found with a SHA-256 digest in the IMA list a quote carries |
+| `ima_executables` | 170 | none | 6.18 | nightly | the capability's state against the warden's executable in the IMA list a quote pages out, in 170 |
 | `immediate_signal` | 82 | none | 6.18 | datapath | A run spinning without a syscall after its writes killed at once; skipped where the kernel signals at the next syscall only |
 | `kprobe_session` | 86 | none | 6.18 | datapath | No shipped program rests on it yet, so the report in 86 is all there is to assert |
 | `network_executables` | 91, 132 | none | 6.18 | datapath | Needs the BPF LSM active at boot, which the agent VM's boot line sets; 132 has an enforcing list refuse to start where bpf is masked out of the module list, naming the lsm= parameter, an observing one start, and an enforcing one refuse to start with no BPF token rather than serve an API enforcing nothing |
@@ -371,7 +371,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `tamper_protection` | ebpfsentinel-enterprise/62 | none | 6.18 | manual | A signal, a trace or an unpin aimed at the agent refused unless a signed stop opened the window. Armed only by the enterprise layer: 62 asserts the refusal and the signed stop. Needs the BPF LSM active at boot (lsm=bpf) |
 | `tcp_reqsk_assign` | 86 | none | 6.18 | datapath | No shipped program rests on it yet, so the report in 86 is all there is to assert |
 | `tcp_send_timestamps` | 152 | none | 6.18 | datapath | 152 reads the capability active, writes over connections to a listener in the test namespace and reads the time to scheduled, sent and acked back per edge, then turns send_latency off and reads the round trip still sampled with no write timed |
-| `tpm_quote` | No suite yet (tpm-evidence) | none | 6.18 | datapath | program loads measured into the TPM PCR by the warden, read back through a quote on a software TPM lane |
+| `tpm_quote` | 170 | none | 6.18 | nightly | program loads measured into the TPM PCR by the warden, read back through a quote on a software TPM lane |
 | `workload_firewall` | 70, 72, 92, 98, 99 | none | 6.18 | nightly | Rules on a workload's ancestry in 70, inside LXC containers in 72, and written as Docker container labels in 98: an enforced deny, an allow list with a default deny, observe raising without refusing, a malformed label refused and reported, and a container started after the agent policed without a reload. Hooks the kernel refused to attach stop an agent whose rule or labels would refuse, are reported off with the reason under a rule that observes, and turn a reload to enforce away in 99 |
 | `write_refusal` | 83, 84, 100 | none | 6.18 | datapath | At the LSM hook in 83 and through the fanotify permission group in 84; in 100 the ordinary workloads writing under a counted directory at the shipped threshold, and a package upgrade by the expected writer under a held one, refuse nothing |
 | `xdp_pull_data` | 86, 153 | none | 6.18 | datapath | 153 reads it active, attaches the firewall in driver mode on a 9000-byte veth and has a jumbo datagram dropped on a refused port and delivered whole elsewhere; a veth keeps the headers in the first buffer, so the pull itself is not made to fire |
@@ -403,8 +403,8 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/alerts/stream` | 34 |
 | `GET /api/v1/alerts/{id}` | 34 |
 | `GET /api/v1/aliases/status` | 16 |
-| `GET /api/v1/attestation/enrolment` | No suite yet (tpm-evidence) |
-| `GET /api/v1/attestation/quote` | No suite yet (tpm-evidence) |
+| `GET /api/v1/attestation/enrolment` | 170 |
+| `GET /api/v1/attestation/quote` | 170 |
 | `GET /api/v1/audit/logs` | 04, 164, 167, 48, 56 |
 | `GET /api/v1/audit/rules/{id}/history` | 04, 164 |
 | `GET /api/v1/captures` | 142, 49 |
@@ -432,7 +432,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/ebpf/guests` | 73, 74, 75 |
 | `GET /api/v1/ebpf/hidden-ports` | 79 |
 | `GET /api/v1/ebpf/hidden-processes` | 79 |
-| `GET /api/v1/ebpf/kernel-features` | 100, 149, 150, 152, 153, 154, 27, 62, 77, 82, 83, 84, 86, 88, 95, 99 |
+| `GET /api/v1/ebpf/kernel-features` | 100, 149, 150, 152, 153, 154, 170, 27, 62, 77, 82, 83, 84, 86, 88, 95, 99 |
 | `GET /api/v1/ebpf/raw-sockets` | 88 |
 | `GET /api/v1/ebpf/status` | 06, 16, 162, 62, 68, 77 |
 | `GET /api/v1/ebpf/uprobes` | 27, 60 |
@@ -502,13 +502,13 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/zones/status` | 31 |
 | `GET /healthz` | 01, 02, 07, 08, 11, 132, 43, 52, 55, 56, 58, 68, 99 |
 | `GET /metrics` | 02, 07, 10, 105, 19, 22, 38, 40, 52, 64, 66, 67 |
-| `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
+| `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 170, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
 | `PATCH /api/v1/alerts/{id}/triage` | 25 |
 | `PATCH /api/v1/ips/rules/{id}` | 13 |
 | `POST /api/v1/agent/stop` | 167 |
 | `POST /api/v1/alerts/triage` | 25 |
 | `POST /api/v1/alerts/{id}/false-positive` | 25 |
-| `POST /api/v1/attestation/activate-credential` | No suite yet (tpm-evidence) |
+| `POST /api/v1/attestation/activate-credential` | 170 |
 | `POST /api/v1/captures/manual` | 49, 62 |
 | `POST /api/v1/config/reload` | 150, 16, 26, 35, 99 |
 | `POST /api/v1/config/{section}/validate` | 16 |

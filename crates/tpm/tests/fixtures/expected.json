@@ -1,0 +1,43 @@
+{
+  "nonce": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "pcr": 13,
+  "quoted_pcrs": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9,
+    10,
+    13
+  ],
+  "pcr_values": {
+    "0": "4cfd834b9bf952affecde2b5b677ee03794b40e8ed44d2da33be588b2d8894cf",
+    "1": "3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969",
+    "2": "3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969",
+    "3": "3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969",
+    "4": "7a94ffe8a7729a566d3d3c577fcb4b6b1e671f31540375f80eae6382ab785e35",
+    "5": "3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969",
+    "6": "3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969",
+    "7": "3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969",
+    "8": "0000000000000000000000000000000000000000000000000000000000000000",
+    "9": "0000000000000000000000000000000000000000000000000000000000000000",
+    "10": "671bc38d9f8546054f4a935fa758869619174006747ac52168ba4213a8f25fc7",
+    "11": "c6d0f6c91a25dfad8422616f5eb9369add38929649a58603af0b7f435e1c476f",
+    "12": "0000000000000000000000000000000000000000000000000000000000000000",
+    "13": "b2f541bea1a6c69474e52dced16acc508457138eb48cc0b5961a5a36dbf1be2f"
+  },
+  "pcr_digest": "3015026714fdb122d6a9cfd029f926d60c5cd85f595969690d071b6e1183e14b",
+  "reset_count": 2,
+  "ak_name": "000bbbce46f60dc1b74a0d15099a8e6eb6aed16d6b3a57aa89627dd2f6d1ac6a4f0b",
+  "ek_certificate": true,
+  "systemd_pcr": 11,
+  "systemd_log_source": "synthesized",
+  "uefi_log_source": "synthesized",
+  "ima_log_source": "synthesized",
+  "swtpm": "TPM emulator version 0.10.1, Copyright (c) 2014-2022 IBM Corp. and others",
+  "tpm2_tools": "tool=\"tpm2_quote\" version=\"5.7\" tctis=\"libtss2-tctildr\" tcti-default=tcti-device"
+}
