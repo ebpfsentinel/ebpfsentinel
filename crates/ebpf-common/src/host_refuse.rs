@@ -69,6 +69,10 @@ pub const HOST_REFUSE_AF_ALG: u16 = 38;
 pub const HOST_REFUSE_IPPROTO_TCP: u8 = 6;
 /// `IPPROTO_UDP`.
 pub const HOST_REFUSE_IPPROTO_UDP: u8 = 17;
+/// `S_IFMT`, the file type bits of `inode.i_mode`.
+pub const HOST_REFUSE_S_IFMT: u16 = 0o170_000;
+/// `S_IFSOCK`, the file type of a socket.
+pub const HOST_REFUSE_S_IFSOCK: u16 = 0o140_000;
 
 /// What the hook returns to refuse: `-EPERM`.
 pub const HOST_REFUSE_REFUSAL: i32 = -1;
@@ -190,6 +194,19 @@ pub struct HostRefuseConfig {
     pub socket_sk: u32,
     /// `sock.sk_protocol`
     pub sock_protocol: u32,
+    /// `task_struct.files`, for the fallback, which reads the socket of the
+    /// descriptor the call names.
+    pub task_files: u32,
+    /// `files_struct.fdt`
+    pub files_fdt: u32,
+    /// `fdtable.max_fds`
+    pub fdtable_max_fds: u32,
+    /// `fdtable.fd`
+    pub fdtable_fd: u32,
+    /// `file.private_data`, the `socket` of a socket's file.
+    pub file_private_data: u32,
+    /// `inode.i_mode`
+    pub inode_mode: u32,
     /// `path.dentry`
     pub path_dentry: u32,
     /// `dentry.d_name` plus `qstr.name`
@@ -204,6 +221,24 @@ pub struct HostRefuseConfig {
     pub nr_bind: u32,
     /// The `chroot` syscall number on this architecture.
     pub nr_chroot: u32,
+    /// Where the word marking a 32-bit call sits: in `pt_regs` when
+    /// non-zero, in `task_struct` otherwise.
+    pub compat_in_regs: u32,
+    /// The offset of that word.
+    pub compat_offset: u32,
+    /// The bit of that word set during a 32-bit call, 0 where the fallback
+    /// cannot tell one.
+    pub compat_mask: u32,
+    /// `pt_regs` member of a 32-bit call's first argument.
+    pub compat_regs_arg0: u32,
+    /// `pt_regs` member of a 32-bit call's second argument.
+    pub compat_regs_arg1: u32,
+    /// The 32-bit `connect` number.
+    pub compat_nr_connect: u32,
+    /// The 32-bit `bind` number.
+    pub compat_nr_bind: u32,
+    /// The 32-bit `chroot` number.
+    pub compat_nr_chroot: u32,
     /// The agent's thread group.
     pub agent_tgid: u32,
     /// The warden's thread group, 0 when none runs.
@@ -351,7 +386,7 @@ mod tests {
 
     #[test]
     fn the_config_and_the_cgroup_key_are_plain_words() {
-        assert_eq!(mem::size_of::<HostRefuseConfig>(), 80);
+        assert_eq!(mem::size_of::<HostRefuseConfig>(), 136);
         assert_eq!(mem::size_of::<HostRefuseCgroupKey>(), 16);
     }
 

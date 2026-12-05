@@ -142,10 +142,12 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
             })
             .collect()
     };
-    let task = members("task_struct", &["mm"])?;
+    let task = members("task_struct", &["mm", "files"])?;
     let mm = members("mm_struct", &["exe_file"])?;
-    let file = members("file", &["f_inode"])?;
-    let inode = members("inode", &["i_ino", "i_sb"])?;
+    let file = members("file", &["f_inode", "private_data"])?;
+    let inode = members("inode", &["i_ino", "i_sb", "i_mode"])?;
+    let files = members("files_struct", &["fdt"])?;
+    let fdtable = members("fdtable", &["max_fds", "fd"])?;
     let sb = members("super_block", &["s_dev"])?;
     let bprm = members("linux_binprm", &["file"])?;
     let socket = members("socket", &["sk"])?;
@@ -154,6 +156,7 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
     let dentry = members("dentry", &["d_name"])?;
     let qstr = members("qstr", &["name"])?;
     let (regs_arg0, regs_arg1) = syscall_args().unwrap_or((0, 0));
+    let compat = compat_syscalls().unwrap_or_default();
     let number = |nr: libc::c_long| u32::try_from(nr).unwrap_or(u32::MAX);
     Ok(HostRefuseConfig {
         task_mm: task[0],
@@ -165,6 +168,12 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
         bprm_file: bprm[0],
         socket_sk: socket[0],
         sock_protocol: sock[0],
+        task_files: task[1],
+        files_fdt: files[0],
+        fdtable_max_fds: fdtable[0],
+        fdtable_fd: fdtable[1],
+        file_private_data: file[1],
+        inode_mode: inode[2],
         path_dentry: path[0],
         dentry_name: dentry[0] + qstr[0],
         regs_arg0,
@@ -172,8 +181,94 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
         nr_connect: number(libc::SYS_connect),
         nr_bind: number(libc::SYS_bind),
         nr_chroot: number(libc::SYS_chroot),
+        compat_in_regs: u32::from(compat.in_regs),
+        compat_offset: compat.offset,
+        compat_mask: compat.mask,
+        compat_regs_arg0: compat.arg0,
+        compat_regs_arg1: compat.arg1,
+        compat_nr_connect: compat.connect,
+        compat_nr_bind: compat.bind,
+        compat_nr_chroot: compat.chroot,
         ..HostRefuseConfig::default()
     })
+}
+
+/// How a 32-bit call reaches `sys_enter` on this architecture: the word
+/// marking it, the registers its first two arguments sit in, and its
+/// numbers, which are another table than the 64-bit one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompatSyscalls {
+    /// The word is in `pt_regs`, rather than in `task_struct`.
+    pub in_regs: bool,
+    /// The offset of the word.
+    pub offset: u32,
+    /// Its bit set during a 32-bit call. Zero where the fallback cannot
+    /// tell one: it then reads every call by the 64-bit table.
+    pub mask: u32,
+    /// `pt_regs` member of the first argument.
+    pub arg0: u32,
+    /// `pt_regs` member of the second argument.
+    pub arg1: u32,
+    /// The 32-bit `connect` number.
+    pub connect: u32,
+    /// The 32-bit `bind` number.
+    pub bind: u32,
+    /// The 32-bit `chroot` number.
+    pub chroot: u32,
+}
+
+/// `TS_COMPAT` in x86's `thread_info.status`, set for the length of a
+/// 32-bit call (`arch/x86/include/asm/thread_info.h`).
+const X86_TS_COMPAT: u32 = 0x0002;
+/// `PSR_MODE32_BIT` in arm64's `pstate`, set while the task runs `AArch32`
+/// (`arch/arm64/include/uapi/asm/ptrace.h`).
+const ARM64_PSR_MODE32_BIT: u32 = 0x10;
+/// Where `pstate` sits in arm64's `pt_regs`: after `regs[31]`, `sp` and
+/// `pc` of the `user_pt_regs` it opens with.
+const ARM64_PSTATE_OFFSET: u32 = 33 * 8;
+
+/// The 32-bit layout of this architecture, `None` where the fallback does
+/// not tell a 32-bit call apart: its kernel BTF names no `thread_info`
+/// status, or the architecture is one the fallback does not read.
+///
+/// The numbers are the ABI's: `arch/x86/entry/syscalls/syscall_32.tbl`
+/// (`chroot` 61, `bind` 361, `connect` 362) and
+/// `arch/arm/tools/syscall.tbl` (`chroot` 61, `bind` 282, `connect` 283).
+/// An i386 program reaching the socket calls through `socketcall` (102)
+/// passes none of them, and is not read.
+#[must_use]
+pub fn compat_syscalls() -> Option<CompatSyscalls> {
+    if cfg!(target_arch = "x86_64") {
+        let task = kfunc::vmlinux_struct_member_offsets("task_struct", &["thread_info"]).ok()?;
+        let info = kfunc::vmlinux_struct_member_offsets("thread_info", &["status"]).ok()?;
+        let regs = kfunc::vmlinux_struct_member_offsets("pt_regs", &["bx", "cx"]).ok()?;
+        Some(CompatSyscalls {
+            in_regs: false,
+            offset: task
+                .first()
+                .copied()??
+                .checked_add(info.first().copied()??)?,
+            mask: X86_TS_COMPAT,
+            arg0: regs.first().copied()??,
+            arg1: regs.get(1).copied()??,
+            connect: 362,
+            bind: 361,
+            chroot: 61,
+        })
+    } else if cfg!(target_arch = "aarch64") {
+        Some(CompatSyscalls {
+            in_regs: true,
+            offset: ARM64_PSTATE_OFFSET,
+            mask: ARM64_PSR_MODE32_BIT,
+            arg0: 0,
+            arg1: 8,
+            connect: 283,
+            bind: 282,
+            chroot: 61,
+        })
+    } else {
+        None
+    }
 }
 
 /// Where the first two system call arguments sit in `pt_regs`, `None` on an
@@ -1124,6 +1219,36 @@ mod tests {
                 assert_ne!(offsets.inode_sb, offsets.inode_ino);
                 assert!(offsets.dentry_name > 0);
                 assert_ne!(offsets.nr_connect, offsets.nr_bind);
+                // The fallback reads the socket behind the descriptor.
+                assert_ne!(offsets.task_files, offsets.task_mm);
+                assert_ne!(offsets.fdtable_fd, offsets.fdtable_max_fds);
+                assert_ne!(offsets.file_private_data, offsets.file_inode);
+                assert_ne!(offsets.inode_mode, offsets.inode_ino);
+            }
+            Err(reason) => assert!(reason.contains("BTF"), "{reason}"),
+        }
+    }
+
+    #[test]
+    fn a_32_bit_call_is_told_apart_by_its_own_table() {
+        let Some(compat) = compat_syscalls() else {
+            return;
+        };
+        assert_ne!(compat.mask, 0);
+        assert_ne!(compat.arg0, compat.arg1);
+        // The 32-bit numbers are not the 64-bit ones of the same calls.
+        let native = [libc::SYS_connect, libc::SYS_bind, libc::SYS_chroot]
+            .map(|nr| u32::try_from(nr).unwrap_or(u32::MAX));
+        assert_ne!([compat.connect, compat.bind, compat.chroot], native);
+        if cfg!(target_arch = "x86_64") {
+            assert!(!compat.in_regs);
+            assert_eq!((compat.connect, compat.bind, compat.chroot), (362, 361, 61));
+        }
+        match resolve_offsets() {
+            Ok(offsets) => {
+                assert_eq!(offsets.compat_mask, compat.mask);
+                assert_eq!(offsets.compat_nr_connect, compat.connect);
+                assert_eq!(offsets.compat_regs_arg0, compat.arg0);
             }
             Err(reason) => assert!(reason.contains("BTF"), "{reason}"),
         }

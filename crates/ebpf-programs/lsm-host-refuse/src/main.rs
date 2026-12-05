@@ -22,8 +22,8 @@ use ebpf_common::host_refuse::{
     HOST_REFUSE_METRIC_CHECKED, HOST_REFUSE_METRIC_COUNT, HOST_REFUSE_METRIC_EVENT_LOST,
     HOST_REFUSE_METRIC_MATCHED, HOST_REFUSE_METRIC_REFUSED, HOST_REFUSE_METRIC_UNREADABLE,
     HOST_REFUSE_METRIC_WOULD_REFUSE, HOST_REFUSE_NAME_BYTES, HOST_REFUSE_PROTOCOL_TCP,
-    HOST_REFUSE_PROTOCOL_UDP, HOST_REFUSE_REFUSAL, HOST_REFUSE_SOURCE_LSM,
-    HOST_REFUSE_SOURCE_TRACEPOINT, HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey,
+    HOST_REFUSE_PROTOCOL_UDP, HOST_REFUSE_REFUSAL, HOST_REFUSE_S_IFMT, HOST_REFUSE_S_IFSOCK,
+    HOST_REFUSE_SOURCE_LSM, HOST_REFUSE_SOURCE_TRACEPOINT, HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey,
     HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue,
 };
 use ebpf_helpers::increment_metric;
@@ -156,8 +156,10 @@ pub fn host_refuse_path_chroot(ctx: LsmContext) -> i32 {
 }
 
 /// Where `bpf` is not in `lsm=`: the raw `sys_enter` tracepoint, filtered to
-/// `connect`, `bind` and `chroot`. It reads the arguments the call is about to
-/// be given and never refuses; userspace acts on the record instead.
+/// `connect`, `bind` and `chroot`, the 32-bit calls included. It reads the
+/// arguments the call is about to be given, and the protocol of the socket
+/// the descriptor names, and never refuses; userspace acts on the record
+/// instead.
 ///
 /// `TP_PROTO(struct pt_regs *regs, long id)`
 #[raw_tracepoint(tracepoint = "sys_enter")]
@@ -168,14 +170,49 @@ pub fn host_refuse_sys_enter(ctx: RawTracePointContext) -> i32 {
     let regs: u64 = ctx.arg(0);
     let id: u64 = ctx.arg(1);
     let id = id as u32;
-    if id != config.nr_connect && id != config.nr_bind && id != config.nr_chroot {
+    // The numbers first: every call on the host passes here, and only these
+    // few read anything.
+    let native = id == config.nr_connect || id == config.nr_bind || id == config.nr_chroot;
+    let narrow = config.compat_mask != 0
+        && (id == config.compat_nr_connect
+            || id == config.compat_nr_bind
+            || id == config.compat_nr_chroot);
+    if !native && !narrow {
         return 0;
     }
     let regs = regs as *const u8;
-    let Some(arg0) = read_value::<u64>(regs, config.regs_arg0) else {
+    let Some(compat) = compat_call(config, regs) else {
         return 0;
     };
-    if id == config.nr_chroot {
+    // A 32-bit call carries its own numbers and registers, and its
+    // arguments are 32-bit words.
+    let (nr_connect, nr_bind, nr_chroot, at0, at1, width) = if compat {
+        (
+            config.compat_nr_connect,
+            config.compat_nr_bind,
+            config.compat_nr_chroot,
+            config.compat_regs_arg0,
+            config.compat_regs_arg1,
+            u64::from(u32::MAX),
+        )
+    } else {
+        (
+            config.nr_connect,
+            config.nr_bind,
+            config.nr_chroot,
+            config.regs_arg0,
+            config.regs_arg1,
+            u64::MAX,
+        )
+    };
+    if id != nr_connect && id != nr_bind && id != nr_chroot {
+        return 0;
+    }
+    let Some(arg0) = read_value::<u64>(regs, at0) else {
+        return 0;
+    };
+    let arg0 = arg0 & width;
+    if id == nr_chroot {
         let act = Act {
             hook: HOST_REFUSE_HOOK_CHROOT,
             object: 0,
@@ -189,24 +226,85 @@ pub fn host_refuse_sys_enter(ctx: RawTracePointContext) -> i32 {
         decide(config, &act);
         return 0;
     }
-    let Some(address) = read_value::<u64>(regs, config.regs_arg1) else {
+    let Some(address) = read_value::<u64>(regs, at1) else {
         return 0;
     };
-    let hook = if id == config.nr_connect {
+    let address = address & width;
+    let hook = if id == nr_connect {
         HOST_REFUSE_HOOK_CONNECT
     } else {
         HOST_REFUSE_HOOK_BIND
     };
+    // The descriptor is an `int`: the low word of the register.
+    let protocol = descriptor_protocol(config, arg0 as u32);
     if let Some(act) = address_act(
         address as *const u8,
         hook,
-        0,
+        protocol,
         HOST_REFUSE_SOURCE_TRACEPOINT,
         true,
     ) {
         decide(config, &act);
     }
     0
+}
+
+/// Whether the call entering is a 32-bit one, `None` where the word saying
+/// so does not read. Always `false` where the layout names no such word.
+#[inline(always)]
+fn compat_call(config: &HostRefuseConfig, regs: *const u8) -> Option<bool> {
+    if config.compat_mask == 0 {
+        return Some(false);
+    }
+    let base = if config.compat_in_regs != 0 {
+        regs
+    } else {
+        (unsafe { bpf_get_current_task() }) as *const u8
+    };
+    let word: u32 = read_value(base, config.compat_offset)?;
+    Some(word & config.compat_mask != 0)
+}
+
+/// The `IPPROTO_*` of the socket open on `fd` in the calling task, 0 where
+/// the descriptor names no socket or a step does not read: the walk
+/// `task->files->fdt->fd[fd]`, a file whose inode is a socket, then its
+/// `socket->sk->sk_protocol`, the field the LSM hooks read.
+#[inline(always)]
+fn descriptor_protocol(config: &HostRefuseConfig, fd: u32) -> u8 {
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let Some(files) = read_ptr(task, config.task_files) else {
+        return 0;
+    };
+    let Some(fdt) = read_ptr(files, config.files_fdt) else {
+        return 0;
+    };
+    let Some(max_fds) = read_value::<u32>(fdt, config.fdtable_max_fds) else {
+        return 0;
+    };
+    // A negative descriptor reads as a word above every table.
+    if fd >= max_fds {
+        return 0;
+    }
+    let Some(table) = read_ptr(fdt, config.fdtable_fd) else {
+        return 0;
+    };
+    let slot = table.wrapping_add(fd as usize * core::mem::size_of::<u64>());
+    let Some(file) = read_ptr(slot, 0) else {
+        return 0;
+    };
+    let Some(inode) = read_ptr(file, config.file_inode) else {
+        return 0;
+    };
+    let Some(mode) = read_value::<u16>(inode, config.inode_mode) else {
+        return 0;
+    };
+    if mode & HOST_REFUSE_S_IFMT != HOST_REFUSE_S_IFSOCK {
+        return 0;
+    }
+    read_ptr(file, config.file_private_data)
+        .and_then(|socket| read_ptr(socket, config.socket_sk))
+        .and_then(|sk| read_value::<u16>(sk, config.sock_protocol))
+        .map_or(0, |p| p as u8)
 }
 
 /// The two socket hooks: the address names the family and the object.
