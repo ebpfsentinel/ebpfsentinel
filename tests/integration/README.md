@@ -209,7 +209,7 @@ tests/integration/scripts/run-in-floor-vm.sh run -- uname -r
 
 _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render` after adding/removing a feature._
 
-#### eBPF programs (31)
+#### eBPF programs (32)
 
 | Feature | Suites | Topology | Kernel | Profile | Notes |
 |---|---|---|---|---|---|
@@ -401,7 +401,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `DELETE /api/v1/zones/{id}` | 31 |
 | `GET /api/v1/agent/identity` | 169, 35, 36 |
 | `GET /api/v1/agent/status` | 02, 08, 105, 130, 141, 30 |
-| `GET /api/v1/alerts` | 04, 100, 101, 102, 108, 12, 13, 130, 131, 135, 136, 138, 14, 142, 143, 150, 155, 162, 168, 17, 19, 25, 27, 28, 29, 30, 38, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55, 56, 59, 60, 61, 71, 74, 75, 78, 79, 81, 82, 83, 84, 85, 88, 90, 91, 92, 93, 94, 95, 96, 97, 98 |
+| `GET /api/v1/alerts` | 04, 100, 101, 102, 108, 12, 13, 130, 131, 135, 136, 138, 14, 142, 143, 150, 155, 162, 168, 17, 171, 19, 25, 27, 28, 29, 30, 38, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55, 56, 59, 60, 61, 71, 74, 75, 78, 79, 81, 82, 83, 84, 85, 88, 90, 91, 92, 93, 94, 95, 96, 97, 98 |
 | `GET /api/v1/alerts/stream` | 34 |
 | `GET /api/v1/alerts/{id}` | 34 |
 | `GET /api/v1/aliases/status` | 16 |
@@ -505,7 +505,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/zones/status` | 31 |
 | `GET /healthz` | 01, 02, 07, 08, 11, 132, 43, 52, 55, 56, 58, 68, 99 |
 | `GET /metrics` | 02, 07, 10, 105, 19, 22, 38, 40, 52, 64, 66, 67 |
-| `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 170, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
+| `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 170, 171, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
 | `PATCH /api/v1/alerts/{id}/triage` | 25 |
 | `PATCH /api/v1/ips/rules/{id}` | 13 |
 | `POST /api/v1/agent/stop` | 167 |
