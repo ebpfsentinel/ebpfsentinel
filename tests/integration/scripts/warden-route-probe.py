@@ -22,7 +22,7 @@ import struct
 import sys
 
 HELLO = 0
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 ROUTE_ADD = 5
 OK = 6
 ERROR = 8

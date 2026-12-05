@@ -587,10 +587,12 @@ fn handle_conn_with_timeouts(
             }
             Command::Delegate => {
                 crate::load_guard::before_delegation();
+                crate::tpm::record_guard(&crate::load_guard::installed());
                 serve_delegate(&mut writer, btf, pcap.fds())
             }
             Command::ArmLoadGuard => {
                 let status = crate::load_guard::arm(peer.as_ref().ok());
+                crate::tpm::record_guard(&status);
                 reply(
                     &mut writer,
                     &Response::LoadGuardState {
@@ -1049,6 +1051,8 @@ fn conntrack_settings(
 /// Map a request to a response. The conntrack read and the host-network ops go to
 /// `host`. The fd-passing commands (`Delegate`, `PcapOpen`) are answered out of
 /// band by the caller and never reach here.
+// One arm per command, so the whole dispatch reads in one match.
+#[allow(clippy::too_many_lines)]
 fn dispatch(cmd: &Command, host: &dyn HostOps, proc_root: &Path) -> Response {
     match cmd {
         Command::ConntrackDump => match host.conntrack_dump() {
@@ -1148,6 +1152,11 @@ fn dispatch(cmd: &Command, host: &dyn HostOps, proc_root: &Path) -> Response {
         Command::Hello { .. } => Response::Error {
             message: "Hello already completed".into(),
         },
+        Command::TpmStatus
+        | Command::TpmMeasure { .. }
+        | Command::TpmQuote { .. }
+        | Command::TpmEnrolment
+        | Command::TpmActivateCredential { .. } => crate::tpm::handle(cmd),
         _ => Response::Unimplemented,
     }
 }

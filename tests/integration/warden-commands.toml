@@ -78,3 +78,6 @@ reason = "the family is the held program's own: none for the raw tracepoints, wh
 
 [unfenced.ArmLoadGuard]
 reason = "attaches the warden's own guard on program loads, read before it confined itself; it narrows what a token may load and widens nothing, and a second ask answers the same state"
+
+[unfenced.TpmStatus]
+reason = "says only whether TPM attestation is on, off or unavailable and why, so an agent whose policy leaves it off reads that state instead of a policy error; it carries no quote, no key and no log"

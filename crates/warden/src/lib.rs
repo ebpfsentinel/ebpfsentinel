@@ -77,6 +77,7 @@ pub mod rooted_read;
 pub mod served_peer;
 pub mod server;
 pub mod tcx_ops;
+pub mod tpm;
 pub mod uprobe_admission;
 pub mod uprobe_ops;
 pub mod userns_bootstrap;
@@ -717,6 +718,32 @@ pub fn max_connections_from_args(args: &[String]) -> Result<usize, String> {
     }
 }
 
+/// Where the TPM measurement log is written: `--tpm-log-dir <dir>`, an
+/// absolute path, else [`tpm::DEFAULT_LOG_DIR`]. Read only when the policy
+/// turns TPM attestation on.
+///
+/// # Errors
+///
+/// `--tpm-log-dir` is given without a directory, or with a relative one.
+pub fn tpm_log_dir_from_args(args: &[String]) -> Result<std::path::PathBuf, String> {
+    let Some(i) = args.iter().position(|a| a == "--tpm-log-dir") else {
+        return Ok(std::path::PathBuf::from(tpm::DEFAULT_LOG_DIR));
+    };
+    let dir = args
+        .get(i + 1)
+        .filter(|v| !v.starts_with("--"))
+        .ok_or_else(|| "--tpm-log-dir needs a directory".to_string())?;
+    let dir = std::path::PathBuf::from(dir);
+    if dir.is_absolute() {
+        Ok(dir)
+    } else {
+        Err(format!(
+            "--tpm-log-dir {} is not an absolute path",
+            dir.display()
+        ))
+    }
+}
+
 /// Which host setting refused an unprivileged user namespace, read through
 /// `read` (a sysctl path to its trimmed value), or `None` when none of the known
 /// ones is set against it.
@@ -1000,6 +1027,25 @@ pub fn install_seccomp_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tpm_log_dir_defaults_and_takes_only_an_absolute_path() {
+        let args = |v: &[&str]| v.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            tpm_log_dir_from_args(&args(&["serve", "/run/w.sock"])),
+            Ok(std::path::PathBuf::from(tpm::DEFAULT_LOG_DIR))
+        );
+        assert_eq!(
+            tpm_log_dir_from_args(&args(&["serve", "--tpm-log-dir", "/var/lib/tpm"])),
+            Ok(std::path::PathBuf::from("/var/lib/tpm"))
+        );
+        assert!(tpm_log_dir_from_args(&args(&["serve", "--tpm-log-dir"])).is_err());
+        assert!(
+            tpm_log_dir_from_args(&args(&["serve", "--tpm-log-dir", "--policy", "p.json"]))
+                .is_err()
+        );
+        assert!(tpm_log_dir_from_args(&args(&["serve", "--tpm-log-dir", "tpm"])).is_err());
+    }
 
     #[test]
     fn every_delegated_name_reaches_the_kernel_in_values_it_accepts() {

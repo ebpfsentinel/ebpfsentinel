@@ -39,6 +39,36 @@ pub use ebpfsentinel_warden_proto::{
     ProcessFactsReading, ProcessMappings, ProcessStamp, ROOTED_CHUNK_MAX, RootRuntime, RootedFile,
     RootedRead, RouteSpec, TaskIdentity, hidden_processes_call_timeout,
 };
+pub use ebpfsentinel_warden_proto::{
+    EkTemplate, ImaPage, LoadOutcome, TPM_NONCE_LEN, TpmEnrolmentReply, TpmEvent, TpmQuoteReply,
+    TpmStatus,
+};
+
+/// The warden answered a TPM command with its status instead: attestation
+/// is off, the TPM is unavailable, or the measurement log is full. Carried
+/// inside an [`io::Error`] of kind [`io::ErrorKind::Unsupported`]; the
+/// caller reads it back with `get_ref` and `downcast_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TpmNotReady(pub TpmStatus);
+
+impl std::fmt::Display for TpmNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for TpmNotReady {}
+
+/// `resp` to the TPM command `op`: the status in place of an answer is
+/// [`TpmNotReady`], anything else unexpected.
+fn tpm_unexpected(op: &str, resp: &Response) -> io::Error {
+    match resp {
+        Response::TpmStatus { status } => {
+            io::Error::new(io::ErrorKind::Unsupported, TpmNotReady(status.clone()))
+        }
+        other => unexpected(op, other),
+    }
+}
 
 /// How long one warden call may take before the client gives up on it.
 ///
@@ -502,6 +532,75 @@ impl WardenClient {
         match self.call(&Command::Identity)? {
             Response::Identity { identity } => Ok(identity),
             other => Err(unexpected("Identity", &other)),
+        }
+    }
+
+    /// Whether the warden measures loads into its TPM, and why not.
+    pub fn tpm_status(&mut self) -> io::Result<TpmStatus> {
+        match self.call(&Command::TpmStatus)? {
+            Response::TpmStatus { status } => Ok(status),
+            other => Err(unexpected("TpmStatus", &other)),
+        }
+    }
+
+    /// Have the warden write `event` to its measurement log and extend it
+    /// into its PCR. Returns the line's `seq`, which an `outcome` names.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmNotReady`] when attestation is off, unavailable or the log is
+    /// full; the load goes on either way.
+    pub fn tpm_measure(&mut self, event: TpmEvent) -> io::Result<u64> {
+        match self.call(&Command::TpmMeasure { event })? {
+            Response::TpmMeasured { seq } => Ok(seq),
+            other => Err(tpm_unexpected("TpmMeasure", &other)),
+        }
+    }
+
+    /// A quote over the boot PCRs and the measured one, signed over `nonce`
+    /// ([`TPM_NONCE_LEN`] bytes), with the logs they replay from and the IMA
+    /// list from byte `ima_from`.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmNotReady`], or the TPM refused.
+    pub fn tpm_quote(&mut self, nonce: Vec<u8>, ima_from: u64) -> io::Result<TpmQuoteReply> {
+        match self.call(&Command::TpmQuote { nonce, ima_from })? {
+            Response::TpmQuote(reply) => Ok(*reply),
+            other => Err(tpm_unexpected("TpmQuote", &other)),
+        }
+    }
+
+    /// The attestation key and the endorsement key a verifier enrols this
+    /// node with.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmNotReady`], or the endorsement key cannot be read or made.
+    pub fn tpm_enrolment(&mut self) -> io::Result<TpmEnrolmentReply> {
+        match self.call(&Command::TpmEnrolment)? {
+            Response::TpmEnrolment(reply) => Ok(*reply),
+            other => Err(tpm_unexpected("TpmEnrolment", &other)),
+        }
+    }
+
+    /// Recover the secret a verifier sealed to this node's endorsement key
+    /// and attestation key name: the proof both live in this TPM.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmNotReady`], or the TPM refused the credential.
+    pub fn tpm_activate_credential(
+        &mut self,
+        credential_blob: Vec<u8>,
+        encrypted_secret: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        match self.call(&Command::TpmActivateCredential {
+            credential_blob,
+            encrypted_secret,
+        })? {
+            Response::TpmActivated { secret } => Ok(secret),
+            other => Err(tpm_unexpected("TpmActivateCredential", &other)),
         }
     }
 
@@ -1038,6 +1137,56 @@ impl ReconnectingClient {
         self.with_retry(WardenClient::dlp_scan)
     }
 
+    /// Whether the warden measures loads into its TPM, reconnecting if it
+    /// bounced.
+    pub fn tpm_status(&mut self) -> io::Result<TpmStatus> {
+        self.with_retry(WardenClient::tpm_status)
+    }
+
+    /// Measure `event`, reconnecting if the warden bounced. A replay after
+    /// a lost connection may write the line twice; both copies are in the
+    /// log and the PCR alike.
+    ///
+    /// # Errors
+    ///
+    /// See [`WardenClient::tpm_measure`].
+    pub fn tpm_measure(&mut self, event: &TpmEvent) -> io::Result<u64> {
+        self.with_retry(|c| c.tpm_measure(event.clone()))
+    }
+
+    /// A quote, reconnecting if the warden bounced.
+    ///
+    /// # Errors
+    ///
+    /// See [`WardenClient::tpm_quote`].
+    pub fn tpm_quote(&mut self, nonce: &[u8], ima_from: u64) -> io::Result<TpmQuoteReply> {
+        self.with_retry(|c| c.tpm_quote(nonce.to_vec(), ima_from))
+    }
+
+    /// The enrolment keys, reconnecting if the warden bounced.
+    ///
+    /// # Errors
+    ///
+    /// See [`WardenClient::tpm_enrolment`].
+    pub fn tpm_enrolment(&mut self) -> io::Result<TpmEnrolmentReply> {
+        self.with_retry(WardenClient::tpm_enrolment)
+    }
+
+    /// Activate a credential, reconnecting if the warden bounced.
+    ///
+    /// # Errors
+    ///
+    /// See [`WardenClient::tpm_activate_credential`].
+    pub fn tpm_activate_credential(
+        &mut self,
+        credential_blob: &[u8],
+        encrypted_secret: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        self.with_retry(|c| {
+            c.tpm_activate_credential(credential_blob.to_vec(), encrypted_secret.to_vec())
+        })
+    }
+
     /// Issue an opaque extension command through the warden, reconnecting if it
     /// bounced. The closure re-clones `payload` because `with_retry` may replay it.
     pub fn extension(&mut self, kind: &str, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -1297,6 +1446,39 @@ mod fd_pass {
         }
         // SAFETY: `fd` is a fresh descriptor the kernel just installed; we own it.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(test)]
+mod tpm_tests {
+    use super::*;
+
+    #[test]
+    fn a_tpm_command_answered_with_the_status_is_read_back_as_not_ready() {
+        let status = TpmStatus::Ready {
+            pcr: 13,
+            log_full: true,
+        };
+        let err = tpm_unexpected(
+            "TpmMeasure",
+            &Response::TpmStatus {
+                status: status.clone(),
+            },
+        );
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let inner = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<TpmNotReady>())
+            .expect("TpmNotReady");
+        assert_eq!(inner, &TpmNotReady(status));
+        let other = tpm_unexpected(
+            "TpmQuote",
+            &Response::Error {
+                message: "quote: TPM_RC_HANDLE".into(),
+            },
+        );
+        assert_eq!(other.kind(), io::ErrorKind::Other);
+        assert!(other.to_string().starts_with("TpmQuote: "));
     }
 }
 

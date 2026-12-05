@@ -63,6 +63,7 @@ pub fn derive(config: &AgentConfig) -> WardenPolicy {
         package_inventory: config.package_inventory.enabled,
         network_inventory: config.network_inventory.enabled,
         extensions: Vec::new(),
+        tpm: None,
     }
 }
 

@@ -11,6 +11,7 @@ members = [
     "crates/warden-proto",
     "crates/warden-client",
     "crates/warden",
+    "crates/tpm",
     "crates/cli-parity",
     "crates/xtask",
 ]
@@ -209,6 +210,7 @@ ebpfsentinel-cli-parity = { path = "crates/cli-parity" }
 ebpfsentinel-warden-proto = { path = "crates/warden-proto" }
 ebpfsentinel-warden-client = { path = "crates/warden-client" }
 ebpfsentinel-warden = { path = "crates/warden" }
+ebpfsentinel-tpm = { path = "crates/tpm" }
 
 [profile.release]
 strip = true

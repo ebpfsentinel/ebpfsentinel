@@ -23,12 +23,14 @@ use std::io::{self, Read, Write};
 /// Protocol version negotiated by the [`Command::Hello`] handshake. Bump on any
 /// wire-breaking change so a mismatched agent/warden image pair refuses to talk
 /// rather than misinterpreting each other's frames.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
-/// Largest frame payload accepted from a peer. A conntrack dump is the largest
-/// legitimate message and stays far below this; the bound just stops a hostile or
+/// Largest frame payload accepted from a peer. A TPM quote is the largest
+/// legitimate message: the measurement log ([`TPM_MEASUREMENT_LOG_MAX`]), the
+/// firmware and systemd logs and a page of the IMA list
+/// ([`TPM_IMA_PAGE_MAX`]) stay below it; the bound just stops a hostile or
 /// corrupt length prefix from forcing a huge allocation.
-pub const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
+pub const MAX_FRAME_LEN: u32 = 32 * 1024 * 1024;
 
 /// Largest command a warden reads when the command carries no list: an
 /// interface, an address, a path or a pid fits many times over, so a longer
@@ -1258,6 +1260,199 @@ pub enum Command {
         /// How long to wait for the reply, clamped by the warden.
         timeout_ms: u32,
     },
+    /// Whether the warden speaks to a TPM, answered with
+    /// [`Response::TpmStatus`]. Served to every agent: it reveals only
+    /// whether the evidence exists.
+    TpmStatus,
+    /// Record `event` in the measurement log and extend its line's digest
+    /// into the configured PCR, answered with [`Response::TpmMeasured`].
+    /// Only `load` and `outcome` lines are asked; the warden writes the
+    /// others itself. A TPM that is not ready answers
+    /// [`Response::TpmStatus`].
+    TpmMeasure {
+        /// What is recorded.
+        event: TpmEvent,
+    },
+    /// A quote by the attestation key over the boot chain, IMA and the
+    /// configured PCR ([`TPM_QUOTED_PCRS`] plus that one), with `nonce`
+    /// signed in, and the logs a reader replays them from; answered with
+    /// [`Response::TpmQuote`]. The IMA list is read from byte `ima_from`.
+    TpmQuote {
+        /// The reader's nonce, exactly [`TPM_NONCE_LEN`] bytes.
+        nonce: Vec<u8>,
+        /// Byte offset in the IMA list to read from: 0, or a previous
+        /// answer's [`ImaPage::next`].
+        ima_from: u64,
+    },
+    /// The attestation key and the endorsement key a verifier enrols the
+    /// node with, answered with [`Response::TpmEnrolment`].
+    TpmEnrolment,
+    /// Let the TPM release a credential made for the attestation key and
+    /// encrypted to the endorsement key (the verifier's proof that the key
+    /// lives in this TPM), answered with [`Response::TpmActivated`].
+    TpmActivateCredential {
+        /// The contents of a `TPM2B_ID_OBJECT`, without its size prefix.
+        credential_blob: Vec<u8>,
+        /// The contents of a `TPM2B_ENCRYPTED_SECRET`, without its size
+        /// prefix.
+        encrypted_secret: Vec<u8>,
+    },
+}
+
+/// Length of the nonce [`Command::TpmQuote`] carries.
+pub const TPM_NONCE_LEN: usize = 32;
+
+/// The PCRs every quote covers besides the configured one: the firmware and
+/// boot loader (0 to 7), the kernel and initrd (9) and IMA (10). The agent
+/// cannot narrow them.
+pub const TPM_QUOTED_PCRS: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10];
+
+/// Largest page of the IMA list one quote carries.
+pub const TPM_IMA_PAGE_MAX: usize = 8 * 1024 * 1024;
+
+/// Largest measurement log: past it the warden writes a `full` line and
+/// nothing else in that boot.
+pub const TPM_MEASUREMENT_LOG_MAX: usize = 16 * 1024 * 1024;
+
+/// What [`Command::TpmMeasure`] records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TpmEvent {
+    /// A program about to be loaded, asked before the loader runs.
+    Load {
+        /// The release name stem of the object (`xdp-firewall`).
+        object: String,
+        /// SHA-256 of the object file as read from disk.
+        object_sha256: [u8; 32],
+        /// The program's name inside the object.
+        program: String,
+        /// Whether it goes through the signed loader.
+        signed: bool,
+    },
+    /// What became of the load recorded at `of_seq`.
+    Outcome {
+        /// The sequence number [`Response::TpmMeasured`] gave the load.
+        of_seq: u64,
+        /// The result.
+        outcome: LoadOutcome,
+        /// The kernel's error number, when the load failed.
+        errno: Option<i32>,
+    },
+}
+
+/// The result of a measured load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoadOutcome {
+    /// The kernel accepted the program.
+    Loaded,
+    /// The signed loader refused it before the kernel saw it.
+    Refused,
+    /// The kernel refused it.
+    Failed,
+}
+
+/// Whether the warden speaks to a TPM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TpmStatus {
+    /// The policy does not turn TPM attestation on.
+    Disabled,
+    /// Turned on, and the TPM or the measurement log cannot be used.
+    Unavailable {
+        /// What failed, in one sentence.
+        reason: String,
+    },
+    /// Quotes are answered and loads measured.
+    Ready {
+        /// The PCR the measurement log is extended into.
+        pcr: u8,
+        /// The log reached its cap: loads after it are not measured.
+        log_full: bool,
+    },
+}
+
+impl std::fmt::Display for TpmStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("TPM attestation is not enabled"),
+            Self::Unavailable { reason } => write!(f, "TPM unavailable: {reason}"),
+            Self::Ready {
+                pcr,
+                log_full: false,
+            } => write!(f, "TPM ready, measuring into PCR {pcr}"),
+            Self::Ready {
+                pcr,
+                log_full: true,
+            } => write!(
+                f,
+                "TPM ready, PCR {pcr}; the measurement log is full and later loads are not measured"
+            ),
+        }
+    }
+}
+
+/// A quote and the logs it is replayed from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TpmQuoteReply {
+    /// The `TPMS_ATTEST` the TPM signed.
+    pub attest: Vec<u8>,
+    /// The `TPMT_SIGNATURE` over it.
+    pub signature: Vec<u8>,
+    /// The attestation key's `TPMT_PUBLIC` (a `TPM2B_PUBLIC`'s contents).
+    pub ak_public: Vec<u8>,
+    /// The PCR the measurement log is extended into.
+    pub pcr: u8,
+    /// The SHA-256 values of the quoted PCRs, read right after the quote,
+    /// ascending.
+    pub pcr_values: Vec<(u8, [u8; 32])>,
+    /// The measurement log, read right after the quote.
+    pub measurement_log: Vec<u8>,
+    /// The firmware's TCG event log, `None` when the kernel exposes none.
+    pub uefi_log: Option<Vec<u8>>,
+    /// systemd's `tpm2-measure.log`, `None` when absent.
+    pub systemd_log: Option<Vec<u8>>,
+    /// A page of the IMA list, binary format.
+    pub ima_log: ImaPage,
+    /// The load guard.
+    pub guard: LoadGuard,
+    /// `/proc/sys/kernel/random/boot_id`.
+    pub boot_id: String,
+}
+
+/// A page of the IMA list, cut at an entry boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImaPage {
+    /// The byte offset the page starts at.
+    pub from: u64,
+    /// The byte offset to ask next.
+    pub next: u64,
+    /// Whether the list goes on past `next`.
+    pub truncated: bool,
+    /// Whole entries, at most [`TPM_IMA_PAGE_MAX`] bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The keys a verifier enrols a node with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TpmEnrolmentReply {
+    /// The attestation key's `TPMT_PUBLIC`.
+    pub ak_public: Vec<u8>,
+    /// The attestation key's name: name algorithm, then digest.
+    pub ak_name: Vec<u8>,
+    /// The endorsement key's `TPMT_PUBLIC`.
+    pub ek_public: Vec<u8>,
+    /// The endorsement key's certificate (DER) from its NV index, `None`
+    /// when the TPM holds none.
+    pub ek_certificate: Option<Vec<u8>>,
+    /// Which TCG template the endorsement key follows.
+    pub ek_template: EkTemplate,
+}
+
+/// The TCG low-range endorsement key templates the warden reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EkTemplate {
+    /// L-1: RSA 2048, AES-128 CFB.
+    RsaL1,
+    /// L-2: ECC NIST P-256, AES-128 CFB.
+    EccL2,
 }
 
 /// A conntrack sysctl [`Command::ConntrackSettings`] may write.
@@ -1698,6 +1893,27 @@ pub enum Response {
         /// Attached, or why not.
         load_guard: LoadGuard,
     },
+    /// Whether the warden speaks to a TPM, answering [`Command::TpmStatus`],
+    /// and answering any other `Tpm` command when the TPM is not ready.
+    TpmStatus {
+        /// Disabled, unavailable and why, or ready.
+        status: TpmStatus,
+    },
+    /// The line was written and extended, answering [`Command::TpmMeasure`].
+    TpmMeasured {
+        /// The line's sequence number, which an `outcome` names.
+        seq: u64,
+    },
+    /// The quote, answering [`Command::TpmQuote`].
+    TpmQuote(Box<TpmQuoteReply>),
+    /// The keys, answering [`Command::TpmEnrolment`].
+    TpmEnrolment(Box<TpmEnrolmentReply>),
+    /// The released credential, answering
+    /// [`Command::TpmActivateCredential`].
+    TpmActivated {
+        /// What the verifier encrypted.
+        secret: Vec<u8>,
+    },
 }
 
 /// The groups of commands a warden policy switches on one by one, each
@@ -1737,6 +1953,9 @@ pub enum Family {
     NetworkInventory,
     /// `Extension`: operations a downstream warden build adds.
     Extension,
+    /// `TpmMeasure`, `TpmQuote`, `TpmEnrolment`, `TpmActivateCredential`:
+    /// TPM attestation.
+    Tpm,
 }
 
 impl Family {
@@ -1757,6 +1976,7 @@ impl Family {
             Self::PackageInventory => "package-inventory",
             Self::NetworkInventory => "network-inventory",
             Self::Extension => "extension",
+            Self::Tpm => "tpm",
         }
     }
 }
@@ -1795,6 +2015,10 @@ impl Command {
             | Self::ProcessMappings { .. } => Some(Family::PackageInventory),
             Self::PacketSockets | Self::NetworkPrograms => Some(Family::NetworkInventory),
             Self::Extension { .. } => Some(Family::Extension),
+            Self::TpmMeasure { .. }
+            | Self::TpmQuote { .. }
+            | Self::TpmEnrolment
+            | Self::TpmActivateCredential { .. } => Some(Family::Tpm),
             Self::Hello { .. }
             | Self::Delegate
             | Self::ConntrackDump
@@ -1818,7 +2042,8 @@ impl Command {
             | Self::UnpinLinks { .. }
             | Self::HoldProgram { .. }
             | Self::ArmLoadGuard
-            | Self::ConntrackSettings { .. } => None,
+            | Self::ConntrackSettings { .. }
+            | Self::TpmStatus => None,
         }
     }
 
@@ -1875,6 +2100,11 @@ impl Command {
             Self::AttachHeld { .. } => "AttachHeld",
             Self::ArmLoadGuard => "ArmLoadGuard",
             Self::ConntrackSettings { .. } => "ConntrackSettings",
+            Self::TpmStatus => "TpmStatus",
+            Self::TpmMeasure { .. } => "TpmMeasure",
+            Self::TpmQuote { .. } => "TpmQuote",
+            Self::TpmEnrolment => "TpmEnrolment",
+            Self::TpmActivateCredential { .. } => "TpmActivateCredential",
         }
     }
 
@@ -1934,7 +2164,12 @@ impl Command {
             | Self::HoldProgram { .. }
             | Self::AttachHeld { .. }
             | Self::ArmLoadGuard
-            | Self::ConntrackSettings { .. } => CONTROL_FRAME_LEN,
+            | Self::ConntrackSettings { .. }
+            | Self::TpmStatus
+            | Self::TpmMeasure { .. }
+            | Self::TpmQuote { .. }
+            | Self::TpmEnrolment
+            | Self::TpmActivateCredential { .. } => CONTROL_FRAME_LEN,
         }
     }
 
@@ -2087,6 +2322,24 @@ impl Command {
                 target: "192.0.2.1".into(),
                 timeout_ms: 1000,
             },
+            Self::TpmStatus,
+            Self::TpmMeasure {
+                event: TpmEvent::Load {
+                    object: "xdp-firewall".into(),
+                    object_sha256: [0; 32],
+                    program: "xdp_firewall".into(),
+                    signed: true,
+                },
+            },
+            Self::TpmQuote {
+                nonce: vec![0; TPM_NONCE_LEN],
+                ima_from: 0,
+            },
+            Self::TpmEnrolment,
+            Self::TpmActivateCredential {
+                credential_blob: vec![0; 68],
+                encrypted_secret: vec![0; 256],
+            },
         ]
     }
 
@@ -2202,13 +2455,15 @@ pub fn read_command<R: Read>(r: &mut R) -> io::Result<Command> {
 mod tests {
     use super::{
         BindProbe, Command, ConntrackRestore, ConntrackSysctl, ConntrackTuple, DlpTarget,
-        ExecutableIdentity, FileRoot, GoExecutable, GoExecutableScan, HiddenProcessReading,
-        LINK_PIN_NAME_MAX, ListedPort, LoadGuard, MAX_CONNTRACK_TIMEOUT_SECS, MAX_FRAME_LEN,
-        MappedFile, MappingScan, NamespaceIdReading, NamespacePortReading, NetworkProgram,
-        OpenIntent, OpenerReading, PacketSocket, PidObservation, PodmanRecord, PodmanStoreRead,
-        ProcessFactsReading, ProcessMappings, ProcessStamp, ROOTED_CHUNK_MAX, Response,
-        RootRuntime, RootedFile, RootedRead, RouteSpec, TaskIdentity, read_frame,
-        root_runtime_path_allowed, valid_dpkg_list_name, valid_link_pin_name, write_frame,
+        EkTemplate, ExecutableIdentity, FileRoot, GoExecutable, GoExecutableScan,
+        HiddenProcessReading, ImaPage, LINK_PIN_NAME_MAX, ListedPort, LoadGuard, LoadOutcome,
+        MAX_CONNTRACK_TIMEOUT_SECS, MAX_FRAME_LEN, MappedFile, MappingScan, NamespaceIdReading,
+        NamespacePortReading, NetworkProgram, OpenIntent, OpenerReading, PacketSocket,
+        PidObservation, PodmanRecord, PodmanStoreRead, ProcessFactsReading, ProcessMappings,
+        ProcessStamp, ROOTED_CHUNK_MAX, Response, RootRuntime, RootedFile, RootedRead, RouteSpec,
+        TPM_NONCE_LEN, TaskIdentity, TpmEnrolmentReply, TpmEvent, TpmQuoteReply, TpmStatus,
+        read_frame, root_runtime_path_allowed, valid_dpkg_list_name, valid_link_pin_name,
+        write_frame,
     };
     use std::io::Cursor;
 
@@ -2468,6 +2723,31 @@ mod tests {
                 target: "10.0.0.254".into(),
                 timeout_ms: 500,
             },
+            Command::TpmStatus,
+            Command::TpmMeasure {
+                event: TpmEvent::Load {
+                    object: "tc-ids".into(),
+                    object_sha256: [0x9f; 32],
+                    program: "tc_ids".into(),
+                    signed: false,
+                },
+            },
+            Command::TpmMeasure {
+                event: TpmEvent::Outcome {
+                    of_seq: 4,
+                    outcome: LoadOutcome::Failed,
+                    errno: Some(-13),
+                },
+            },
+            Command::TpmQuote {
+                nonce: vec![0x5a; TPM_NONCE_LEN],
+                ima_from: 4096,
+            },
+            Command::TpmEnrolment,
+            Command::TpmActivateCredential {
+                credential_blob: vec![1; 68],
+                encrypted_secret: vec![2; 256],
+            },
         ]
     }
 
@@ -2582,6 +2862,7 @@ mod tests {
         .into_iter()
         .chain(hidden_responses())
         .chain(inventory_responses())
+        .chain(tpm_responses())
         .chain(std::iter::once(Response::PinnedLinks {
             names: vec!["xdp_eth0".into(), "tcx-egress_eth0".into()],
         }))
@@ -2606,6 +2887,62 @@ mod tests {
             },
             Response::PodmanRecord {
                 read: PodmanStoreRead::Missing,
+            },
+        ]
+    }
+
+    /// The answers of the TPM commands.
+    fn tpm_responses() -> Vec<Response> {
+        vec![
+            Response::TpmStatus {
+                status: TpmStatus::Disabled,
+            },
+            Response::TpmStatus {
+                status: TpmStatus::Unavailable {
+                    reason: "/dev/tpmrm0: no such device".into(),
+                },
+            },
+            Response::TpmStatus {
+                status: TpmStatus::Ready {
+                    pcr: 13,
+                    log_full: true,
+                },
+            },
+            Response::TpmMeasured { seq: 7 },
+            Response::TpmQuote(Box::new(TpmQuoteReply {
+                attest: vec![0xff, 0x54, 0x43, 0x47],
+                signature: vec![0x00, 0x18],
+                ak_public: vec![0x00, 0x23],
+                pcr: 13,
+                pcr_values: vec![(0, [1; 32]), (13, [2; 32])],
+                measurement_log: b"{\"v\":1}\n".to_vec(),
+                uefi_log: Some(vec![0; 16]),
+                systemd_log: None,
+                ima_log: ImaPage {
+                    from: 0,
+                    next: 4096,
+                    truncated: true,
+                    bytes: vec![10, 0, 0, 0],
+                },
+                guard: LoadGuard::Attached,
+                boot_id: "0b5c6d1e-8f2a-4c3b-9d4e-5f6a7b8c9d0e".into(),
+            })),
+            Response::TpmEnrolment(Box::new(TpmEnrolmentReply {
+                ak_public: vec![0x00, 0x23],
+                ak_name: vec![0x00, 0x0b],
+                ek_public: vec![0x00, 0x01],
+                ek_certificate: Some(vec![0x30, 0x82]),
+                ek_template: EkTemplate::RsaL1,
+            })),
+            Response::TpmEnrolment(Box::new(TpmEnrolmentReply {
+                ak_public: Vec::new(),
+                ak_name: Vec::new(),
+                ek_public: Vec::new(),
+                ek_certificate: None,
+                ek_template: EkTemplate::EccL2,
+            })),
+            Response::TpmActivated {
+                secret: b"sixteen byte key".to_vec(),
             },
         ]
     }
@@ -3006,12 +3343,46 @@ mod tests {
         let hello = Command::Hello {
             version: super::PROTOCOL_VERSION,
         };
-        assert_eq!(postcard::to_allocvec(&hello).expect("encode"), [0, 5]);
+        assert_eq!(postcard::to_allocvec(&hello).expect("encode"), [0, 6]);
         let refused = Response::Refused {
             family: super::Family::Routing,
             reason: String::new(),
         };
         assert_eq!(postcard::to_allocvec(&refused).expect("encode")[0], 31);
+    }
+
+    #[test]
+    fn the_tpm_commands_but_the_status_are_one_family() {
+        for cmd in Command::samples() {
+            let tpm = cmd.name().starts_with("Tpm");
+            match cmd.name() {
+                "TpmStatus" => assert_eq!(cmd.family(), None),
+                _ if tpm => assert_eq!(cmd.family(), Some(super::Family::Tpm), "{}", cmd.name()),
+                _ => assert_ne!(cmd.family(), Some(super::Family::Tpm), "{}", cmd.name()),
+            }
+            if tpm {
+                assert_eq!(cmd.frame_limit(), super::CONTROL_FRAME_LEN);
+            }
+        }
+        assert_eq!(super::Family::Tpm.name(), "tpm");
+        assert_eq!(
+            TpmStatus::Unavailable {
+                reason: "no device".into()
+            }
+            .to_string(),
+            "TPM unavailable: no device"
+        );
+    }
+
+    /// A quote at its largest still fits a frame: the measurement log at its
+    /// cap, a full IMA page, and the firmware and systemd logs at the 2 MiB
+    /// each the warden carries at most.
+    #[test]
+    fn the_largest_quote_fits_a_frame() {
+        assert!(
+            super::TPM_MEASUREMENT_LOG_MAX + super::TPM_IMA_PAGE_MAX + (4 << 20)
+                <= MAX_FRAME_LEN as usize
+        );
     }
 
     #[test]

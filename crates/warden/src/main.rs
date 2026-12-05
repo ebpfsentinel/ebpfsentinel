@@ -48,7 +48,7 @@ const DEFAULT_UID: u32 = 65534;
 /// of the host's instead.
 const HOST_PROC_ENV: &str = "EBPFSENTINEL_HOST_PROC";
 
-const USAGE: &str = "usage: warden serve <socket> [--uid <n> | --user <name>] [--policy <file>] [--max-connections <n>]\n       warden prepare-state <dir> [--uid <n> | --user <name>]\n       warden install-seccomp-profile <dir>";
+const USAGE: &str = "usage: warden serve <socket> [--uid <n> | --user <name>] [--policy <file>] [--max-connections <n>] [--tpm-log-dir <dir>]\n       warden prepare-state <dir> [--uid <n> | --user <name>]\n       warden install-seccomp-profile <dir>";
 
 /// The agent's seccomp profile, compiled in from the one file the compose
 /// deployment and the release read, so the copy a cluster installs cannot
@@ -96,7 +96,14 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            serve(sock, uid, policy, max_connections)
+            let tpm_log_dir = match ebpfsentinel_warden::tpm_log_dir_from_args(&args) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    eprintln!("[warden] {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            serve(sock, uid, policy, max_connections, &tpm_log_dir)
         }
         Some("prepare-state") => {
             let Some(dir) = args.get(2) else {
@@ -174,6 +181,7 @@ fn serve(
     allowed_uid: u32,
     policy: ebpfsentinel_warden::policy::WardenPolicy,
     max_connections: usize,
+    tpm_log_dir: &Path,
 ) -> ExitCode {
     // Privileged setup the agent cannot perform once rootless (the XDP syncookie
     // offload needs always-on kernel syncookies).
@@ -233,6 +241,9 @@ fn serve(
     // The guard on program loads is held to that keyring, so it comes after
     // it, and before the first `Delegated` reports it.
     ebpfsentinel_warden::load_guard::install("[warden]");
+    // The TPM device is opened and the measurement log made before the
+    // filter, and the guard's first state is written once it is known.
+    ebpfsentinel_warden::tpm::install(policy.tpm.as_ref(), tpm_log_dir, "[warden]");
     match ebpfsentinel_warden::confine::confine() {
         Ok(()) => eprintln!("[warden] confined: no new privileges, seccomp filter"),
         Err(e) => {

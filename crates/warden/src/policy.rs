@@ -21,7 +21,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 pub use ebpfsentinel_warden_proto::Family;
-use ebpfsentinel_warden_proto::{Command, RootRuntime, RouteSpec};
+use ebpfsentinel_warden_proto::{Command, RootRuntime, RouteSpec, TPM_NONCE_LEN};
 use serde::{Deserialize, Serialize};
 
 /// The default route a Multi-WAN agent may install: through `gateway` on
@@ -61,6 +61,18 @@ pub struct RuntimeFence {
     pub podman: bool,
     /// The rootless Podman API of each user.
     pub podman_rootless: bool,
+}
+
+/// TPM attestation: the PCR the measurement log is extended into and the
+/// resource manager device the warden speaks through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TpmFence {
+    /// One of [`ebpfsentinel_tpm::ALLOWED_PCRS`]; the warden reports the TPM
+    /// unavailable for any other.
+    pub pcr: u8,
+    /// The kernel resource manager, `/dev/tpmrm0`.
+    pub device: String,
 }
 
 /// What one warden serves. Every field off or empty is the policy of a
@@ -105,6 +117,8 @@ pub struct WardenPolicy {
     pub network_inventory: bool,
     /// The extension kinds a downstream warden build serves.
     pub extensions: Vec<String>,
+    /// TPM attestation; `None` turns it off.
+    pub tpm: Option<TpmFence>,
 }
 
 /// Why a command was not served.
@@ -169,6 +183,7 @@ impl WardenPolicy {
         push(self.package_inventory, Family::PackageInventory);
         push(self.network_inventory, Family::NetworkInventory);
         push(!self.extensions.is_empty(), Family::Extension);
+        push(self.tpm.is_some(), Family::Tpm);
         on
     }
 
@@ -178,6 +193,8 @@ impl WardenPolicy {
     ///
     /// The command's family is off, or one of its parameters lies outside
     /// what the policy names.
+    // One arm per fenced command, so the whole fence reads in one match.
+    #[allow(clippy::too_many_lines)]
     pub fn check(&self, cmd: &Command) -> Result<(), Refusal> {
         let Some(family) = cmd.family() else {
             return Ok(());
@@ -270,6 +287,23 @@ impl WardenPolicy {
                     ))
                 }
             }
+            Command::TpmQuote { nonce, .. } => {
+                on(self.tpm.is_some(), family)?;
+                if nonce.len() == TPM_NONCE_LEN {
+                    Ok(())
+                } else {
+                    Err(Refusal::fence(
+                        family,
+                        format!(
+                            "a quote nonce is {TPM_NONCE_LEN} bytes, not {}",
+                            nonce.len()
+                        ),
+                    ))
+                }
+            }
+            Command::TpmMeasure { .. }
+            | Command::TpmEnrolment
+            | Command::TpmActivateCredential { .. } => on(self.tpm.is_some(), family),
             // Every other command is in no family and returned above.
             _ => Ok(()),
         }
@@ -425,6 +459,10 @@ mod tests {
             package_inventory: true,
             network_inventory: true,
             extensions: vec!["vendor.op.v1".into()],
+            tpm: Some(TpmFence {
+                pcr: 13,
+                device: "/dev/tpmrm0".into(),
+            }),
         }
     }
 
@@ -488,6 +526,22 @@ mod tests {
                 kind: "vendor.op.v1".into(),
                 payload: vec![],
             },
+            Command::TpmMeasure {
+                event: ebpfsentinel_warden_proto::TpmEvent::Outcome {
+                    of_seq: 1,
+                    outcome: ebpfsentinel_warden_proto::LoadOutcome::Loaded,
+                    errno: None,
+                },
+            },
+            Command::TpmQuote {
+                nonce: vec![0; TPM_NONCE_LEN],
+                ima_from: 0,
+            },
+            Command::TpmEnrolment,
+            Command::TpmActivateCredential {
+                credential_blob: vec![1; 68],
+                encrypted_secret: vec![2; 256],
+            },
         ]
     }
 
@@ -533,6 +587,7 @@ mod tests {
                 iface: "eth0".into(),
                 egress: false,
             },
+            Command::TpmStatus,
         ] {
             assert_eq!(policy.check(&cmd), Ok(()), "{cmd:?}");
         }
@@ -588,6 +643,13 @@ mod tests {
                     payload: vec![],
                 },
                 Family::Extension,
+            ),
+            (
+                Command::TpmQuote {
+                    nonce: vec![0; 20],
+                    ima_from: 0,
+                },
+                Family::Tpm,
             ),
         ];
         for (cmd, family) in outside {
@@ -679,8 +741,26 @@ mod tests {
     }
 
     #[test]
+    fn the_tpm_block_is_read_whole_and_turns_the_family_on() {
+        let policy: WardenPolicy =
+            serde_json::from_str(r#"{"tpm": {"pcr": 13, "device": "/dev/tpmrm0"}}"#)
+                .expect("loads");
+        assert_eq!(policy.families(), vec![Family::Tpm]);
+        assert_eq!(policy.check(&Command::TpmEnrolment), Ok(()));
+        assert!(
+            serde_json::from_str::<WardenPolicy>(
+                r#"{"tpm": {"pcr": 13, "device": "/dev/tpmrm0", "owner_auth": ""}}"#
+            )
+            .is_err()
+        );
+        // The status is served without the block: it says only that TPM
+        // attestation is off.
+        assert_eq!(WardenPolicy::default().check(&Command::TpmStatus), Ok(()));
+    }
+
+    #[test]
     fn the_full_policy_names_every_family() {
-        assert_eq!(full().families().len(), 13);
+        assert_eq!(full().families().len(), 14);
         assert!(WardenPolicy::default().families().is_empty());
     }
 }

@@ -1,0 +1,25 @@
+[package]
+name = "ebpfsentinel-tpm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+# The TPM 2.0 commands the warden sends, marshalled by hand, and the parsers
+# that read what a node hands over as evidence: the quote, its signature, the
+# keys, and the event logs replayed into the quoted PCRs. No crypto backend:
+# SHA-256 is the only computation, and signatures are checked by the reader.
+[lib]
+name = "ebpfsentinel_tpm"
+path = "src/lib.rs"
+
+[dependencies]
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

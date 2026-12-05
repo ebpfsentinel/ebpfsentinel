@@ -22,6 +22,7 @@ libc = { workspace = true }
 object = { workspace = true }
 sha2 = { workspace = true }
 ebpfsentinel-warden-proto = { workspace = true }
+ebpfsentinel-tpm = { workspace = true }
 domain = { workspace = true }
 ebpf-common = { workspace = true }
 serde = { workspace = true }
