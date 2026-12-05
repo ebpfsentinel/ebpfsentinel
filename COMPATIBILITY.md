@@ -82,6 +82,8 @@ A command line that sets `lsm=` overrides the list; `ebpfsentinel-agent ebpf hos
 | Kubernetes | DaemonSet from the Helm chart, warden as a native sidecar |
 | NixOS | the module in `dist/nix` |
 
+The agent, warden and operator images are published for `linux/amd64` and `linux/arm64`, one multi-arch manifest per tag.
+
 ## Container runtimes
 
 Every container gets its id and runtime from its cgroup path; the name, image and labels come from the enricher of its runtime.
