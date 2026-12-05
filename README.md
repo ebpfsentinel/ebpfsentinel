@@ -456,8 +456,9 @@ curl http://127.0.0.1:8080/healthz     # liveness probe, answers without a key
 ```
 
 Every other route authenticates. With no method configured, the agent drew a
-key at first start, logged it once and kept it in its state directory, which is
-somewhere else on each install path:
+key at first start and kept it in its state directory, readable by the agent's
+user alone and never written to the log. The directory is somewhere else on
+each install path:
 
 ```bash
 # Package, tarball or source build: the state directory is on the host
@@ -467,9 +468,8 @@ export EBPFSENTINEL_TOKEN=$(sudo cat /var/lib/ebpfsentinel/auth/api-key)
 export EBPFSENTINEL_TOKEN=$(sudo cat "$(docker volume inspect -f '{{.Mountpoint}}' ebpfsentinel_ebpfsentinel-state)/auth/api-key")
 
 # Helm, with no auth.existingSecret: each node keeps its own key, at
-# /var/lib/ebpfsentinel/k8s/<namespace>/<release>/auth/api-key on the node, and
-# the agent logged it at first start
-kubectl -n ebpfsentinel logs ds/ebpfsentinel -c agent | grep "API key was generated"
+# /var/lib/ebpfsentinel/k8s/<namespace>/<release>/auth/api-key on the node
+export EBPFSENTINEL_TOKEN=$(kubectl debug node/<node> -q -i --profile=sysadmin --image=busybox -- cat /host/var/lib/ebpfsentinel/k8s/ebpfsentinel/ebpfsentinel/auth/api-key)
 # Helm, with auth.existingSecret: the key is that Secret's
 export EBPFSENTINEL_TOKEN=$(kubectl -n ebpfsentinel get secret <secret> -o jsonpath='{.data.api-key}' | base64 -d)
 ```

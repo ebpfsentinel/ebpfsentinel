@@ -26,10 +26,22 @@ The API key comes from the Secret {{ .Values.auth.existingSecret }}:
 {{- else }}
 
 Authentication is ON and no Secret was named, so each agent drew a key for
-itself at first start and printed it once. Read it from the pod log:
+itself at first start and keeps it in its state directory, never in the log.
+The command line beside the agent reads it by itself:
 
-  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/name={{ include "ebpfsentinel.name" . }} | grep "API key"
+  kubectl -n {{ .Release.Namespace }} exec ds/{{ include "ebpfsentinel.fullname" . }} -c agent -- ebpfsentinel-agent status
+{{- if .Values.daemonset.state.ephemeral }}
+
+The state directory is an emptyDir (daemonset.state.ephemeral), so the key
+lives and dies with the pod: name a Secret in auth.existingSecret to call the
+API from elsewhere.
+{{- else }}
+
+To call the API from elsewhere, read the key on the node:
+
+  kubectl debug node/<node> -it --profile=sysadmin --image=busybox -- cat /host{{ .Values.daemonset.state.hostPath | default (printf "/var/lib/ebpfsentinel/k8s/%s/%s" .Release.Namespace .Release.Name) }}/auth/api-key
   curl -H "X-API-Key: <key>" http://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.httpPort }}/api/v1/firewall/rules
+{{- end }}
 
 Each node has its own key. Name one Secret in auth.existingSecret to give the
 fleet a single credential.

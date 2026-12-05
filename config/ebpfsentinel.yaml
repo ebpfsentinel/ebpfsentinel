@@ -440,9 +440,10 @@ audit:
 # Authentication. On by default: the control API establishes a principal
 # before it answers, because the same routes reload configuration, write
 # firewall rules and arm the IPS. With no method configured below, the agent
-# draws an API key for itself at first start, prints it once and keeps it at
+# draws an API key for itself at first start and keeps it at
 # `bootstrap_key_path`; a restart reads that file back rather than drawing a
-# second key. The key is never returned by an endpoint - read the file.
+# second key. The key is never returned by an endpoint nor written to the log -
+# read the file.
 #
 # Turning this off is an explicit `enabled: false`, and then /metrics is
 # unauthenticated too: rely on network isolation (K8s NetworkPolicy, firewall

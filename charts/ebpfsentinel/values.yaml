@@ -368,8 +368,8 @@ auth:
   enabled: true
   # -- Name of an existing Secret holding the API key. When empty, the agent
   # draws one for itself at first start and keeps it under the state volume,
-  # printed once in the pod log:
-  #   kubectl logs -l app.kubernetes.io/name=ebpfsentinel | grep "API key"
+  # never in the log. Read it on the node:
+  #   kubectl debug node/<node> -it --profile=sysadmin --image=busybox -- cat /host/var/lib/ebpfsentinel/k8s/<namespace>/<release>/auth/api-key
   # With `daemonset.state.ephemeral: true` that state is an emptyDir, so a
   # replaced pod draws a new key - name a Secret here instead.
   existingSecret: ""

@@ -3,14 +3,14 @@
 #
 # Authentication is on whether or not this file configures it. An agent
 # started with no `auth` block at all draws an API key for itself at first
-# start, prints it once and keeps it at /var/lib/ebpfsentinel/auth/api-key:
+# start and keeps it at /var/lib/ebpfsentinel/auth/api-key, never in the log:
 #
 #   sudo cat /var/lib/ebpfsentinel/auth/api-key
 #   ebpfsentinel-agent --token "$(sudo cat /var/lib/ebpfsentinel/auth/api-key)" status
 #
 # This file is for the next step: naming the keys yourself, or handing the
 # question to an identity provider. Configure any method below and no key is
-# generated - the file is not written and nothing is printed.
+# generated - the file is not written.
 #
 # Three authentication methods available. API keys can be combined with
 # either JWT or OIDC (but not both JWT and OIDC simultaneously).
