@@ -107,7 +107,7 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | **Alert Pipeline** | Alerts routed to email, webhook, log or OTLP, with deduplication, throttling and a circuit breaker |
 | **Audit Trail** | Every rule change with its actor and a before/after diff, kept under a retention policy |
 | **Packet Capture** | libpcap capture with a BPF filter, started by hand or by an alert, one at a time, 60 s when an alert starts it |
-| **CLI** | Forty-seven subcommands reaching every API route, with `--output table\|json` and `--token` auth |
+| **CLI** | Forty-eight subcommands reaching every API route, with `--output table\|json` and `--token` auth |
 | **Authentication** | JWT, OIDC and API keys, with three fixed roles (admin, operator, viewer). Custom roles from Professional |
 | **TLS 1.3** | rustls with aws_lc_rs and post-quantum hybrid key exchange (X25519MLKEM768), inbound and outbound |
 
