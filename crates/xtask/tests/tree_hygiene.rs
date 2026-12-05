@@ -118,25 +118,26 @@ fn tracked_files_carry_no_typographic_dash() {
 }
 
 /// A planning identifier: `E12`, `E12.3`, `E20.S5`, `E9.2-2`, `Epic 12`, `Story 4.5`,
-/// `Wave 7`, `W1-S3`.
+/// `Wave 7`, `W1-S3`, a requirement identifier, `FR30` or `NFR15`, and an
+/// acceptance criterion, `AC2`.
 ///
-/// The shape is deliberately narrow, because the alternative is a check nobody
-/// can add a line of prose past.
+/// The words epic, story and wave are read in any case and may be joined to
+/// their number by a space, a hyphen or nothing; each must start a word, so
+/// `history 3` is prose. The shape is otherwise deliberately narrow, because
+/// the alternative is a check nobody can add a line of prose past.
 fn planning_reference(line: &str) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
 
-    for word in ["Epic", "Story", "Wave"] {
-        if let Some(at) = line.find(word) {
-            let rest = &line[at + word.len()..];
-            let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            if rest.starts_with(|c: char| c.is_ascii_digit()) {
-                let tail: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect();
-                return Some(format!("{word} {tail}"));
-            }
-        }
+    if let Some(reference) = numbered_planning_word(line) {
+        return Some(reference);
+    }
+
+    if let Some(reference) = requirement_reference(line) {
+        return Some(reference);
+    }
+
+    if let Some(reference) = criterion_reference(line) {
+        return Some(reference);
     }
 
     if let Some(reference) = wave_step_reference(&chars) {
@@ -199,6 +200,108 @@ fn planning_reference(line: &str) -> Option<String> {
     None
 }
 
+/// Whether a byte belongs to a word.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Whether a word starts at `at`: the byte before it is not part of one.
+fn starts_word(bytes: &[u8], at: usize) -> bool {
+    at.checked_sub(1)
+        .and_then(|before| bytes.get(before))
+        .is_none_or(|b| !is_word_byte(*b))
+}
+
+/// How many ASCII digits run from `from`.
+fn digits_at(bytes: &[u8], from: usize) -> usize {
+    bytes.get(from..).map_or(0, |rest| {
+        rest.iter().take_while(|b| b.is_ascii_digit()).count()
+    })
+}
+
+/// Epic, story or wave in any case, then a number: `Epic 12`, `story 34.3`,
+/// `Wave-2`, `epic7`.
+fn numbered_planning_word(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let lower = line.to_ascii_lowercase();
+    let lower = lower.as_bytes();
+    for at in 0..bytes.len() {
+        if !starts_word(bytes, at) {
+            continue;
+        }
+        let rest = lower.get(at..).unwrap_or_default();
+        for word in [&b"epic"[..], &b"story"[..], &b"wave"[..]] {
+            if !rest.starts_with(word) {
+                continue;
+            }
+            let mut number = at + word.len();
+            if matches!(bytes.get(number), Some(&(b' ' | b'-'))) {
+                number += 1;
+            }
+            let count = digits_at(bytes, number);
+            if count > 0 {
+                let tail = bytes[number + count..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit() || **b == b'.')
+                    .count();
+                let end = number + count + tail;
+                return Some(String::from_utf8_lossy(&bytes[at..end]).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// A requirement identifier, `FR` or `NFR` and a number, standing alone as a
+/// word.
+fn requirement_reference(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    for at in 0..bytes.len() {
+        if !starts_word(bytes, at) {
+            continue;
+        }
+        let rest = bytes.get(at..).unwrap_or_default();
+        let number = if rest.starts_with(b"NFR") {
+            at + 3
+        } else if rest.starts_with(b"FR") {
+            at + 2
+        } else {
+            continue;
+        };
+        let count = digits_at(bytes, number);
+        let end = number + count;
+        if count > 0 && !bytes.get(end).is_some_and(|b| is_word_byte(*b)) {
+            return Some(String::from_utf8_lossy(&bytes[at..end]).into_owned());
+        }
+    }
+    None
+}
+
+/// An acceptance criterion, `AC` and a number, joined by nothing, a space, a
+/// hyphen or ` #`, standing alone as a word.
+fn criterion_reference(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    for at in 0..bytes.len() {
+        if !starts_word(bytes, at) || !bytes[at..].starts_with(b"AC") {
+            continue;
+        }
+        let after = &bytes[at + 2..];
+        let number = if after.starts_with(b" #") {
+            at + 4
+        } else if matches!(after.first(), Some(&(b'-' | b' '))) {
+            at + 3
+        } else {
+            at + 2
+        };
+        let count = digits_at(bytes, number);
+        let end = number + count;
+        if count > 0 && !bytes.get(end).is_some_and(|b| is_word_byte(*b)) {
+            return Some(String::from_utf8_lossy(&bytes[at..end]).into_owned());
+        }
+    }
+    None
+}
+
 /// A wave and step pair, `W1-S3`, standing alone as a word.
 fn wave_step_reference(chars: &[char]) -> Option<String> {
     let digits_from = |at: usize| {
@@ -255,8 +358,8 @@ fn tracked_files_carry_no_planning_reference() {
 
     assert!(
         offences.is_empty(),
-        "an epic or story identifier belongs in a pull request, not in a file \
-         that ships:\n{}",
+        "an epic, story, requirement or criterion identifier belongs in a pull \
+         request, not in a file that ships:\n{}",
         offences.join("\n")
     );
 }
@@ -272,6 +375,12 @@ fn the_reference_shape_is_the_one_this_tree_used() {
         "Story 4.5 adds tenants",
         "// TODO(Wave 7): store link FDs",
         "// TODO(W1-S3): BPF_MAP_FREEZE for read-only config maps.",
+        "env_skip \"scapy missing (run story 34.3 provisioner)\"",
+        "# tags each Wave-2 attack suite",
+        "/// Default-to-pass on error (NFR15).",
+        "/// Full-context alert with all FR30 fields.",
+        "// see EPIC-7 for the rest",
+        "# ── AC2: an isolated record needs no heartbeat tick",
     ]
     .into_iter()
     .map(|line| (line, planning_reference(line)))
@@ -279,7 +388,7 @@ fn the_reference_shape_is_the_one_this_tree_used() {
 
     assert_eq!(
         found.values().filter(|r| r.is_some()).count(),
-        8,
+        14,
         "every shape this tree actually used must be caught: {found:#?}"
     );
 
@@ -293,6 +402,13 @@ fn the_reference_shape_is_the_one_this_tree_used() {
         "// the W3C trace context header",
         "let tw1 = W1_S3;",
         "// a wave of SYN packets",
+        "// the history 3 entries back",
+        "// FRAG_NEEDED and SEGS_TOOBIG",
+        "// FRANCE and FRA are not numbers",
+        "let nfr = INFR2;",
+        "// the story the trail tells",
+        "let key = ACCEPT_2;",
+        "// the AC-coupled input",
     ] {
         assert_eq!(
             planning_reference(clean),
