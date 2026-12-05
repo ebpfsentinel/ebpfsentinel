@@ -10,7 +10,7 @@
 <p align="center">
   <b>Network and host security for Linux 6.18+, in one eBPF agent that holds no root capability.</b><br>
   <b>Network</b> · firewall · workload firewall · NetworkPolicy · cluster IP at connect() · DDoS · rate limiting · NAT · load balancing · QoS<br>
-  <b>Detection</b> · IDS/IPS with Suricata rules · threat intel · DNS security · DLP inside TLS · host rules refused in the kernel · mass encryption kill<br>
+  <b>Detection</b> · IDS/IPS with Suricata rules · threat intel · DNS security · DLP inside TLS · host rules · process and file watch · mass encryption kill<br>
   <b>Visibility</b> · service map · TCP health · kernel drop reasons · packet trace · flow export · SBOM · TPM evidence<br>
   <i>Free and open source. Packets dropped at XDP, before the network stack.</i>
 </p>
