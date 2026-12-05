@@ -51,7 +51,7 @@ static const char *ATTACHS[] = {
     "cgroup_udp4_sendmsg", "cgroup_udp6_sendmsg", "cgroup_udp4_recvmsg",
     "cgroup_udp6_recvmsg", "cgroup_inet4_getpeername", "cgroup_inet6_getpeername",
     "cgroup_sock_ops", "xdp", "tcx_ingress", "tcx_egress", "trace_uprobe_multi",
-    "trace_kprobe_multi", "trace_kprobe_session", "lsm_mac",
+    "trace_kprobe_multi", "lsm_mac",
 };
 
 struct insn {
@@ -138,13 +138,13 @@ static int fsconfig_str(int fs, const char *k, const char *v) {
 }
 
 // With `narrow`, the program and attach types that read or steer the kernel
-// (kprobe, lsm, raw_tracepoint; trace_kprobe_multi, trace_kprobe_session,
-// lsm_mac) are left out, as a token cut to the datapath would leave them.
+// (kprobe, lsm, raw_tracepoint; trace_kprobe_multi, lsm_mac) are left out, as
+// a token cut to the datapath would leave them.
 static int narrow;
 
 static int reads_the_kernel(const char *name) {
     static const char *cut[] = {"kprobe", "lsm", "raw_tracepoint", "trace_kprobe_multi",
-                                "trace_kprobe_session", "lsm_mac"};
+                                "lsm_mac"};
     for (size_t i = 0; i < sizeof(cut) / sizeof(*cut); i++)
         if (!strcmp(name, cut[i])) return 1;
     return 0;

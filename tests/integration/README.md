@@ -131,7 +131,7 @@ Require **root** and **kernel >= 6.18** (or 2-VM mode). Measure agent overhead u
 | Suite                          | Tests | What it covers                                                                                                   |
 | ------------------------------ | ----: | ---------------------------------------------------------------------------------------------------------------- |
 | **01-performance-benchmark**   |     9 | TCP/UDP throughput, ICMP latency, TCP SYN latency, packets-per-second, CPU/RSS overhead, JSON report generation  |
-| **02-ebpf-feature-overhead**   |     8 | Per-feature overhead: baseline, then cumulative (firewall, +IDS, +ratelimit, +threatintel, +all), NFR2 threshold |
+| **02-ebpf-feature-overhead**   |     8 | Per-feature overhead: baseline, then cumulative (firewall, +IDS, +ratelimit, +threatintel, +all), overhead budget |
 | **03-ebpf-map-operation-bench**|    12 | Bulk API latency: firewall rules (100/1K/10K), threatintel IOCs, ratelimit policies, LB backends, DNS blocklist  |
 
 ## Coverage Matrix
@@ -349,7 +349,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `workload` | 67, 70, 92, 95, 149 | none | 6.18 | datapath | The workload block naming the process, cgroup and container behind a flow; 70 asserts rules decided on its ancestry, 92 on its executable, unit and cgroup, 95 the processes allowed to resolve and the resolvers every process may use, 149 the label a cgroup directory carries |
 | `zone` | 31 | 2vm | 6.18 | datapath | Zone-based policy |
 
-#### Capabilities above the floor (24)
+#### Capabilities above the floor (22)
 
 | Feature | Suites | Topology | Kernel | Profile | Notes |
 |---|---|---|---|---|---|
@@ -364,14 +364,12 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `host_refuse` | 171 | none | 6.18 | datapath | A host rule refused at bprm_check_security, socket_connect, socket_bind and path_chroot with EPERM in 171, counted and let through in shadow, the agent's own connect never refused; the enforce half skips where the BPF LSM is not active |
 | `ima_executables` | 170 | none | 6.18 | nightly | the capability's state against the warden's executable in the IMA list a quote pages out, in 170 |
 | `immediate_signal` | 82 | none | 6.18 | datapath | A run spinning without a syscall after its writes killed at once; skipped where the kernel signals at the next syscall only |
-| `kprobe_session` | 86 | none | 6.18 | datapath | No shipped program rests on it yet, so the report in 86 is all there is to assert |
 | `network_executables` | 91, 132 | none | 6.18 | datapath | Needs the BPF LSM active at boot, which the agent VM's boot line sets; 132 has an enforcing list refuse to start where bpf is masked out of the module list, naming the lsm= parameter, an observing one start, and an enforcing one refuse to start with no BPF token rather than serve an API enforcing nothing |
 | `process_signal` | 82 | none | 6.18 | datapath | A run encrypting files stopped by the signal |
 | `process_tracing` | 70 | none | 6.18 | datapath | The process and its lineage behind a flow |
 | `quarantine` | ebpfsentinel-enterprise/26 | none | 6.18 | manual | Nothing in this agent arms a quarantine, which only the enterprise automated response calls, so the suite lives beside that response: ebpfsentinel-enterprise/tests/integration/suites/26-enterprise-quarantine.bats reads the workload's connections refused for the window, reaching the network again once it closes, and the release audited |
 | `self_protection` | 88 | none | 6.18 | datapath | 88 reads the guard as protected and has a detach of the agent's XDP link refused where the BPF LSM runs, and reads it unprotected with the detach succeeding where bpf is masked out of the module list |
 | `tamper_protection` | ebpfsentinel-enterprise/62 | none | 6.18 | manual | A signal, a trace or an unpin aimed at the agent refused unless a signed stop opened the window. Armed only by the enterprise layer: 62 asserts the refusal and the signed stop. Needs the BPF LSM active at boot (lsm=bpf) |
-| `tcp_reqsk_assign` | 86 | none | 6.18 | datapath | No shipped program rests on it yet, so the report in 86 is all there is to assert |
 | `tcp_send_timestamps` | 152 | none | 6.18 | datapath | 152 reads the capability active, writes over connections to a listener in the test namespace and reads the time to scheduled, sent and acked back per edge, then turns send_latency off and reads the round trip still sampled with no write timed |
 | `tpm_quote` | 170 | none | 6.18 | nightly | program loads measured into the TPM PCR by the warden, read back through a quote on a software TPM lane |
 | `workload_firewall` | 70, 72, 92, 98, 99 | none | 6.18 | nightly | Rules on a workload's ancestry in 70, inside LXC containers in 72, and written as Docker container labels in 98: an enforced deny, an allow list with a default deny, observe raising without refusing, a malformed label refused and reported, and a container started after the agent policed without a reload. Hooks the kernel refused to attach stop an agent whose rule or labels would refuse, are reported off with the reason under a rule that observes, and turn a reload to enforce away in 99 |

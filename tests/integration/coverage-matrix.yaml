@@ -1377,28 +1377,12 @@ coverage:
     notes: "Probed and reported in 77"
 
   - kind: capability
-    feature: kprobe_session
-    suites: ["86"]
-    topology: none
-    kernel_min: "6.18"
-    profile: datapath
-    notes: "No shipped program rests on it yet, so the report in 86 is all there is to assert"
-
-  - kind: capability
     feature: copy_from_user_str
     suites: ["86", "151"]
     topology: none
     kernel_min: "6.18"
     profile: datapath
     notes: "86 reads the report; 151 shows a process with the arguments it was started with although it rewrote them at once, which only the copy made at exec can see, and the /proc fallback without the BPF LSM"
-
-  - kind: capability
-    feature: tcp_reqsk_assign
-    suites: ["86"]
-    topology: none
-    kernel_min: "6.18"
-    profile: datapath
-    notes: "No shipped program rests on it yet, so the report in 86 is all there is to assert"
 
   - kind: capability
     feature: xdp_pull_data
@@ -1514,7 +1498,7 @@ coverage:
     notes: "154 reads the capability active where the BPF LSM and IMA run, then the process table's digest of a started binary against sha256sum, a second exec answered from the kept entry and an append dropping it; skipped where either LSM is missing at boot"
 
 # ── Attack suites (per-suite tagging) ────────────────────────────────
-# Rows above map features → suites. The block below tags each Wave-2
+# Rows above map features → suites. The block below tags each
 # attack suite individually so CI scheduling (nightly vs PR) and
 # topology requirements can be looked up by suite id without scanning
 # the cross-product of feature rows.

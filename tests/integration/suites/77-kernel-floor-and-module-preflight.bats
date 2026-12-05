@@ -7,8 +7,8 @@
 # real kernel rather than from a table:
 #
 #   - the kernel-features route reports the facts probed at startup, including
-#     the file kfuncs and the newer kernel facts, each with a verdict rather
-#     than a version inferred from the release string;
+#     the file kfuncs and the kernel facts a program rests on, each with a
+#     verdict rather than a version inferred from the release string;
 #   - an agent shown a release below 6.18 stops at startup and says what to
 #     upgrade, with no degraded mode. The release is shown through a bind mount
 #     over /proc/sys/kernel/osrelease inside a private mount namespace, so the
@@ -64,7 +64,7 @@ teardown_file() {
     rm -rf "$DATA_DIR"
 }
 
-@test "kernel-features reports the file kfuncs and the newer kernel facts with a verdict each" {
+@test "kernel-features reports the file kfuncs and the kernel facts a program rests on with a verdict each" {
     start_ebpf_agent "$PREPARED_CONFIG"
     wait_for_ebpf_loaded 30 || {
         tail -20 "$AGENT_LOG_FILE" >&2
@@ -79,7 +79,7 @@ teardown_file() {
     # The helper sweep either ran or says why it did not; silence is the failure.
     echo "$body" | jq -e '.probed == true or ((.reason // "") != "")' >/dev/null
     [ "$(echo "$body" | jq -r '.file_kfuncs.probed')" = "true" ]
-    echo "$body" | jq -e '.kfunc_features.features | length == 3' >/dev/null
+    echo "$body" | jq -e '.kfunc_features.features | length == 1' >/dev/null
 
     # Every fact carries its own verdict: confirmed, refused, or explicitly
     # unprobed with a reason, never a bare version comparison.
