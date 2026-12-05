@@ -144,7 +144,7 @@ impl std::fmt::Display for AuditAction {
 ///
 /// Every security engine produces these entries for every decision
 /// (pass, drop, alert). Payload content is systematically sanitized
-/// - no raw sensitive data appears in audit entries (FR35, NFR10).
+/// - no raw sensitive data appears in audit entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     /// Monotonic timestamp in nanoseconds (from eBPF event or wall clock).

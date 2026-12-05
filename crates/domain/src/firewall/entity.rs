@@ -323,7 +323,8 @@ impl PortRange {
 
 // ── Scope ───────────────────────────────────────────────────────────
 
-/// Rule scope for segmentation (FR5).
+/// Rule scope for segmentation: every interface, one interface, or one
+/// namespace's rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     /// Applies to all interfaces, owned by nobody in particular.

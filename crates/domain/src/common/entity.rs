@@ -103,7 +103,7 @@ impl Protocol {
     }
 }
 
-/// Domain operating mode for progressive feature activation (FR50).
+/// Domain operating mode, so a feature can observe before it enforces.
 ///
 /// - `Alert`: observation only - deny actions become log (no traffic dropped)
 /// - `Block`: full enforcement - deny actions drop traffic

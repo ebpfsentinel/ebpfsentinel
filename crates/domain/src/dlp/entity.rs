@@ -152,7 +152,7 @@ impl DlpFlow {
 }
 
 /// Domain-level DLP alert produced when a pattern matches captured data.
-/// The actual sensitive data is NEVER included - only a redacted placeholder (FR17).
+/// The actual sensitive data is NEVER included - only a redacted placeholder.
 #[derive(Debug, Clone)]
 pub struct DlpAlert {
     pub pattern_id: RuleId,

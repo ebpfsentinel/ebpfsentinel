@@ -2573,7 +2573,7 @@ fn default_bpf_token_path() -> String {
     "/sys/fs/bpf/ebpfsentinel".into()
 }
 
-/// TLS configuration for HTTP and gRPC servers (NFR9).
+/// TLS configuration for HTTP and gRPC servers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {

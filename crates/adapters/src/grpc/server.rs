@@ -118,11 +118,12 @@ fn apply_keepalive(stream: &TcpStream, keepalive: Duration) {
 /// The server exposes:
 /// - `AlertStreamService` for real-time alert streaming
 /// - `grpc.health.v1.Health` for K8s liveness/readiness probes
-/// - gRPC reflection for service discovery and debugging (NFR32) - only when
+/// - gRPC reflection for service discovery and debugging - only when
 ///   `enable_reflection` is `true`. Disabled by default in production to prevent
 ///   unauthenticated API schema enumeration.
 ///
-/// When `tls_config` is `Some`, the server terminates TLS (NFR9).
+/// When `tls_config` is `Some`, the server terminates TLS, so alerts never
+/// cross the network in clear.
 /// When `auth_provider` is `Some`, the `AlertStreamService` is wrapped with
 /// a JWT interceptor. Health service is always unauthenticated.
 /// `metrics` counts the alerts a subscriber missed by falling behind.
@@ -167,7 +168,7 @@ pub async fn run_grpc_server(
 
     let mut router = builder.add_service(health_service);
 
-    // Reflection service for service discovery (NFR32) - only when explicitly enabled
+    // Reflection service for service discovery - only when explicitly enabled
     if enable_reflection {
         let reflection_service = tonic_reflection::server::Builder::configure()
             .register_encoded_file_descriptor_set(super::proto::FILE_DESCRIPTOR_SET)

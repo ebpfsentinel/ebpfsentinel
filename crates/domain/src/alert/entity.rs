@@ -70,7 +70,7 @@ pub struct PacketSecurityAlert {
     pub kill_process: bool,
 }
 
-/// Full-context alert with all FR30 fields.
+/// Full-context alert: everything an operator needs to act on it.
 ///
 /// Contains complete packet context (IPs, ports, protocol), matched rule
 /// metadata, severity, action taken, and a human-readable message.
