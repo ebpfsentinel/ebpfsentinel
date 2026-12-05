@@ -2427,6 +2427,12 @@ pub struct HostObservation {
     _crypto: Option<EbpfLoader>,
     // And the hooks taking each executable's digest at the exec.
     _digest: Option<EbpfLoader>,
+    // And the hooks deciding the host rules that refuse, links before the
+    // object they belong to.
+    _refuse: Option<(
+        Option<adapters::ebpf::host_refuse::HostRefuseAttacher>,
+        EbpfLoader,
+    )>,
 }
 
 /// The process kill held by a binary that does not run the agent's own
@@ -2534,11 +2540,7 @@ pub async fn start_host_observation(
     );
     let mut table = process_table(config, services, &proc_root, digests.digester).await;
     let alerts_for_ransom = alerts.clone();
-    let host_rules = Arc::new(
-        application::host_rule_service::HostRuleService::new(host_rules_set, alerts).with_facts(
-            Arc::new(adapters::container::ProcFactsReader::new(&proc_root)),
-        ),
-    );
+    let host_rules = host_rule_service(config, services, host_rules_set, alerts, &proc_root);
     // Attached even with no rule: a binary running this path may hand the
     // service a set later, and an empty one costs a lookup per event.
     info!(
@@ -2587,6 +2589,7 @@ pub async fn start_host_observation(
             cancel.clone(),
         )
     });
+    let refuse = start_host_refuse(config, services, &host_rules, &processes, &cancel);
     let writer = Arc::clone(&processes);
     tokio::spawn(async move {
         writer.run(process_rx, cancel).await;
@@ -2603,7 +2606,57 @@ pub async fn start_host_observation(
         _tracing: tracing,
         _crypto: crypto,
         _digest: digests.loader,
+        _refuse: refuse,
     }))
+}
+
+/// The host rules evaluated on the table, with the kill the configuration
+/// allows in place of a refusal the kernel cannot make.
+fn host_rule_service(
+    config: &AgentConfig,
+    services: &ServiceHandles,
+    rules: domain::hostrule::HostRuleSet,
+    alerts: mpsc::Sender<application::alert_event::AlertEvent>,
+    proc_root: &std::path::Path,
+) -> Arc<application::host_rule_service::HostRuleService> {
+    Arc::new(
+        application::host_rule_service::HostRuleService::new(rules, alerts)
+            .with_facts(Arc::new(adapters::container::ProcFactsReader::new(
+                proc_root,
+            )))
+            .with_kill_fallback(config.response.kill_process.enabled)
+            .with_metrics(Arc::clone(&services.metrics)
+                as Arc<dyn ports::secondary::metrics_port::AlertMetrics>),
+    )
+}
+
+/// The rules a hook decides, loaded as the agent's own start-up does so a
+/// reload that adds the first such rule finds the hooks already there; their
+/// counters are polled until `cancel`. `None` where the kernel loads none of
+/// it, the reason published for the refusals route.
+fn start_host_refuse(
+    config: &AgentConfig,
+    services: &ServiceHandles,
+    host_rules: &Arc<application::host_rule_service::HostRuleService>,
+    processes: &Arc<application::process_table_service::ProcessTableService>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<(
+    Option<adapters::ebpf::host_refuse::HostRefuseAttacher>,
+    EbpfLoader,
+)> {
+    let started = startup::wire_host_refuse(&startup::HostRefuseWiring {
+        ebpf_dir: &startup::resolve_ebpf_program_dir(config),
+        metrics: &services.metrics,
+        rules: host_rules,
+        processes,
+        cancel: cancel.clone(),
+    })?;
+    poll_kernel_counters(
+        started.metrics_rdr.into_iter().collect(),
+        &services.metrics,
+        cancel,
+    );
+    Some((started.attacher, started.loader))
 }
 
 /// The process table, resolving what each entry runs, what it hashes to,

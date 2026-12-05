@@ -7579,20 +7579,20 @@ pub fn start_crypto_calls(
 }
 
 /// What wiring the host refusal needs from start-up.
-struct HostRefuseWiring<'a> {
-    ebpf_dir: &'a str,
-    metrics: &'a Arc<AgentMetrics>,
-    rules: &'a Arc<application::host_rule_service::HostRuleService>,
-    processes: &'a Arc<application::process_table_service::ProcessTableService>,
-    cancel: tokio_util::sync::CancellationToken,
+pub(crate) struct HostRefuseWiring<'a> {
+    pub(crate) ebpf_dir: &'a str,
+    pub(crate) metrics: &'a Arc<AgentMetrics>,
+    pub(crate) rules: &'a Arc<application::host_rule_service::HostRuleService>,
+    pub(crate) processes: &'a Arc<application::process_table_service::ProcessTableService>,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
 }
 
 /// What a started host refusal hands back to start-up: the object, its
 /// counters, and the LSM links where the BPF LSM decides.
-struct HostRefuseStarted {
-    loader: EbpfLoader,
-    metrics_rdr: Option<MetricsReader>,
-    attacher: Option<adapters::ebpf::host_refuse::HostRefuseAttacher>,
+pub(crate) struct HostRefuseStarted {
+    pub(crate) loader: EbpfLoader,
+    pub(crate) metrics_rdr: Option<MetricsReader>,
+    pub(crate) attacher: Option<adapters::ebpf::host_refuse::HostRefuseAttacher>,
 }
 
 /// Load the host refusal, hand it the rules and read what it matched.
@@ -7601,7 +7601,7 @@ struct HostRefuseStarted {
 /// would decide are then evaluated on the events the agent reads, which
 /// sees no chroot and no `AF_ALG` bind, and why is published for the
 /// refusals endpoint and the capability report.
-fn wire_host_refuse(w: &HostRefuseWiring<'_>) -> Option<HostRefuseStarted> {
+pub(crate) fn wire_host_refuse(w: &HostRefuseWiring<'_>) -> Option<HostRefuseStarted> {
     use adapters::ebpf::host_refuse as hr;
     let started = match start_host_refuse(w.ebpf_dir) {
         Ok(started) => started,
