@@ -46,10 +46,10 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | Feature | Summary |
 |---------|---------|
 | **DDoS Mitigation** | SYN cookies and SYN, ICMP and UDP flood detection at XDP, attacks dropped before the TCP stack sees them |
-| **Stateful Firewall** | L3/L4 filtering with conntrack, GeoIP, zones, schedules, shadow rules, VLAN and QinQ, over IPv4 and IPv6 |
+| **Stateful Firewall** | L3/L4 filtering with conntrack, GeoIP, zones, schedules, shadow rules, VLAN and QinQ, each rule with its description and hit count |
 | **Workload Firewall** | Rules naming an executable, a systemd unit, a cgroup or a container, decided at `connect()`, `sendmsg()` and `bind()` |
-| **Executables Allowed on the Network** | Only listed executables open internet sockets, decided in the kernel. Needs the BPF LSM at boot; `ebpfsentinel-agent ebpf host-check` says if a host has it |
-| **Kubernetes NetworkPolicy** | Standard `NetworkPolicy` enforced on the node's pods through cgroup hooks where the CNI leaves it unenforced (Flannel, kubenet), no CRD. [More](https://docs.ebpfsentinel.io/features/network-policy) |
+| **Executables Allowed on the Network** | Only listed executables open internet sockets, decided in the kernel where the BPF LSM is on at boot (`ebpfsentinel-agent ebpf host-check` answers per host) |
+| **Kubernetes NetworkPolicy** | Standard `NetworkPolicy` enforced on the node's pods through cgroup hooks where the CNI leaves it unenforced (Flannel, kubenet), no CRD |
 | **Cluster IP at connect()** | An opted-in pod's connection to a Service address sent straight to a ready backend, without kube-proxy's NAT |
 | **L7 Filtering** | Protocol-aware rules on HTTP, TLS/SNI, gRPC, SMTP, FTP and SMB, matched on the traffic the agent inspects |
 | **L4 Load Balancer** | TCP, UDP and TLS passthrough with five algorithms: round-robin, weighted, ip-hash, least-conn and maglev |
@@ -68,25 +68,26 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 
 | Feature | Summary |
 |---------|---------|
-| **IDS / IPS** | Pattern matching sampled in the kernel and decided in userspace, with automatic blocking of the source past a threshold |
+| **IDS / IPS** | Native patterns and imported Suricata 8 rulesets read on the packet and the reassembled stream, the source blocked past a threshold |
 | **Threat Intelligence** | Feeds by URL (STIX 2.1, CSV, JSON, plain lists) and a CrowdSec local API, matched live on addresses, domains and URLs |
-| **DLP** | Built-in card, personal and credential patterns on TLS plaintext read from OpenSSL or BoringSSL, alert mode. Custom patterns and blocking from Professional |
+| **DLP** | Built-in card, personal and credential patterns on TLS plaintext read from OpenSSL or BoringSSL, in alert mode (custom patterns and blocking from Professional) |
 | **DNS Security** | Passive DNS capture, domain blocklists, behavioural reputation scoring and DoH/DoT detection |
-| **Host Rules** | Rules written as intentions (`process.connects`, `file.changes`, `bpf.foreign_program`), served by whichever hook the kernel offers. An exec, connect, bind, chroot or AF_ALG bind can be refused in the kernel before it happens where `bpf` is in `lsm=`; elsewhere a rule in force stops the process after the act where `response.kill_process` is enabled |
+| **Host Rules** | Rules written as intentions (`process.connects`, `file.changes`), refused in the kernel before the act where `bpf` is in `lsm=`, else the process stopped after it with `response.kill_process` |
 | **Process Table** | Every fork, exec and exit with its container and chain of ancestors, so a pid becomes a name |
 | **Process Detections** | Reverse shells, binaries with no file on disk and a server's unexpected descendant, read off the process tree |
 | **File Watch** | Every change on whole filesystems with the process that made it, against a baseline of content, mode, owner and attributes |
-| **Write Refusal** | The kernel refuses a writer's write-open past a threshold under a data path, before a byte is written. Needs the BPF LSM, ships in shadow |
-| **Mass Encryption** | A run encrypting many files recognised by agreeing signals and killed, workers included. Stopped, not undone: files written before the verdict are lost |
+| **Write Refusal** | A writer's write-open refused past a threshold under a data path before a byte is written, where the BPF LSM is on (ships in shadow) |
+| **Mass Encryption** | A run encrypting many files recognised by agreeing signals and killed with its workers, stopped not undone (files written before the verdict are lost) |
 | **Network Inventory** | Packet sockets, listening sockets and foreign eBPF programs on the network path, plus ports and processes hidden from `/proc` |
-| **Installed Packages** | What the dpkg, rpm and Alpine databases list on the host and in every container, read without a package manager |
-| **Self-Protection** | No other process detaches the agent's links or writes its maps. Needs the BPF LSM at boot, like the executables list |
+| **Installed Packages** | What the dpkg, rpm and Alpine databases list on the host and in every container, exported per root as CycloneDX or SPDX |
+| **Self-Protection** | No other process detaches the agent's links or writes its maps, where the BPF LSM is on at boot, like the executables list |
+| **TPM Evidence** | Every eBPF program load measured into a TPM PCR, and a quote a verifier checks off the node (TPM 2.0, off by default) |
 | **Learning Mode** | A declared window of what each workload dialled, rendered back as workload firewall rules in observe mode |
 | **MITRE ATT&CK Mapping** | Every alert tagged with its tactic and technique ID, filterable by either |
 | **TLS Fingerprinting** | JA4 client fingerprints computed in the agent (FoxIO method, BSD 3-Clause); JA3 and JA3S matched by imported Suricata rules |
 | **Network Cryptography** | Which flows negotiate a post-quantum hybrid, a classical curve or less than TLS 1.2, read off the handshakes without decrypting |
 | **GeoIP Enforcement** | MaxMind country resolution shared by every engine: DDoS blocks, IPS ranges, rate limit tiers, L7 and IDS matching |
-| **Automated Response** | Time-bounded block and throttle, manual or on up to three policies by severity and component, expiring on their own |
+| **Automated Response** | Time-bounded block and throttle, manual or on up to three policies by severity, each saying whether it took effect |
 
 ### Operations
 
@@ -100,13 +101,14 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | **Service Map** | Who called whom on the node, one edge per client, server, port and protocol, with its requests, errors and duration |
 | **Flow Export** | The connection table as IPFIX, OTLP logs, syslog, CEF or JSON lines |
 | **Hot Reload** | Rules updated and eBPF programs toggled without a restart, on SIGHUP, a file change or an API call |
+| **Configuration Check** | A JSON Schema per section, and a section checked without writing it, each refusal with its key, line and column |
 | **REST API** | OpenAPI 3.1 with Swagger UI, every domain covered, JWT or API key on each call |
 | **gRPC Streaming** | Real-time alert subscriptions filtered by severity and component |
 | **Prometheus Metrics** | Per-domain counters, histograms and gauges, plus the kernel-side counters of every eBPF program |
 | **OTLP Export** | Alerts sent as OpenTelemetry Logs to any collector, over gRPC or HTTP |
 | **Alert Pipeline** | Alerts routed to email, webhook, log or OTLP, with deduplication, throttling and a circuit breaker |
 | **Audit Trail** | Every rule change with its actor and a before/after diff, kept under a retention policy |
-| **Packet Capture** | libpcap capture with a BPF filter, started by hand or by an alert, one at a time, 60 s when an alert starts it |
+| **Packet Capture** | libpcap capture with a BPF filter, started by hand or by an alert (one at a time, 60 s when an alert starts it) |
 | **CLI** | Forty-eight subcommands reaching every API route, with `--output table\|json` and `--token` auth |
 | **Authentication** | JWT, OIDC and API keys, with three fixed roles (admin, operator, viewer). Custom roles from Professional |
 | **TLS 1.3** | rustls with aws_lc_rs and post-quantum hybrid key exchange (X25519MLKEM768), inbound and outbound |
