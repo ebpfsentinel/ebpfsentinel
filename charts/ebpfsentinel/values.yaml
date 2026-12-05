@@ -18,7 +18,7 @@ image:
   # -- Image pull policy
   pullPolicy: IfNotPresent
 
-# -- Warden broker image (the privileged sidecar)
+# -- Warden broker image (the sidecar holding the capabilities)
 wardenImage:
   # -- Image repository
   repository: ghcr.io/ebpfsentinel/ebpfsentinel-warden
@@ -158,7 +158,7 @@ daemonset:
     # tmpfs. Set false on nested runtimes (kind, minikube) whose node has no
     # bpffs; there the links go with the pod.
     pinLinksOnNode: true
-  # -- The privileged warden broker (native sidecar).
+  # -- The warden broker (native sidecar), holding the capabilities the kernel will not delegate.
   warden:
     # -- Warden security context. The broker holds the host capabilities:
     # CAP_SYS_ADMIN (bpffs delegation / FSCONFIG_CMD_CREATE), CAP_NET_ADMIN
@@ -420,6 +420,16 @@ zones:
 qos:
   # -- Enable QoS / traffic shaping
   enabled: false
+
+# -- Anonymous heartbeat (`telemetry` in config.yaml)
+telemetry:
+  # -- Send the anonymous heartbeat: every 30 minutes an installation
+  # identifier (a keyed one-way hash of the node's /etc/machine-id, random
+  # where there is none), the agent version and the load state of each eBPF
+  # program, nothing else. Only a release build carries a destination. Set
+  # false to switch it off; `configOverride` ignores this, so carry
+  # `telemetry.enabled` there yourself.
+  enabled: true
 
 # TPM attestation (`attestation.tpm` in config.yaml): the warden measures
 # every program the agent loads into a PCR of the node's TPM and answers

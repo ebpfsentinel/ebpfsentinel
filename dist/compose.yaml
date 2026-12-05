@@ -54,9 +54,10 @@ services:
       - warden-policy:/run/ebpfsentinel-policy
     restart: "no"
 
-  # The privileged broker: it delegates a bpffs to the agent and performs the
-  # host network operations a user namespace cannot (conntrack, routes, ARP,
-  # pcap) and the DLP uprobe link. It loads no eBPF and holds no maps.
+  # The broker, holding the capabilities below and never privileged: true. It
+  # delegates a bpffs to the agent and performs the host network operations a
+  # user namespace cannot (conntrack, routes, ARP, pcap) and the DLP uprobe
+  # link. It loads no eBPF and holds no maps.
   warden:
     image: ghcr.io/ebpfsentinel/ebpfsentinel-warden:0.0.0-dev
     container_name: ebpfsentinel-warden

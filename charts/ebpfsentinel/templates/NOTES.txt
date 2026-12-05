@@ -94,7 +94,7 @@ when high-severity alerts fire.
 
 Security context:
   eBPF loads EXCLUSIVELY through a BPF token (no capability-based path). The
-  privileged warden runs as a native sidecar and holds the host capabilities
+  warden runs as a native sidecar (never privileged: true) and holds the host capabilities
   ({{ .Values.daemonset.warden.securityContext.capabilities.add | join ", " }}); it delegates a bpffs at
   {{ .Values.daemonset.bpfToken.bpffsPath }}. The agent (uid {{ .Values.daemonset.securityContext.runAsUser }}, all caps dropped)
   self-unshares a user namespace, has the warden delegate the bpffs, then loads

@@ -11,7 +11,7 @@
 # DLP discovery and container attribution need, and nothing in either one
 # needs a pid of its neighbour's.
 #
-#   - warden : the privileged broker (lean image, no agent stack). Holds
+#   - warden : the broker (lean image, no agent stack, never privileged: true). Holds
 #     CAP_SYS_ADMIN/NET_ADMIN/NET_RAW for bpffs delegation, conntrack, routes,
 #     ARP and the pcap pool, plus CAP_SYS_PTRACE/BPF/PERFMON to attach the DLP
 #     uprobe inside neighbour containers. Serves the typed warden-proto RPC over
