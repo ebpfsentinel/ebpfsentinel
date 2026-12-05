@@ -186,6 +186,9 @@ teardown_file() {
     count="$(echo "$body" | jq 'length' 2>/dev/null)" || true
     # Should have 5 initial rules from the fixture
     [ "$count" -ge 5 ]
+    # A rule's description is carried from the configuration to the listing
+    [ "$(echo "$body" | jq -r '.[] | select(.id == "fw-deny-tcp-range") | .description')" \
+        = "Debug ports closed to the namespace" ]
 }
 
 # ── Dynamic rule addition ───────────────────────────────────────

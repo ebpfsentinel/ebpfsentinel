@@ -50,6 +50,7 @@ firewall:
 
     # Priority 20: Deny TCP port range 9990-9999 (port range matching)
     - id: fw-deny-tcp-range
+      description: Debug ports closed to the namespace
       priority: 20
       action: deny
       protocol: tcp
