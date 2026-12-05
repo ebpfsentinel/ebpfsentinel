@@ -72,7 +72,7 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | **Threat Intelligence** | Feeds by URL (STIX 2.1, CSV, JSON, plain lists) and a CrowdSec local API, matched live on addresses, domains and URLs |
 | **DLP** | Built-in card, personal and credential patterns on TLS plaintext read from OpenSSL or BoringSSL, alert mode. Custom patterns and blocking from Professional |
 | **DNS Security** | Passive DNS capture, domain blocklists, behavioural reputation scoring and DoH/DoT detection |
-| **Host Rules** | Rules written as intentions (`process.connects`, `file.changes`, `bpf.foreign_program`), served by whichever hook the kernel offers |
+| **Host Rules** | Rules written as intentions (`process.connects`, `file.changes`, `bpf.foreign_program`), served by whichever hook the kernel offers. An exec, connect, bind, chroot or AF_ALG bind can be refused in the kernel before it happens where `bpf` is in `lsm=`; elsewhere a rule in force stops the process after the act where `response.kill_process` is enabled |
 | **Process Table** | Every fork, exec and exit with its container and chain of ancestors, so a pid becomes a name |
 | **Process Detections** | Reverse shells, binaries with no file on disk and a server's unexpected descendant, read off the process tree |
 | **File Watch** | Every change on whole filesystems with the process that made it, against a baseline of content, mode, owner and attributes |
