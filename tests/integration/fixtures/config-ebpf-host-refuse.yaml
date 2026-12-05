@@ -1,0 +1,121 @@
+# config-ebpf-host-refuse.yaml - host rules decided in the kernel.
+#
+# One refusing rule per LSM hook, each naming the suite's copy of python3
+# (or, for the exec, the suite's copy of bash) placed under the data
+# directory, so nothing else on the host matches. They start in shadow; the
+# suite promotes them by rewriting `mode: shadow` to `mode: enforce` and
+# restarting, which is how an operator does it.
+#
+# hr-agent names no executable: it refuses every connect to the port the
+# suite's SMTP sink listens on, the port the agent itself connects to to
+# deliver an alert by mail. hr-notice raises that alert. The agent's own
+# connect must go through while the suite's is refused.
+
+agent:
+  interfaces:
+    - __INTERFACE__
+  bind_address: "0.0.0.0"
+  allow_unauthenticated_api: true
+  allow_plaintext_api: true
+  log_level: debug
+  log_format: json
+  http_port: 8080
+  grpc_port: 50051
+  metrics_port: 9090
+
+host_rules:
+  shipped: false
+  rules:
+    - id: hr-exec
+      description: the suite's copy of bash, started
+      when:
+        process.starts:
+          exe: [__DATA_DIR__/hr-exec]
+      then: [refuse]
+      mode: shadow
+    - id: hr-connect
+      description: the suite's copy of python3 connecting to the test port
+      when:
+        process.connects:
+          exe: [__DATA_DIR__/hr-py]
+          remote_port: [47101]
+      then: [refuse]
+      mode: shadow
+    - id: hr-bind
+      description: the suite's copy of python3 binding the test port
+      when:
+        process.listens:
+          exe: [__DATA_DIR__/hr-py]
+          local_port: [47102]
+      then: [refuse]
+      mode: shadow
+    - id: hr-chroot
+      description: the suite's copy of python3 calling chroot
+      when:
+        process.chroots:
+          exe: [__DATA_DIR__/hr-py]
+      then: [refuse]
+      mode: shadow
+    - id: hr-agent
+      description: any connect to the suite's mail sink, the agent's included
+      when:
+        process.connects:
+          remote_port: [47187]
+      then: [refuse]
+      mode: shadow
+    - id: hr-notice
+      description: the suite's copy of bash raising the alert mailed out
+      severity: high
+      when:
+        process.starts:
+          exe: [__DATA_DIR__/hr-notice]
+      then: [alert]
+      mode: enforce
+
+# The firewall passes everything; it is loaded because it is what the
+# agent reports as its datapath being up.
+firewall:
+  enabled: true
+  mode: alert
+  default_policy: pass
+  rules: []
+
+ids:
+  enabled: false
+
+ips:
+  enabled: false
+
+dlp:
+  enabled: false
+
+threatintel:
+  enabled: false
+
+l7:
+  enabled: false
+
+# Plain SMTP to the suite's sink on loopback: the connect hr-agent names.
+alerting:
+  enabled: true
+  smtp:
+    host: "127.0.0.1"
+    port: 47187
+    from_address: "alerts@ebpfsentinel.test"
+    tls: false
+  dedup_window_secs: 1
+  routes:
+    - name: hr-mail
+      destination: email
+      min_severity: low
+      email_to: "soc@example.test"
+
+audit:
+  enabled: true
+  storage_path: __DATA_DIR__/audit.redb
+
+# The suites drive the datapath, not the control plane's identity: the
+# agent answers unauthenticated plaintext here, which the two opt-outs
+# above are what make legal on a non-loopback bind.
+auth:
+  enabled: false

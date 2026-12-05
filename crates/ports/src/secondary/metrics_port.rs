@@ -226,6 +226,10 @@ pub trait AlertMetrics: Send + Sync {
     /// reading and passes the difference.
     fn record_workload_denials(&self, _rule_id: &str, _enforced: bool, _count: u64) {}
 
+    /// Count one act a host rule decided in the kernel: `outcome` is
+    /// `refused`, or `would_have` for a rule in shadow.
+    fn record_host_refusal(&self, _rule: &str, _outcome: &str) {}
+
     /// How many distinct edges the open learning window holds.
     ///
     /// A gauge rather than a counter, and zero when no window is open: the

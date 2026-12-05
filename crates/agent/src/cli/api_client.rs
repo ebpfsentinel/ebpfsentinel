@@ -2538,6 +2538,12 @@ pub struct HostRuleEntry {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<HostShadowEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse_fallback: Option<String>,
     pub spec: serde_json::Value,
 }
 
@@ -2600,6 +2606,25 @@ pub struct WriteRefusalShadowResponse {
     pub counting_since_ns: Option<u64>,
     pub shadow: HostShadowEntry,
     pub recent: Vec<ShadowVerdictEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HostRefusalEntry {
+    pub id: String,
+    pub refused: u64,
+    pub would_have: u64,
+    pub lost: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HostRefusalsResponse {
+    pub route: String,
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    pub rules: Vec<HostRefusalEntry>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -4998,6 +5023,15 @@ impl ApiClient {
         handle_response(resp).await
     }
 
+    pub async fn host_refusals(&self) -> anyhow::Result<HostRefusalsResponse> {
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/host-rules/refusals")
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_response(resp).await
+    }
+
     pub async fn host_intents(&self) -> anyhow::Result<HostIntentsResponse> {
         let resp = self
             .request(reqwest::Method::GET, "/api/v1/host-rules/intents")
@@ -5563,6 +5597,24 @@ async fn handle_delete(resp: reqwest::Response) -> anyhow::Result<()> {
 mod tests {
 
     use super::AlertResponse;
+
+    #[test]
+    fn the_refusals_decode_with_and_without_a_reason() {
+        let body = r#"{"route":"lsm","attached":true,
+            "rules":[{"id":"no-chroot","refused":2,"would_have":1,"lost":0}]}"#;
+        let resp: super::HostRefusalsResponse =
+            serde_json::from_str(body).expect("the refusals decode");
+        assert_eq!(resp.route, "lsm");
+        assert!(resp.reason.is_none() && resp.fallback.is_none());
+        assert_eq!((resp.rules[0].refused, resp.rules[0].would_have), (2, 1));
+
+        let body = r#"{"route":"none","attached":false,"reason":"bpf is not in lsm=",
+            "fallback":"kill_process","rules":[]}"#;
+        let resp: super::HostRefusalsResponse =
+            serde_json::from_str(body).expect("the refusals decode");
+        assert_eq!(resp.fallback.as_deref(), Some("kill_process"));
+        assert_eq!(resp.reason.as_deref(), Some("bpf is not in lsm="));
+    }
 
     fn dlp_row(executable: Option<&str>, flow_source: Option<&str>) -> AlertResponse {
         AlertResponse {

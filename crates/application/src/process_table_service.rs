@@ -278,6 +278,9 @@ impl ProcessTableService {
             if let Some(shaping) = &self.shaping {
                 shaping.record_exec(&updated);
             }
+            if let Some(rules) = &self.host_rules {
+                rules.learn_workload(&updated);
+            }
             changed += 1;
         }
         changed
@@ -546,6 +549,9 @@ impl ProcessTableService {
         }
         if let Some(shaping) = &self.shaping {
             shaping.record_exec(entry);
+        }
+        if let Some(rules) = &self.host_rules {
+            rules.learn_workload(entry);
         }
     }
 

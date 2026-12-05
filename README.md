@@ -23,7 +23,7 @@
 </p>
 
 eBPFsentinel is a network and host security agent for Linux, written in Rust. Its
-31 eBPF programs take their verdicts in the kernel: an unwanted packet is dropped
+32 eBPF programs take their verdicts in the kernel: an unwanted packet is dropped
 at XDP before the network stack, a TLS payload is read in the application's own
 library without a proxy or a key, and a process is named, followed and stopped
 from the kernel.
@@ -126,7 +126,7 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 
 ```mermaid
 flowchart TB
-    subgraph kernel["Linux Kernel (31 eBPF programs)"]
+    subgraph kernel["Linux Kernel (32 eBPF programs)"]
         direction TB
         subgraph xdp["XDP - first hook on the receive path"]
             fw["xdp-firewall\n(stateful L3/L4)"]
@@ -162,6 +162,7 @@ flowchart TB
             loadguard["lsm-bpf-load-guard\n(warden-loaded: a token load passes only signed)"]
             tamper["lsm-tamper-guard\n(no unsigned stop, trace or unpin; licensed)"]
             wref["lsm-write-refusal\n(a writer past a count under watched directories)"]
+            hrefuse["lsm-host-refuse\n(host rules refused at exec, connect, bind, chroot)"]
             redir["cgroup-connect-redirect\n(selected workloads to the TLS proxy)"]
             cip["cgroup-clusterip\n(opted-in workloads' cluster addresses at connect)"]
         end

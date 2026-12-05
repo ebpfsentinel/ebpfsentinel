@@ -3113,6 +3113,29 @@ mod tests {
     }
 
     #[test]
+    fn the_built_host_refuse_object_names_its_four_hooks() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/bpfel-unknown-none/release/lsm-host-refuse"
+        );
+        // The object exists only once the eBPF programs were built.
+        let Ok(elf) = std::fs::read(path) else {
+            return;
+        };
+        let mut hooks: Vec<String> = lsm_hooks(&elf).expect("parse").into_values().collect();
+        hooks.sort();
+        assert_eq!(
+            hooks,
+            vec![
+                "bprm_check_security",
+                "path_chroot",
+                "socket_bind",
+                "socket_connect"
+            ]
+        );
+    }
+
+    #[test]
     fn the_built_guard_object_names_the_bpf_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),

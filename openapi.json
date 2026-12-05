@@ -5656,6 +5656,55 @@
         ]
       }
     },
+    "/api/v1/host-rules/refusals": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "`GET /api/v1/host-rules/refusals` - what each rule decided in the kernel\nrefused or would have refused, and which mechanism decides.",
+        "operationId": "get_host_refusals",
+        "responses": {
+          "200": {
+            "description": "Per rule decided in the kernel, the acts refused, those it would have refused and the alerts lost, with the refusal program's state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRefusalsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/v1/host-rules/write-refusal": {
       "get": {
         "tags": [
@@ -15663,6 +15712,79 @@
           }
         }
       },
+      "HostRefusalBody": {
+        "type": "object",
+        "description": "What one rule decided in the kernel has done since the start.",
+        "required": [
+          "id",
+          "refused",
+          "would_have",
+          "lost"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "lost": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Matches whose alert was lost to a full alert queue.",
+            "minimum": 0
+          },
+          "refused": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Acts the kernel refused, the rule in force.",
+            "minimum": 0
+          },
+          "would_have": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Acts it would have refused: the rule in shadow, or made before the\nkernel could refuse them.",
+            "minimum": 0
+          }
+        }
+      },
+      "HostRefusalsResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/host-rules/refusals` body.",
+        "required": [
+          "route",
+          "attached",
+          "rules"
+        ],
+        "properties": {
+          "attached": {
+            "type": "boolean",
+            "description": "The refusal program is attached."
+          },
+          "fallback": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where nothing is refused: `kill_process` where a match in force\nstops the process after the act, `none` where it alerts only."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the kernel refuses nothing here."
+          },
+          "route": {
+            "type": "string",
+            "description": "`lsm` where the BPF LSM refuses before the act, `tracepoint` where\nthe `sys_enter` fallback reports after it, `none` where nothing in\nthe kernel reads the rules."
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostRefusalBody"
+            },
+            "description": "Every rule decided in the kernel, in the order they were written."
+          }
+        }
+      },
       "HostRuleBody": {
         "type": "object",
         "description": "One loaded host rule.",
@@ -15695,6 +15817,27 @@
             "type": "string",
             "description": "`shadow`, counting what it would have done and doing none of it, or\n`enforce`, acting on what it matches."
           },
+          "refuse": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a rule asking for `refuse`: `available` where the BPF LSM refuses\nbefore the act, `unavailable` where it cannot."
+          },
+          "refuse_fallback": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Beside `unavailable`: `kill_process` where a match in force stops the\nprocess after the act, `none` where the rule alerts only."
+          },
+          "refuse_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the kernel cannot refuse here, beside `unavailable`."
+          },
           "severity": {
             "type": "string",
             "description": "`low`, `medium`, `high` or `critical`."
@@ -15723,7 +15866,7 @@
             "items": {
               "type": "string"
             },
-            "description": "`alert`, and `kill_process` where the rule stops the process."
+            "description": "`alert`, `kill_process` where the rule stops the process, `refuse`\nwhere the kernel refuses what it matches."
           }
         }
       },

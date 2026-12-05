@@ -34,6 +34,7 @@ pub(crate) const EBPF_PROGRAMS: &[&str] = &[
     "lsm-bpf-guard",
     "lsm-tamper-guard",
     "lsm-write-refusal",
+    "lsm-host-refuse",
 ];
 
 /// Objects the warden loads itself, as root and without a token, and never the

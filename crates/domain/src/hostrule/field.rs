@@ -203,6 +203,31 @@ pub(super) const PROCESS_CONNECTS: &[FieldSpec] =
 pub(super) const PROCESS_LISTENS: &[FieldSpec] =
     &[EXE, UID, EXE_ON_DISK, LOCAL_ADDRESS, LOCAL_PORT, PROTOCOL];
 
+pub(super) const PROCESS_CHROOTS: &[FieldSpec] = &[
+    EXE,
+    UID,
+    FieldSpec::new(
+        "path",
+        Ty::Path,
+        "directory the process asked to make its root",
+    ),
+];
+
+pub(super) const CRYPTO_SOCKET_BINDS: &[FieldSpec] = &[
+    EXE,
+    UID,
+    FieldSpec::new(
+        "algorithm_type",
+        Ty::Text,
+        "algorithm family the caller bound, such as `hash`, `skcipher`, `aead` or `rng`",
+    ),
+    FieldSpec::new(
+        "algorithm",
+        Ty::Text,
+        "algorithm name the caller bound, such as `authencesn(hmac(sha256),cbc(aes))`",
+    ),
+];
+
 pub(super) const PROCESS_RESOLVES: &[FieldSpec] = &[
     EXE,
     UID,

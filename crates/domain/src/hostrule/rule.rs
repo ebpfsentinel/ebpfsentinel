@@ -36,6 +36,7 @@ use super::event::IntentEvent;
 use super::field::{FieldSpec, FieldType, FieldValue, RESERVED_KEYS};
 use super::intent::Intent;
 use super::limits;
+use super::refusal::{self, HostRefusalPlan};
 
 /// Component every host rule alert carries.
 pub const HOST_RULE_COMPONENT: &str = "host_rule";
@@ -108,9 +109,12 @@ impl RawValue {
 /// What a rule does when it matches.
 ///
 /// The words are the response vocabulary the agent already uses: `alert`
-/// raises the alert every rule raises anyway and is the default, and
+/// raises the alert every rule raises anyway and is the default,
 /// `kill_process` stops the process behind the event through the same kill
-/// the process detections and an IPS rule ask for.
+/// the process detections and an IPS rule ask for, and `refuse` has the
+/// kernel refuse the act itself, at the hook the intention maps to, before
+/// it happens. A refusal always raises the alert, so `[refuse]` loads as
+/// `[alert, refuse]`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -118,6 +122,7 @@ impl RawValue {
 pub enum HostRuleAction {
     Alert,
     KillProcess,
+    Refuse,
 }
 
 impl HostRuleAction {
@@ -127,6 +132,7 @@ impl HostRuleAction {
         match self {
             Self::Alert => "alert",
             Self::KillProcess => "kill_process",
+            Self::Refuse => "refuse",
         }
     }
 }
@@ -210,6 +216,12 @@ impl Glob {
         Self {
             pattern: pattern.chars().collect(),
         }
+    }
+
+    /// The pattern as it was written.
+    #[must_use]
+    pub fn as_pattern(&self) -> String {
+        self.pattern.iter().collect()
     }
 
     /// Whether `text` matches, in time bounded by the product of the two
@@ -458,14 +470,46 @@ impl HostRule {
             .map(|raw| compile_followed_by(raw, &when))
             .transpose()
             .map_err(refuse)?;
+        if followed_by.is_some() && spec.then.contains(&HostRuleAction::Refuse) {
+            return Err(refuse(refusal::NO_SEQUENCE.to_string()));
+        }
         let acted_on = followed_by.as_ref().map_or(&when, |f| &f.then);
         check_then(&spec.then, acted_on).map_err(refuse)?;
-        Ok(Self {
+        let mut spec = spec;
+        if spec.then.contains(&HostRuleAction::Refuse) {
+            spec.then.retain(|a| *a != HostRuleAction::Alert);
+            spec.then.insert(0, HostRuleAction::Alert);
+        }
+        let rule = Self {
             spec,
             severity,
             when,
             followed_by,
-        })
+        };
+        if rule.decided_in_kernel() {
+            refusal::kernel_entries(&rule).map_err(|reason| HostRuleError::Rule {
+                id: rule.spec.id.clone(),
+                reason,
+            })?;
+        }
+        Ok(rule)
+    }
+
+    /// Whether a match has the kernel refuse the act.
+    #[must_use]
+    pub fn refuses(&self) -> bool {
+        self.spec.then.contains(&HostRuleAction::Refuse)
+    }
+
+    /// Whether the rule is decided by the refusal program rather than in
+    /// user space: it refuses, or it names an intention only that program
+    /// reports.
+    #[must_use]
+    pub fn decided_in_kernel(&self) -> bool {
+        self.refuses()
+            || self
+                .blocks()
+                .any(|b| refusal::RefuseHook::only_source_of(b.intent))
     }
 
     /// The identifier.
@@ -592,6 +636,7 @@ impl HostRule {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostRuleSet {
     rules: Vec<HostRule>,
+    refusals: HostRefusalPlan,
 }
 
 impl HostRuleSet {
@@ -600,7 +645,9 @@ impl HostRuleSet {
     ///
     /// # Errors
     ///
-    /// [`HostRuleError::Rule`] or [`HostRuleError::DuplicateRule`].
+    /// [`HostRuleError::Rule`] or [`HostRuleError::DuplicateRule`], and
+    /// [`HostRuleError::Rule`] for two rules the kernel would read as one
+    /// key or a set whose kernel keys do not fit the map.
     pub fn compile(specs: Vec<HostRuleSpec>) -> Result<Self, HostRuleError> {
         let mut rules: Vec<HostRule> = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -609,7 +656,15 @@ impl HostRuleSet {
             }
             rules.push(HostRule::compile(spec)?);
         }
-        Ok(Self { rules })
+        let refusals = HostRefusalPlan::build(&rules)?;
+        Ok(Self { rules, refusals })
+    }
+
+    /// What the refusal program is handed: every rule decided in the
+    /// kernel, its slot and its keys.
+    #[must_use]
+    pub fn refusals(&self) -> &HostRefusalPlan {
+        &self.refusals
     }
 
     /// Every rule, in the order written.
@@ -659,6 +714,25 @@ fn check_then(then: &[HostRuleAction], when: &Condition) -> Result<(), String> {
     for (i, action) in then.iter().enumerate() {
         if then[..i].contains(action) {
             return Err(format!("`then` names `{}` twice", action.as_str()));
+        }
+    }
+    if then.contains(&HostRuleAction::Refuse) {
+        if then.contains(&HostRuleAction::KillProcess) {
+            return Err(
+                "`refuse` stops the act before it happens, so no process is left doing it for \
+                 `kill_process` to stop: keep `refuse`"
+                    .to_string(),
+            );
+        }
+        for block in when.blocks() {
+            if refusal::RefuseHook::for_intent(block.intent).is_none() {
+                return Err(format!(
+                    "`refuse` is decided at a kernel hook, and `{}` has none that can refuse: \
+                     the intents that can are {}",
+                    block.intent,
+                    refusal::RefuseHook::intents_that_refuse()
+                ));
+            }
         }
     }
     if then.contains(&HostRuleAction::KillProcess) {
@@ -969,10 +1043,15 @@ fn split_key(intent: Intent, key: &str) -> Result<(&'static FieldSpec, Option<Op
 
 fn compile_block(intent: Intent, map: &BTreeMap<String, RawValue>) -> Result<Vec<Matcher>, String> {
     let mut matchers = Vec::with_capacity(map.len());
-    for (key, value) in map {
-        if let Some(message) = misplaced_in_block(intent, key) {
+    for (written, raw) in map {
+        if let Some(message) = misplaced_in_block(intent, written) {
             return Err(message);
         }
+        let nested = nested_matcher(written, raw)?;
+        let (key, value) = match &nested {
+            Some((key, value)) => (key.as_str(), *value),
+            None => (written.as_str(), raw),
+        };
         let (spec, op) = split_key(intent, key)?;
         let test = match op {
             None | Some(Op::In) => Test::In(values(intent, spec, key, value)?),
@@ -1002,6 +1081,36 @@ fn compile_block(intent: Intent, map: &BTreeMap<String, RawValue>) -> Result<Vec
         });
     }
     Ok(matchers)
+}
+
+/// The matcher names the nested form takes, each the suffix it stands for.
+const NESTED_MATCHERS: [&str; 8] = [
+    "in", "not_in", "matches", "regex", "gt", "lt", "eq_field", "ne_field",
+];
+
+/// `field: {op: values}`, the nested spelling of `field_op: values`, as the
+/// flat key and its values; `None` for a value that is not a map.
+fn nested_matcher<'a>(
+    key: &str,
+    raw: &'a RawValue,
+) -> Result<Option<(String, &'a RawValue)>, String> {
+    let RawValue::Map(map) = raw else {
+        return Ok(None);
+    };
+    let mut entries = map.iter();
+    let (Some((op, value)), None) = (entries.next(), entries.next()) else {
+        return Err(format!(
+            "`{key}` takes a value, a list, or one matcher such as `{{in: [..]}}`; write a \
+             second matcher on the same field as its own key, such as `{key}_not_in`"
+        ));
+    };
+    if !NESTED_MATCHERS.contains(&op.as_str()) {
+        return Err(format!(
+            "`{key}: {{{op}: ..}}` names no matcher; the matchers are {}",
+            NESTED_MATCHERS.join(", ")
+        ));
+    }
+    Ok(Some((format!("{key}_{op}"), value)))
 }
 
 /// The values of an equality or a list, each checked against the field.
@@ -1413,10 +1522,8 @@ mod tests {
             refused(r#"{"id":"r","when":{"process.starts":{"exe":[]}}}"#)
                 .contains("lists no value")
         );
-        assert!(
-            refused(r#"{"id":"r","when":{"process.starts":{"exe":{"a":1}}}}"#)
-                .contains("a map was given")
-        );
+        let map = refused(r#"{"id":"r","when":{"process.starts":{"exe":{"a":1}}}}"#);
+        assert!(map.contains("names no matcher"), "{map}");
         assert!(
             refused(r#"{"id":"r","when":{"process.starts":{"uid_regex":"^0$"}}}"#)
                 .contains("a regular expression matches text")
@@ -1687,6 +1794,43 @@ mod tests {
         assert!(Glob::new("**a").matches("bba"));
         assert!(!Glob::new("").matches("a"));
         assert!(Glob::new("é?").matches("éx"));
+    }
+
+    #[test]
+    fn a_nested_matcher_is_the_flat_key_spelled_as_a_map() {
+        let nested = compile(
+            r#"{"id":"r","when":{"process.starts":
+                {"exe":{"matches":["/tmp/*"]},"uid":{"not_in":[0]}}}}"#,
+        )
+        .unwrap();
+        let flat = compile(
+            r#"{"id":"r","when":{"process.starts":{"exe_matches":["/tmp/*"],"uid_not_in":[0]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(nested.when, flat.when);
+        assert!(nested.matches(&start("/tmp/x", 1000), None));
+        assert!(!nested.matches(&start("/tmp/x", 0), None));
+        let two =
+            refused(r#"{"id":"r","when":{"process.starts":{"uid":{"in":[1],"not_in":[2]}}}}"#);
+        assert!(two.contains("`uid_not_in`"), "{two}");
+        let unknown = refused(r#"{"id":"r","when":{"process.starts":{"uid":{"above":[1]}}}}"#);
+        assert!(unknown.contains("names no matcher"), "{unknown}");
+    }
+
+    #[test]
+    fn refuse_is_written_refuse_and_alerts_first() {
+        assert_eq!(HostRuleAction::Refuse.as_str(), "refuse");
+        let rule = compile(
+            r#"{"id":"r","then":["refuse","alert"],"when":{"process.starts":{"exe":"/bin/sh"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule.spec.then,
+            vec![HostRuleAction::Alert, HostRuleAction::Refuse]
+        );
+        assert!(rule.refuses() && rule.decided_in_kernel() && !rule.kills());
+        let glob = Glob::new("authencesn*");
+        assert_eq!(glob.as_pattern(), "authencesn*");
     }
 
     fn any_value() -> impl Strategy<Value = FieldValue> {

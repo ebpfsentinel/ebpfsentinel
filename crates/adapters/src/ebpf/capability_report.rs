@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 
 use domain::ransom::refusal::WriteRefusalRoute;
 use ebpfsentinel_warden_client::TpmStatus;
+use ports::secondary::host_refusal_port::HostRefusalRoute;
 
 use crate::warden::tpm_measure::TpmReading;
 
@@ -500,9 +501,9 @@ fn fold_declared(answers: impl Iterator<Item = Option<bool>>) -> Option<bool> {
 fn host_evidence(id: &str) -> Option<Evidence> {
     use super::{
         attribution_attach, bpf_guard, dlp_record, exec_digest, exec_network, file_kfunc_probe,
-        kfunc_feature_probe, lsm_probe, process_attach, prog_signing_probe, quarantine_map_manager,
-        signal_attach, tamper_guard, tcp_health, workload_firewall_attach, write_refusal,
-        xdp_pull_probe,
+        host_refuse, kfunc_feature_probe, lsm_probe, process_attach, prog_signing_probe,
+        quarantine_map_manager, signal_attach, tamper_guard, tcp_health, workload_firewall_attach,
+        write_refusal, xdp_pull_probe,
     };
     match id {
         "bpf_lsm" => Some(lsm_evidence(lsm_probe::status())),
@@ -565,6 +566,20 @@ fn host_evidence(id: &str) -> Option<Evidence> {
                     active: false,
                     attempted: true,
                     reason: Some("the fanotify fallback refuses instead".to_string()),
+                })
+            } else {
+                Some(attach_evidence(s.attached, s.reason))
+            }
+        }
+        "host_refuse" => {
+            let s = host_refuse::status();
+            if s.attached && s.route == HostRefusalRoute::Tracepoint {
+                // Reporting, through the fallback: the capability itself is
+                // the kernel refusing at the LSM hooks.
+                Some(Evidence::Attach {
+                    active: false,
+                    attempted: true,
+                    reason: Some("the sys_enter fallback reports instead".to_string()),
                 })
             } else {
                 Some(attach_evidence(s.attached, s.reason))

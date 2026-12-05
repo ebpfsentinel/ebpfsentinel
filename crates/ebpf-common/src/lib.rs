@@ -15,6 +15,7 @@ pub mod event;
 pub mod exec_digest;
 pub mod exec_network;
 pub mod firewall;
+pub mod host_refuse;
 pub mod ids;
 pub mod interface_group;
 pub mod ipv6;

@@ -9,10 +9,11 @@
 use core::mem::size_of;
 
 use adapters::ebpf::{
-    exec_network, process_event_reader, tamper_guard, workload_dns_reader, workload_event_reader,
-    write_refusal,
+    exec_network, host_refuse, process_event_reader, tamper_guard, workload_dns_reader,
+    workload_event_reader, write_refusal,
 };
 use ebpf_common::exec_network::ExecNetEvent;
+use ebpf_common::host_refuse::HostRefuseEvent;
 use ebpf_common::process::ProcessEvent;
 use ebpf_common::signal::SignalEvent;
 use ebpf_common::tamper_guard::TamperGuardEvent;
@@ -36,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&selector, bytes)) = data.split_first() else {
         return;
     };
-    match selector % 7 {
+    match selector % 8 {
         // tracepoint-process: exec, fork, exit.
         0 => {
             if let Some(raw) = record::<ProcessEvent>(bytes) {
@@ -84,6 +85,17 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         // tracepoint-signal: read whole and handed on as is.
+        6 => {
+            if let Some(raw) = record::<HostRefuseEvent>(bytes) {
+                let _ = format!("{:?}", host_refuse::parse(&raw, &Default::default()));
+                // The same record with its executables named, so the lookup
+                // of a device and inode runs on what the bytes carry.
+                let mut names = host_refuse::RefusalNames::new();
+                names.insert((raw.subject_ino, raw.subject_dev), "/subject".to_string());
+                names.insert((raw.object, raw.object_dev), "/object".to_string());
+                let _ = format!("{:?}", host_refuse::parse(&raw, &names));
+            }
+        }
         _ => {
             if let Some(raw) = record::<SignalEvent>(bytes) {
                 let _ = format!("{raw:?}");

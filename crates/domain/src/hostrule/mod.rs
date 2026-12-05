@@ -22,6 +22,7 @@ pub mod field;
 pub mod file_event;
 pub mod intent;
 pub mod limits;
+pub mod refusal;
 pub mod rule;
 pub mod sequence;
 pub mod shadow;
@@ -38,6 +39,12 @@ pub use field::{FieldSpec, FieldType, FieldValue, RESERVED_KEYS};
 pub use file_event::{SettledChange, file_events};
 pub use intent::{Intent, IntentFamily};
 pub use limits::{HOST_RULE_LIMITS, HostRuleLimit};
+pub use refusal::{
+    HOST_REFUSE_ALGORITHM_MAX, HOST_REFUSE_ALGORITHM_TYPE_MAX, HOST_REFUSE_MAX_ALGORITHMS,
+    HOST_REFUSE_MAX_KEYS, HOST_REFUSE_MAX_UIDS, HostRefusalPlan, HostRefusalRecord, KernelRule,
+    ObjectKey, REFUSE_PROTOCOL_TCP, REFUSE_PROTOCOL_UDP, RefusalAct, RefusalAlgorithm,
+    RefusalEntry, RefusalObject, RefusalUids, RefuseHook,
+};
 pub use rule::{
     Condition, FollowedBy, Glob, HOST_RULE_COMPONENT, HOST_RULE_ID_MAX_LEN, HOST_RULE_LIST_MAX,
     HOST_RULE_REGEX_DFA_LIMIT, HOST_RULE_REGEX_SIZE_LIMIT, HOST_RULE_WINDOW_MAX_NS, HostRule,

@@ -221,6 +221,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `lsm-bpf-load-guard` | 157, 158 | none | 6.18 | datapath | Loaded by the warden, as root and without a token, before it hands the token over: every load made through a BPF token passes only signed against the warden's keyring. 157 has an unsigned token load refused with a permission error and a signed one loaded where the BPF LSM is active and the kernel verifies signatures, the posture reading enforced while it holds, and with the warden given no guard object the same signed loads passing and the posture saying verified but not enforced, naming the missing condition. 158 reads the guard attached and the posture enforced on a kernel booted with lockdown=confidentiality, where the agent's own programs that read kernel memory are refused |
 | `lsm-exec-digest` | 154 | none | 6.18 | datapath | The executable's SHA-256 taken from IMA's hash at bprm_committed_creds and kept against device and inode, dropped at file_open for writing and at path_truncate: 154 reads the process table's digest against sha256sum, a second exec answered from the entry and an append dropping it. Needs the BPF LSM and IMA active at boot; the suite skips where either is not |
 | `lsm-exec-network` | 91 | none | 6.18 | datapath | Only the executables in the set reach the network, at socket_create and socket_connect: observe reports by pid and inode, enforce refuses with a permission error, the agent's own sockets and the listed binary pass. Needs the BPF LSM active at boot (lsm=bpf), which the agent VM's boot line sets |
+| `lsm-host-refuse` | 171 | none | 6.18 | datapath | Host rules decided in the kernel at bprm_check_security, socket_connect, socket_bind and path_chroot: 171 writes one rule per hook, reads the act counted and let through in shadow, refused with a permission error in enforce, and the agent's own acts never refused. Needs the BPF LSM active at boot (lsm=bpf); where it is not, the raw sys_enter tracepoint reports connect, bind and chroot and never refuses them, and the suite skips the enforce tests |
 | `lsm-tamper-guard` | 162, ebpfsentinel-enterprise/62 | none | 6.18 | datapath | Refuses the signals, ptrace and writes that would end or alter a protected agent. 162 asserts the refusal from the refused side on a lane claiming tamper-guard (one running a build that arms it, EBPFSENTINEL_AGENT_BIN, with its signed stop as EBPFSENTINEL_AGENT_STOP_HOOK): SIGTERM and SIGKILL from root fail with EPERM and the agent keeps answering, opening its /proc/<pid>/mem fails with EPERM, and the signal is alerted as tamper-signal-refused under tamper_protection; every other lane asserts the community agent reports it unarmed. ebpfsentinel-enterprise/tests/integration/suites/62-enterprise-signed-stop.bats asserts a signed stop ends the agent. Needs the BPF LSM active at boot (lsm=bpf) |
 | `lsm-write-refusal` | 83 | none | 6.18 | datapath | A writer's write-opens and truncations under a watched directory refused past a count inside a window, nothing refused once the agent is gone, and in shadow nothing refused or raised while the reading counts it by workload. Needs the BPF LSM active at boot (lsm=bpf); the suite skips where it is not |
 | `tc-conntrack` | 18, 24, 47, 67, 77 | 3vm | 6.18 | datapath | Connection tracking; kernel-CT kill via kill_flow_via_xdp_ct/skb_ct asserted in 47; refused by name, with the module and the command loading it, when nf_conntrack is unloaded in 77 |
@@ -348,7 +349,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `workload` | 67, 70, 92, 95, 149 | none | 6.18 | datapath | The workload block naming the process, cgroup and container behind a flow; 70 asserts rules decided on its ancestry, 92 on its executable, unit and cgroup, 95 the processes allowed to resolve and the resolvers every process may use, 149 the label a cgroup directory carries |
 | `zone` | 31 | 2vm | 6.18 | datapath | Zone-based policy |
 
-#### Capabilities above the floor (23)
+#### Capabilities above the floor (24)
 
 | Feature | Suites | Topology | Kernel | Profile | Notes |
 |---|---|---|---|---|---|
@@ -360,6 +361,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `dlp_whole_record` | 150 | none | 6.18 | datapath | A secret 12,000 bytes into one SSL_write raises an alert where the probes read the whole record; skipped where the kernel leaves them on the bounded copy, which the route and the start-up log both name |
 | `executable_digest` | 154 | none | 6.18 | datapath | 154 reads the capability active where the BPF LSM and IMA run, then the process table's digest of a started binary against sha256sum, a second exec answered from the kept entry and an append dropping it; skipped where either LSM is missing at boot |
 | `file_kfuncs` | 77 | none | 6.18 | datapath | Probed and reported in 77 |
+| `host_refuse` | 171 | none | 6.18 | datapath | A host rule refused at bprm_check_security, socket_connect, socket_bind and path_chroot with EPERM in 171, counted and let through in shadow, the agent's own connect never refused; the enforce half skips where the BPF LSM is not active |
 | `ima_executables` | 170 | none | 6.18 | nightly | the capability's state against the warden's executable in the IMA list a quote pages out, in 170 |
 | `immediate_signal` | 82 | none | 6.18 | datapath | A run spinning without a syscall after its writes killed at once; skipped where the kernel signals at the next syscall only |
 | `kprobe_session` | 86 | none | 6.18 | datapath | No shipped program rests on it yet, so the report in 86 is all there is to assert |
@@ -376,7 +378,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `write_refusal` | 83, 84, 100 | none | 6.18 | datapath | At the LSM hook in 83 and through the fanotify permission group in 84; in 100 the ordinary workloads writing under a counted directory at the shipped threshold, and a package upgrade by the expected writer under a held one, refuse nothing |
 | `xdp_pull_data` | 86, 153 | none | 6.18 | datapath | 153 reads it active, attaches the firewall in driver mode on a 9000-byte veth and has a jumbo datagram dropped on a refused port and delivered whole elsewhere; a veth keeps the headers in the first buffer, so the pull itself is not made to fire |
 
-#### API operations (157)
+#### API operations (158)
 
 | Operation | Suites |
 |---|---|
@@ -448,9 +450,10 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/flows/export` | 141, 90 |
 | `GET /api/v1/geoip/lookup` | 30 |
 | `GET /api/v1/geoip/status` | 30 |
-| `GET /api/v1/host-rules` | 135, 78 |
+| `GET /api/v1/host-rules` | 135, 171, 78 |
 | `GET /api/v1/host-rules/intents` | 78 |
 | `GET /api/v1/host-rules/mass-encryption` | 100, 104, 81 |
+| `GET /api/v1/host-rules/refusals` | 171 |
 | `GET /api/v1/host-rules/write-refusal` | 83, 84 |
 | `GET /api/v1/ids/rules` | 102, 12, 16, 55, 59 |
 | `GET /api/v1/ids/status` | 12, 16, 33 |

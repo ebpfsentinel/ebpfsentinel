@@ -25,25 +25,40 @@
 //! counted per workload in a reading, and putting it in force is decided on
 //! that reading.
 //!
+//! A rule decided in the kernel - one that refuses, or one naming an
+//! intention only the refusal program reports - is compiled into the
+//! refusal program's map when that program is attached, and its matches come
+//! back here as records rather than as events to evaluate. Where the BPF LSM
+//! decides, those rules are skipped on the events the table hands in, so an
+//! act is never counted twice. Where only the fallback tracepoint is
+//! attached, an act is reported once it is made and a refusing rule stops
+//! the process after it when `response.kill_process` is enabled.
+//!
 //! Only the intentions in [`FED_INTENTS`] reach this service in this build.
 //! A rule naming another one loads, and the API says it is not applicable
 //! here rather than letting it sit silent.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 
 use domain::alert::entity::Alert;
+use domain::common::entity::DomainMode;
+use domain::common::error::DomainError;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::firewall::entity::RuleMode;
 use domain::hostrule::{
-    FieldValue, HostRuleException, HostRuleSet, HostRuleState, HostShadowBook, HostShadowReading,
-    Intent, IntentEvent, PromotionRefused, Subject,
+    FieldValue, HostRefusalRecord, HostRule, HostRuleException, HostRuleSet, HostRuleState,
+    HostShadowBook, HostShadowReading, Intent, IntentEvent, PromotionRefused, RefuseHook, Subject,
 };
 use domain::process::engine::Lineage;
 use domain::process::entity::{ProcessEntry, ProcessKey};
 use domain::workload::entity::{Workload, WorkloadSource};
+use ports::secondary::host_refusal_port::{HostRefusalPort, HostRefusalRoute};
+use ports::secondary::metrics_port::AlertMetrics;
 use ports::secondary::process_facts_port::ProcessFactsReader;
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -63,6 +78,8 @@ pub const FED_INTENTS: &[Intent] = &[
     Intent::FileIntegrityBreaks,
     Intent::PortHidden,
     Intent::ProcessHidden,
+    Intent::ProcessChroots,
+    Intent::CryptoSocketBinds,
 ];
 
 /// Why an intention outside [`FED_INTENTS`] is not applicable.
@@ -85,6 +102,18 @@ pub struct HostRuleMemory {
     pub counting_refused: u64,
 }
 
+/// What one rule decided in the kernel has done since the agent started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HostRefusalCounts {
+    /// Acts the kernel refused.
+    pub refused: u64,
+    /// Acts the rule would have refused: in shadow, or reported by the
+    /// fallback, which refuses nothing.
+    pub would_have: u64,
+    /// Alerts of the rule lost to a full alert queue.
+    pub lost: u64,
+}
+
 /// The host rules and where their alerts go.
 pub struct HostRuleService {
     rules: ArcSwap<HostRuleSet>,
@@ -96,6 +125,10 @@ pub struct HostRuleService {
     matched: AtomicU64,
     dropped: AtomicU64,
     exempted: AtomicU64,
+    refusal: OnceLock<Arc<dyn HostRefusalPort>>,
+    kill_fallback: bool,
+    metrics: Option<Arc<dyn AlertMetrics>>,
+    refusals: Mutex<HashMap<String, HostRefusalCounts>>,
 }
 
 impl HostRuleService {
@@ -111,6 +144,112 @@ impl HostRuleService {
             matched: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             exempted: AtomicU64::new(0),
+            refusal: OnceLock::new(),
+            kill_fallback: false,
+            metrics: None,
+            refusals: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Stop the process behind an act a refusing rule matched where the
+    /// kernel could not refuse it, which `response.kill_process.enabled`
+    /// allows.
+    #[must_use]
+    pub fn with_kill_fallback(mut self, enabled: bool) -> Self {
+        self.kill_fallback = enabled;
+        self
+    }
+
+    /// Count what the rules decided in the kernel did on `metrics`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<dyn AlertMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Hand the rules decided in the kernel to `port`, each in the mode in
+    /// force now, and keep it for every later change. Returns the paths that
+    /// did not resolve.
+    ///
+    /// # Errors
+    ///
+    /// A port already attached, or the first write the kernel refused.
+    pub fn attach_refusal(
+        &self,
+        port: Arc<dyn HostRefusalPort>,
+    ) -> Result<Vec<String>, DomainError> {
+        if self.refusal.get().is_some() {
+            return Err(already_attached());
+        }
+        // A replacement takes the state's lock first, so none lands between
+        // the plan written here and the port it then reaches.
+        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let missing = {
+            let rules = self.rules.load();
+            let book = self.book();
+            port.apply(rules.refusals(), &enforced(&rules, &book))?
+        };
+        self.refusal.set(port).map_err(|_| already_attached())?;
+        Ok(missing)
+    }
+
+    /// Which mechanism decides the rules compiled for the kernel.
+    #[must_use]
+    pub fn refusal_route(&self) -> HostRefusalRoute {
+        self.refusal
+            .get()
+            .map_or(HostRefusalRoute::None, |port| port.route())
+    }
+
+    /// Whether the refusal program reports the acts of `intent`, so an
+    /// event of it handed in here skips the rules decided there: the BPF LSM
+    /// hears every hook, the `sys_enter` fallback every one but the exec,
+    /// which the process table reports.
+    fn kernel_hears(&self, intent: Intent) -> bool {
+        match self.refusal_route() {
+            HostRefusalRoute::Lsm => true,
+            HostRefusalRoute::Tracepoint => {
+                RefuseHook::for_intent(intent).is_some_and(|hook| hook != RefuseHook::Exec)
+            }
+            HostRefusalRoute::None => false,
+        }
+    }
+
+    /// Whether a refusing rule in force stops the process after the act
+    /// where the kernel cannot refuse it.
+    #[must_use]
+    pub fn kill_fallback(&self) -> bool {
+        self.kill_fallback
+    }
+
+    /// What each rule decided in the kernel has done, in slot order.
+    #[must_use]
+    pub fn refusal_counts(&self) -> Vec<(String, HostRefusalCounts)> {
+        let rules = self.rules.load();
+        let counts = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        rules
+            .refusals()
+            .rules()
+            .iter()
+            .map(|r| (r.id.clone(), counts.get(&r.id).copied().unwrap_or_default()))
+            .collect()
+    }
+
+    fn count_refusal(&self, id: &str, outcome: Outcome) {
+        let mut counts = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = counts.entry(id.to_string()).or_default();
+        match outcome {
+            Outcome::Refused => held.refused += 1,
+            Outcome::WouldHave => held.would_have += 1,
+            Outcome::Lost => held.lost += 1,
+        }
+        drop(counts);
+        if let Some(metrics) = &self.metrics {
+            match outcome {
+                Outcome::Refused => metrics.record_host_refusal(id, "refused"),
+                Outcome::WouldHave => metrics.record_host_refusal(id, "would_have"),
+                Outcome::Lost => {}
+            }
         }
     }
 
@@ -141,6 +280,24 @@ impl HostRuleService {
         let mut book = self.book();
         *book = book.renewed(&previous, &next, now_ns());
         *state = HostRuleState::default();
+        if let Some(port) = self.refusal.get() {
+            match port.apply(next.refusals(), &enforced(&next, &book)) {
+                Ok(missing) => {
+                    for entry in &missing {
+                        warn!("host refusal: {entry}, left out until it exists");
+                    }
+                }
+                Err(e) => warn!(
+                    error = %e,
+                    "host refusal: the kernel rules could not be replaced, the previous ones stay"
+                ),
+            }
+        }
+        drop(book);
+        self.refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| next.refusals().by_id(id).is_some());
     }
 
     /// Leave the workloads `exceptions` select alone from now on, in place
@@ -213,8 +370,19 @@ impl HostRuleService {
     ) -> Result<(u64, HostShadowReading), PromotionRefused> {
         let mut book = self.book();
         let since_ns = book.since_ns();
-        book.promote(id, seen_since_ns)
-            .map(|reading| (since_ns, reading))
+        let reading = book.promote(id, seen_since_ns)?;
+        if let Some(port) = self.refusal.get()
+            && let Some(rule) = self.rules.load().refusals().by_id(id)
+            && rule.refuse
+            && let Err(e) = port.set_enforce(rule, true)
+        {
+            warn!(
+                rule = id,
+                error = %e,
+                "host refusal: the rule is in force and the kernel still only counts it"
+            );
+        }
+        Ok((since_ns, reading))
     }
 
     /// What `id` would have done since the readings started, `None` for a
@@ -284,6 +452,131 @@ impl HostRuleService {
         self.evaluate(event, None, at_ns);
     }
 
+    /// A process the table now holds, with its workload resolved: its
+    /// cgroup is handed to the kernel for every rule decided there whose
+    /// workload selector it matches.
+    pub fn learn_workload(&self, entry: &ProcessEntry) {
+        let Some(port) = self.refusal.get() else {
+            return;
+        };
+        if entry.cgroup_id == 0 {
+            return;
+        }
+        let rules = self.rules.load();
+        let narrowed = rules.refusals().rules().iter().filter(|r| r.narrowed);
+        let mut resolved = None;
+        for kernel in narrowed {
+            let Some(rule) = rules.rules().iter().find(|r| r.id() == kernel.id) else {
+                continue;
+            };
+            let resolved = resolved.get_or_insert_with(|| workload_of(entry));
+            let facts = resolved.facts();
+            if rule
+                .spec
+                .workload
+                .as_ref()
+                .is_some_and(|selector| selector.matches(&facts))
+                && let Err(e) = port.learn_cgroup(kernel.slot, entry.cgroup_id)
+            {
+                warn!(
+                    rule = kernel.id.as_str(),
+                    cgroup = entry.cgroup_id,
+                    error = %e,
+                    "host refusal: a workload's cgroup could not be handed to the kernel"
+                );
+            }
+        }
+    }
+
+    /// An act a rule decided in the kernel matched, with the process behind
+    /// it where the table holds it.
+    pub fn record_refusal(
+        &self,
+        record: &HostRefusalRecord,
+        process: Option<(&ProcessEntry, &Lineage)>,
+    ) {
+        let rules = self.rules.load_full();
+        let Some(kernel) = rules.refusals().by_slot(record.slot) else {
+            return;
+        };
+        let Some(rule) = rules.rules().iter().find(|r| r.id() == kernel.id) else {
+            return;
+        };
+        self.matched.fetch_add(1, Ordering::Relaxed);
+        if record.refused {
+            self.count_refusal(rule.id(), Outcome::Refused);
+        }
+        let event = record.event();
+        let resolved = process.map_or_else(ResolvedWorkload::default, |(entry, lineage)| {
+            workload_of(entry).with_ancestry(lineage)
+        });
+        let facts = resolved.facts();
+        // An act the kernel refused is reported whatever an exception says:
+        // the exception decides what a match does, and this one is done.
+        if !record.refused
+            && self
+                .exceptions
+                .load()
+                .iter()
+                .any(|exception| exception.silences(rule.id(), &facts))
+        {
+            self.exempted.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if !record.refused {
+            if rule.refuses() {
+                self.count_refusal(rule.id(), Outcome::WouldHave);
+            }
+            let hit = facts.container_id.or(facts.cgroup).or(facts.unit);
+            let mut book = self.book();
+            match book.mode(rule.id()) {
+                None => return,
+                Some(RuleMode::Shadow) => {
+                    book.record(rule.id(), hit);
+                    return;
+                }
+                Some(RuleMode::Enforce) => {}
+            }
+        }
+        let stop = !record.refused
+            && (rule.kills() || (rule.refuses() && record.after_the_act && self.kill_fallback));
+        self.send(rule, &event, process, stop, record.refused, record.at_ns);
+    }
+
+    fn send(
+        &self,
+        rule: &HostRule,
+        event: &IntentEvent,
+        process: Option<(&ProcessEntry, &Lineage)>,
+        stop: bool,
+        refused: bool,
+        at_ns: u64,
+    ) {
+        let workload = process.and_then(|(entry, lineage)| {
+            Workload::new(entry.pid, WorkloadSource::Process)
+                .map(|w| w.with_process(entry).with_lineage(lineage))
+        });
+        let mut alert = Alert::from_host_rule(rule, event, workload, at_ns);
+        if refused {
+            alert.action = DomainMode::Block;
+        }
+        let sent = self.alerts.try_send(AlertEvent::ProcessDetection {
+            alert: Box::new(alert),
+            kill_process: stop && process.is_some(),
+        });
+        if sent.is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            if rule.decided_in_kernel() {
+                self.count_refusal(rule.id(), Outcome::Lost);
+            }
+            warn!(
+                rule = rule.id(),
+                pid = process.map_or(0, |(entry, _)| entry.pid),
+                "host rule matched and the alert queue is full: the alert is lost"
+            );
+        }
+    }
+
     fn starts_event(&self, entry: &ProcessEntry, parent: Option<&ProcessEntry>) -> IntentEvent {
         let mut event = with_process(IntentEvent::new(Intent::ProcessStarts), entry);
         if let Some(line) = &entry.command_line {
@@ -343,7 +636,11 @@ impl HostRuleService {
         let fired = rules.evaluate(&mut state, event, Some(&facts), &subject, at_ns);
         drop(state);
         let exceptions = self.exceptions.load();
+        let kernel_hears = self.kernel_hears(event.intent());
         for rule in fired {
+            if kernel_hears && rule.decided_in_kernel() {
+                continue;
+            }
             self.matched.fetch_add(1, Ordering::Relaxed);
             if exceptions
                 .iter()
@@ -351,6 +648,12 @@ impl HostRuleService {
             {
                 self.exempted.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            // Heard here, the act was made: a refusing rule would have
+            // refused it, and in force stops the process after it where the
+            // configuration allows.
+            if rule.refuses() {
+                self.count_refusal(rule.id(), Outcome::WouldHave);
             }
             let hit = facts.container_id.or(facts.cgroup).or(facts.unit);
             {
@@ -367,25 +670,33 @@ impl HostRuleService {
                     Some(RuleMode::Enforce) => {}
                 }
             }
-            let workload = process.and_then(|(entry, lineage)| {
-                Workload::new(entry.pid, WorkloadSource::Process)
-                    .map(|w| w.with_process(entry).with_lineage(lineage))
-            });
-            let alert = Alert::from_host_rule(rule, event, workload, at_ns);
-            let sent = self.alerts.try_send(AlertEvent::ProcessDetection {
-                alert: Box::new(alert),
-                kill_process: rule.kills() && process.is_some(),
-            });
-            if sent.is_err() {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    rule = rule.id(),
-                    pid = process.map_or(0, |(entry, _)| entry.pid),
-                    "host rule matched and the alert queue is full: the alert is lost"
-                );
-            }
+            let stop = rule.kills() || (rule.refuses() && self.kill_fallback);
+            self.send(rule, event, process, stop, false, at_ns);
         }
     }
+}
+
+fn already_attached() -> DomainError {
+    DomainError::EngineError("the refusal program is already attached".to_string())
+}
+
+/// What a match of a rule decided in the kernel came to.
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    Refused,
+    WouldHave,
+    Lost,
+}
+
+/// The rules of `rules` decided in the kernel that `book` holds in force.
+fn enforced<'a>(rules: &'a HostRuleSet, book: &HostShadowBook) -> Vec<&'a str> {
+    rules
+        .refusals()
+        .rules()
+        .iter()
+        .filter(|r| book.mode(&r.id) == Some(RuleMode::Enforce))
+        .map(|r| r.id.as_str())
+        .collect()
 }
 
 /// Wall clock nanoseconds, where the readings are dated from.
@@ -808,5 +1119,243 @@ mod tests {
         service.record_exit(&entry(1, "/x", 0), &Lineage::default(), 2);
         assert!(take(&mut rx).is_empty());
         assert_eq!(service.counts(), (0, 0));
+    }
+
+    /// A refusal program that records what it was handed.
+    #[derive(Default)]
+    struct Kernel {
+        route: Option<HostRefusalRoute>,
+        applied: Mutex<Vec<(usize, Vec<String>)>>,
+        enforced: Mutex<Vec<(String, bool)>>,
+        learned: Mutex<Vec<(u32, u64)>>,
+    }
+
+    impl Kernel {
+        fn on(route: HostRefusalRoute) -> Arc<Self> {
+            Arc::new(Self {
+                route: Some(route),
+                ..Self::default()
+            })
+        }
+    }
+
+    impl HostRefusalPort for Kernel {
+        fn route(&self) -> HostRefusalRoute {
+            self.route.unwrap_or(HostRefusalRoute::None)
+        }
+        fn apply(
+            &self,
+            plan: &domain::hostrule::HostRefusalPlan,
+            enforced: &[&str],
+        ) -> Result<Vec<String>, DomainError> {
+            self.applied.lock().unwrap().push((
+                plan.rules().len(),
+                enforced.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            Ok(Vec::new())
+        }
+        fn set_enforce(
+            &self,
+            rule: &domain::hostrule::KernelRule,
+            enforce: bool,
+        ) -> Result<(), DomainError> {
+            self.enforced
+                .lock()
+                .unwrap()
+                .push((rule.id.clone(), enforce));
+            Ok(())
+        }
+        fn learn_cgroup(&self, slot: u32, cgroup_id: u64) -> Result<(), DomainError> {
+            self.learned.lock().unwrap().push((slot, cgroup_id));
+            Ok(())
+        }
+    }
+
+    fn refusal(slot: u32, refused: bool, after_the_act: bool) -> HostRefusalRecord {
+        HostRefusalRecord {
+            at_ns: 9,
+            slot,
+            hook: domain::hostrule::RefuseHook::Chroot,
+            refused,
+            after_the_act,
+            pid: 30,
+            tgid: 30,
+            uid: 0,
+            cgroup_id: 0,
+            subject: Some("/usr/bin/unshare".to_string()),
+            act: domain::hostrule::RefusalAct::Chroot {
+                path: Some("/tmp/root".to_string()),
+            },
+        }
+    }
+
+    const CHROOT_RULES: &str = r#"[
+        {"id":"no-chroot","mode":"shadow","then":["refuse"],
+         "when":{"process.chroots":{"exe":"/usr/bin/unshare"}}},
+        {"id":"chroot-seen","when":{"process.chroots":{"uid":[1000]}}}]"#;
+
+    #[test]
+    fn attaching_hands_every_kernel_rule_in_the_mode_in_force() {
+        let (tx, _rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(CHROOT_RULES), tx);
+        assert_eq!(service.refusal_route(), HostRefusalRoute::None);
+        let kernel = Kernel::on(HostRefusalRoute::Lsm);
+        service
+            .attach_refusal(Arc::clone(&kernel) as Arc<dyn HostRefusalPort>)
+            .unwrap();
+        assert_eq!(service.refusal_route(), HostRefusalRoute::Lsm);
+        assert_eq!(
+            *kernel.applied.lock().unwrap(),
+            vec![(2, vec!["chroot-seen".to_string()])]
+        );
+        assert!(
+            service
+                .attach_refusal(Kernel::on(HostRefusalRoute::Lsm) as Arc<dyn HostRefusalPort>)
+                .is_err(),
+            "one program, attached once"
+        );
+    }
+
+    #[test]
+    fn a_shadow_refusal_counts_what_it_would_have_refused_and_raises_nothing() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(CHROOT_RULES), tx);
+        service
+            .attach_refusal(Kernel::on(HostRefusalRoute::Lsm) as Arc<dyn HostRefusalPort>)
+            .unwrap();
+        service.record_refusal(&refusal(1, false, false), None);
+        assert!(take(&mut rx).is_empty());
+        let counts = service.refusal_counts();
+        assert_eq!(counts[0].0, "no-chroot");
+        assert_eq!(counts[0].1.would_have, 1);
+        assert_eq!(counts[0].1.refused, 0);
+        assert_eq!(service.reading("no-chroot").map(|r| r.events), Some(1));
+    }
+
+    #[test]
+    fn a_promoted_refusal_flips_the_kernel_and_a_refused_act_alerts_as_blocked() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(CHROOT_RULES), tx);
+        let kernel = Kernel::on(HostRefusalRoute::Lsm);
+        service
+            .attach_refusal(Arc::clone(&kernel) as Arc<dyn HostRefusalPort>)
+            .unwrap();
+        let since = service.shadow_since_ns();
+        service.promote("no-chroot", since).unwrap();
+        assert_eq!(
+            *kernel.enforced.lock().unwrap(),
+            vec![("no-chroot".to_string(), true)]
+        );
+        service.record_refusal(&refusal(1, true, false), None);
+        let alerts = take(&mut rx);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].0.rule_id.0, "no-chroot");
+        assert_eq!(alerts[0].0.action, DomainMode::Block);
+        assert!(!alerts[0].1, "a refused act leaves nothing to stop");
+        assert_eq!(service.refusal_counts()[0].1.refused, 1);
+    }
+
+    #[test]
+    fn the_fallback_stops_the_process_after_the_act_only_where_allowed() {
+        let rules_in_force = r#"[{"id":"no-chroot","then":["refuse"],
+            "when":{"process.chroots":{"exe":"/usr/bin/unshare"}}}]"#;
+        let caller = entry(30, "/usr/bin/unshare", 0);
+        for (allowed, stops) in [(true, true), (false, false)] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let service =
+                HostRuleService::new(rules(rules_in_force), tx).with_kill_fallback(allowed);
+            service
+                .attach_refusal(
+                    Kernel::on(HostRefusalRoute::Tracepoint) as Arc<dyn HostRefusalPort>
+                )
+                .unwrap();
+            service.record_refusal(
+                &refusal(1, false, true),
+                Some((&caller, &Lineage::default())),
+            );
+            let alerts = take(&mut rx);
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].1, stops);
+            assert_eq!(alerts[0].0.action, DomainMode::Alert);
+            assert_eq!(service.refusal_counts()[0].1.would_have, 1);
+        }
+    }
+
+    #[test]
+    fn where_the_lsm_decides_an_exec_rule_is_not_counted_twice() {
+        let set = r#"[{"id":"no-tmp","then":["refuse"],
+            "when":{"process.starts":{"exe":"/tmp/x"}}}]"#;
+        let (tx, mut rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(set), tx).with_kill_fallback(true);
+        service.record_exec(&entry(40, "/tmp/x", 0), &Lineage::default(), 1);
+        let alerts = take(&mut rx);
+        assert_eq!(alerts.len(), 1, "no program attached: user space decides");
+        assert!(alerts[0].1, "and stops the process after the act");
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(set), tx);
+        service
+            .attach_refusal(Kernel::on(HostRefusalRoute::Lsm) as Arc<dyn HostRefusalPort>)
+            .unwrap();
+        service.record_exec(&entry(41, "/tmp/x", 0), &Lineage::default(), 2);
+        assert!(take(&mut rx).is_empty(), "the kernel reports it instead");
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(set), tx);
+        service
+            .attach_refusal(Kernel::on(HostRefusalRoute::Tracepoint) as Arc<dyn HostRefusalPort>)
+            .unwrap();
+        service.record_exec(&entry(42, "/tmp/x", 0), &Lineage::default(), 3);
+        assert_eq!(
+            take(&mut rx).len(),
+            1,
+            "the fallback hears no exec, so the table's report is the one"
+        );
+    }
+
+    #[test]
+    fn a_narrowed_rule_learns_the_cgroups_of_its_workload() {
+        let set = r#"[{"id":"web-no-chroot","then":["refuse"],
+            "workload":{"cgroup":"/kubepods/web"},
+            "when":{"process.chroots":{}}}]"#;
+        let (tx, _rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(set), tx);
+        let kernel = Kernel::on(HostRefusalRoute::Lsm);
+        service
+            .attach_refusal(Arc::clone(&kernel) as Arc<dyn HostRefusalPort>)
+            .unwrap();
+        let mut host = entry(50, "/bin/sh", 0);
+        host.cgroup_id = 77;
+        service.learn_workload(&host);
+        assert!(kernel.learned.lock().unwrap().is_empty());
+        let mut web = entry(51, "/bin/sh", 0);
+        web.cgroup_id = 88;
+        web.container = Some(ContainerContext::new(ContainerInfo::Container {
+            container_id: "web".to_string(),
+            runtime: ContainerRuntime::Containerd,
+            cgroup_path: "/kubepods/web".to_string(),
+            pid: 51,
+        }));
+        service.learn_workload(&web);
+        assert_eq!(*kernel.learned.lock().unwrap(), vec![(1, 88)]);
+    }
+
+    #[test]
+    fn a_replaced_set_rewrites_the_kernel_rules_and_forgets_gone_counts() {
+        let (tx, _rx) = mpsc::channel(4);
+        let service = HostRuleService::new(rules(CHROOT_RULES), tx);
+        let kernel = Kernel::on(HostRefusalRoute::Lsm);
+        service
+            .attach_refusal(Arc::clone(&kernel) as Arc<dyn HostRefusalPort>)
+            .unwrap();
+        service.record_refusal(&refusal(1, false, false), None);
+        service.replace(rules(
+            r#"[{"id":"chroot-seen","when":{"process.chroots":{"uid":[1000]}}}]"#,
+        ));
+        assert_eq!(kernel.applied.lock().unwrap().len(), 2);
+        assert_eq!(kernel.applied.lock().unwrap()[1].0, 1);
+        let counts = service.refusal_counts();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].0, "chroot-seen");
     }
 }

@@ -180,6 +180,14 @@ pub struct RuleIdLabels {
     pub rule_id: String,
 }
 
+/// A host rule decided in the kernel, and what became of one of its
+/// matches: `refused`, or `would_have` for a rule in shadow.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct HostRefusalLabels {
+    pub rule: String,
+    pub outcome: String,
+}
+
 /// A workload firewall rule and whether it is carrying its refusals out.
 ///
 /// The mode is a label rather than two counter families because a rule moves
@@ -490,6 +498,9 @@ pub struct AgentMetrics {
     /// and a security figure that loses it reads as a rule that stopped
     /// matching.
     pub workload_denials_total: Family<WorkloadRuleLabels, Counter>,
+    /// Acts a host rule refused in the kernel, or would have refused in
+    /// shadow, by rule and outcome.
+    pub host_refusals_total: Family<HostRefusalLabels, Counter>,
     /// Bytes the kernel counted leaving cgroups each per-workload shaping
     /// rule holds to a rate, summed over the rule's cgroups.
     pub cgroup_shaping_bytes_total: Family<RuleIdLabels, Counter>,
@@ -898,6 +909,13 @@ impl AgentMetrics {
             "workload_denials",
             "Socket operations refused by each workload firewall rule, by rule_id and mode",
             workload_denials_total.clone(),
+        );
+
+        let host_refusals_total = Family::<HostRefusalLabels, Counter>::default();
+        registry.register(
+            "host_refusals",
+            "Acts a host rule refused in the kernel, or would have refused in shadow, by rule and outcome",
+            host_refusals_total.clone(),
         );
 
         let cgroup_shaping_bytes_total = Family::<RuleIdLabels, Counter>::default();
@@ -1531,6 +1549,7 @@ impl AgentMetrics {
             auto_responses_total,
             alerts_by_rule_total,
             workload_denials_total,
+            host_refusals_total,
             cgroup_shaping_bytes_total,
             cgroup_shaping_dropped_horizon_total,
             cgroup_shaping_achieved_bps,
@@ -2014,6 +2033,15 @@ impl AlertMetrics for AgentMetrics {
                 mode: if enforced { "enforce" } else { "observe" }.to_string(),
             })
             .inc_by(count);
+    }
+
+    fn record_host_refusal(&self, rule: &str, outcome: &str) {
+        self.host_refusals_total
+            .get_or_create(&HostRefusalLabels {
+                rule: rule.to_string(),
+                outcome: outcome.to_string(),
+            })
+            .inc();
     }
 
     fn record_flows_exported(&self, sink: &str, count: u64) {
@@ -3331,6 +3359,7 @@ mod tests {
         ("flows_dropped", "counter"),
         ("flows_exported", "counter"),
         ("geoip_lookups", "counter"),
+        ("host_refusals", "counter"),
         ("ids_ct_dying", "counter"),
         ("ids_domain_matches", "counter"),
         ("ips_blacklist_size", "gauge"),
@@ -3558,6 +3587,7 @@ mod tests {
             })
             .inc();
         m.record_workload_denials("workload-001", true, 1);
+        m.record_host_refusal("no-chroot", "would_have");
         m.record_cgroup_shaping("batch", 1_500, 1);
         m.set_cgroup_shaping_achieved("batch", 8_000_000);
         m.set_learning_edges(3);

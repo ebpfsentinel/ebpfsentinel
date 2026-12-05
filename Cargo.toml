@@ -50,6 +50,7 @@ exclude = [
     "crates/ebpf-programs/lsm-bpf-load-guard",
     "crates/ebpf-programs/lsm-tamper-guard",
     "crates/ebpf-programs/lsm-write-refusal",
+    "crates/ebpf-programs/lsm-host-refuse",
 ]
 
 [workspace.package]

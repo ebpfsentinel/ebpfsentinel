@@ -305,6 +305,20 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (6, "event_lost"),
             (7, "expected"),
         ],
+        // Every act a host rule decided in the kernel was asked about, by a
+        // task other than the agent and the warden, then what the rules
+        // said: `refused` in enforce, `would_refuse` in shadow, `matched` by
+        // a rule that alerts only. `event_lost` is a record the ring had no
+        // room for and `unreadable` an act whose caller could not be read,
+        // decided on the rules naming no caller.
+        "HOST_REFUSE_METRICS" => &[
+            (0, "checked"),
+            (1, "refused"),
+            (2, "would_refuse"),
+            (3, "matched"),
+            (4, "event_lost"),
+            (5, "unreadable"),
+        ],
         // Every descriptor asked for on one of the agent's own maps or
         // links that the guard decided, then the refusals: a writable map
         // descriptor, or a link descriptor, asked for by another task.
@@ -736,6 +750,10 @@ mod tests {
         (
             "WRITE_REFUSAL_METRICS",
             ebpf_common::write_refusal::WRITE_REFUSAL_METRIC_COUNT,
+        ),
+        (
+            "HOST_REFUSE_METRICS",
+            ebpf_common::host_refuse::HOST_REFUSE_METRIC_COUNT,
         ),
         (
             "BPF_GUARD_METRICS",

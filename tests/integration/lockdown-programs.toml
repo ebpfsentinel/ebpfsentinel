@@ -258,6 +258,14 @@ asked = false
 loses = "writes refused in the kernel to protected paths"
 
 [[program]]
+name = "lsm-host-refuse"
+verdict = "refused"
+because = "bpf_probe_read_kernel on the task, the file, the socket and the path, and current_pid_tgid"
+status = "lsm-host-refuse"
+asked = false
+loses = "host rules refused in the kernel: exec, connect, bind, chroot and AF_ALG binds"
+
+[[program]]
 name = "lsm-tamper-guard"
 verdict = "refused"
 because = "bpf_probe_read_kernel and bpf_probe_read_kernel_str on the path, and current_pid_tgid"

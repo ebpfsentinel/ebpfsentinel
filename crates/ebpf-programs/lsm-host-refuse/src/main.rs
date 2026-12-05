@@ -1,0 +1,645 @@
+#![no_std]
+#![no_main]
+
+use aya_ebpf::btf_maps::lpm_trie::Key;
+use aya_ebpf::helpers::generated::{
+    bpf_get_current_cgroup_id, bpf_probe_read_kernel, bpf_probe_read_kernel_str,
+    bpf_probe_read_user, bpf_probe_read_user_str,
+};
+use aya_ebpf::{
+    btf_maps::{Array, HashMap, LpmTrie, PerCpuArray, RingBuf},
+    helpers::{bpf_get_current_task, bpf_get_current_uid_gid, bpf_ktime_get_boot_ns},
+    macros::{btf_map, lsm, raw_tracepoint},
+    programs::{LsmContext, RawTracePointContext},
+};
+use ebpf_common::host_refuse::{
+    HOST_REFUSE_AF_ALG, HOST_REFUSE_AF_INET, HOST_REFUSE_AF_INET6, HOST_REFUSE_ALG_KEY_BITS,
+    HOST_REFUSE_ALG_NAME_BYTES, HOST_REFUSE_ALG_TYPE_BYTES, HOST_REFUSE_CONFIG_SLOT,
+    HOST_REFUSE_EVENTS_RINGBUF_BYTES, HOST_REFUSE_HOOK_ALG_BIND, HOST_REFUSE_HOOK_BIND,
+    HOST_REFUSE_HOOK_CHROOT, HOST_REFUSE_HOOK_CONNECT, HOST_REFUSE_HOOK_EXEC,
+    HOST_REFUSE_IPPROTO_TCP, HOST_REFUSE_IPPROTO_UDP, HOST_REFUSE_MAX_ALGORITHMS,
+    HOST_REFUSE_MAX_CGROUPS, HOST_REFUSE_MAX_KEYS, HOST_REFUSE_MAX_UIDS,
+    HOST_REFUSE_METRIC_CHECKED, HOST_REFUSE_METRIC_COUNT, HOST_REFUSE_METRIC_EVENT_LOST,
+    HOST_REFUSE_METRIC_MATCHED, HOST_REFUSE_METRIC_REFUSED, HOST_REFUSE_METRIC_UNREADABLE,
+    HOST_REFUSE_METRIC_WOULD_REFUSE, HOST_REFUSE_NAME_BYTES, HOST_REFUSE_PROTOCOL_TCP,
+    HOST_REFUSE_PROTOCOL_UDP, HOST_REFUSE_REFUSAL, HOST_REFUSE_SOURCE_LSM,
+    HOST_REFUSE_SOURCE_TRACEPOINT, HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey,
+    HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue,
+};
+use ebpf_helpers::increment_metric;
+
+ebpf_helpers::pidns_view!();
+
+/// The offsets the hooks walk and the thread groups never refused, written
+/// by userspace once it has read the running kernel's BTF.
+#[btf_map]
+static HOST_REFUSE_CONFIG: Array<HostRefuseConfig, 1> = Array::new();
+
+/// The rules, one key per caller executable and object each names.
+#[btf_map]
+static HOST_REFUSE_RULES: HashMap<
+    HostRefuseKey,
+    HostRefuseValue,
+    { HOST_REFUSE_MAX_KEYS as usize },
+> = HashMap::new();
+
+/// The cgroups of the workloads a narrowed rule names, learned by userspace
+/// as their processes start.
+#[btf_map]
+static HOST_REFUSE_CGROUPS: HashMap<HostRefuseCgroupKey, u8, { HOST_REFUSE_MAX_CGROUPS as usize }> =
+    HashMap::new();
+
+/// The algorithm names an `AF_ALG` rule tests, exact or by prefix.
+#[btf_map]
+static HOST_REFUSE_ALGORITHMS: LpmTrie<
+    HostRefuseAlgKey,
+    u8,
+    { HOST_REFUSE_MAX_ALGORITHMS as usize },
+> = LpmTrie::new();
+
+/// One record per match, refused or not.
+#[btf_map]
+static HOST_REFUSE_EVENTS: RingBuf<HostRefuseEvent, { HOST_REFUSE_EVENTS_RINGBUF_BYTES as usize }> =
+    RingBuf::new();
+
+/// The algorithm an `AF_ALG` bind names, read straight into map memory
+/// because the key and the record would not fit the program's stack beside
+/// each other.
+#[repr(C)]
+pub struct AlgScratch {
+    key: Key<HostRefuseAlgKey>,
+    kind: [u8; 16],
+}
+
+#[btf_map]
+static HOST_REFUSE_SCRATCH: PerCpuArray<AlgScratch, 1> = PerCpuArray::new();
+
+/// Per-CPU counters. Index: 0=checked, 1=refused, 2=would_refuse,
+/// 3=matched, 4=event_lost, 5=unreadable.
+#[btf_map]
+static HOST_REFUSE_METRICS: PerCpuArray<u64, { HOST_REFUSE_METRIC_COUNT as usize }> =
+    PerCpuArray::new();
+
+/// `LSM_HOOK(int, 0, bprm_check_security, struct linux_binprm *bprm)`
+#[lsm(hook = "bprm_check_security")]
+pub fn host_refuse_bprm_check(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(1);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let bprm: *const u8 = ctx.arg(0);
+    let Some(file) = read_ptr(bprm, config.bprm_file) else {
+        return 0;
+    };
+    let Some(inode) = read_ptr(file, config.file_inode) else {
+        return 0;
+    };
+    let Some((ino, dev)) = inode_identity(config, inode) else {
+        return 0;
+    };
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_EXEC,
+        object: ino,
+        object_dev: dev,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name: Name::None,
+    };
+    decide(config, &act)
+}
+
+/// `LSM_HOOK(int, 0, socket_connect, struct socket *sock, struct sockaddr *address, int addrlen)`
+#[lsm(hook = "socket_connect")]
+pub fn host_refuse_socket_connect(ctx: LsmContext) -> i32 {
+    socket_hook(&ctx, HOST_REFUSE_HOOK_CONNECT)
+}
+
+/// `LSM_HOOK(int, 0, socket_bind, struct socket *sock, struct sockaddr *address, int addrlen)`
+#[lsm(hook = "socket_bind")]
+pub fn host_refuse_socket_bind(ctx: LsmContext) -> i32 {
+    socket_hook(&ctx, HOST_REFUSE_HOOK_BIND)
+}
+
+/// `LSM_HOOK(int, 0, path_chroot, const struct path *path)`
+#[lsm(hook = "path_chroot")]
+pub fn host_refuse_path_chroot(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(1);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let path: *const u8 = ctx.arg(0);
+    let name = match read_ptr(path, config.path_dentry)
+        .and_then(|dentry| read_ptr(dentry, config.dentry_name))
+    {
+        Some(name) => Name::Kernel(name),
+        None => Name::None,
+    };
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_CHROOT,
+        object: 0,
+        object_dev: 0,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name,
+    };
+    decide(config, &act)
+}
+
+/// Where `bpf` is not in `lsm=`: the raw `sys_enter` tracepoint, filtered to
+/// `connect`, `bind` and `chroot`. It reads the arguments the call is about to
+/// be given and never refuses; userspace acts on the record instead.
+///
+/// `TP_PROTO(struct pt_regs *regs, long id)`
+#[raw_tracepoint(tracepoint = "sys_enter")]
+pub fn host_refuse_sys_enter(ctx: RawTracePointContext) -> i32 {
+    let Some(config) = config() else {
+        return 0;
+    };
+    let regs: u64 = ctx.arg(0);
+    let id: u64 = ctx.arg(1);
+    let id = id as u32;
+    if id != config.nr_connect && id != config.nr_bind && id != config.nr_chroot {
+        return 0;
+    }
+    let regs = regs as *const u8;
+    let Some(arg0) = read_value::<u64>(regs, config.regs_arg0) else {
+        return 0;
+    };
+    if id == config.nr_chroot {
+        let act = Act {
+            hook: HOST_REFUSE_HOOK_CHROOT,
+            object: 0,
+            object_dev: 0,
+            protocol: 0,
+            family: 0,
+            source: HOST_REFUSE_SOURCE_TRACEPOINT,
+            alg: false,
+            name: Name::User(arg0 as *const u8),
+        };
+        decide(config, &act);
+        return 0;
+    }
+    let Some(address) = read_value::<u64>(regs, config.regs_arg1) else {
+        return 0;
+    };
+    let hook = if id == config.nr_connect {
+        HOST_REFUSE_HOOK_CONNECT
+    } else {
+        HOST_REFUSE_HOOK_BIND
+    };
+    if let Some(act) = address_act(
+        address as *const u8,
+        hook,
+        0,
+        HOST_REFUSE_SOURCE_TRACEPOINT,
+        true,
+    ) {
+        decide(config, &act);
+    }
+    0
+}
+
+/// The two socket hooks: the address names the family and the object.
+#[inline(always)]
+fn socket_hook(ctx: &LsmContext, hook: u8) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let sock: *const u8 = ctx.arg(0);
+    let address: *const u8 = ctx.arg(1);
+    let protocol = read_ptr(sock, config.socket_sk)
+        .and_then(|sk| read_value::<u16>(sk, config.sock_protocol))
+        .map_or(0, |p| p as u8);
+    match address_act(address, hook, protocol, HOST_REFUSE_SOURCE_LSM, false) {
+        Some(act) => decide(config, &act),
+        None => 0,
+    }
+}
+
+/// The act a socket address describes, `None` for a family no rule names.
+/// `user` says whether the address is still in the caller's memory.
+#[inline(always)]
+fn address_act(address: *const u8, hook: u8, protocol: u8, source: u8, user: bool) -> Option<Act> {
+    let family: u16 = read_any(address, 0, user)?;
+    if family == HOST_REFUSE_AF_INET || family == HOST_REFUSE_AF_INET6 {
+        let port_be: u16 = read_any(address, 2, user)?;
+        return Some(Act {
+            hook,
+            object: u64::from(u16::from_be(port_be)),
+            object_dev: 0,
+            protocol,
+            family,
+            source,
+            alg: false,
+            name: Name::None,
+        });
+    }
+    if family == HOST_REFUSE_AF_ALG && hook == HOST_REFUSE_HOOK_BIND {
+        let scratch = HOST_REFUSE_SCRATCH.get_ptr_mut(0)?;
+        // sockaddr_alg: salg_type at 2, salg_name at 24.
+        let (kind, name) = unsafe {
+            (
+                (*scratch).kind.as_mut_ptr(),
+                core::ptr::addr_of_mut!((*scratch).key.data.name) as *mut u8,
+            )
+        };
+        read_into(address, 2, kind, HOST_REFUSE_ALG_TYPE_BYTES, user)?;
+        read_into(address, 24, name, HOST_REFUSE_ALG_NAME_BYTES, user)?;
+        let object = unsafe { packed_type(&(*scratch).kind) };
+        return Some(Act {
+            hook: HOST_REFUSE_HOOK_ALG_BIND,
+            object,
+            object_dev: 0,
+            protocol: 0,
+            family,
+            source,
+            alg: true,
+            name: Name::None,
+        });
+    }
+    None
+}
+
+/// The algorithm type as the rule map keys it: its first eight bytes up to
+/// the NUL, and a value no key holds for a longer type.
+#[inline(always)]
+fn packed_type(kind: &[u8; 16]) -> u64 {
+    if kind[8] != 0 {
+        return u64::MAX;
+    }
+    let mut packed = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        if kind[i] == 0 {
+            break;
+        }
+        packed[i] = kind[i];
+        i += 1;
+    }
+    u64::from_le_bytes(packed)
+}
+
+/// Where the name a record carries is read from.
+enum Name {
+    None,
+    /// A NUL-terminated string in kernel memory.
+    Kernel(*const u8),
+    /// A NUL-terminated string in the caller's memory.
+    User(*const u8),
+}
+
+/// One act a hook looks up.
+struct Act {
+    hook: u8,
+    object: u64,
+    object_dev: u32,
+    protocol: u8,
+    family: u16,
+    source: u8,
+    /// The bind names an algorithm, read into `HOST_REFUSE_SCRATCH`.
+    alg: bool,
+    name: Name,
+}
+
+/// The slot, or `None` until userspace has written a complete one.
+#[inline(always)]
+fn config() -> Option<&'static HostRefuseConfig> {
+    match HOST_REFUSE_CONFIG.get(HOST_REFUSE_CONFIG_SLOT) {
+        Some(c) if c.valid != 0 => Some(c),
+        _ => None,
+    }
+}
+
+/// The decision every hook shares: zero to let the act through, the refusal
+/// otherwise. A tracepoint's answer is ignored by the kernel.
+#[inline(always)]
+fn decide(config: &HostRefuseConfig, act: &Act) -> i32 {
+    let tgid = (current_pid_tgid() >> 32) as u32;
+    if tgid == config.agent_tgid || (config.warden_tgid != 0 && tgid == config.warden_tgid) {
+        return 0;
+    }
+    let (subject_ino, subject_dev) = match current_executable(config) {
+        Executable::Kernel => return 0,
+        Executable::File(ino, dev) => (ino, dev),
+        Executable::Unreadable => {
+            increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_UNREADABLE);
+            (0, 0)
+        }
+    };
+    increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_CHECKED);
+    let uid = bpf_get_current_uid_gid() as u32;
+    let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+
+    let Some(value) = lookup(act, subject_ino, subject_dev, uid, cgroup_id) else {
+        return 0;
+    };
+    let refused = value.refuse != 0 && value.enforce != 0 && act.source == HOST_REFUSE_SOURCE_LSM;
+    if refused {
+        increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_REFUSED);
+    } else if value.refuse != 0 {
+        increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_WOULD_REFUSE);
+    } else {
+        increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_MATCHED);
+    }
+    report(&Report {
+        act,
+        slot: value.slot,
+        subject_ino,
+        subject_dev,
+        tgid,
+        uid,
+        cgroup_id,
+        refused,
+    });
+    if refused { HOST_REFUSE_REFUSAL } else { 0 }
+}
+
+/// The value deciding the act: the four keys, most specific first, and the
+/// first whose remaining tests hold.
+#[inline(always)]
+fn lookup(
+    act: &Act,
+    subject_ino: u64,
+    subject_dev: u32,
+    uid: u32,
+    cgroup_id: u64,
+) -> Option<HostRefuseValue> {
+    let mut key = HostRefuseKey {
+        object: act.object,
+        subject_ino,
+        subject_dev,
+        object_dev: act.object_dev,
+        hook: act.hook,
+        _pad: [0; 7],
+    };
+    for step in 0..4u32 {
+        let any_subject = step & 1 == 1;
+        let any_object = step >= 2;
+        if any_subject && subject_ino == 0 {
+            continue;
+        }
+        if any_object && act.object == 0 {
+            continue;
+        }
+        key.subject_ino = if any_subject { 0 } else { subject_ino };
+        key.subject_dev = if any_subject { 0 } else { subject_dev };
+        key.object = if any_object { 0 } else { act.object };
+        key.object_dev = if any_object { 0 } else { act.object_dev };
+        if let Some(value) = unsafe { HOST_REFUSE_RULES.get(&key) } {
+            let value = *value;
+            if holds(&value, act, uid, cgroup_id) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the tests a value carries beyond its key hold for the act.
+#[inline(always)]
+fn holds(value: &HostRefuseValue, act: &Act, uid: u32, cgroup_id: u64) -> bool {
+    if value.cgroup_set != 0 {
+        let key = HostRefuseCgroupKey {
+            cgroup_id,
+            set: value.cgroup_set,
+            _pad: 0,
+        };
+        if unsafe { HOST_REFUSE_CGROUPS.get(&key) }.is_none() {
+            return false;
+        }
+    }
+    if value.uid_op == HOST_REFUSE_UID_IN || value.uid_op == HOST_REFUSE_UID_NOT_IN {
+        let mut listed = false;
+        for i in 0..HOST_REFUSE_MAX_UIDS {
+            if i < value.uid_count as usize && value.uids[i] == uid {
+                listed = true;
+            }
+        }
+        if listed != (value.uid_op == HOST_REFUSE_UID_IN) {
+            return false;
+        }
+    }
+    if value.protocols != 0 {
+        let bit = if act.protocol == HOST_REFUSE_IPPROTO_TCP {
+            HOST_REFUSE_PROTOCOL_TCP
+        } else if act.protocol == HOST_REFUSE_IPPROTO_UDP {
+            HOST_REFUSE_PROTOCOL_UDP
+        } else {
+            0
+        };
+        if value.protocols & bit == 0 {
+            return false;
+        }
+    }
+    if value.alg_check != 0 {
+        if !act.alg {
+            return false;
+        }
+        let Some(scratch) = HOST_REFUSE_SCRATCH.get_ptr_mut(0) else {
+            return false;
+        };
+        let found = unsafe {
+            (*scratch).key.prefix_len = HOST_REFUSE_ALG_KEY_BITS;
+            (*scratch).key.data.entry_be = value.entry.to_be();
+            HOST_REFUSE_ALGORITHMS.get(&(*scratch).key).is_some()
+        };
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+/// What the calling task runs.
+enum Executable {
+    /// A kernel thread, never refused.
+    Kernel,
+    /// The inode and device of the executable's file.
+    File(u64, u32),
+    /// A step could not be read.
+    Unreadable,
+}
+
+/// The executable of the current task, read through `task->mm->exe_file`.
+#[inline(always)]
+fn current_executable(config: &HostRefuseConfig) -> Executable {
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let Some(mm) = read_value::<u64>(task, config.task_mm) else {
+        return Executable::Unreadable;
+    };
+    if mm == 0 {
+        return Executable::Kernel;
+    }
+    let Some(exe) = read_ptr(mm as *const u8, config.mm_exe_file) else {
+        return Executable::Unreadable;
+    };
+    let Some(inode) = read_ptr(exe, config.file_inode) else {
+        return Executable::Unreadable;
+    };
+    match inode_identity(config, inode) {
+        Some((ino, dev)) => Executable::File(ino, dev),
+        None => Executable::Unreadable,
+    }
+}
+
+/// The inode number and device of an inode.
+#[inline(always)]
+fn inode_identity(config: &HostRefuseConfig, inode: *const u8) -> Option<(u64, u32)> {
+    let sb = read_ptr(inode, config.inode_sb)?;
+    let ino: u64 = read_value(inode, config.inode_ino)?;
+    let dev: u32 = read_value(sb, config.sb_dev)?;
+    Some((ino, dev))
+}
+
+/// Read the pointer at `offset` into `base`, refusing a null.
+#[inline(always)]
+fn read_ptr(base: *const u8, offset: u32) -> Option<*const u8> {
+    let value: u64 = read_value(base, offset)?;
+    if value == 0 {
+        return None;
+    }
+    Some(value as *const u8)
+}
+
+#[inline(always)]
+fn read_value<T: Default>(base: *const u8, offset: u32) -> Option<T> {
+    let mut out = T::default();
+    let rc = unsafe {
+        bpf_probe_read_kernel(
+            &raw mut out as *mut core::ffi::c_void,
+            core::mem::size_of::<T>() as u32,
+            base.wrapping_add(offset as usize) as *const core::ffi::c_void,
+        )
+    };
+    if rc < 0 { None } else { Some(out) }
+}
+
+/// Read from kernel or from the caller's memory.
+#[inline(always)]
+fn read_any<T: Default>(base: *const u8, offset: u32, user: bool) -> Option<T> {
+    if !user {
+        return read_value(base, offset);
+    }
+    let mut out = T::default();
+    let rc = unsafe {
+        bpf_probe_read_user(
+            &raw mut out as *mut core::ffi::c_void,
+            core::mem::size_of::<T>() as u32,
+            base.wrapping_add(offset as usize) as *const core::ffi::c_void,
+        )
+    };
+    if rc < 0 { None } else { Some(out) }
+}
+
+/// `len` bytes from kernel or from the caller's memory into `out`.
+#[inline(always)]
+fn read_into(base: *const u8, offset: u32, out: *mut u8, len: usize, user: bool) -> Option<()> {
+    let source = base.wrapping_add(offset as usize) as *const core::ffi::c_void;
+    let destination = out as *mut core::ffi::c_void;
+    let rc = unsafe {
+        if user {
+            bpf_probe_read_user(destination, len as u32, source)
+        } else {
+            bpf_probe_read_kernel(destination, len as u32, source)
+        }
+    };
+    if rc < 0 { None } else { Some(()) }
+}
+
+/// What one record carries beyond the act.
+struct Report<'a> {
+    act: &'a Act,
+    slot: u32,
+    subject_ino: u64,
+    subject_dev: u32,
+    tgid: u32,
+    uid: u32,
+    cgroup_id: u64,
+    refused: bool,
+}
+
+/// Write one record, counting the loss when the ring is full. The decision
+/// is taken whatever happens here.
+#[inline(always)]
+fn report(r: &Report<'_>) {
+    let Some(mut entry) = HOST_REFUSE_EVENTS.reserve(0) else {
+        increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_EVENT_LOST);
+        return;
+    };
+    let event = entry.as_mut_ptr();
+    unsafe {
+        (*event).at_ns = bpf_ktime_get_boot_ns();
+        (*event).cgroup_id = r.cgroup_id;
+        (*event).subject_ino = r.subject_ino;
+        (*event).object = r.act.object;
+        (*event).subject_dev = r.subject_dev;
+        (*event).object_dev = r.act.object_dev;
+        (*event).pid = current_pid_tgid() as u32;
+        (*event).tgid = r.tgid;
+        (*event).uid = r.uid;
+        (*event).slot = r.slot;
+        (*event).hook = r.act.hook;
+        (*event).refused = u8::from(r.refused);
+        (*event).source = r.act.source;
+        (*event).protocol = r.act.protocol;
+        (*event).family = r.act.family;
+        (*event)._pad = 0;
+        (*event).alg_type = [0; 16];
+        (*event).name = [0; HOST_REFUSE_NAME_BYTES];
+    }
+    let name = unsafe { core::ptr::addr_of_mut!((*event).name) } as *mut core::ffi::c_void;
+    if r.act.alg {
+        if let Some(scratch) = HOST_REFUSE_SCRATCH.get_ptr(0) {
+            unsafe {
+                bpf_probe_read_kernel(
+                    core::ptr::addr_of_mut!((*event).alg_type) as *mut core::ffi::c_void,
+                    16,
+                    core::ptr::addr_of!((*scratch).kind) as *const core::ffi::c_void,
+                );
+                bpf_probe_read_kernel(
+                    name,
+                    HOST_REFUSE_ALG_NAME_BYTES as u32,
+                    core::ptr::addr_of!((*scratch).key.data.name) as *const core::ffi::c_void,
+                );
+            }
+        }
+    }
+    match r.act.name {
+        Name::None => {}
+        Name::Kernel(source) => unsafe {
+            bpf_probe_read_kernel_str(
+                name,
+                HOST_REFUSE_NAME_BYTES as u32,
+                source as *const core::ffi::c_void,
+            );
+        },
+        Name::User(source) => unsafe {
+            bpf_probe_read_user_str(
+                name,
+                HOST_REFUSE_NAME_BYTES as u32,
+                source as *const core::ffi::c_void,
+            );
+        },
+    }
+    entry.submit(0);
+}
+
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {}
+}

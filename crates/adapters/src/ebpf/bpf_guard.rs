@@ -207,7 +207,7 @@ pub fn task_entry(identity: &TaskIdentity) -> BpfGuardTask {
 }
 
 /// Set to the warden's control socket when the agent runs rootless.
-const WARDEN_SOCK_ENV: &str = "EBPFSENTINEL_WARDEN_SOCK";
+pub(crate) const WARDEN_SOCK_ENV: &str = "EBPFSENTINEL_WARDEN_SOCK";
 
 /// The thread groups allowed past the guard: the agent, and the warden when
 /// the agent runs beside one.

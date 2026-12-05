@@ -774,7 +774,7 @@ first_alert_id() {
     reads '(.reading | type == "boolean") and (.listeners | type == "array")'
 }
 
-@test "host-rules list, intents, mass-encryption and write-refusal answer" {
+@test "host-rules list, intents, mass-encryption, write-refusal and refusals answer" {
     cli "$AGENT_BIN" host-rules list
     ok
     reads '(.rules | type == "array") and (.matched | type == "number")'
@@ -787,6 +787,9 @@ first_alert_id() {
     cli "$AGENT_BIN" host-rules write-refusal
     ok
     reads '(.enabled | type == "boolean") and (.recent | type == "array")'
+    cli "$AGENT_BIN" host-rules refusals
+    ok
+    reads '(.route | type == "string") and (.rules | type == "array")'
 }
 
 @test "tls status, posture, handshakes and links answer" {

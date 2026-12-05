@@ -1,0 +1,296 @@
+#!/usr/bin/env bats
+# 171-host-refuse.bats - a host rule asking for `refuse` is decided in the
+# kernel, at bprm_check_security, socket_connect, socket_bind and
+# path_chroot.
+#
+# The suite asserts:
+#
+#   * /api/v1/host-rules/refusals lists every rule decided in the kernel
+#     with the mechanism deciding them, and /api/v1/host-rules says of each
+#     refusing rule whether the kernel refuses here and, where it cannot,
+#     what happens instead.
+#   * In shadow, one rule per hook counts the act it would have refused and
+#     the act goes through: the exec runs, the connect reaches its listener,
+#     the bind holds its port, the chroot is made.
+#   * Promoted to enforce, each act fails with EPERM and the rule counts it
+#     refused, on the route and on ebpfsentinel_host_refusals_total.
+#   * The agent itself is never refused: a rule refusing every connect to
+#     the mail sink refuses the suite's connect while the agent's own,
+#     delivering an alert, reaches the sink.
+#
+# The shadow half runs wherever the refusal program loads: through the BPF
+# LSM, or through the sys_enter fallback, which reports the connect, the
+# bind and the chroot after the act. The enforce half needs the BPF LSM
+# active at boot (`bpf` in /sys/kernel/security/lsm).
+
+load '../lib/helpers'
+load '../lib/ebpf_helpers'
+
+CONNECT_PORT=47101
+BIND_PORT=47102
+MAIL_PORT=47187
+
+setup_file() {
+    require_kernel 6 18
+    require_tool jq
+    require_tool python3
+    require_root
+
+    export PROJECT_ROOT
+    PROJECT_ROOT="$(find_project_root)"
+    require_ebpf_env
+
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        env_skip "suite 171 makes its calls on the agent's host (local lane only)"
+    fi
+
+    export DATA_DIR="/var/tmp/ebpfsentinel-test-data-host-refuse-$$"
+    mkdir -p "${DATA_DIR}"
+    # Copies, so each is a file of its own the rules name by device and
+    # inode, and the originals stay executables no rule names.
+    install -m 0755 "$(readlink -f "$(command -v python3)")" "${DATA_DIR}/hr-py"
+    install -m 0755 "$(readlink -f "$(command -v bash)")" "${DATA_DIR}/hr-exec"
+    install -m 0755 "$(readlink -f "$(command -v bash)")" "${DATA_DIR}/hr-notice"
+
+    export MAIL_LOG="${DATA_DIR}/mail.jsonl"
+    setsid python3 "${BATS_TEST_DIRNAME}/../scripts/smtp-sink.py" \
+        --bind 127.0.0.1 --port "${MAIL_PORT}" --log "${MAIL_LOG}" \
+        </dev/null >>"${DATA_DIR}/sink.stderr" 2>&1 &
+    echo "$!" >"${DATA_DIR}/mail.pid"
+    # The connect target: a listener the suite's copy reaches in shadow.
+    setsid python3 - "${CONNECT_PORT}" >>"${DATA_DIR}/sink.stderr" 2>&1 <<'PY' &
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(16)
+while True:
+    conn, _ = s.accept()
+    conn.close()
+PY
+    echo "$!" >"${DATA_DIR}/listener.pid"
+
+    stop_ebpf_agent 2>/dev/null || true
+    destroy_test_netns 2>/dev/null || true
+    create_test_netns
+    PREPARED_CONFIG="$(prepare_ebpf_config "${FIXTURE_DIR}/config-ebpf-host-refuse.yaml")"
+    export PREPARED_CONFIG
+    start_ebpf_agent "${PREPARED_CONFIG}"
+    wait_for_ebpf_loaded 30 || {
+        stop_ebpf_agent 2>/dev/null || true
+        { echo "eBPF programs not loaded (degraded mode)" >&2; return 1; }
+    }
+    _wait_refusals || {
+        stop_ebpf_agent 2>/dev/null || true
+        { echo "the kernel rules were never listed" >&2; return 1; }
+    }
+}
+
+teardown_file() {
+    stop_ebpf_agent 2>/dev/null || true
+    destroy_test_netns 2>/dev/null || true
+    local pid
+    for pid in mail listener; do
+        [ -f "${DATA_DIR}/${pid}.pid" ] && kill "$(cat "${DATA_DIR}/${pid}.pid")" 2>/dev/null || true
+    done
+    rm -rf "${DATA_DIR:-/var/tmp/ebpfsentinel-test-data-host-refuse-$$}"
+    rm -f "${PREPARED_CONFIG:-}"
+}
+
+# ── Helpers (suite-local) ───────────────────────────────────────────
+
+# _wait_refusals - poll until the five kernel rules are listed. The host
+# rules are loaded after the datapath reports itself up.
+_wait_refusals() {
+    local attempt=0
+    while [ "${attempt}" -lt 30 ]; do
+        [ "$(api_get /api/v1/host-rules/refusals 2>/dev/null | jq '.rules | length' 2>/dev/null)" = "5" ] \
+            && return 0
+        sleep 0.5
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+# _count <rule> <field> - `refused` or `would_have` for the rule, 0 if none.
+_count() {
+    api_get /api/v1/host-rules/refusals \
+        | jq -r --arg r "$1" --arg f "$2" '[.rules[] | select(.id == $r) | .[$f]] | first // 0'
+}
+
+# _wait_count <rule> <field> <at_least> - poll until the rule counted that many.
+_wait_count() {
+    local attempt=0
+    while [ "${attempt}" -lt 20 ]; do
+        [ "$(_count "$1" "$2")" -ge "$3" ] && return 0
+        sleep 0.5
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+# _route - lsm, tracepoint or none.
+_route() {
+    api_get /api/v1/host-rules/refusals | jq -r '.route'
+}
+
+# _act <exec|connect|bind|chroot> [arg] - make the call as the suite's copy
+# of python3 and print `ok`, or the error the call returned by name.
+_act() {
+    "${DATA_DIR}/hr-py" - "$@" 2>/dev/null <<'PY'
+import errno, os, socket, subprocess, sys
+
+kind = sys.argv[1]
+arg = sys.argv[2] if len(sys.argv) > 2 else ""
+try:
+    if kind == "exec":
+        subprocess.run([arg, "-c", "true"], check=True)
+    elif kind == "connect":
+        s = socket.create_connection(("127.0.0.1", int(arg)), timeout=3)
+        s.close()
+    elif kind == "bind":
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", int(arg)))
+        s.close()
+    elif kind == "chroot":
+        os.chroot("/")
+    print("ok")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+PY
+}
+
+# _hooks_reported - the hooks the loaded route reports: every one through
+# the BPF LSM, all but the exec through the sys_enter fallback.
+_hooks_reported() {
+    case "$(_route)" in
+        lsm) echo "exec connect bind chroot" ;;
+        tracepoint) echo "connect bind chroot" ;;
+        *) echo "" ;;
+    esac
+}
+
+_requires_bpf_lsm() {
+    if ! tr ',' '\n' </sys/kernel/security/lsm 2>/dev/null | grep -qx bpf; then
+        lane_skip bpf-lsm "the BPF LSM is not active on this host (lsm=bpf at boot)"
+    fi
+    if [ "$(_route)" != "lsm" ]; then
+        echo "the BPF LSM is active but the refusal program is not on it" >&2
+        api_get /api/v1/host-rules/refusals >&2
+        return 1
+    fi
+}
+
+_promote() {
+    stop_ebpf_agent
+    sed -i 's/^      mode: shadow$/      mode: enforce/' "${PREPARED_CONFIG}"
+    if grep -q '^      mode: shadow$' "${PREPARED_CONFIG}"; then
+        return 1
+    fi
+    start_ebpf_agent "${PREPARED_CONFIG}"
+    wait_for_ebpf_loaded 30
+    _wait_refusals
+}
+
+# ── Tests ───────────────────────────────────────────────────────────
+
+@test "the refusals list the kernel rules and the mechanism deciding them" {
+    local body
+    body="$(api_get /api/v1/host-rules/refusals)"
+    echo "${body}" >&2
+    jq -e '.route | IN("lsm", "tracepoint", "none")' <<<"${body}"
+    jq -e '[.rules[].id] == ["hr-exec", "hr-connect", "hr-bind", "hr-chroot", "hr-agent"]' <<<"${body}"
+    if [ "$(jq -r '.route' <<<"${body}")" = "lsm" ]; then
+        jq -e '.attached and (.reason == null) and (.fallback == null)' <<<"${body}"
+    else
+        # Where nothing is refused, the route says why and what happens
+        # instead; the fixture leaves response.kill_process off.
+        jq -e '(.reason | length) > 0 and .fallback == "none"' <<<"${body}"
+    fi
+
+    local rules
+    rules="$(api_get /api/v1/host-rules)"
+    jq -e '[.rules[] | select(.id == "hr-notice") | has("refuse")] == [false]' <<<"${rules}"
+    if [ "$(jq -r '.route' <<<"${body}")" = "lsm" ]; then
+        jq -e '[.rules[] | select(.id | startswith("hr-")) | select(.id != "hr-notice") | .refuse] | all(. == "available")' <<<"${rules}"
+    else
+        jq -e '[.rules[] | select(.id == "hr-chroot")][0] | .refuse == "unavailable" and .refuse_fallback == "none" and (.refuse_reason | length) > 0' <<<"${rules}"
+    fi
+}
+
+@test "in shadow each hook counts the act it would have refused and lets it through" {
+    local hooks
+    hooks="$(_hooks_reported)"
+    [ -n "${hooks}" ] || env_skip "the refusal program did not load here ($(_route))"
+
+    local before_exec before_connect before_bind before_chroot
+    before_exec="$(_count hr-exec would_have)"
+    before_connect="$(_count hr-connect would_have)"
+    before_bind="$(_count hr-bind would_have)"
+    before_chroot="$(_count hr-chroot would_have)"
+
+    [ "$(_act exec "${DATA_DIR}/hr-exec")" = "ok" ]
+    [ "$(_act connect "${CONNECT_PORT}")" = "ok" ]
+    [ "$(_act bind "${BIND_PORT}")" = "ok" ]
+    [ "$(_act chroot)" = "ok" ]
+
+    case " ${hooks} " in *" exec "*) _wait_count hr-exec would_have $((before_exec + 1)) ;; esac
+    _wait_count hr-connect would_have $((before_connect + 1))
+    _wait_count hr-bind would_have $((before_bind + 1))
+    _wait_count hr-chroot would_have $((before_chroot + 1))
+    [ "$(_count hr-connect refused)" -eq 0 ]
+    [ "$(_count hr-chroot refused)" -eq 0 ]
+
+    # A rule in shadow raises no alert.
+    run wait_for_alert '.[] | select(.rule_id == "hr-chroot")' 3 1
+    [ "$status" -ne 0 ]
+}
+
+@test "in enforce each hook refuses with EPERM and counts it refused" {
+    _requires_bpf_lsm
+    _promote
+    [ "$(api_get /api/v1/host-rules | jq -r '.rules[] | select(.id == "hr-exec") | .mode')" = "enforce" ]
+
+    [ "$(_act exec "${DATA_DIR}/hr-exec")" = "EPERM" ]
+    [ "$(_act connect "${CONNECT_PORT}")" = "EPERM" ]
+    [ "$(_act bind "${BIND_PORT}")" = "EPERM" ]
+    [ "$(_act chroot)" = "EPERM" ]
+
+    # The same calls by another executable are not the rules' business.
+    run python3 -c "import socket; socket.create_connection(('127.0.0.1', ${CONNECT_PORT}), timeout=3).close()"
+    [ "$status" -eq 0 ]
+
+    local rule
+    for rule in hr-exec hr-connect hr-bind hr-chroot; do
+        _wait_count "${rule}" refused 1
+    done
+    wait_for_alert '.[] | select(.rule_id == "hr-chroot" and .component == "host_rule")' 15 1
+
+    local metrics
+    metrics="$(scrape_metrics)"
+    grep -E '^ebpfsentinel_host_refusals_total\{[^}]*rule="hr-connect"[^}]*outcome="refused"[^}]*\} [1-9]' \
+        <<<"${metrics}"
+}
+
+@test "the agent's own connect is never refused" {
+    _requires_bpf_lsm
+    [ "$(api_get /api/v1/host-rules | jq -r '.rules[] | select(.id == "hr-agent") | .mode')" = "enforce" ] \
+        || _promote
+
+    # The suite's connect to the mail sink is refused.
+    [ "$(_act connect "${MAIL_PORT}")" = "EPERM" ]
+    _wait_count hr-agent refused 1
+
+    # The agent's, delivering the alert hr-notice raises, reaches it.
+    "${DATA_DIR}/hr-notice" -c true
+    wait_for_alert '.[] | select(.rule_id == "hr-notice")' 15 1
+    local attempt=0
+    while [ "${attempt}" -lt 30 ]; do
+        [ -s "${MAIL_LOG}" ] && grep -q 'hr-notice' "${MAIL_LOG}" && break
+        sleep 0.5
+        attempt=$((attempt + 1))
+    done
+    echo "mail log: $(cat "${MAIL_LOG}" 2>/dev/null)" >&2
+    grep -q 'hr-notice' "${MAIL_LOG}"
+}

@@ -38,11 +38,14 @@ pub enum Source {
     HiddenPortScan,
     /// The installed package inventory joined to the listening sockets.
     PackageInventory,
+    /// The refusal program on the BPF LSM hooks, or its syscall tracepoints
+    /// where the BPF LSM is not active.
+    HostRefusal,
 }
 
 impl Source {
     /// Every source, in a stable order.
-    pub const ALL: [Source; 10] = [
+    pub const ALL: [Source; 11] = [
         Self::ProcessTracing,
         Self::SocketAttribution,
         Self::DnsCapture,
@@ -53,6 +56,7 @@ impl Source {
         Self::HiddenProcessScan,
         Self::HiddenPortScan,
         Self::PackageInventory,
+        Self::HostRefusal,
     ];
 
     /// The name the source is reported under.
@@ -69,6 +73,7 @@ impl Source {
             Self::HiddenProcessScan => "hidden_process_scan",
             Self::HiddenPortScan => "hidden_port_scan",
             Self::PackageInventory => "package_inventory",
+            Self::HostRefusal => "host_refusal",
         }
     }
 }
@@ -92,7 +97,7 @@ const PROCESS: &[Source] = &[Source::ProcessTracing];
 const SOCKET: &[Source] = &[Source::SocketAttribution];
 const FILE: &[Source] = &[Source::FileWatch];
 
-/// A binding with no fallback, the shape of every intention but one.
+/// A binding with no fallback, the shape of most intentions.
 const fn served(sources: &'static [Source], hook: &'static str, min_kernel: (u32, u32)) -> Binding {
     Binding {
         sources,
@@ -163,6 +168,24 @@ impl Intent {
                 "sock_diag packet socket inventory",
                 (4, 2),
             ),
+            Self::ProcessChroots => Binding {
+                sources: &[Source::HostRefusal],
+                hook: "BPF LSM path_chroot",
+                min_kernel: (5, 7),
+                fallback: Some(
+                    "the chroot syscall tracepoint, read before the call and never refusing it, \
+                     where bpf is not in the lsm= kernel parameter",
+                ),
+            },
+            Self::CryptoSocketBinds => Binding {
+                sources: &[Source::HostRefusal],
+                hook: "BPF LSM socket_bind on AF_ALG sockets",
+                min_kernel: (5, 7),
+                fallback: Some(
+                    "the bind syscall tracepoint, read before the call and never refusing it, \
+                     where bpf is not in the lsm= kernel parameter",
+                ),
+            },
             Self::PackageVulnerableReachable => served(
                 &[Source::PackageInventory],
                 "package database read joined to the listening sockets",

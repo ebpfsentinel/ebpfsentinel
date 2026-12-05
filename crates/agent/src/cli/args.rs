@@ -1332,6 +1332,10 @@ pub enum HostRulesCommand {
     /// Show the write refusal's mode, when its reading started and the
     /// writes it would have refused in shadow, by workload
     WriteRefusal,
+    /// Show, per rule decided in the kernel, the acts refused, those it
+    /// would have refused and the alerts lost, and whether the BPF LSM
+    /// refuses on this host
+    Refusals,
 }
 
 // ── Aliases ─────────────────────────────────────────────────────────────
@@ -3066,6 +3070,18 @@ mod tests {
             cli.command,
             Some(Command::HostRules(DomainArgs {
                 command: HostRulesCommand::WriteRefusal,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn cli_host_rules_refusals() {
+        let cli = Cli::try_parse_from(["ebpfsentinel-agent", "host-rules", "refusals"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::HostRules(DomainArgs {
+                command: HostRulesCommand::Refusals,
                 ..
             }))
         ));

@@ -1,0 +1,388 @@
+//! Shared layout of the host refusal program: host rules decided in the
+//! kernel, at the hook their intention maps to.
+//!
+//! A rule is written as keys of `HOST_REFUSE_RULES`, one per caller
+//! executable and object it names. The hook looks the act up under four
+//! keys, most specific first: the caller and the object, any caller and the
+//! object, the caller and any object, then neither. The first value whose
+//! remaining tests hold decides; the mode sits in that value, so putting a
+//! rule in force rewrites its values and loads nothing.
+
+/// `hook`: a process calling exec, `bprm_check_security`.
+pub const HOST_REFUSE_HOOK_EXEC: u8 = 1;
+/// `hook`: an internet socket connecting, `socket_connect`.
+pub const HOST_REFUSE_HOOK_CONNECT: u8 = 2;
+/// `hook`: an internet socket binding, `socket_bind`.
+pub const HOST_REFUSE_HOOK_BIND: u8 = 3;
+/// `hook`: a process changing its root, `path_chroot`.
+pub const HOST_REFUSE_HOOK_CHROOT: u8 = 4;
+/// `hook`: an `AF_ALG` socket binding an algorithm, `socket_bind`.
+pub const HOST_REFUSE_HOOK_ALG_BIND: u8 = 5;
+
+/// `source` on a record: the BPF LSM hook, which can refuse.
+pub const HOST_REFUSE_SOURCE_LSM: u8 = 0;
+/// `source` on a record: the raw `sys_enter` tracepoint, read before the
+/// call and never refusing it.
+pub const HOST_REFUSE_SOURCE_TRACEPOINT: u8 = 1;
+
+/// How many keys the rule map holds.
+pub const HOST_REFUSE_MAX_KEYS: u32 = 4_096;
+/// How many algorithm names the algorithm trie holds.
+pub const HOST_REFUSE_MAX_ALGORITHMS: u32 = 1_024;
+/// How many `(cgroup, set)` pairs the workload narrowing holds.
+pub const HOST_REFUSE_MAX_CGROUPS: u32 = 16_384;
+/// How many user ids one value lists.
+pub const HOST_REFUSE_MAX_UIDS: usize = 8;
+/// Bytes of an algorithm name, the size of `salg_name`.
+pub const HOST_REFUSE_ALG_NAME_BYTES: usize = 64;
+/// Bytes of an algorithm type, the size of `salg_type`.
+pub const HOST_REFUSE_ALG_TYPE_BYTES: usize = 14;
+/// Bytes of the name a record carries: the algorithm, or the last component
+/// of the new root.
+pub const HOST_REFUSE_NAME_BYTES: usize = 64;
+/// Bits of `HostRefuseAlgKey` after `prefixlen`: the entry and the name.
+pub const HOST_REFUSE_ALG_KEY_BITS: u32 = 32 + 8 * HOST_REFUSE_ALG_NAME_BYTES as u32;
+
+/// Capacity of `HOST_REFUSE_EVENTS`, in bytes: a record is 144 bytes, and a
+/// shadow rule on a busy hook reports every act it matches.
+pub const HOST_REFUSE_EVENTS_RINGBUF_BYTES: u32 = 64 * 4096;
+
+/// `uid_op`: any user.
+pub const HOST_REFUSE_UID_ANY: u8 = 0;
+/// `uid_op`: one of `uids`.
+pub const HOST_REFUSE_UID_IN: u8 = 1;
+/// `uid_op`: none of `uids`.
+pub const HOST_REFUSE_UID_NOT_IN: u8 = 2;
+
+/// `protocols` bit: TCP.
+pub const HOST_REFUSE_PROTOCOL_TCP: u8 = 1;
+/// `protocols` bit: UDP.
+pub const HOST_REFUSE_PROTOCOL_UDP: u8 = 2;
+
+/// `AF_INET`.
+pub const HOST_REFUSE_AF_INET: u16 = 2;
+/// `AF_INET6`.
+pub const HOST_REFUSE_AF_INET6: u16 = 10;
+/// `AF_ALG`.
+pub const HOST_REFUSE_AF_ALG: u16 = 38;
+/// `IPPROTO_TCP`.
+pub const HOST_REFUSE_IPPROTO_TCP: u8 = 6;
+/// `IPPROTO_UDP`.
+pub const HOST_REFUSE_IPPROTO_UDP: u8 = 17;
+
+/// What the hook returns to refuse: `-EPERM`.
+pub const HOST_REFUSE_REFUSAL: i32 = -1;
+
+/// Index of the single slot in `HOST_REFUSE_CONFIG`.
+pub const HOST_REFUSE_CONFIG_SLOT: u32 = 0;
+
+/// Metric index: acts the hooks looked up.
+pub const HOST_REFUSE_METRIC_CHECKED: u32 = 0;
+/// Metric index: acts refused.
+pub const HOST_REFUSE_METRIC_REFUSED: u32 = 1;
+/// Metric index: acts a rule in shadow, or a tracepoint, would have refused.
+pub const HOST_REFUSE_METRIC_WOULD_REFUSE: u32 = 2;
+/// Metric index: matches of a rule that only alerts.
+pub const HOST_REFUSE_METRIC_MATCHED: u32 = 3;
+/// Metric index: records the ring buffer had no room for. The decision is
+/// taken whatever happens to the record.
+pub const HOST_REFUSE_METRIC_EVENT_LOST: u32 = 4;
+/// Metric index: acts whose caller executable could not be read, decided
+/// as if by an unknown executable.
+pub const HOST_REFUSE_METRIC_UNREADABLE: u32 = 5;
+/// How many counters the metrics array holds.
+pub const HOST_REFUSE_METRIC_COUNT: u32 = 6;
+
+/// One key of the rule map.
+///
+/// `subject_*` is the caller's executable, zero for any. `object` is the new
+/// executable's inode for exec (with `object_dev`), the port for connect and
+/// bind, the algorithm type packed by [`pack_alg_type`] for an `AF_ALG`
+/// bind, and zero for any object and for chroot.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct HostRefuseKey {
+    pub object: u64,
+    pub subject_ino: u64,
+    pub subject_dev: u32,
+    pub object_dev: u32,
+    pub hook: u8,
+    pub _pad: [u8; 7],
+}
+
+/// What a key decides once found.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HostRefuseValue {
+    /// The user ids `uid_op` tests, the first `uid_count` of them.
+    pub uids: [u32; HOST_REFUSE_MAX_UIDS],
+    /// The rule, its number in the records.
+    pub slot: u32,
+    /// The block of the rule, the key of its algorithm names.
+    pub entry: u32,
+    /// The cgroup set narrowing it, 0 for none.
+    pub cgroup_set: u32,
+    /// Non-zero when the rule is in force.
+    pub enforce: u8,
+    /// Non-zero when a match refuses rather than only being reported.
+    pub refuse: u8,
+    /// `HOST_REFUSE_UID_*`.
+    pub uid_op: u8,
+    pub uid_count: u8,
+    /// `HOST_REFUSE_PROTOCOL_*` bits, 0 for any.
+    pub protocols: u8,
+    /// Non-zero when the algorithm name must be in the trie under `entry`.
+    pub alg_check: u8,
+    pub _pad: [u8; 6],
+}
+
+/// One cgroup a narrowed rule's set holds.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct HostRefuseCgroupKey {
+    pub cgroup_id: u64,
+    pub set: u32,
+    pub _pad: u32,
+}
+
+/// One algorithm name of the trie, after the four-byte `prefixlen` the trie
+/// key starts with: the entry in big-endian then the name. An exact name
+/// covers its terminating NUL, a prefix only its own bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostRefuseAlgKey {
+    pub entry_be: u32,
+    pub name: [u8; HOST_REFUSE_ALG_NAME_BYTES],
+}
+
+impl Default for HostRefuseAlgKey {
+    fn default() -> Self {
+        Self {
+            entry_be: 0,
+            name: [0; HOST_REFUSE_ALG_NAME_BYTES],
+        }
+    }
+}
+
+/// The configuration slot: the offsets the hooks walk, read from the running
+/// kernel's BTF, and the thread groups never refused.
+///
+/// `valid` stays zero until userspace has written a complete layout, and a
+/// hook reading an invalid slot decides nothing.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HostRefuseConfig {
+    /// `task_struct.mm`
+    pub task_mm: u32,
+    /// `mm_struct.exe_file`
+    pub mm_exe_file: u32,
+    /// `file.f_inode`
+    pub file_inode: u32,
+    /// `inode.i_ino`
+    pub inode_ino: u32,
+    /// `inode.i_sb`
+    pub inode_sb: u32,
+    /// `super_block.s_dev`
+    pub sb_dev: u32,
+    /// `linux_binprm.file`
+    pub bprm_file: u32,
+    /// `socket.sk`
+    pub socket_sk: u32,
+    /// `sock.sk_protocol`
+    pub sock_protocol: u32,
+    /// `path.dentry`
+    pub path_dentry: u32,
+    /// `dentry.d_name` plus `qstr.name`
+    pub dentry_name: u32,
+    /// `pt_regs` member of the first syscall argument, for the fallback.
+    pub regs_arg0: u32,
+    /// `pt_regs` member of the second syscall argument, for the fallback.
+    pub regs_arg1: u32,
+    /// The `connect` syscall number on this architecture.
+    pub nr_connect: u32,
+    /// The `bind` syscall number on this architecture.
+    pub nr_bind: u32,
+    /// The `chroot` syscall number on this architecture.
+    pub nr_chroot: u32,
+    /// The agent's thread group.
+    pub agent_tgid: u32,
+    /// The warden's thread group, 0 when none runs.
+    pub warden_tgid: u32,
+    /// Non-zero once the slot is complete.
+    pub valid: u32,
+    pub _pad: u32,
+}
+
+/// One match, as the kernel reports it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostRefuseEvent {
+    /// `bpf_ktime_get_boot_ns` at the decision.
+    pub at_ns: u64,
+    pub cgroup_id: u64,
+    /// The caller's executable, zero when unread.
+    pub subject_ino: u64,
+    /// As in the key: inode, port or packed algorithm type.
+    pub object: u64,
+    pub subject_dev: u32,
+    pub object_dev: u32,
+    pub pid: u32,
+    pub tgid: u32,
+    pub uid: u32,
+    /// The rule.
+    pub slot: u32,
+    /// `HOST_REFUSE_HOOK_*`.
+    pub hook: u8,
+    /// Non-zero when the kernel refused the act.
+    pub refused: u8,
+    /// `HOST_REFUSE_SOURCE_*`.
+    pub source: u8,
+    /// `IPPROTO_*` of the socket, 0 when not read.
+    pub protocol: u8,
+    /// Address family of the socket, 0 for exec and chroot.
+    pub family: u16,
+    pub _pad: u16,
+    /// The algorithm type, NUL-terminated.
+    pub alg_type: [u8; 16],
+    /// The algorithm name, or the last component of the new root.
+    pub name: [u8; HOST_REFUSE_NAME_BYTES],
+}
+
+impl Default for HostRefuseEvent {
+    fn default() -> Self {
+        Self {
+            at_ns: 0,
+            cgroup_id: 0,
+            subject_ino: 0,
+            object: 0,
+            subject_dev: 0,
+            object_dev: 0,
+            pid: 0,
+            tgid: 0,
+            uid: 0,
+            slot: 0,
+            hook: 0,
+            refused: 0,
+            source: 0,
+            protocol: 0,
+            family: 0,
+            _pad: 0,
+            alg_type: [0; 16],
+            name: [0; HOST_REFUSE_NAME_BYTES],
+        }
+    }
+}
+
+/// The key of an algorithm type of at most eight bytes: its bytes in
+/// little-endian order, zero past the end. `None` for a longer type, which
+/// no key names.
+#[must_use]
+pub fn pack_alg_type(bytes: &[u8]) -> Option<u64> {
+    let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    if len == 0 || len > 8 {
+        return None;
+    }
+    let mut packed = [0u8; 8];
+    let mut i = 0;
+    while i < len {
+        packed[i] = bytes[i];
+        i += 1;
+    }
+    Some(u64::from_le_bytes(packed))
+}
+
+/// The `prefixlen` of an algorithm name of `len` bytes: the entry and the
+/// name, and the terminating NUL too when `exact`.
+#[must_use]
+pub const fn alg_prefixlen(len: usize, exact: bool) -> u32 {
+    let bytes = if exact { len + 1 } else { len };
+    32 + 8 * bytes as u32
+}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for HostRefuseKey {}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for HostRefuseValue {}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for HostRefuseCgroupKey {}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for HostRefuseAlgKey {}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for HostRefuseConfig {}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for HostRefuseEvent {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem;
+
+    #[test]
+    fn the_key_is_thirty_two_bytes_with_no_implicit_padding() {
+        assert_eq!(mem::size_of::<HostRefuseKey>(), 32);
+        assert_eq!(mem::offset_of!(HostRefuseKey, subject_ino), 8);
+        assert_eq!(mem::offset_of!(HostRefuseKey, subject_dev), 16);
+        assert_eq!(mem::offset_of!(HostRefuseKey, object_dev), 20);
+        assert_eq!(mem::offset_of!(HostRefuseKey, hook), 24);
+    }
+
+    #[test]
+    fn the_value_is_fifty_six_bytes_with_no_implicit_padding() {
+        assert_eq!(mem::size_of::<HostRefuseValue>(), 56);
+        assert_eq!(mem::offset_of!(HostRefuseValue, slot), 32);
+        assert_eq!(mem::offset_of!(HostRefuseValue, cgroup_set), 40);
+        assert_eq!(mem::offset_of!(HostRefuseValue, enforce), 44);
+        assert_eq!(mem::offset_of!(HostRefuseValue, alg_check), 49);
+    }
+
+    #[test]
+    fn the_trie_key_is_the_entry_then_the_name() {
+        assert_eq!(mem::size_of::<HostRefuseAlgKey>(), 68);
+        assert_eq!(mem::offset_of!(HostRefuseAlgKey, name), 4);
+        assert_eq!(HOST_REFUSE_ALG_KEY_BITS, 32 + 512);
+        assert_eq!(alg_prefixlen(10, true), 32 + 88);
+        assert_eq!(alg_prefixlen(10, false), 32 + 80);
+    }
+
+    #[test]
+    fn the_config_and_the_cgroup_key_are_plain_words() {
+        assert_eq!(mem::size_of::<HostRefuseConfig>(), 80);
+        assert_eq!(mem::size_of::<HostRefuseCgroupKey>(), 16);
+    }
+
+    #[test]
+    fn the_event_is_one_hundred_and_forty_four_bytes_with_no_implicit_padding() {
+        assert_eq!(mem::size_of::<HostRefuseEvent>(), 144);
+        assert_eq!(mem::align_of::<HostRefuseEvent>(), 8);
+        assert_eq!(mem::offset_of!(HostRefuseEvent, pid), 40);
+        assert_eq!(mem::offset_of!(HostRefuseEvent, slot), 52);
+        assert_eq!(mem::offset_of!(HostRefuseEvent, hook), 56);
+        assert_eq!(mem::offset_of!(HostRefuseEvent, family), 60);
+        assert_eq!(mem::offset_of!(HostRefuseEvent, alg_type), 64);
+        assert_eq!(mem::offset_of!(HostRefuseEvent, name), 80);
+    }
+
+    #[test]
+    fn an_algorithm_type_packs_up_to_eight_bytes() {
+        assert_eq!(
+            pack_alg_type(b"aead\0\0\0\0\0\0\0\0\0\0"),
+            Some(u64::from_le_bytes(*b"aead\0\0\0\0"))
+        );
+        assert_eq!(
+            pack_alg_type(b"skcipher"),
+            Some(u64::from_le_bytes(*b"skcipher"))
+        );
+        assert_eq!(pack_alg_type(b"akcipher2"), None);
+        assert_eq!(pack_alg_type(b"\0aead"), None);
+    }
+
+    #[test]
+    fn the_refusal_is_eperm() {
+        assert_eq!(HOST_REFUSE_REFUSAL, -1);
+    }
+}

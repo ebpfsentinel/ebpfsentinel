@@ -259,6 +259,7 @@ suite_profiles:
   "168": nightly
   "169": pr
   "170": nightly
+  "171": datapath
   # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
@@ -481,6 +482,14 @@ coverage:
     kernel_min: "6.18"
     profile: datapath
     notes: "A writer's write-opens and truncations under a watched directory refused past a count inside a window, nothing refused once the agent is gone, and in shadow nothing refused or raised while the reading counts it by workload. Needs the BPF LSM active at boot (lsm=bpf); the suite skips where it is not"
+
+  - kind: ebpf_program
+    feature: lsm-host-refuse
+    suites: ["171"]
+    topology: none
+    kernel_min: "6.18"
+    profile: datapath
+    notes: "Host rules decided in the kernel at bprm_check_security, socket_connect, socket_bind and path_chroot: 171 writes one rule per hook, reads the act counted and let through in shadow, refused with a permission error in enforce, and the agent's own acts never refused. Needs the BPF LSM active at boot (lsm=bpf); where it is not, the raw sys_enter tracepoint reports connect, bind and chroot and never refuses them, and the suite skips the enforce tests"
 
   - kind: ebpf_program
     feature: lsm-tamper-guard
@@ -1325,6 +1334,14 @@ coverage:
     profile: nightly
     notes: "the capability's state against the warden's executable in the IMA list a quote pages out, in 170"
     gap: "the capability active, which needs a kernel booted with an IMA policy measuring executables with SHA-256; the agent VM boots without one"
+
+  - kind: capability
+    feature: host_refuse
+    suites: ["171"]
+    topology: none
+    kernel_min: "6.18"
+    profile: datapath
+    notes: "A host rule refused at bprm_check_security, socket_connect, socket_bind and path_chroot with EPERM in 171, counted and let through in shadow, the agent's own connect never refused; the enforce half skips where the BPF LSM is not active"
 
   - kind: capability
     feature: bpf_lsm

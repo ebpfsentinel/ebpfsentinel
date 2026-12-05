@@ -279,6 +279,16 @@ pub const CATALOGUE: &[Capability] = &[
                    where that cannot run the mass encryption detection and its stop remain",
     },
     Capability {
+        id: "host_refuse",
+        unlocks: "a host rule refusing an exec, a connect, a bind, a chroot or an AF_ALG bind \
+                  with EPERM, before the act",
+        probe: ProbeKind::AttachStatus,
+        since: KernelVersion::FLOOR,
+        needs_lsm: true,
+        fallback: "the act is reported once made, and a rule in force stops the process after \
+                   it where response.kill_process is enabled",
+    },
+    Capability {
         id: "self_protection",
         unlocks: "the agent's own maps and links refused to every other task",
         probe: ProbeKind::AttachStatus,
@@ -420,6 +430,7 @@ mod tests {
         "network_executables",
         "executable_digest",
         "write_refusal",
+        "host_refuse",
         "self_protection",
         "tamper_protection",
         "tcp_send_timestamps",

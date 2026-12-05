@@ -754,6 +754,9 @@ pub(super) async fn run_oss(mut cli: Cli) -> Result<Option<Cli>> {
                 HostRulesCommand::WriteRefusal => {
                     commands::cmd_host_rules_write_refusal(&client, output).await
                 }
+                HostRulesCommand::Refusals => {
+                    commands::cmd_host_rules_refusals(&client, output).await
+                }
             }
         }
 

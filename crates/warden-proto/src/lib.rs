@@ -301,6 +301,7 @@ pub const HELD_PROGRAMS: &[HeldProgram] = &[
     raw_tp("process_fork", "sched_process_fork"),
     raw_tp("process_exit", "sched_process_exit"),
     raw_tp("signal_on_syscall_entry", "sys_enter"),
+    raw_tp("host_refuse_sys_enter", "sys_enter"),
     raw_tp("drop_reason_kfree_skb", "kfree_skb"),
     raw_tp("tcp_health_retransmit", "tcp_retransmit_skb"),
     raw_tp("tcp_health_send_reset", "tcp_send_reset"),

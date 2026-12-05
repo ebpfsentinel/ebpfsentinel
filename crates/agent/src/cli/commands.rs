@@ -7685,6 +7685,63 @@ pub async fn cmd_host_rules_write_refusal(client: &ApiClient, output: OutputForm
     Ok(())
 }
 
+pub async fn cmd_host_rules_refusals(client: &ApiClient, output: OutputFormat) -> Result<()> {
+    let resp = client.host_refusals().await?;
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+
+    match resp.route.as_str() {
+        "lsm" => println!("The BPF LSM refuses before the act."),
+        route => {
+            let fallback = match resp.fallback.as_deref() {
+                Some("kill_process") => "a match in force stops the process after the act",
+                _ => "a match alerts only",
+            };
+            println!(
+                "Nothing is refused here ({route}): {}; {fallback}.",
+                resp.reason.as_deref().unwrap_or("no reason given")
+            );
+        }
+    }
+    if resp.rules.is_empty() {
+        println!("No rule is decided in the kernel.");
+        return Ok(());
+    }
+    let mut table = Table::new(&[
+        ("RULE", Align::Left),
+        ("REFUSED", Align::Right),
+        ("WOULD HAVE", Align::Right),
+        ("LOST", Align::Right),
+    ]);
+    for rule in &resp.rules {
+        table.row(cells![rule.id, rule.refused, rule.would_have, rule.lost,]);
+    }
+    table.print();
+    Ok(())
+}
+
+/// One line per refusing rule the kernel cannot refuse on this host, naming
+/// what runs instead.
+fn print_unrefused(rules: &[crate::cli::api_client::HostRuleEntry]) {
+    for rule in rules {
+        if rule.refuse.as_deref() != Some("unavailable") {
+            continue;
+        }
+        let instead = match rule.refuse_fallback.as_deref() {
+            Some("kill_process") => "a match in force stops the process after the act",
+            _ => "a match alerts only",
+        };
+        println!(
+            "{}: the kernel refuses nothing here ({}); {instead}.",
+            rule.id,
+            rule.refuse_reason.as_deref().unwrap_or("no reason given")
+        );
+    }
+}
+
 pub async fn cmd_host_rules_list(client: &ApiClient, output: OutputFormat) -> Result<()> {
     let resp = client.host_rules().await?;
 
@@ -7723,6 +7780,7 @@ pub async fn cmd_host_rules_list(client: &ApiClient, output: OutputFormat) -> Re
         ]);
     }
     table.print();
+    print_unrefused(&resp.rules);
     println!(
         "{} rules, {} events matched, {} alerts lost to a full queue.",
         resp.rules.len(),

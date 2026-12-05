@@ -28,6 +28,7 @@ pub mod exec_network;
 pub mod feature_gates;
 pub mod file_kfunc_probe;
 pub mod helper_probe;
+pub mod host_refuse;
 pub mod ids_map_manager;
 pub mod ids_mirror_map_manager;
 pub mod ids_workload_scope;

@@ -94,7 +94,8 @@ use super::health_handler::{healthz, readyz};
 use super::hidden_port_handler::get_hidden_ports;
 use super::hidden_process_handler::get_hidden_processes;
 use super::host_rule_handler::{
-    get_host_intents, get_host_rules, get_mass_encryption, get_write_refusal_shadow,
+    get_host_intents, get_host_refusals, get_host_rules, get_mass_encryption,
+    get_write_refusal_shadow,
 };
 use super::ids_handler::{ids_status, list_ids_rules, suricata_report};
 use super::ips_handler::{
@@ -341,6 +342,7 @@ pub fn build_router(
             .route("/api/v1/surface/listening", get(get_listening))
             .route("/api/v1/host-rules", get(get_host_rules))
             .route("/api/v1/host-rules/intents", get(get_host_intents))
+            .route("/api/v1/host-rules/refusals", get(get_host_refusals))
             .route(
                 "/api/v1/host-rules/mass-encryption",
                 get(get_mass_encryption),

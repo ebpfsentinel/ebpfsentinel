@@ -8,6 +8,7 @@ use axum::extract::State;
 use domain::hostrule::{
     Applicability, HostRule, HostShadowReading, HostSources, Intent, Source, resolve,
 };
+use ports::secondary::host_refusal_port::HostRefusalRoute;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -162,6 +163,11 @@ pub fn reported_sources<S: std::hash::BuildHasher>(
         attribution.attached,
         attribution.reason,
     );
+
+    // Either route serves the chroot and `AF_ALG` intents: the LSM before
+    // the act, the `sys_enter` fallback after it.
+    let refusal = adapters::ebpf::host_refuse::status();
+    host = attach(host, Source::HostRefusal, refusal.attached, refusal.reason);
 
     host = program(host, Source::DnsCapture, programs, "tc-dns");
     host = program(host, Source::TlsCapture, programs, "tc-ids");
@@ -320,7 +326,8 @@ pub struct HostRuleBody {
     pub description: Option<String>,
     /// `low`, `medium`, `high` or `critical`.
     pub severity: String,
-    /// `alert`, and `kill_process` where the rule stops the process.
+    /// `alert`, `kill_process` where the rule stops the process, `refuse`
+    /// where the kernel refuses what it matches.
     pub then: Vec<&'static str>,
     /// `applicable` when every intention it names is served here,
     /// `partially_applicable` when some are, `not_applicable` when none is.
@@ -332,6 +339,17 @@ pub struct HostRuleBody {
     /// What it would have done, for a rule in shadow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow: Option<HostShadowBody>,
+    /// For a rule asking for `refuse`: `available` where the BPF LSM refuses
+    /// before the act, `unavailable` where it cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refuse: Option<&'static str>,
+    /// Why the kernel cannot refuse here, beside `unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refuse_reason: Option<String>,
+    /// Beside `unavailable`: `kill_process` where a match in force stops the
+    /// process after the act, `none` where the rule alerts only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refuse_fallback: Option<&'static str>,
     /// The rule as it was written, `workload` and `when` included.
     #[schema(value_type = Object)]
     pub spec: serde_json::Value,
@@ -629,6 +647,7 @@ fn rule_body(rule: &HostRule, service: &HostRuleService, host: &HostSources) -> 
     } else {
         "partially_applicable"
     };
+    let refuse = refuse_of(rule, service);
     HostRuleBody {
         id: rule.spec.id.clone(),
         description: rule.spec.description.clone(),
@@ -638,7 +657,139 @@ fn rule_body(rule: &HostRule, service: &HostRuleService, host: &HostSources) -> 
         intents,
         mode: service.mode(rule.id()).unwrap_or(rule.spec.mode).as_str(),
         shadow: service.reading(rule.id()).map(HostShadowBody::from),
+        refuse: refuse.as_ref().map(|r| r.state),
+        refuse_reason: refuse.as_ref().and_then(|r| r.reason.clone()),
+        refuse_fallback: refuse.and_then(|r| r.fallback),
         spec: serde_json::to_value(&rule.spec).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+/// What a rule asking for `refuse` gets on this host.
+struct RefuseState {
+    state: &'static str,
+    reason: Option<String>,
+    fallback: Option<&'static str>,
+}
+
+fn refuse_of(rule: &HostRule, service: &HostRuleService) -> Option<RefuseState> {
+    if !rule.refuses() {
+        return None;
+    }
+    if service.refusal_route() == HostRefusalRoute::Lsm {
+        return Some(RefuseState {
+            state: "available",
+            reason: None,
+            fallback: None,
+        });
+    }
+    let status = adapters::ebpf::host_refuse::status();
+    Some(RefuseState {
+        state: "unavailable",
+        reason: Some(status.reason.unwrap_or_else(|| NO_REFUSAL.to_string())),
+        fallback: Some(if service.kill_fallback() {
+            "kill_process"
+        } else {
+            "none"
+        }),
+    })
+}
+
+/// Why nothing is refused where the program published no reason of its own.
+const NO_REFUSAL: &str = "the refusal program is not loaded on this host";
+
+/// What one rule decided in the kernel has done since the start.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HostRefusalBody {
+    pub id: String,
+    /// Acts the kernel refused, the rule in force.
+    pub refused: u64,
+    /// Acts it would have refused: the rule in shadow, or made before the
+    /// kernel could refuse them.
+    pub would_have: u64,
+    /// Matches whose alert was lost to a full alert queue.
+    pub lost: u64,
+}
+
+/// `GET /api/v1/host-rules/refusals` body.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HostRefusalsResponse {
+    /// `lsm` where the BPF LSM refuses before the act, `tracepoint` where
+    /// the `sys_enter` fallback reports after it, `none` where nothing in
+    /// the kernel reads the rules.
+    pub route: &'static str,
+    /// The refusal program is attached.
+    pub attached: bool,
+    /// Why the kernel refuses nothing here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Where nothing is refused: `kill_process` where a match in force
+    /// stops the process after the act, `none` where it alerts only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<&'static str>,
+    /// Every rule decided in the kernel, in the order they were written.
+    pub rules: Vec<HostRefusalBody>,
+}
+
+/// `GET /api/v1/host-rules/refusals` - what each rule decided in the kernel
+/// refused or would have refused, and which mechanism decides.
+#[utoipa::path(
+    get, path = "/api/v1/host-rules/refusals",
+    tag = "Operations",
+    responses((status = 200, description = "Per rule decided in the kernel, the acts refused, those it would have refused and the alerts lost, with the refusal program's state", body = HostRefusalsResponse),
+        (status = 401, description = "Authentication required", body = ErrorBody),
+        (status = 403, description = "Insufficient permissions", body = ErrorBody),
+    ),
+    security(
+        ("bearer_auth" = []),
+        ("api_key" = []),
+    )
+)]
+pub async fn get_host_refusals(State(state): State<Arc<AppState>>) -> Json<HostRefusalsResponse> {
+    let service = state.host_rule_service.load_full();
+    Json(refusals_body(
+        service.as_deref(),
+        &adapters::ebpf::host_refuse::status(),
+    ))
+}
+
+/// The refusal counts of `service`, with what `status` says of the program.
+#[must_use]
+pub fn refusals_body(
+    service: Option<&HostRuleService>,
+    status: &adapters::ebpf::host_refuse::HostRefuseStatus,
+) -> HostRefusalsResponse {
+    let route = service.map_or(HostRefusalRoute::None, HostRuleService::refusal_route);
+    let reason = match route {
+        HostRefusalRoute::Lsm => None,
+        _ => Some(
+            status
+                .reason
+                .clone()
+                .unwrap_or_else(|| NO_REFUSAL.to_string()),
+        ),
+    };
+    let fallback = (route != HostRefusalRoute::Lsm).then(|| {
+        if service.is_some_and(HostRuleService::kill_fallback) {
+            "kill_process"
+        } else {
+            "none"
+        }
+    });
+    HostRefusalsResponse {
+        route: route.as_str(),
+        attached: route != HostRefusalRoute::None && status.attached,
+        reason,
+        fallback,
+        rules: service
+            .map_or_default(HostRuleService::refusal_counts)
+            .into_iter()
+            .map(|(id, counts)| HostRefusalBody {
+                id,
+                refused: counts.refused,
+                would_have: counts.would_have,
+                lost: counts.lost,
+            })
+            .collect(),
     }
 }
 
@@ -816,6 +967,61 @@ mod tests {
         let body = rules_body(Some(&service), &host);
         assert_eq!(body.rules[0].mode, "enforce");
         assert!(body.rules[0].shadow.is_none());
+    }
+
+    #[test]
+    fn a_refusing_rule_says_whether_the_kernel_refuses_and_what_happens_instead() {
+        let set = r#"[{"id":"no-chroot","then":["refuse"],"when":{"process.chroots":{}}},
+                      {"id":"seen","when":{"process.starts":{}}}]"#;
+        let host = HostSources::new(Some((6, 18)))
+            .present(Source::ProcessTracing)
+            .present(Source::HostRefusal);
+        let body = rules_body(Some(&service(set)), &host);
+        assert_eq!(body.rules[0].then, vec!["alert", "refuse"]);
+        assert_eq!(body.rules[0].refuse, Some("unavailable"));
+        assert!(body.rules[0].refuse_reason.is_some());
+        assert_eq!(body.rules[0].refuse_fallback, Some("none"));
+        assert_eq!(
+            body.rules[1].refuse, None,
+            "a rule that does not refuse says nothing"
+        );
+        assert_eq!(body.rules[1].refuse_fallback, None);
+
+        let killing = service(set).with_kill_fallback(true);
+        let body = rules_body(Some(&killing), &host);
+        assert_eq!(body.rules[0].refuse_fallback, Some("kill_process"));
+    }
+
+    #[test]
+    fn the_refusals_list_every_kernel_rule_and_why_nothing_is_refused() {
+        let service = service(
+            r#"[{"id":"no-chroot","then":["refuse"],"when":{"process.chroots":{}}},
+                {"id":"sh-chroot","when":{"process.chroots":{"exe":"/bin/sh"}}},
+                {"id":"seen","when":{"process.starts":{}}}]"#,
+        );
+        let status = adapters::ebpf::host_refuse::HostRefuseStatus {
+            reason: Some("bpf is not in lsm=".to_string()),
+            ..adapters::ebpf::host_refuse::HostRefuseStatus::default()
+        };
+        let body = refusals_body(Some(&service), &status);
+        assert_eq!(body.route, "none");
+        assert!(!body.attached);
+        assert_eq!(body.reason.as_deref(), Some("bpf is not in lsm="));
+        assert_eq!(body.fallback, Some("none"));
+        let ids: Vec<&str> = body.rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["no-chroot", "sh-chroot"]);
+        assert!(
+            body.rules
+                .iter()
+                .all(|r| (r.refused, r.would_have, r.lost) == (0, 0, 0))
+        );
+
+        let empty = refusals_body(
+            None,
+            &adapters::ebpf::host_refuse::HostRefuseStatus::default(),
+        );
+        assert!(empty.rules.is_empty());
+        assert!(empty.reason.is_some());
     }
 
     #[test]

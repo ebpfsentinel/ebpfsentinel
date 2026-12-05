@@ -66,6 +66,7 @@ use ports::secondary::audit_sink::AuditSink;
 use ports::secondary::audit_store::AuditStore;
 use ports::secondary::auth_provider::AuthProvider;
 use ports::secondary::ebpf_map_port::FirewallArrayMapPort;
+use ports::secondary::host_refusal_port::{HostRefusalPort, HostRefusalRoute};
 use ports::secondary::metrics_port::{ContainerMetrics, FirewallMetrics, MetricsPort};
 use ports::secondary::rule_change_store::RuleChangeStore;
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -1952,6 +1953,7 @@ pub async fn run(
     // the agent for the same reason: a reload that turned an enforcing list
     // on would be a reload able to cut the node off.
     let mut exec_network_attacher: Option<adapters::ebpf::exec_network::ExecNetworkAttacher> = None;
+    let mut host_refuse_attacher: Option<adapters::ebpf::host_refuse::HostRefuseAttacher> = None;
     let mut bpf_guard_attacher: Option<adapters::ebpf::bpf_guard::BpfGuardAttacher> = None;
     let mut write_refusal_running: Option<WriteRefusalRunning> = None;
     let mut process_signal_svc: Option<
@@ -3992,7 +3994,11 @@ pub async fn run(
             )
             .with_facts(Arc::new(adapters::container::ProcFactsReader::new(
                 &coverage_proc,
-            ))),
+            )))
+            .with_kill_fallback(config.response.kill_process.enabled)
+            .with_metrics(
+                Arc::clone(&metrics) as Arc<dyn ports::secondary::metrics_port::AlertMetrics>
+            ),
         );
         if !host_rules.rules().is_empty() {
             tracing::info!(
@@ -4014,6 +4020,37 @@ pub async fn run(
         let svc = Arc::new(svc);
         if let Some(ref ransom) = ransom_for_files {
             install_mass_encryption_stop(&config, ransom, process_signal_svc.as_ref(), &svc);
+        }
+        // The rules a hook decides: loaded wherever eBPF loads, so a reload
+        // that adds the first such rule finds the hooks already there.
+        if ebpf_capable && let Some(ref host_rules) = host_rules_for_files {
+            let loader = wire_host_refuse(&HostRefuseWiring {
+                ebpf_dir: &ebpf_dir,
+                metrics: &metrics,
+                rules: host_rules,
+                processes: &svc,
+                cancel: cancel_token.clone(),
+            });
+            // Written after the table rather than with the other programs,
+            // since the hooks load only once the rules have a table to name
+            // processes with.
+            ebpf_program_status
+                .write()
+                .await
+                .insert("lsm-host-refuse".to_string(), loader.is_some());
+            if let Some(started) = loader {
+                if let Some(rdr) = started.metrics_rdr {
+                    ebpf_manager
+                        .lock()
+                        .await
+                        .shared_metrics_readers()
+                        .write()
+                        .await
+                        .push(rdr);
+                }
+                host_refuse_attacher = started.attacher;
+                ebpf_state.add_loader(started.loader);
+            }
         }
         // The calls into the crypto libraries are read against the same
         // table, so they are counted only where mass encryption is.
@@ -4710,11 +4747,12 @@ pub async fn run(
         // signalled, whatever is still in the map on the way out.
         attacher.detach();
     }
-    // Dropping the two LSM links, and closing the write refusal's fanotify
+    // Dropping the LSM links, and closing the write refusal's fanotify
     // group where that is the route, lets every call through again before the
     // rest of the datapath goes, so an agent on its way out never leaves an
     // enforcing list behind with nobody to rewrite it.
     drop(exec_network_attacher.take());
+    drop(host_refuse_attacher.take());
     drop(write_refusal_running.take());
     ebpf_manager.lock().await.detach_all().await;
     drop(ebpf_state); // Drop startup loaders (detaches legacy programs)
@@ -7540,6 +7578,212 @@ pub fn start_crypto_calls(
     Some(loader)
 }
 
+/// What wiring the host refusal needs from start-up.
+struct HostRefuseWiring<'a> {
+    ebpf_dir: &'a str,
+    metrics: &'a Arc<AgentMetrics>,
+    rules: &'a Arc<application::host_rule_service::HostRuleService>,
+    processes: &'a Arc<application::process_table_service::ProcessTableService>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// What a started host refusal hands back to start-up: the object, its
+/// counters, and the LSM links where the BPF LSM decides.
+struct HostRefuseStarted {
+    loader: EbpfLoader,
+    metrics_rdr: Option<MetricsReader>,
+    attacher: Option<adapters::ebpf::host_refuse::HostRefuseAttacher>,
+}
+
+/// Load the host refusal, hand it the rules and read what it matched.
+///
+/// A host that cannot load it is not a failure to start: the rules a hook
+/// would decide are then evaluated on the events the agent reads, which
+/// sees no chroot and no `AF_ALG` bind, and why is published for the
+/// refusals endpoint and the capability report.
+fn wire_host_refuse(w: &HostRefuseWiring<'_>) -> Option<HostRefuseStarted> {
+    use adapters::ebpf::host_refuse as hr;
+    let started = match start_host_refuse(w.ebpf_dir) {
+        Ok(started) => started,
+        Err(reason) => {
+            w.metrics.set_ebpf_program_status("lsm_host_refuse", false);
+            warn!("host refusal unavailable, its rules are evaluated after the act: {reason}");
+            hr::publish_status(hr::HostRefuseStatus {
+                reason: Some(reason),
+                ..hr::HostRefuseStatus::default()
+            });
+            return None;
+        }
+    };
+    let HostRefuseStart {
+        loader,
+        metrics_rdr,
+        maps,
+        attacher,
+        reader,
+        reason,
+    } = started;
+    let maps = Arc::new(maps);
+    let route = maps.route();
+    hr::publish_status(hr::HostRefuseStatus {
+        attached: true,
+        route,
+        rules: 0,
+        reason,
+    });
+    match w
+        .rules
+        .attach_refusal(Arc::clone(&maps) as Arc<dyn HostRefusalPort>)
+    {
+        Ok(missing) => {
+            for entry in &missing {
+                warn!("host refusal: {entry}, left out until it exists");
+            }
+        }
+        Err(e) => {
+            w.metrics.set_ebpf_program_status("lsm_host_refuse", false);
+            warn!("host refusal unavailable, the kernel refused its rules: {e}");
+            hr::publish_status(hr::HostRefuseStatus {
+                reason: Some(format!("the kernel refused the rules: {e}")),
+                ..hr::HostRefuseStatus::default()
+            });
+            return None;
+        }
+    }
+    w.metrics.set_ebpf_program_status("lsm_host_refuse", true);
+    let (record_tx, mut record_rx) =
+        mpsc::channel::<domain::hostrule::HostRefusalRecord>(WORKLOAD_DENIAL_CHANNEL_CAPACITY);
+    let observer = RingBufObserver::new(
+        hr::HOST_REFUSE_OBJECT,
+        Arc::clone(w.metrics) as Arc<dyn MetricsPort>,
+    );
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(e) => {
+            warn!("host refusal records unreadable, matches are counted in the kernel only: {e}");
+            return Some(HostRefuseStarted {
+                loader,
+                metrics_rdr,
+                attacher,
+            });
+        }
+    };
+    let cancel = w.cancel.clone();
+    tokio::spawn(async move {
+        reader.run(record_tx, cancel, observer).await;
+    });
+    let rules = Arc::clone(w.rules);
+    let processes = Arc::clone(w.processes);
+    tokio::spawn(async move {
+        while let Some(record) = record_rx.recv().await {
+            // The table still holds a process refused its exec, and one
+            // that has just exited for a while: the record names it.
+            let process = processes.reported(record.tgid);
+            rules.record_refusal(&record, process.as_ref().map(|(l, e)| (e, l)));
+        }
+    });
+    if route == HostRefusalRoute::Lsm {
+        info!("host rules decided before the act by the BPF LSM");
+    } else {
+        info!("host rules reported after the act by the sys_enter fallback");
+    }
+    Some(HostRefuseStarted {
+        loader,
+        metrics_rdr,
+        attacher,
+    })
+}
+
+/// A loaded host refusal, before it is handed the rules.
+struct HostRefuseStart {
+    loader: EbpfLoader,
+    metrics_rdr: Option<MetricsReader>,
+    maps: adapters::ebpf::host_refuse::HostRefuseMaps,
+    attacher: Option<adapters::ebpf::host_refuse::HostRefuseAttacher>,
+    /// The reader, or why the ring could not be read.
+    reader: Result<adapters::ebpf::host_refuse::HostRefuseEventReader, String>,
+    /// Why the kernel refuses nothing here, `None` where it decides.
+    reason: Option<String>,
+}
+
+/// Load the host refusal object and arm it.
+///
+/// Where the BPF LSM is active its four hooks attach and a rule in force
+/// refuses. Where it is not, the object loads without them and the raw
+/// `sys_enter` fallback reports connect, bind and chroot after the act; it
+/// attaches once a rule needs it.
+///
+/// # Errors
+///
+/// Returns why nothing can be decided or reported in the kernel here, in
+/// one sentence.
+fn start_host_refuse(ebpf_dir: &str) -> Result<HostRefuseStart, String> {
+    use adapters::ebpf::host_refuse as hr;
+    let host = adapters::ebpf::lsm_probe::status();
+    let lsm = host.active;
+    let fallback_reason = if lsm {
+        None
+    } else {
+        let reason = host
+            .reason
+            .clone()
+            .unwrap_or_else(|| "the BPF LSM is not active on this host".to_string());
+        Some(match &host.remedy {
+            Some(remedy) => format!("{reason}; {remedy}"),
+            None => reason,
+        })
+    };
+    if !lsm && hr::syscall_args().is_none() {
+        return Err(format!(
+            "{}, and this architecture has no sys_enter fallback",
+            fallback_reason.unwrap_or_default()
+        ));
+    }
+    let offsets = hr::resolve_offsets()?;
+    let program_bytes = read_ebpf_program(ebpf_dir, hr::HOST_REFUSE_OBJECT)
+        .map_err(|e| format!("the object is missing: {e}"))?;
+    // The same optional list start-up preloaded the object with, whatever the
+    // route: a load is answered from what was kept only on the same arguments.
+    // Where the BPF LSM is active the attacher refuses a missing LSM program.
+    let mut loader = EbpfLoader::load_with_pin_path_optional(
+        &program_bytes,
+        adapters::ebpf::DEFAULT_BPF_PIN_PATH,
+        &hr::HOST_REFUSE_LSM_PROGRAMS,
+    )
+    .map_err(|e| format!("the kernel refused the object: {e}"))?;
+    adapters::ebpf::pidns::publish_or_warn(
+        loader.ebpf_mut(),
+        &host_proc_root(),
+        hr::HOST_REFUSE_OBJECT,
+    );
+    let metrics_rdr = MetricsReader::new(loader.ebpf_mut(), "HOST_REFUSE_METRICS").ok();
+    let route = if lsm {
+        HostRefusalRoute::Lsm
+    } else {
+        HostRefusalRoute::Tracepoint
+    };
+    let maps = hr::HostRefuseMaps::new(&mut loader, route).map_err(|e| e.to_string())?;
+    let reader =
+        hr::HostRefuseEventReader::new(loader.ebpf_mut(), maps.names()).map_err(|e| e.to_string());
+    maps.arm(offsets, hr::warden_tgid())
+        .map_err(|e| e.to_string())?;
+    let attacher = if lsm {
+        let mut attacher = hr::HostRefuseAttacher::new();
+        attacher.attach(&loader)?;
+        Some(attacher)
+    } else {
+        None
+    };
+    Ok(HostRefuseStart {
+        loader,
+        metrics_rdr,
+        maps,
+        attacher,
+        reader,
+        reason: fallback_reason,
+    })
+}
+
 /// What a started network executables list hands back to start-up.
 pub struct ExecNetworkStarted {
     pub(crate) loader: EbpfLoader,
@@ -9194,7 +9438,7 @@ pub fn establish_bpf_token_at(
 /// The objects holding programs that read the kernel, with the pin path and
 /// the programs each may do without, exactly as their own loads below name
 /// them: a load is answered from what start-up kept only when it asks the same.
-fn kernel_reading_objects() -> [(&'static str, &'static str, &'static [&'static str]); 11] {
+fn kernel_reading_objects() -> [(&'static str, &'static str, &'static [&'static str]); 12] {
     use adapters::ebpf::DEFAULT_BPF_PIN_PATH as PINS;
     const GUARD_OPTIONAL: [&str; 2] = [
         adapters::ebpf::bpf_guard::BPF_GUARD_CMD_PROGRAM_3,
@@ -9228,6 +9472,13 @@ fn kernel_reading_objects() -> [(&'static str, &'static str, &'static [&'static 
         ),
         (adapters::ebpf::tamper_guard::TAMPER_GUARD_OBJECT, PINS, &[]),
         (adapters::ebpf::exec_digest::EXEC_DIGEST_OBJECT, PINS, &[]),
+        // Its LSM programs load only where `bpf` is in `lsm=`; the sys_enter
+        // fallback beside them loads everywhere.
+        (
+            adapters::ebpf::host_refuse::HOST_REFUSE_OBJECT,
+            PINS,
+            &adapters::ebpf::host_refuse::HOST_REFUSE_LSM_PROGRAMS,
+        ),
     ]
 }
 
