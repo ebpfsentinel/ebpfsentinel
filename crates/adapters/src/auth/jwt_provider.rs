@@ -245,15 +245,21 @@ fn build_validation(
     audience: Option<&str>,
 ) -> Validation {
     let mut validation = Validation::new(algorithm);
-    validation.set_required_spec_claims(&["sub", "exp"]);
     validation.leeway = 0; // explicit: reject expired tokens with zero tolerance
 
+    // A configured issuer or audience is a claim the token must carry:
+    // jsonwebtoken checks one only when it is present, so a token
+    // without `aud` would otherwise pass an audience check.
+    let mut required = vec!["sub", "exp"];
     if let Some(iss) = issuer {
         validation.set_issuer(&[iss]);
+        required.push("iss");
     }
     if let Some(aud) = audience {
         validation.set_audience(&[aud]);
+        required.push("aud");
     }
+    validation.set_required_spec_claims(&required);
     validation
 }
 
@@ -428,6 +434,39 @@ mod tests {
             iat: 0,
             iss: None,
             aud: Some("wrong-audience".to_string()),
+        };
+        let token = sign_token(&claims, TEST_RSA_PRIVATE_KEY);
+        let err = provider.validate_token(&token).await.unwrap_err();
+        assert!(matches!(err, AuthError::TokenInvalid(_)), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_configured_audience_refuses_a_token_without_one() {
+        let provider =
+            JwtAuthProvider::new(TEST_RSA_PUBLIC_KEY, None, Some("ebpfsentinel")).unwrap();
+        let claims = TestClaims {
+            sub: "user-1".to_string(),
+            exp: future_exp(),
+            iat: 0,
+            iss: None,
+            aud: None,
+        };
+        let token = sign_token(&claims, TEST_RSA_PRIVATE_KEY);
+        let err = provider.validate_token(&token).await.unwrap_err();
+        assert!(matches!(err, AuthError::TokenInvalid(_)), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_configured_issuer_refuses_a_token_without_one() {
+        let provider =
+            JwtAuthProvider::new(TEST_RSA_PUBLIC_KEY, Some("https://idp.example.com"), None)
+                .unwrap();
+        let claims = TestClaims {
+            sub: "user-1".to_string(),
+            exp: future_exp(),
+            iat: 0,
+            iss: None,
+            aud: None,
         };
         let token = sign_token(&claims, TEST_RSA_PRIVATE_KEY);
         let err = provider.validate_token(&token).await.unwrap_err();
