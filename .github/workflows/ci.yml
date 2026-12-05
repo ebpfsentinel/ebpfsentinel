@@ -109,8 +109,8 @@ jobs:
   # ── Software TPM ──────────────────────────────────────────────────
   # The TPM commands and the warden's node against swtpm on a socket, then
   # the parsers against evidence tpm2-tools takes from a fresh swtpm. swtpm
-  # and libtpms are built at the versions generate.sh was confirmed with;
-  # the distribution's swtpm lags them. No hardware TPM is opened.
+  # and libtpms are built from their latest upstream releases, since the
+  # distribution's swtpm lags them. No hardware TPM is opened.
   tpm-swtpm:
     name: Software TPM
     runs-on: ubuntu-latest
