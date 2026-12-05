@@ -605,14 +605,25 @@ pub enum RefusalAct {
         port: u16,
         protocol: Option<&'static str>,
     },
-    /// A chroot to `path`: the whole path from the fallback, which reads the
-    /// caller's argument, the last component from the LSM hook.
-    Chroot { path: Option<String> },
+    /// A chroot to a new root, `None` where nothing named it.
+    Chroot { target: Option<ChrootTarget> },
     /// An `AF_ALG` bind of `algorithm` in the family `algorithm_type`.
     Algorithm {
         algorithm_type: String,
         algorithm: String,
     },
+}
+
+/// What a chroot record names of the new root. The two sources read
+/// different things, and an alert says which one it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChrootTarget {
+    /// The path as the caller passed it, read off its argument by the
+    /// `sys_enter` fallback: whole, and relative where the caller wrote it so.
+    Path(String),
+    /// The last component of the new root, all the dentry the LSM hook is
+    /// handed names: `root` for a chroot to `/tmp/root`.
+    LastComponent(String),
 }
 
 /// One record of the refusal program: a rule matched an act, and the
@@ -665,11 +676,15 @@ impl HostRefusalRecord {
                     fields.push(("protocol", FieldValue::Text((*protocol).to_string())));
                 }
             }
-            RefusalAct::Chroot { path } => {
-                if let Some(path) = path {
+            RefusalAct::Chroot { target } => match target {
+                Some(ChrootTarget::Path(path)) => {
                     fields.push(("path", FieldValue::Text(path.clone())));
                 }
-            }
+                Some(ChrootTarget::LastComponent(name)) => {
+                    fields.push(("root_name", FieldValue::Text(name.clone())));
+                }
+                None => {}
+            },
             RefusalAct::Algorithm {
                 algorithm_type,
                 algorithm,
@@ -949,5 +964,41 @@ mod tests {
             event.get("algorithm_type"),
             Some(&FieldValue::Text("aead".into()))
         );
+    }
+
+    #[test]
+    fn a_chroot_names_a_path_only_where_the_whole_path_was_read() {
+        let record = |target| HostRefusalRecord {
+            at_ns: 1,
+            slot: 1,
+            hook: RefuseHook::Chroot,
+            refused: false,
+            after_the_act: false,
+            pid: 10,
+            tgid: 10,
+            uid: 0,
+            cgroup_id: 0,
+            subject: None,
+            act: RefusalAct::Chroot { target },
+        };
+
+        let hook = record(Some(ChrootTarget::LastComponent("root".into()))).event();
+        assert_eq!(hook.intent(), Intent::ProcessChroots);
+        assert_eq!(
+            hook.get("root_name"),
+            Some(&FieldValue::Text("root".into()))
+        );
+        assert_eq!(hook.get("path"), None, "a last component is never a path");
+
+        let fallback = record(Some(ChrootTarget::Path("/tmp/root".into()))).event();
+        assert_eq!(
+            fallback.get("path"),
+            Some(&FieldValue::Text("/tmp/root".into()))
+        );
+        assert_eq!(fallback.get("root_name"), None);
+
+        let unnamed = record(None).event();
+        assert_eq!(unnamed.get("path"), None);
+        assert_eq!(unnamed.get("root_name"), None);
     }
 }

@@ -209,7 +209,14 @@ pub(super) const PROCESS_CHROOTS: &[FieldSpec] = &[
     FieldSpec::new(
         "path",
         Ty::Path,
-        "directory the process asked to make its root",
+        "directory the process asked to make its root, as it passed it, where the \
+         `sys_enter` fallback reports",
+    ),
+    FieldSpec::new(
+        "root_name",
+        Ty::Text,
+        "last component of the directory the process asked to make its root, all the \
+         security hook reads, such as `root` for `/tmp/root`",
     ),
 ];
 

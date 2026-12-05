@@ -1184,7 +1184,9 @@ mod tests {
             cgroup_id: 0,
             subject: Some("/usr/bin/unshare".to_string()),
             act: domain::hostrule::RefusalAct::Chroot {
-                path: Some("/tmp/root".to_string()),
+                target: Some(domain::hostrule::ChrootTarget::Path(
+                    "/tmp/root".to_string(),
+                )),
             },
         }
     }

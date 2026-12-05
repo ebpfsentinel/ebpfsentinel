@@ -37,8 +37,8 @@ pub const HOST_REFUSE_MAX_UIDS: usize = 8;
 pub const HOST_REFUSE_ALG_NAME_BYTES: usize = 64;
 /// Bytes of an algorithm type, the size of `salg_type`.
 pub const HOST_REFUSE_ALG_TYPE_BYTES: usize = 14;
-/// Bytes of the name a record carries: the algorithm, or the last component
-/// of the new root.
+/// Bytes of the name a record carries: the algorithm, or the new root (its
+/// last component at the LSM hook, the caller's argument from the fallback).
 pub const HOST_REFUSE_NAME_BYTES: usize = 64;
 /// Bits of `HostRefuseAlgKey` after `prefixlen`: the entry and the name.
 pub const HOST_REFUSE_ALG_KEY_BITS: u32 = 32 + 8 * HOST_REFUSE_ALG_NAME_BYTES as u32;
@@ -279,7 +279,9 @@ pub struct HostRefuseEvent {
     pub _pad: u16,
     /// The algorithm type, NUL-terminated.
     pub alg_type: [u8; 16],
-    /// The algorithm name, or the last component of the new root.
+    /// The algorithm name, or the new root: the last component at the LSM
+    /// hook, which reads the dentry, and the caller's argument from the
+    /// `sys_enter` fallback.
     pub name: [u8; HOST_REFUSE_NAME_BYTES],
 }
 

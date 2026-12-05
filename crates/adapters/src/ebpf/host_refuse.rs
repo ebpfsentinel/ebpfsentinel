@@ -21,7 +21,7 @@ use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, HashMap as AyaHashMap, MapData, RingBuf};
 use domain::common::error::DomainError;
 use domain::hostrule::{
-    HostRefusalPlan, HostRefusalRecord, KernelRule, ObjectKey, REFUSE_PROTOCOL_TCP,
+    ChrootTarget, HostRefusalPlan, HostRefusalRecord, KernelRule, ObjectKey, REFUSE_PROTOCOL_TCP,
     REFUSE_PROTOCOL_UDP, RefusalAct, RefusalAlgorithm, RefusalUids, RefuseHook,
 };
 use ebpf_common::exec_network::kernel_dev;
@@ -967,9 +967,20 @@ pub fn parse(raw: &HostRefuseEvent, names: &RefusalNames) -> Option<HostRefusalR
                 _ => None,
             },
         },
-        RefuseHook::Chroot => RefusalAct::Chroot {
-            path: Some(text(&raw.name)).filter(|p| !p.is_empty()),
-        },
+        RefuseHook::Chroot => {
+            // The fallback reads the caller's argument; the LSM hook reads
+            // the dentry it is handed, which names the last component only.
+            let whole = raw.source == HOST_REFUSE_SOURCE_TRACEPOINT;
+            RefusalAct::Chroot {
+                target: Some(text(&raw.name)).filter(|n| !n.is_empty()).map(|n| {
+                    if whole {
+                        ChrootTarget::Path(n)
+                    } else {
+                        ChrootTarget::LastComponent(n)
+                    }
+                }),
+            }
+        }
         RefuseHook::AlgBind => RefusalAct::Algorithm {
             algorithm_type: text(&raw.alg_type),
             algorithm: text(&raw.name),
@@ -1186,9 +1197,23 @@ mod tests {
         assert_eq!(
             chroot.act,
             RefusalAct::Chroot {
-                path: Some("/tmp/root".to_string())
-            }
+                target: Some(ChrootTarget::Path("/tmp/root".to_string()))
+            },
+            "the fallback reads the whole argument"
         );
+
+        raw.source = HOST_REFUSE_SOURCE_LSM;
+        raw.name = [0; HOST_REFUSE_NAME_BYTES];
+        raw.name[..4].copy_from_slice(b"root");
+        let hooked = parse(&raw, &names).expect("a chroot at the hook parses");
+        assert_eq!(
+            hooked.act,
+            RefusalAct::Chroot {
+                target: Some(ChrootTarget::LastComponent("root".to_string()))
+            },
+            "the hook reads the dentry, which names the last component only"
+        );
+        raw.source = HOST_REFUSE_SOURCE_TRACEPOINT;
 
         raw.hook = HOST_REFUSE_HOOK_ALG_BIND;
         raw.alg_type[..4].copy_from_slice(b"aead");

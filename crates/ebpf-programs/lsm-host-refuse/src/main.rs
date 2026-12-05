@@ -126,6 +126,9 @@ pub fn host_refuse_socket_bind(ctx: LsmContext) -> i32 {
 }
 
 /// `LSM_HOOK(int, 0, path_chroot, const struct path *path)`
+///
+/// The record names the new root by its dentry, which carries the last
+/// component only; userspace reports it as that, never as a path.
 #[lsm(hook = "path_chroot")]
 pub fn host_refuse_path_chroot(ctx: LsmContext) -> i32 {
     let previous: i32 = ctx.arg(1);
