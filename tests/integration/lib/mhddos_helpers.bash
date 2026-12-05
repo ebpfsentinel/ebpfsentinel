@@ -39,7 +39,7 @@ MHDDOS_PROXY_NONE="${MHDDOS_PROXY_NONE:-none.txt}"
 # Skip the calling test if MHDDoS is not installed on this host.
 require_mhddos() {
     if [ ! -x "${MHDDOS_PY}" ] || [ ! -f "${MHDDOS_START}" ]; then
-        env_skip "MHDDoS not provisioned at ${MHDDOS_DIR} (run story 34.3 provisioner)"
+        env_skip "MHDDoS not provisioned at ${MHDDOS_DIR} (run the attacker provisioner)"
     fi
     if [ ! -f "${MHDDOS_TOR_FLAG}" ]; then
         env_skip "MHDDoS Tor disable flag missing (${MHDDOS_TOR_FLAG})"

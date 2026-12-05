@@ -97,7 +97,7 @@ ringbuf_dropped() {
     echo "${total:-0}"
 }
 
-# ── AC2: an isolated record needs no heartbeat tick ────────────────
+# ── an isolated record needs no heartbeat tick ─────────────────────
 
 @test "a single event is observed without waiting for the metrics heartbeat" {
     local before
@@ -131,7 +131,7 @@ ringbuf_dropped() {
     [ "$elapsed_ms" -lt $((deadline * 1000)) ]
 }
 
-# ── AC3: commit-to-observe latency at a low event rate ─────────────
+# ── commit-to-observe latency at a low event rate ──────────────────
 
 @test "commit-to-observe latency is measured at a low event rate" {
     local count_before sum_before
@@ -188,7 +188,7 @@ ringbuf_dropped() {
     }
 }
 
-# ── AC1: refused-by-kernel and dropped-by-userspace are separate ───
+# ── refused-by-kernel and dropped-by-userspace are separate ────────
 
 @test "a low-rate run drops nothing in userspace" {
     local dropped
@@ -242,7 +242,7 @@ ringbuf_dropped() {
     }
 }
 
-# ── AC1: the drained count tracks a sustained burst ────────────────
+# ── the drained count tracks a sustained burst ─────────────────────
 
 @test "a sustained burst is accounted record by record" {
     local before dropped_before

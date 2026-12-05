@@ -63,7 +63,7 @@ ja4_have_client() {
             ;;
         mhddos)
             # Detect either the system-installed `mhddos` wrapper or the
-            # MHDDoS sources cloned by story 34.3.
+            # MHDDoS sources the attacker provisioner (setup-attacker.sh) clones.
             command -v mhddos >/dev/null 2>&1 \
                 || [ -f "${MHDDOS_HOME:-/opt/mhddos}/start.py" ]
             ;;

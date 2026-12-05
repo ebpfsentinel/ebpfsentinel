@@ -34,7 +34,7 @@ require_amp() {
         env_skip "python3 not available on attacker VM"
     fi
     if ! "$AMP_PY" -c "import scapy.all" >/dev/null 2>&1; then
-        env_skip "scapy not installed on attacker VM (run story 34.3 provisioner)"
+        env_skip "scapy not installed on attacker VM (run the attacker provisioner)"
     fi
     local vector
     for vector in dns_any ntp_monlist ssdp_search memcached_stats; do

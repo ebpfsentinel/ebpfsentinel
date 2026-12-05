@@ -1,6 +1,6 @@
 # Attacker VM - Pinned Tool Versions
 
-Reproducibility matters for the Wave-2 attack suites: a `vegeta -rate 10000`
+Reproducibility matters for the attack suites: a `vegeta -rate 10000`
 on tool version N may emit a different burst profile from version N+1 and
 quietly invalidate a regression assertion. Every tool the
 `setup-attacker.sh` provisioner installs is pinned here. The

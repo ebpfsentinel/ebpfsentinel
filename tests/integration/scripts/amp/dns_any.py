@@ -28,7 +28,7 @@ import time
 try:
     from scapy.all import IP, UDP, DNS, DNSQR, send  # type: ignore
 except ImportError:
-    print("scapy not installed (run story 34.3 provisioner)", file=sys.stderr)
+    print("scapy not installed (run the attacker provisioner)", file=sys.stderr)
     sys.exit(2)
 
 
