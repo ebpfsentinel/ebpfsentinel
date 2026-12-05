@@ -9,6 +9,7 @@ use utoipa::{Modify, OpenApi};
 use super::agent_handler;
 use super::alert_handler;
 use super::alias_handler;
+use super::attestation_handler;
 use super::audit_handler;
 use super::capture_handler;
 use super::config_handler;
@@ -150,6 +151,9 @@ use super::zone_handler;
         ops_handler::get_config,
         ops_handler::get_ebpf_status,
         ops_handler::get_kernel_features,
+        attestation_handler::tpm_quote,
+        attestation_handler::tpm_enrolment,
+        attestation_handler::activate_credential,
         coverage_handler::get_ebpf_coverage,
         guest_handler::get_guests,
         ops_handler::get_uprobes,
@@ -368,6 +372,14 @@ use super::zone_handler;
         crypto_handler::LinkPostureBody,
         crypto_handler::LinkGroupCount,
         crypto_handler::TokenCosignatureBody,
+        attestation_handler::AttestationRefusal,
+        attestation_handler::ImaPageBody,
+        attestation_handler::LoadGuardBody,
+        attestation_handler::TpmQuoteBody,
+        attestation_handler::EkTemplateBody,
+        attestation_handler::TpmEnrolmentBody,
+        attestation_handler::ActivateCredentialRequest,
+        attestation_handler::ActivateCredentialResponse,
         threatintel_handler::FeedResponse,
         threatintel_handler::RefreshFeedRequest,
         threatintel_handler::RefreshResponse,
@@ -576,6 +588,7 @@ use super::zone_handler;
         (name = "Processes", description = "The process table: what a pid is, from its exec to its exit"),
         (name = "Captures", description = "Manual packet capture (pcap)"),
         (name = "Responses", description = "Manual time-bounded response actions (block/throttle with TTL)"),
+        (name = "Attestation", description = "TPM evidence a remote verifier reads: the quote over its nonce, the enrolment keys, the credential activation"),
     )
 )]
 pub struct ApiDoc;

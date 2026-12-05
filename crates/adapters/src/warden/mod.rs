@@ -16,5 +16,6 @@ pub mod packet_sockets;
 pub mod pcap;
 pub mod pod_tc;
 pub mod resolver_socket;
+pub mod tpm_evidence;
 pub mod tpm_measure;
 pub mod uprobe;

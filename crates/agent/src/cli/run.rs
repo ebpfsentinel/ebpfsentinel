@@ -4,12 +4,13 @@ use anyhow::Result;
 
 use super::api_client::{self, ApiClient};
 use super::args::{
-    AlertsCommand, AliasesCommand, AuditCommand, BlacklistAction, CaptureCommand, Command,
-    ConfigCommand, DdosCommand, DlpCommand, DnsCommand, DomainsCommand, EbpfCommand,
-    ExposureCommand, FeedsAction, FingerprintsCommand, FirewallCommand, FlowsAction, GeoipCommand,
-    HostRulesCommand, IdsCommand, IpsCommand, L7Command, LbCommand, LearningCommand, MitreCommand,
-    NatCommand, NetpolCommand, NptV6Command, ProcessesCommand, QosCommand, RatelimitCommand,
-    ResponsesCommand, RoutingCommand, SurfaceCommand, ThreatintelCommand, TlsCommand, ZonesCommand,
+    AlertsCommand, AliasesCommand, AttestationCommand, AuditCommand, BlacklistAction,
+    CaptureCommand, Command, ConfigCommand, DdosCommand, DlpCommand, DnsCommand, DomainsCommand,
+    EbpfCommand, ExposureCommand, FeedsAction, FingerprintsCommand, FirewallCommand, FlowsAction,
+    GeoipCommand, HostRulesCommand, IdsCommand, IpsCommand, L7Command, LbCommand, LearningCommand,
+    MitreCommand, NatCommand, NetpolCommand, NptV6Command, ProcessesCommand, QosCommand,
+    RatelimitCommand, ResponsesCommand, RoutingCommand, SurfaceCommand, ThreatintelCommand,
+    TlsCommand, ZonesCommand,
 };
 use super::commands;
 use super::{Cli, ConntrackAction};
@@ -774,6 +775,41 @@ pub(super) async fn run_oss(mut cli: Cli) -> Result<Option<Cli>> {
                 AliasesCommand::Status => commands::cmd_aliases_status(&client, output).await,
                 AliasesCommand::SetContent { id, json } => {
                     commands::cmd_aliases_set_content(&client, &id, &json, output).await
+                }
+            }
+        }
+
+        Some(Command::Attestation(args)) => {
+            let client = ApiClient::new(&args.conn.host, args.conn.port, cli.token);
+            match args.command {
+                AttestationCommand::Quote {
+                    nonce,
+                    ima_from,
+                    out,
+                } => {
+                    commands::cmd_attestation_quote(
+                        &client,
+                        nonce.as_deref(),
+                        ima_from,
+                        out.as_deref(),
+                        output,
+                    )
+                    .await
+                }
+                AttestationCommand::Enrolment => {
+                    commands::cmd_attestation_enrolment(&client, output).await
+                }
+                AttestationCommand::ActivateCredential {
+                    credential_blob,
+                    encrypted_secret,
+                } => {
+                    commands::cmd_attestation_activate_credential(
+                        &client,
+                        &credential_blob,
+                        &encrypted_secret,
+                        output,
+                    )
+                    .await
                 }
             }
         }

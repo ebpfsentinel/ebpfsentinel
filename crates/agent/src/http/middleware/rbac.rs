@@ -106,6 +106,12 @@ pub const WRITE_ROLES: &[(&str, &str, WriteRole)] = &[
     ("DELETE", "/api/v1/responses/{id}", WriteRole::Admin),
     ("POST", "/api/v1/captures/manual", WriteRole::Admin),
     ("DELETE", "/api/v1/captures/{id}", WriteRole::Admin),
+    // Releases a secret only this node's TPM can recover.
+    (
+        "POST",
+        "/api/v1/attestation/activate-credential",
+        WriteRole::Admin,
+    ),
 ];
 
 /// The role a write needs. A write missing from [`WRITE_ROLES`] needs

@@ -336,6 +336,10 @@ pub enum Command {
 
     /// External alias lists: status and content
     Aliases(DomainArgs<AliasesCommand>),
+
+    /// TPM evidence for a remote verifier: quote, enrolment keys, credential
+    /// activation
+    Attestation(DomainArgs<AttestationCommand>),
 }
 
 /// The surface: a summary with no subcommand, the detail of one part with
@@ -1166,6 +1170,37 @@ pub enum EbpfCommand {
     HiddenProcesses,
     /// List the eBPF programs on the network path that the agent did not load
     ForeignPrograms,
+}
+
+// ── Attestation ─────────────────────────────────────────────────────────
+
+#[derive(Subcommand, Debug)]
+pub enum AttestationCommand {
+    /// Ask the TPM for a quote over a nonce, with the logs a verifier replays
+    Quote {
+        /// 32 bytes as 64 hexadecimal characters; a random one is drawn and
+        /// printed on stderr when omitted
+        #[arg(long)]
+        nonce: Option<String>,
+        /// Byte offset in the IMA log to read from, the `next` of the
+        /// previous quote
+        #[arg(long, default_value_t = 0)]
+        ima_from: u64,
+        /// Write the quote document to this file instead of standard output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Show the attestation key, the endorsement key and its certificate
+    Enrolment,
+    /// Recover the secret of a credential made for this node's attestation key
+    ActivateCredential {
+        /// The credential blob, standard base64
+        #[arg(long)]
+        credential_blob: String,
+        /// The encrypted secret, standard base64
+        #[arg(long)]
+        encrypted_secret: String,
+    },
 }
 
 // ── Config ──────────────────────────────────────────────────────────────
@@ -3328,6 +3363,63 @@ mod tests {
                 "1"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn attestation_quote_takes_a_nonce_an_offset_and_a_file() {
+        let cli = Cli::try_parse_from([
+            "ebpfsentinel-agent",
+            "attestation",
+            "quote",
+            "--nonce",
+            "00",
+            "--ima-from",
+            "4096",
+            "--out",
+            "/tmp/quote.json",
+        ])
+        .expect("a quote");
+        match cli.command {
+            Some(Command::Attestation(DomainArgs {
+                command:
+                    AttestationCommand::Quote {
+                        nonce,
+                        ima_from,
+                        out,
+                    },
+                ..
+            })) => {
+                assert_eq!(nonce.as_deref(), Some("00"));
+                assert_eq!(ima_from, 4096);
+                assert_eq!(out, Some(PathBuf::from("/tmp/quote.json")));
+            }
+            _ => panic!("expected attestation quote"),
+        }
+
+        let bare = Cli::try_parse_from(["ebpfsentinel-agent", "attestation", "quote"])
+            .expect("a quote with nothing given");
+        assert!(matches!(
+            bare.command,
+            Some(Command::Attestation(DomainArgs {
+                command: AttestationCommand::Quote {
+                    nonce: None,
+                    ima_from: 0,
+                    out: None,
+                },
+                ..
+            }))
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "ebpfsentinel-agent",
+                "attestation",
+                "activate-credential",
+                "--credential-blob",
+                "AAAA"
+            ])
+            .is_err(),
+            "activation needs both halves"
         );
     }
 }

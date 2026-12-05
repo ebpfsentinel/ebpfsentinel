@@ -1091,6 +1091,307 @@
         ]
       }
     },
+    "/api/v1/attestation/activate-credential": {
+      "post": {
+        "tags": [
+          "Attestation"
+        ],
+        "summary": "`POST /api/v1/attestation/activate-credential` - the secret a verifier\nsealed to this node's endorsement key and attestation key name, which\nonly the TPM holding both releases.",
+        "operationId": "activate_credential",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateCredentialRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The secret the TPM released",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `none`, an action that leaves no setting behind.",
+                "example": "none"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivateCredentialResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A field is not base64",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The TPM call did not complete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The TPM refused the credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationRefusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node does not attest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationRefusal"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/v1/attestation/enrolment": {
+      "get": {
+        "tags": [
+          "Attestation"
+        ],
+        "summary": "`GET /api/v1/attestation/enrolment` - the attestation key and the\nendorsement key a verifier enrols this node with.",
+        "operationId": "tpm_enrolment",
+        "responses": {
+          "200": {
+            "description": "The attestation and endorsement keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TpmEnrolmentBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The TPM call did not complete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The endorsement key could not be read or made",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationRefusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node does not attest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationRefusal"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/v1/attestation/quote": {
+      "get": {
+        "tags": [
+          "Attestation"
+        ],
+        "summary": "`GET /api/v1/attestation/quote` - a quote signed over the verifier's\nnonce, with the logs its PCRs replay from and a page of the IMA list.",
+        "operationId": "tpm_quote",
+        "parameters": [
+          {
+            "name": "nonce",
+            "in": "query",
+            "description": "The verifier's nonce: 32 bytes as 64 hexadecimal characters.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ima_from",
+            "in": "query",
+            "description": "The byte offset of the IMA measurement list to start the page at,\nthe `next` of the previous quote (default 0, the whole list).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The quote and the logs it replays from",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TpmQuoteBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The nonce is not 64 hexadecimal characters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The TPM call did not complete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The TPM or the warden refused the quote",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationRefusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node does not attest: attestation is off, the TPM is unavailable, or the measurement log is full",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationRefusal"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/v1/audit/logs": {
       "get": {
         "tags": [
@@ -10931,6 +11232,38 @@
   },
   "components": {
     "schemas": {
+      "ActivateCredentialRequest": {
+        "type": "object",
+        "description": "A credential a verifier sealed to this node's endorsement key and\nattestation key name.",
+        "required": [
+          "credential_blob",
+          "encrypted_secret"
+        ],
+        "properties": {
+          "credential_blob": {
+            "type": "string",
+            "description": "The `TPM2B_ID_OBJECT` contents, base64."
+          },
+          "encrypted_secret": {
+            "type": "string",
+            "description": "The `TPM2B_ENCRYPTED_SECRET` contents, base64."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ActivateCredentialResponse": {
+        "type": "object",
+        "description": "The secret the TPM released.",
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string",
+            "description": "The secret, base64."
+          }
+        }
+      },
       "AddBlacklistRequest": {
         "type": "object",
         "required": [
@@ -11481,6 +11814,19 @@
           "reason": {
             "type": "string",
             "description": "Operator-readable sentence: what the kernel said, translated against\nwhat is actually on the interface right now."
+          }
+        }
+      },
+      "AttestationRefusal": {
+        "type": "object",
+        "description": "Why the node gave no evidence.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "What the node or its TPM said: attestation off, the TPM unavailable\nand why, the measurement log full, or the TPM's refusal."
           }
         }
       },
@@ -14075,6 +14421,14 @@
           }
         }
       },
+      "EkTemplateBody": {
+        "type": "string",
+        "description": "The template the endorsement key was made from.",
+        "enum": [
+          "RsaL1",
+          "EccL2"
+        ]
+      },
       "EnricherState": {
         "type": "string",
         "description": "Where a metadata enricher ended up, as the agent decided it at startup.\n\nThe deployment matrix claims container enrichment per mode; this is the\nsame claim answered by the running agent, so the two can be compared on a\nnode instead of taken on trust.",
@@ -15657,6 +16011,38 @@
           "rule_count": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "ImaPageBody": {
+        "type": "object",
+        "description": "A page of the kernel's IMA measurement list, in its binary form.",
+        "required": [
+          "from",
+          "next",
+          "truncated",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "string",
+            "description": "The list's bytes from `from` to `next`, base64."
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The byte offset the page starts at.",
+            "minimum": 0
+          },
+          "next": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The offset to ask from next time.",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "The list held more than this page carries."
           }
         }
       },
@@ -17336,6 +17722,40 @@
             "minimum": 0
           }
         }
+      },
+      "LoadGuardBody": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "Every program load goes past the guard.",
+            "enum": [
+              "Attached"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "The guard is not attached.",
+            "required": [
+              "Absent"
+            ],
+            "properties": {
+              "Absent": {
+                "type": "object",
+                "description": "The guard is not attached.",
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "description": "Why not."
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "Whether the warden's guard on program loads was attached when the quote\nwas taken: `\"Attached\"`, or `{\"Absent\": {\"reason\": ..}}`."
       },
       "LoadedObjectBody": {
         "type": "object",
@@ -21789,6 +22209,116 @@
           }
         }
       },
+      "TpmEnrolmentBody": {
+        "type": "object",
+        "description": "The keys a verifier enrols this node with.",
+        "required": [
+          "ak_public",
+          "ak_name",
+          "ek_public",
+          "ek_template"
+        ],
+        "properties": {
+          "ak_name": {
+            "type": "string",
+            "description": "The attestation key's name, which a credential is sealed to, base64."
+          },
+          "ak_public": {
+            "type": "string",
+            "description": "The attestation key's public area, base64."
+          },
+          "ek_certificate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The endorsement key's certificate, base64, `null` where the TPM holds\nnone."
+          },
+          "ek_public": {
+            "type": "string",
+            "description": "The endorsement key's public area, base64."
+          },
+          "ek_template": {
+            "$ref": "#/components/schemas/EkTemplateBody",
+            "description": "The template the endorsement key was made from."
+          }
+        }
+      },
+      "TpmQuoteBody": {
+        "type": "object",
+        "description": "A quote and everything a verifier replays it from.",
+        "required": [
+          "attest",
+          "signature",
+          "ak_public",
+          "pcr",
+          "pcr_values",
+          "measurement_log",
+          "ima_log",
+          "guard",
+          "boot_id"
+        ],
+        "properties": {
+          "ak_public": {
+            "type": "string",
+            "description": "The attestation key's public area, base64."
+          },
+          "attest": {
+            "type": "string",
+            "description": "The `TPMS_ATTEST` structure the TPM signed, base64."
+          },
+          "boot_id": {
+            "type": "string",
+            "description": "The kernel's boot identifier."
+          },
+          "guard": {
+            "$ref": "#/components/schemas/LoadGuardBody",
+            "description": "The load guard when the quote was taken."
+          },
+          "ima_log": {
+            "$ref": "#/components/schemas/ImaPageBody",
+            "description": "The page of the IMA list asked for."
+          },
+          "measurement_log": {
+            "type": "string",
+            "description": "The warden's measurement log, which replays `pcr`, base64."
+          },
+          "pcr": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The PCR program loads are measured into.",
+            "minimum": 0
+          },
+          "pcr_values": {
+            "type": "object",
+            "description": "Every quoted PCR's SHA-256 value, lowercase hexadecimal, keyed by the\nPCR's decimal index.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "signature": {
+            "type": "string",
+            "description": "The attestation key's signature over `attest`, base64."
+          },
+          "systemd_log": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "systemd's measurement log, base64, `null` where the host keeps none."
+          },
+          "uefi_log": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The firmware's event log, base64, `null` where the kernel exposes\nnone."
+          }
+        }
+      },
       "TraceRequestBody": {
         "type": "object",
         "required": [
@@ -22938,6 +23468,10 @@
     {
       "name": "Responses",
       "description": "Manual time-bounded response actions (block/throttle with TTL)"
+    },
+    {
+      "name": "Attestation",
+      "description": "TPM evidence a remote verifier reads: the quote over its nonce, the enrolment keys, the credential activation"
     }
   ]
 }

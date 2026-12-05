@@ -121,7 +121,10 @@ pub fn install_link_pins(config: &AgentConfig) {
     });
 }
 
-pub(crate) fn warden_sock_from_env() -> Option<std::path::PathBuf> {
+/// The warden's socket, from `EBPFSENTINEL_WARDEN_SOCK`; `None` when no
+/// warden runs.
+#[must_use]
+pub fn warden_sock_from_env() -> Option<std::path::PathBuf> {
     std::env::var_os("EBPFSENTINEL_WARDEN_SOCK")
         .map(std::path::PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
@@ -1429,6 +1432,11 @@ pub async fn run(
     }
     if let Some(provider) = auth_provider {
         app_state = app_state.with_auth_provider(provider, config.auth.metrics_auth_required);
+    }
+
+    // The TPM evidence a remote verifier reads, asked of the warden.
+    if let Some(source) = tpm_evidence_source(&config, warden_sock_from_env().as_deref()) {
+        app_state = app_state.with_tpm_evidence(source);
     }
 
     // Wire capture engine for manual packet capture, with what the last run
@@ -9043,6 +9051,25 @@ pub fn install_load_measurement(config: &AgentConfig, warden_sock: Option<&Path>
     if let Some(measurer) = WardenProgramMeasurer::connect(sock) {
         adapters::ebpf::load_measure::install(Arc::new(measurer));
     }
+}
+
+/// Where the attestation routes read TPM evidence from: `None` when
+/// `attestation.tpm.enabled` is off, so they answer that attestation is not
+/// enabled; the warden when one runs; otherwise a source that answers the TPM
+/// is not ready, since the agent never opens it itself.
+#[must_use]
+pub fn tpm_evidence_source(
+    config: &AgentConfig,
+    warden_sock: Option<&Path>,
+) -> Option<Arc<dyn ports::secondary::tpm_evidence_port::TpmEvidenceSource>> {
+    use adapters::warden::tpm_evidence::{NoWarden, WardenTpmEvidence};
+    if !config.attestation.tpm.enabled {
+        return None;
+    }
+    Some(match warden_sock {
+        Some(sock) => Arc::new(WardenTpmEvidence::connect(sock)),
+        None => Arc::new(NoWarden),
+    })
 }
 
 /// Turn signed loads on where the kernel verifies program signatures and the

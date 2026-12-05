@@ -1,6 +1,7 @@
 pub mod agent_handler;
 pub mod alert_handler;
 pub mod alias_handler;
+pub mod attestation_handler;
 pub mod audit_handler;
 pub mod capture_handler;
 pub mod config_handler;

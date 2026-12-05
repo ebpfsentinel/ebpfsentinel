@@ -47,6 +47,7 @@ pub mod tamper;
 pub mod tcp_health;
 pub mod telemetry;
 pub mod threatintel;
+pub mod tpm_evidence;
 pub mod trace;
 pub mod workload;
 pub mod zone;

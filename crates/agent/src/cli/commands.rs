@@ -6881,6 +6881,157 @@ pub async fn cmd_aliases_set_content(
     Ok(())
 }
 
+// ── Attestation ─────────────────────────────────────────────────────────
+
+/// A fresh nonce for a quote: 32 bytes from the kernel's random source.
+fn random_nonce() -> Result<[u8; domain::tpm_evidence::NONCE_LEN]> {
+    use std::io::Read as _;
+    let mut nonce = [0u8; domain::tpm_evidence::NONCE_LEN];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut nonce))
+        .context("reading a nonce from /dev/urandom")?;
+    Ok(nonce)
+}
+
+/// The nonce to send: the one given, checked and lowercased, or a random one
+/// printed on stderr so the verifier knows what the quote must carry.
+fn quote_nonce(given: Option<&str>) -> Result<String> {
+    let nonce = if let Some(text) = given {
+        domain::tpm_evidence::parse_nonce(text).map_err(|e| anyhow::anyhow!(e))?
+    } else {
+        let drawn = random_nonce()?;
+        eprintln!("nonce: {}", domain::tpm_evidence::to_hex(&drawn));
+        drawn
+    };
+    Ok(domain::tpm_evidence::to_hex(&nonce))
+}
+
+pub async fn cmd_attestation_quote(
+    client: &ApiClient,
+    nonce: Option<&str>,
+    ima_from: u64,
+    out: Option<&std::path::Path>,
+    output: OutputFormat,
+) -> Result<()> {
+    let nonce = quote_nonce(nonce)?;
+    let quote = client.tpm_quote(&nonce, ima_from).await?;
+    let document = serde_json::to_string_pretty(&quote)?;
+    if let Some(path) = out {
+        std::fs::write(path, format!("{document}\n"))
+            .with_context(|| format!("writing the quote to {}", path.display()))?;
+        eprintln!("quote written to {}", path.display());
+        return Ok(());
+    }
+    if output == OutputFormat::Json {
+        println!("{document}");
+        return Ok(());
+    }
+    println!("{}", quote_summary(&quote));
+    Ok(())
+}
+
+/// The lines a reader checks at a glance; the document itself is for the
+/// verifier, through `--out` or `--output json`.
+fn quote_summary(quote: &serde_json::Value) -> String {
+    let text = |key: &str| {
+        quote
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-")
+    };
+    let pcrs = quote
+        .get("pcr_values")
+        .and_then(serde_json::Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let ima = quote.get("ima_log");
+    let ima_field = |key: &str| {
+        ima.and_then(|page| page.get(key))
+            .map_or_else(|| "-".to_string(), ToString::to_string)
+    };
+    let guard = match quote.get("guard") {
+        Some(serde_json::Value::String(state)) => state.clone(),
+        Some(serde_json::Value::Object(map)) => map
+            .get("Absent")
+            .and_then(|absent| absent.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || "absent".to_string(),
+                |reason| format!("absent: {reason}"),
+            ),
+        _ => "-".to_string(),
+    };
+    let uefi = if quote.get("uefi_log").is_some_and(|log| !log.is_null()) {
+        "present"
+    } else {
+        "absent"
+    };
+    [
+        "TPM Quote".to_string(),
+        format!("  Boot id:        {}", text("boot_id")),
+        format!(
+            "  Measurement:    PCR {}",
+            quote
+                .get("pcr")
+                .map_or_else(|| "-".to_string(), ToString::to_string)
+        ),
+        format!("  PCRs quoted:    {pcrs}"),
+        format!("  UEFI log:       {uefi}"),
+        format!(
+            "  IMA log:        from {} to {}, truncated {}",
+            ima_field("from"),
+            ima_field("next"),
+            ima_field("truncated")
+        ),
+        format!("  Load guard:     {guard}"),
+    ]
+    .join("\n")
+}
+
+pub async fn cmd_attestation_enrolment(client: &ApiClient, output: OutputFormat) -> Result<()> {
+    let enrolment = client.tpm_enrolment().await?;
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&enrolment)?);
+        return Ok(());
+    }
+    let text = |key: &str| {
+        enrolment
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-")
+            .to_string()
+    };
+    let certificate = if enrolment
+        .get("ek_certificate")
+        .is_some_and(|cert| !cert.is_null())
+    {
+        "present"
+    } else {
+        "absent"
+    };
+    println!("TPM Enrolment");
+    println!("  AK name:          {}", text("ak_name"));
+    println!("  EK template:      {}", text("ek_template"));
+    println!("  EK certificate:   {certificate}");
+    Ok(())
+}
+
+pub async fn cmd_attestation_activate_credential(
+    client: &ApiClient,
+    credential_blob: &str,
+    encrypted_secret: &str,
+    output: OutputFormat,
+) -> Result<()> {
+    let activated = client
+        .tpm_activate_credential(credential_blob, encrypted_secret)
+        .await?;
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&activated)?);
+    } else {
+        println!("{}", activated.secret);
+    }
+    Ok(())
+}
+
 // ── Threat intelligence: URLs and refresh ───────────────────────────────
 
 pub async fn cmd_threatintel_urls(client: &ApiClient, output: OutputFormat) -> Result<()> {
@@ -8046,5 +8197,54 @@ mod tests {
         assert_eq!(ConntrackEventType::New.as_str(), "new");
         assert_eq!(ConntrackEventType::Update.as_str(), "update");
         assert_eq!(ConntrackEventType::Destroy.as_str(), "destroy");
+    }
+
+    #[test]
+    fn a_given_nonce_is_sent_lowercase_and_a_bad_one_is_refused() {
+        let upper = "AB".repeat(32);
+        assert_eq!(
+            quote_nonce(Some(&upper)).expect("a valid nonce"),
+            "ab".repeat(32)
+        );
+        assert!(quote_nonce(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn a_drawn_nonce_is_sixty_four_hexadecimal_characters() {
+        let nonce = quote_nonce(None).expect("the kernel's random source");
+        assert_eq!(nonce.len(), 64);
+        assert!(
+            nonce
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn the_quote_summary_reads_the_guard_and_the_ima_page() {
+        let quote = serde_json::json!({
+            "boot_id": "b-1",
+            "pcr": 13,
+            "pcr_values": {"0": "00", "13": "11"},
+            "uefi_log": null,
+            "ima_log": {"from": 0, "next": 512, "truncated": false, "bytes": ""},
+            "guard": {"Absent": {"reason": "the kernel lacks the LSM"}},
+        });
+        let summary = quote_summary(&quote);
+        assert!(summary.contains("Boot id:        b-1"), "{summary}");
+        assert!(summary.contains("PCR 13"), "{summary}");
+        assert!(summary.contains("PCRs quoted:    2"), "{summary}");
+        assert!(summary.contains("UEFI log:       absent"), "{summary}");
+        assert!(
+            summary.contains("from 0 to 512, truncated false"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("absent: the kernel lacks the LSM"),
+            "{summary}"
+        );
+
+        let attached = serde_json::json!({"guard": "Attached"});
+        assert!(quote_summary(&attached).contains("Load guard:     Attached"));
     }
 }

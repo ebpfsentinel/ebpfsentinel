@@ -3296,6 +3296,18 @@ pub struct ConnTrackFlushResponse {
     pub flushed: usize,
 }
 
+/// Why the agent answered no TPM evidence.
+#[derive(Deserialize)]
+struct AttestationRefusalBody {
+    reason: String,
+}
+
+/// The secret a TPM credential activation recovered, standard base64.
+#[derive(Deserialize, Serialize)]
+pub struct ActivateCredentialResponse {
+    pub secret: String,
+}
+
 #[derive(Deserialize)]
 struct ApiErrorBody {
     error: ApiErrorDetail,
@@ -4874,6 +4886,53 @@ impl ApiClient {
         handle_response(resp).await
     }
 
+    // ── TPM attestation ─────────────────────────────────────────────
+
+    /// The quote over `nonce` (64 hexadecimal characters) with the IMA log
+    /// read from byte `ima_from`, as the agent wrote it, so a verifier reads
+    /// the same document the agent answered.
+    pub async fn tpm_quote(&self, nonce: &str, ima_from: u64) -> anyhow::Result<serde_json::Value> {
+        let ima_from = ima_from.to_string();
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/attestation/quote")
+            .query(&[("nonce", nonce), ("ima_from", ima_from.as_str())])
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_attestation_response(resp).await
+    }
+
+    pub async fn tpm_enrolment(&self) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/attestation/enrolment")
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_attestation_response(resp).await
+    }
+
+    /// Hands the TPM a credential made for its attestation key and reads back
+    /// the secret, both standard base64.
+    pub async fn tpm_activate_credential(
+        &self,
+        credential_blob: &str,
+        encrypted_secret: &str,
+    ) -> anyhow::Result<ActivateCredentialResponse> {
+        let resp = self
+            .request(
+                reqwest::Method::POST,
+                "/api/v1/attestation/activate-credential",
+            )
+            .json(&serde_json::json!({
+                "credential_blob": credential_blob,
+                "encrypted_secret": encrypted_secret,
+            }))
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_attestation_response(resp).await
+    }
+
     // ── eBPF inventory ──────────────────────────────────────────────
 
     pub async fn list_uprobes(&self) -> anyhow::Result<UprobeInventoryResponse> {
@@ -5462,6 +5521,29 @@ async fn handle_response<T: serde::de::DeserializeOwned>(
     let status = resp.status();
     if let Ok(body) = resp.json::<ApiErrorBody>().await {
         bail!("{} ({}): {}", body.error.message, body.error.code, status);
+    }
+    bail!("request failed with status {status}");
+}
+
+/// The attestation routes answer a TPM that is not ready, or that refused,
+/// with `{"reason"}` rather than the error envelope, so the reason is read
+/// from either shape.
+async fn handle_attestation_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> anyhow::Result<T> {
+    if resp.status().is_success() {
+        return resp
+            .json::<T>()
+            .await
+            .context("failed to parse response body");
+    }
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if let Ok(body) = serde_json::from_str::<ApiErrorBody>(&text) {
+        bail!("{} ({}): {}", body.error.message, body.error.code, status);
+    }
+    if let Ok(refusal) = serde_json::from_str::<AttestationRefusalBody>(&text) {
+        bail!("{} ({status})", refusal.reason);
     }
     bail!("request failed with status {status}");
 }

@@ -60,6 +60,7 @@ use super::alert_handler::{
     get_alert, list_alerts, mark_false_positive, stream_alerts, triage_alert, triage_alerts,
 };
 use super::alias_handler::{alias_status, set_external_alias_content};
+use super::attestation_handler::{activate_credential, tpm_enrolment, tpm_quote};
 use super::audit_handler::{list_audit_logs, rule_history};
 use super::capture_handler::{list_captures, start_capture, stop_capture};
 use super::config_handler::{
@@ -324,6 +325,8 @@ pub fn build_router(
             )
             .route("/api/v1/ebpf/status", get(get_ebpf_status))
             .route("/api/v1/ebpf/kernel-features", get(get_kernel_features))
+            .route("/api/v1/attestation/quote", get(tpm_quote))
+            .route("/api/v1/attestation/enrolment", get(tpm_enrolment))
             .route("/api/v1/ebpf/coverage", get(get_ebpf_coverage))
             .route("/api/v1/ebpf/guests", get(get_guests))
             .route("/api/v1/ebpf/uprobes", get(get_uprobes))
@@ -467,6 +470,10 @@ pub fn build_router(
             .route("/api/v1/responses/{id}", delete(revoke_response_action))
             .route("/api/v1/captures/manual", post(start_capture))
             .route("/api/v1/captures/{id}", delete(stop_capture))
+            .route(
+                "/api/v1/attestation/activate-credential",
+                post(activate_credential),
+            )
             .layer(middleware::from_fn(write_lifetime::stamp))
             .layer(middleware::from_fn(enforce_write_roles))
             .layer(middleware::from_fn(record_policy_write))
@@ -551,7 +558,8 @@ pub fn build_router(
 /// Writes that change no policy the document owns: triage, a feed refresh,
 /// a reload of the document itself, a flush of state the datapath rebuilds,
 /// a learning session or replay that only observes, a capture, and the
-/// speaker grant an orchestrator renews on its own, and the agent's own stop.
+/// speaker grant an orchestrator renews on its own, the agent's own stop,
+/// and a TPM credential activation, which only reads a secret out of the TPM.
 const NOT_POLICY_WRITES: &[&str] = &[
     "/api/v1/alerts/",
     "/api/v1/threatintel/feeds/refresh",
@@ -564,6 +572,7 @@ const NOT_POLICY_WRITES: &[&str] = &[
     "/api/v1/trace",
     "/api/v1/captures/",
     "/api/v1/lb/vips/grant",
+    "/api/v1/attestation/activate-credential",
 ];
 
 /// Whether an accepted write changed the policy outside the document.
@@ -1204,6 +1213,7 @@ mod tests {
         assert!(!is_policy_write("/api/v1/alerts/a-1/triage"));
         assert!(!is_policy_write("/api/v1/lb/vips/grant"));
         assert!(!is_policy_write("/api/v1/learning/sessions"));
+        assert!(!is_policy_write("/api/v1/attestation/activate-credential"));
     }
 
     #[test]

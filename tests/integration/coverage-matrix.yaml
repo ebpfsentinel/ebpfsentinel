@@ -64,6 +64,7 @@ owners:
   kernel-network: "Network features the kernel decides: flow export, FQDN egress, NetworkPolicy, labels, segmentation, TLS redirect, drop reasons, RED metrics, the service graph, cgroup shaping, cluster addresses, exposure"
   host-integrity: "Host integrity: foreign programs, raw sockets, the guard on the agent's own objects, file watch on the host and in containers, entropy blind spots"
   restart-state: "State that survives a restart and the reports read from it: learning, the RCF baseline, MITRE coverage, eBPF coverage, crypto posture, trace, TLS probe coverage, DLP scope"
+  tpm-evidence: "TPM evidence a remote verifier reads, against a software TPM: the quote, the enrolment keys and credential activation, suite 170-tpm-quote.bats"
   unplanned: "No suite is planned yet; listed so the gap reads as one"
 
 # Every operation of openapi.json, its method and its path, is asserted by a
@@ -79,7 +80,7 @@ owners:
 # as the suites land. The routes waiting on an owner are the gaps, and their
 # count must equal `routes_gap_ceiling`: a new one fails, and closing one
 # lowers the ceiling in the same change.
-routes_gap_ceiling: 0
+routes_gap_ceiling: 3
 
 # Rows whose surface is covered but one behaviour of which no suite runs,
 # each in its `gap` field. A new one fails, closing one lowers the ceiling in
@@ -88,6 +89,9 @@ matrix_gap_ceiling: 0
 routes:
   GET /api/v1/ebpf/hidden-ports: {suites: ["79"]}
   GET /api/v1/ebpf/hidden-processes: {suites: ["79"]}
+  GET /api/v1/attestation/quote: {owner: tpm-evidence}
+  GET /api/v1/attestation/enrolment: {owner: tpm-evidence}
+  POST /api/v1/attestation/activate-credential: {owner: tpm-evidence}
 
 # Suite-level CI profile (consumed by scripts/list-suites-by-profile.sh
 # which drives .github/workflows/integration.yml). Every suite on disk carries
@@ -1295,10 +1299,37 @@ coverage:
     profile: datapath
     notes: "trace through the loaded programs, naming the deny rule a crafted packet meets, in 87"
 
+  - kind: cli_subcommand
+    feature: attestation
+    suites: ["TBD"]
+    owner: tpm-evidence
+    topology: none
+    kernel_min: "6.18"
+    profile: datapath
+    notes: "quote, enrolment and activate-credential against the TPM the warden holds"
+
   # ── Capabilities above the kernel floor ──────────────────────────────
   # One row per entry of capabilities.json. 86 asserts every entry is
   # reported with its cause and fallback; the suites listed here are the
   # ones asserting what the capability does when it is active.
+
+  - kind: capability
+    feature: tpm_quote
+    suites: ["TBD"]
+    owner: tpm-evidence
+    topology: none
+    kernel_min: "6.18"
+    profile: datapath
+    notes: "program loads measured into the TPM PCR by the warden, read back through a quote on a software TPM lane"
+
+  - kind: capability
+    feature: ima_executables
+    suites: ["TBD"]
+    owner: tpm-evidence
+    topology: none
+    kernel_min: "6.18"
+    profile: datapath
+    notes: "the warden's executable found with a SHA-256 digest in the IMA list a quote carries"
 
   - kind: capability
     feature: bpf_lsm

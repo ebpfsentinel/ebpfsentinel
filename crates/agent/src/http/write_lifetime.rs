@@ -199,6 +199,11 @@ pub const WRITE_LIFETIMES: &[(&str, &str, Lifetime)] = &[
     // A capture also ends at its duration.
     ("POST", "/api/v1/captures/manual", Lifetime::UntilRestart),
     ("DELETE", "/api/v1/captures/{id}", Lifetime::None),
+    (
+        "POST",
+        "/api/v1/attestation/activate-credential",
+        Lifetime::None,
+    ),
 ];
 
 /// The lifetime of a write, or `None` for a route this table does not know.

@@ -2,4 +2,13 @@
 # Read by tests/cli_subcommands.rs. Each table carries exactly one of
 # suites, reason, gap; the gap count equals gap_ceiling.
 
-gap_ceiling = 0
+gap_ceiling = 3
+
+["attestation activate-credential"]
+gap = "Run against a software TPM by suite 170-tpm-quote.bats, which arrives later"
+
+["attestation enrolment"]
+gap = "Run against a software TPM by suite 170-tpm-quote.bats, which arrives later"
+
+["attestation quote"]
+gap = "Run against a software TPM by suite 170-tpm-quote.bats, which arrives later"

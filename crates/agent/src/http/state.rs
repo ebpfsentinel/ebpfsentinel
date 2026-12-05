@@ -36,6 +36,7 @@ use ports::secondary::alert_store::{AlertStore, AlertTriageStore};
 use ports::secondary::auth_provider::AuthProvider;
 use ports::secondary::bridge_network_port::BridgeNetworkPort;
 use ports::secondary::geoip_port::GeoIpPort;
+use ports::secondary::tpm_evidence_port::TpmEvidenceSource;
 use tokio::sync::{Notify, RwLock, broadcast, mpsc};
 
 use super::agent_handler::ContainerCoverage;
@@ -65,6 +66,10 @@ pub struct AppState {
     /// `GeoIP` lookup port. `Some` only when `GeoIP` is enabled and an mmdb-backed
     /// adapter was built successfully; drives `/api/v1/geoip/status`.
     pub geoip_port: Option<Arc<dyn GeoIpPort>>,
+    /// The TPM evidence a remote verifier reads, asked of the warden. `Some`
+    /// only when `attestation.tpm.enabled` is set and a warden is named;
+    /// without it the attestation routes answer the node does not attest.
+    pub tpm_evidence: Option<Arc<dyn TpmEvidenceSource>>,
     /// The container runtime's bridge networks. `Some` only when Docker
     /// enrichment is on; drives the learning window's segmentation document.
     pub bridge_networks: Option<Arc<dyn BridgeNetworkPort>>,
@@ -295,6 +300,7 @@ impl AppState {
             routing_service: None,
             zone_service: None,
             geoip_port: None,
+            tpm_evidence: None,
             bridge_networks: None,
             loadbalancer_service: None,
             vip_announcer_service: None,
@@ -626,6 +632,13 @@ impl AppState {
     #[must_use]
     pub fn with_geoip_port(mut self, port: Arc<dyn GeoIpPort>) -> Self {
         self.geoip_port = Some(port);
+        self
+    }
+
+    /// Attach the source of the TPM evidence the attestation routes serve.
+    #[must_use]
+    pub fn with_tpm_evidence(mut self, source: Arc<dyn TpmEvidenceSource>) -> Self {
+        self.tpm_evidence = Some(source);
         self
     }
 
