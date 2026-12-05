@@ -69,6 +69,9 @@ pub enum ProbeKind {
     /// A trivial program is loaded with a signature and a keyring named in
     /// its load, and the kernel's answer says whether it read them.
     SignedLoad,
+    /// What the warden answered about the TPM it was given, asked once at
+    /// start-up when TPM attestation is on.
+    WardenReport,
 }
 
 impl ProbeKind {
@@ -82,6 +85,7 @@ impl ProbeKind {
             Self::ActiveSecurityModules => "active_security_modules",
             Self::AttachStatus => "attach_status",
             Self::SignedLoad => "signed_load",
+            Self::WardenReport => "warden_report",
         }
     }
 }
@@ -303,6 +307,26 @@ pub const CATALOGUE: &[Capability] = &[
         fallback: "round-trip times are still sampled when a connection opens and closes, \
                    and no write is timed",
     },
+    Capability {
+        id: "tpm_quote",
+        unlocks: "every program the agent loads measured into a PCR of the node's TPM by the \
+                  warden, before the kernel is asked and with the kernel's answer after",
+        probe: ProbeKind::WardenReport,
+        since: KernelVersion::FLOOR,
+        needs_lsm: false,
+        fallback: "programs load unmeasured, said once in the log, and every load runs as it \
+                   does without attestation",
+    },
+    Capability {
+        id: "ima_executables",
+        unlocks: "IMA's measurement list holding the warden's own executable with a SHA-256 \
+                  digest, read as evidence that IMA attests the executables this host runs",
+        probe: ProbeKind::WardenReport,
+        since: KernelVersion::FLOOR,
+        needs_lsm: false,
+        fallback: "the PCR holds the program loads alone, and the binaries that loaded them \
+                   are not attested by IMA",
+    },
 ];
 
 impl Capability {
@@ -318,6 +342,16 @@ impl Capability {
         match self.probe {
             ProbeKind::AttachStatus => {
                 "turned on in the configuration and attached on the node".to_owned()
+            }
+            ProbeKind::WardenReport if self.id == "ima_executables" => {
+                "attestation.tpm turned on, and an IMA policy measuring executables with \
+                 SHA-256 digests, such as ima_policy=tcb with ima_hash=sha256"
+                    .to_owned()
+            }
+            ProbeKind::WardenReport => {
+                "attestation.tpm turned on and a TPM the warden reaches through its resource \
+                 manager"
+                    .to_owned()
             }
             ProbeKind::Loaded
             | ProbeKind::DeclaredInBtf
@@ -389,6 +423,8 @@ mod tests {
         "self_protection",
         "tamper_protection",
         "tcp_send_timestamps",
+        "tpm_quote",
+        "ima_executables",
     ];
 
     #[test]
@@ -482,6 +518,19 @@ mod tests {
                 assert!(condition.contains("lsm="), "{}", c.id);
             }
         }
+    }
+
+    #[test]
+    fn a_warden_report_names_the_configuration_never_a_kernel() {
+        let quote = find("tpm_quote").expect("entry");
+        let ima = find("ima_executables").expect("entry");
+        for c in [quote, ima] {
+            assert_eq!(c.probe.as_str(), "warden_report");
+            assert!(!c.needs_lsm, "{}", c.id);
+            assert!(c.condition().contains("attestation.tpm"), "{}", c.id);
+            assert!(!c.condition().contains("kernel built"), "{}", c.id);
+        }
+        assert!(ima.condition().contains("ima_hash=sha256"));
     }
 
     #[test]

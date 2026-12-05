@@ -772,6 +772,10 @@ pub async fn run(
 
     let ebpf_dir = resolve_ebpf_program_dir(&config);
 
+    // Measuring is decided before the first object is read, so every program
+    // loaded from here on, preloaded ones included, has its line.
+    install_load_measurement(&config, warden_sock.as_deref());
+
     // Bootstrap the BPF token before any program load, so the loader can
     // attach the token fd and the Prometheus gauge is set before eBPF
     // attachment races with the metrics scrape.
@@ -5710,8 +5714,10 @@ mod program_dir_tests {
 pub fn read_ebpf_program(dir: &str, name: &str) -> anyhow::Result<Vec<u8>> {
     check_required_helpers(name)?;
     let path = Path::new(dir).join(name);
-    std::fs::read(&path)
-        .map_err(|e| anyhow::anyhow!("failed to read eBPF program '{}': {e}", path.display()))
+    let bytes = std::fs::read(&path)
+        .map_err(|e| anyhow::anyhow!("failed to read eBPF program '{}': {e}", path.display()))?;
+    adapters::ebpf::load_measure::name_object(name, &bytes);
+    Ok(bytes)
 }
 
 /// Refuse an object whose kernel-side helpers the probe reported missing.
@@ -9014,6 +9020,29 @@ pub fn establish_bpf_token(
         install_signed_loaders(Path::new(&resolve_ebpf_program_dir(config)));
     }
     handle
+}
+
+/// Measure every program load into the TPM when `attestation.tpm.enabled`
+/// asks for it and a warden holds the TPM; the agent never opens it itself.
+/// Called once, before the first object is read. A TPM the warden cannot use
+/// is said once and every program loads unmeasured.
+pub fn install_load_measurement(config: &AgentConfig, warden_sock: Option<&Path>) {
+    use adapters::warden::tpm_measure::{self, WardenProgramMeasurer};
+    if !config.attestation.tpm.enabled {
+        tpm_measure::record_not_asked("attestation.tpm.enabled is false");
+        return;
+    }
+    let Some(sock) = warden_sock else {
+        warn!(
+            "attestation.tpm.enabled is set and no warden runs: the agent never opens the TPM \
+             itself, programs load unmeasured"
+        );
+        tpm_measure::record_not_asked("no warden runs, and the agent never opens the TPM itself");
+        return;
+    };
+    if let Some(measurer) = WardenProgramMeasurer::connect(sock) {
+        adapters::ebpf::load_measure::install(Arc::new(measurer));
+    }
 }
 
 /// Turn signed loads on where the kernel verifies program signatures and the

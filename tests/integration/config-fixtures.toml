@@ -2,7 +2,7 @@
 # scripts/audit-config-fixtures.py; exactly one of reason, gap per line, and
 # gap_ceiling equals the number of gap lines.
 
-gap_ceiling = 0
+gap_ceiling = 5
 
 [keys."AgentConfig.enterprise"]
 reason = "captured opaquely for the enterprise loader, whose own gate walks its keys"
@@ -30,3 +30,18 @@ reason = "read from a Kubernetes API server, which requires container.kubernetes
 
 [keys."ScopeMap.namespace"]
 reason = "a namespace scope matches only traffic of a container the enricher has named, which no fixture-started agent has; suite 07 writes namespace-scoped rules through the API, where the role decides by that namespace"
+
+[keys."AgentConfig.attestation"]
+gap = "no lane gives the warden a TPM yet: a software TPM lane loads a fixture turning TPM attestation on"
+
+[keys."AttestationConfig.tpm"]
+gap = "no lane gives the warden a TPM yet: a software TPM lane loads a fixture turning TPM attestation on"
+
+[keys."TpmAttestationConfig.device"]
+gap = "no lane gives the warden a TPM yet: a software TPM lane loads a fixture turning TPM attestation on"
+
+[keys."TpmAttestationConfig.enabled"]
+gap = "no lane gives the warden a TPM yet: a software TPM lane loads a fixture turning TPM attestation on"
+
+[keys."TpmAttestationConfig.pcr"]
+gap = "no lane gives the warden a TPM yet: a software TPM lane loads a fixture turning TPM attestation on"

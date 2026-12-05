@@ -21097,6 +21097,13 @@
             ],
             "description": "SHA-256 of the DER certificate the loaders verify against, the digest\nthe release's measurements record; `null` unless the state is\n`verified_not_enforced` or `enforced`."
           },
+          "first_measured_under_guard": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the warden's guard on program loads was attached when the\nfirst program was measured into the TPM; `null` when no program was\nmeasured (`attestation.tpm.enabled` off, or a TPM the warden could\nnot use)."
+          },
           "kernel_verifies_signatures": {
             "type": "boolean",
             "description": "The kernel reads a signature in a program load and checks it against\na keyring, as start-up asked it. False when nobody asked."

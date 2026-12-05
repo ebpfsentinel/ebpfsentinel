@@ -65,6 +65,8 @@ pub struct Sources {
     pub systemd_log: PathBuf,
     /// The IMA list, binary format.
     pub ima_log: PathBuf,
+    /// The executable this warden runs, looked for in the IMA list.
+    pub executable: PathBuf,
 }
 
 impl Sources {
@@ -76,6 +78,7 @@ impl Sources {
             uefi_log: PathBuf::from("/sys/kernel/security/tpm0/binary_bios_measurements"),
             systemd_log: PathBuf::from("/run/log/systemd/tpm2-measure.log"),
             ima_log: PathBuf::from("/sys/kernel/security/ima/binary_runtime_measurements"),
+            executable: PathBuf::from("/proc/self/exe"),
         }
     }
 }
@@ -192,6 +195,8 @@ pub struct Node<T> {
     last_guard: Option<(GuardState, Option<String>)>,
     boot_id: String,
     sources: Sources,
+    /// IMA's list holds this warden's executable, read once at start.
+    executable_in_ima: bool,
 }
 
 impl<T: Transport> Node<T> {
@@ -217,6 +222,7 @@ impl<T: Transport> Node<T> {
             .create_primary(handle::RH_ENDORSEMENT, &public::ak_template())
             .map_err(|e| describe("create the attestation key", &e))?;
         let (log, continuation) = MeasurementLog::open(log_dir, &boot_id)?;
+        let executable_in_ima = executable_measured(&sources);
         let mut node = Self {
             tpm,
             pcr,
@@ -226,6 +232,7 @@ impl<T: Transport> Node<T> {
             last_guard: None,
             boot_id,
             sources,
+            executable_in_ima,
         };
         let opening = match continuation {
             Continuation::Start => Entry::Start {
@@ -249,6 +256,7 @@ impl<T: Transport> Node<T> {
         TpmStatus::Ready {
             pcr: self.pcr,
             log_full: self.log.full,
+            executable_in_ima: self.executable_in_ima,
         }
     }
 
@@ -604,6 +612,43 @@ pub fn ima_page(path: &Path, from: u64, max: usize) -> Result<ImaPage, String> {
         truncated,
         bytes,
     })
+}
+
+/// Whether the IMA list at `path` holds an `ima-ng` entry whose SHA-256
+/// file digest is `digest`, read page by page to its end.
+///
+/// # Errors
+///
+/// The list cannot be read or holds an entry that does not parse.
+pub fn ima_holds(path: &Path, digest: &[u8; 32]) -> Result<bool, String> {
+    let mut from = 0;
+    loop {
+        let page = ima_page(path, from, TPM_IMA_PAGE_MAX)?;
+        let entries = ima::parse(&page.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let found = entries.iter().any(|entry| {
+            entry
+                .file_digest
+                .as_ref()
+                .is_some_and(|(algorithm, bytes)| algorithm == "sha256" && bytes == digest)
+        });
+        if found {
+            return Ok(true);
+        }
+        if !page.truncated || page.next == from {
+            return Ok(false);
+        }
+        from = page.next;
+    }
+}
+
+/// Whether IMA measured the executable `sources` names: its bytes hashed
+/// here and found in the list. Anything unreadable answers no, which only
+/// leaves the capability reported inactive.
+fn executable_measured(sources: &Sources) -> bool {
+    let Ok(bytes) = fs::read(&sources.executable) else {
+        return false;
+    };
+    ima_holds(&sources.ima_log, &ebpfsentinel_tpm::sha256(&bytes)).unwrap_or(false)
 }
 
 /// The guard as a `guard` line writes it.
@@ -996,8 +1041,13 @@ mod tests {
 
     /// An `ima-ng` entry with a SHA-256 file digest, as the kernel writes it.
     fn ima_ng(path: &str) -> Vec<u8> {
+        ima_ng_of(path, &[0x11; 32])
+    }
+
+    /// An `ima-ng` entry for a file whose SHA-256 is `file_sha256`.
+    fn ima_ng_of(path: &str, file_sha256: &[u8; 32]) -> Vec<u8> {
         let mut data = Vec::new();
-        let digest = [b"sha256:\0".as_slice(), &[0x11; 32]].concat();
+        let digest = [b"sha256:\0".as_slice(), file_sha256].concat();
         data.extend_from_slice(&u32::try_from(digest.len()).unwrap().to_le_bytes());
         data.extend_from_slice(&digest);
         let name = [path.as_bytes(), b"\0"].concat();
@@ -1044,6 +1094,39 @@ mod tests {
     }
 
     #[test]
+    fn the_warden_finds_its_executable_in_the_ima_list_by_digest_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let executable = dir.path().join("ebpfsentinel-warden");
+        fs::write(&executable, b"the warden's bytes").expect("write");
+        let digest = ebpfsentinel_tpm::sha256(b"the warden's bytes");
+        let list = dir.path().join("binary_runtime_measurements");
+        let sources = |ima_log: PathBuf| Sources {
+            boot_id: dir.path().join("boot_id"),
+            uefi_log: dir.path().join("absent-uefi"),
+            systemd_log: dir.path().join("absent-systemd"),
+            ima_log,
+            executable: executable.clone(),
+        };
+
+        // Measured under another path: the digest is what counts.
+        fs::write(
+            &list,
+            [ima_ng("/usr/bin/other"), ima_ng_of("/opt/warden", &digest)].concat(),
+        )
+        .expect("write");
+        assert_eq!(ima_holds(&list, &digest), Ok(true));
+        assert!(executable_measured(&sources(list.clone())));
+
+        // Another file at the warden's path is not the warden.
+        fs::write(&list, ima_ng("/usr/bin/ebpfsentinel-warden")).expect("write");
+        assert_eq!(ima_holds(&list, &digest), Ok(false));
+        assert!(!executable_measured(&sources(list)));
+
+        // A host without IMA has no list, and no evidence.
+        assert!(!executable_measured(&sources(dir.path().join("absent"))));
+    }
+
+    #[test]
     fn a_side_log_the_host_does_not_have_is_none() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(read_optional(&dir.path().join("tpm2-measure.log")), None);
@@ -1071,6 +1154,7 @@ mod tests {
             uefi_log: dir.path().join("absent-uefi"),
             systemd_log: dir.path().join("absent-systemd"),
             ima_log: dir.path().join("absent-ima"),
+            executable: dir.path().join("absent-executable"),
         };
         let transport = Stream::new(UnixStream::connect(socket).expect("connect swtpm"));
         let node = Node::open(transport, 13, &dir.path().join("tpm"), sources).expect("open");
@@ -1146,7 +1230,14 @@ mod tests {
             done(att.answer(&every_tpm_command()[4])),
             Response::Error { .. }
         ));
-        assert!(matches!(att.status(), TpmStatus::Ready { pcr: 13, .. }));
+        assert!(matches!(
+            att.status(),
+            TpmStatus::Ready {
+                pcr: 13,
+                executable_in_ima: false,
+                ..
+            }
+        ));
 
         // A raw swtpm socket has no resource manager to flush on close, as
         // `/dev/tpmrm0` does: give the slots back for the next run.

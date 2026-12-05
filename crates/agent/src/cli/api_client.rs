@@ -2048,6 +2048,8 @@ pub struct SigningPostureBody {
     #[serde(default)]
     pub not_enforced_because: Option<String>,
     #[serde(default)]
+    pub first_measured_under_guard: Option<bool>,
+    #[serde(default)]
     pub reason: String,
 }
 

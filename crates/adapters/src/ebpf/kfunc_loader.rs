@@ -52,6 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use aya::maps::{Map as AyaMap, MapData};
 use aya_obj::generated::{bpf_attach_type, bpf_prog_type};
 use aya_obj::{Object, ProgramSection};
+use domain::prog_measure::LoadReport;
 use object::{Object as _, ObjectSection, ObjectSymbol, RelocationTarget};
 
 use super::kfunc::{KfuncError, KfuncResolver, KfuncTarget};
@@ -656,6 +657,7 @@ pub fn patch_field_offsets(elf: &[u8], pairs: &[(i16, i16)]) -> Result<Vec<u8>, 
             }
         }
     }
+    super::load_measure::derived(elf, &out);
     Ok(out)
 }
 
@@ -753,6 +755,7 @@ pub fn load_kfunc_programs<S: BuildHasher>(
 
     let program_meta = program_meta(elf, &obj, resolver)?;
     let signed = signed::for_object(elf, hosted);
+    let identity = super::load_measure::identity_of(elf);
 
     let mut loaded = LoadedPrograms::default();
     for ProgramMeta {
@@ -817,6 +820,8 @@ pub fn load_kfunc_programs<S: BuildHasher>(
             dev_bound_ifindex: prog_ifindex,
             attach_btf_id,
         };
+        let goes_signed = signed.as_ref().is_some_and(|s| s.goes_signed(&name));
+        let mut seq = super::load_measure::before(identity.as_ref(), &name, goes_signed);
         let signed_attempt = signed.as_ref().and_then(|signed| {
             signed.load(&signed::Request {
                 name: &name,
@@ -834,11 +839,18 @@ pub fn load_kfunc_programs<S: BuildHasher>(
             })
         });
         let (first, degraded) = signed_attempt.unwrap_or_else(|| {
+            if goes_signed {
+                // The signed loader gave the program up: that attempt is
+                // closed, and the unsigned one is measured as its own load.
+                super::load_measure::after(seq, LoadReport::refused_unsigned());
+                seq = super::load_measure::before(identity.as_ref(), &name, false);
+            }
             let (result, degraded) = load_degrading(&request, &neutral, &optional_calls, || {
                 rewritten(&optional_calls)
             });
             (signed::unsigned_outcome(signed.as_ref(), result), degraded)
         });
+        super::load_measure::after(seq, measured_report(&first));
         let fd = match first {
             Ok(fd) => fd,
             // A program the caller named optional is one whose absence it
@@ -875,6 +887,16 @@ pub fn load_kfunc_programs<S: BuildHasher>(
         signed.commit();
     }
     Ok(loaded)
+}
+
+/// How a measured load ended, as the measurement log records it.
+fn measured_report<T>(result: &Result<T, KfuncLoaderError>) -> LoadReport {
+    match result {
+        Ok(_) => LoadReport::loaded(),
+        Err(KfuncLoaderError::RefusedByLoadGuard { .. }) => LoadReport::refused(libc::EPERM),
+        Err(KfuncLoaderError::ProgLoad { errno, .. }) => LoadReport::failed(Some(*errno)),
+        Err(_) => LoadReport::failed(None),
+    }
 }
 
 /// Parse `elf` and relocate it against aya's hosted maps, matched by full ELF
@@ -2502,6 +2524,7 @@ fn load_object_token_fresh(
     // call to an unknown function. `load_kfunc_programs` restores the real
     // `(btf_id, fd_array idx)` afterward.
     let patched = prepatch_kfunc_calls(elf)?;
+    super::load_measure::derived(elf, &patched);
 
     // The program BTF must exist before map creation so BTF-typed maps can
     // reference it. `load_kfunc_programs` reloads it for the programs; the
@@ -2754,6 +2777,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn each_load_result_is_measured_as_its_outcome() {
+        use domain::prog_measure::MeasuredOutcome;
+
+        assert_eq!(
+            measured_report::<()>(&Ok(())).outcome,
+            MeasuredOutcome::Loaded
+        );
+        let guard = measured_report::<()>(&Err(KfuncLoaderError::RefusedByLoadGuard {
+            name: "p".to_owned(),
+        }));
+        assert_eq!(guard, LoadReport::refused(libc::EPERM));
+        let verifier = measured_report::<()>(&Err(KfuncLoaderError::ProgLoad {
+            name: "p".to_owned(),
+            prog_type: 6,
+            expected_attach_type: 0,
+            errno: 13,
+            log: String::new(),
+        }));
+        assert_eq!(verifier, LoadReport::failed(Some(13)));
+        let parse = measured_report::<()>(&Err(KfuncLoaderError::ParseObject("x".to_owned())));
+        assert_eq!(parse, LoadReport::failed(None));
+    }
 
     #[test]
     fn the_verifier_accounting_line_yields_processed_and_limit() {

@@ -6704,6 +6704,12 @@ pub async fn cmd_tls_links(client: &ApiClient, output: OutputFormat) -> Result<(
         if let Some(why) = &signing.not_enforced_because {
             println!("  Not enforced: {why}");
         }
+        if let Some(guarded) = signing.first_measured_under_guard {
+            println!(
+                "  First program measured into the TPM with the guard attached: {}",
+                yes_no(guarded)
+            );
+        }
     }
     for token in &resp.tokens {
         println!(

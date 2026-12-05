@@ -1793,6 +1793,7 @@ version = "0.0.0-dev"
 dependencies = [
  "ebpf-common",
  "ebpfsentinel-domain",
+ "ebpfsentinel-tpm",
  "ebpfsentinel-warden-client",
  "proptest",
  "regex",

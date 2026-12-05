@@ -323,6 +323,14 @@ pub(super) fn for_object<S: BuildHasher>(
 }
 
 impl ObjectLoaders {
+    /// Whether the build made a signed loader for `program`: its load is
+    /// attempted signed first.
+    pub(super) fn goes_signed(&self, program: &str) -> bool {
+        self.bundle
+            .as_ref()
+            .is_some_and(|b| b.object.programs.iter().any(|p| p.name == program))
+    }
+
     /// Load one program signed, or say it goes unsigned. A program that
     /// goes unsigned is counted by [`unsigned_outcome`] once its unsigned load
     /// answered, since the warden's guard may refuse it.
@@ -584,5 +592,37 @@ mod tests {
         assert_eq!(bundles.len(), 1);
         assert_eq!(bundles[&[3; 32]].cert_sha256, [4; 32]);
         assert_eq!(unreadable.len(), 1);
+    }
+
+    #[test]
+    fn a_program_goes_signed_only_when_the_build_made_it_a_loader() {
+        let program = generate::GeneratedProgram {
+            name: "xdp_firewall".to_owned(),
+            prog_type: 6,
+            expected_attach_type: 0,
+            kfuncs: Vec::new(),
+            neutralizable: 0,
+            loader: Vec::new(),
+            blob: Vec::new(),
+        };
+        let with = |bundle: Option<Bundle>| ObjectLoaders {
+            keyring: 1,
+            bundle: bundle.map(Arc::new),
+            map_fds: Vec::new(),
+            signed: Cell::new(0),
+            unsigned: Cell::new(0),
+        };
+        let bundled = with(Some(Bundle {
+            object: generate::GeneratedObject {
+                elf_sha256: [3; 32],
+                maps: Vec::new(),
+                programs: vec![program],
+            },
+            cert_sha256: [4; 32],
+            signatures: Vec::new(),
+        }));
+        assert!(bundled.goes_signed("xdp_firewall"));
+        assert!(!bundled.goes_signed("xdp_firewall_reject"));
+        assert!(!with(None).goes_signed("xdp_firewall"));
     }
 }

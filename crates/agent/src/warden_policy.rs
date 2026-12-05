@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::Context;
 use domain::loadbalancer::vip::AnnounceRole;
 use ebpfsentinel_warden::policy::{
-    AnnounceFence, ProbeFence, RouteFence, RuntimeFence, WardenPolicy,
+    AnnounceFence, ProbeFence, RouteFence, RuntimeFence, TpmFence, WardenPolicy,
 };
 use infrastructure::config::AgentConfig;
 
@@ -63,7 +63,11 @@ pub fn derive(config: &AgentConfig) -> WardenPolicy {
         package_inventory: config.package_inventory.enabled,
         network_inventory: config.network_inventory.enabled,
         extensions: Vec::new(),
-        tpm: None,
+        // The warden opens the TPM only when the agent measures its loads.
+        tpm: config.attestation.tpm.enabled.then(|| TpmFence {
+            pcr: config.attestation.tpm.pcr,
+            device: config.attestation.tpm.device.clone(),
+        }),
     }
 }
 
@@ -205,6 +209,7 @@ mod tests {
             Family::WriteRefusal,
             Family::Resolver,
             Family::Extension,
+            Family::Tpm,
         ] {
             assert!(!policy.families().contains(&family), "{family}");
         }
@@ -348,5 +353,38 @@ mod tests {
         ));
         write(&policy, Some(&path)).expect("write");
         assert_eq!(WardenPolicy::load(&path).expect("load"), policy);
+    }
+
+    #[test]
+    fn tpm_attestation_off_leaves_the_tpm_closed() {
+        let policy = derive(&config(
+            "attestation:\n  tpm:\n    enabled: false\n    pcr: 14\n",
+        ));
+        assert_eq!(policy.tpm, None);
+        assert!(!policy.families().contains(&Family::Tpm));
+    }
+
+    #[test]
+    fn tpm_attestation_fences_the_warden_to_its_pcr_and_device() {
+        let policy = derive(&config("attestation:\n  tpm:\n    enabled: true\n"));
+        assert_eq!(
+            policy.tpm,
+            Some(TpmFence {
+                pcr: 13,
+                device: "/dev/tpmrm0".into(),
+            })
+        );
+        assert!(policy.families().contains(&Family::Tpm));
+
+        let policy = derive(&config(
+            "attestation:\n  tpm:\n    enabled: true\n    pcr: 15\n    device: /dev/tpmrm1\n",
+        ));
+        assert_eq!(
+            policy.tpm,
+            Some(TpmFence {
+                pcr: 15,
+                device: "/dev/tpmrm1".into(),
+            })
+        );
     }
 }

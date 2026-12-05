@@ -1366,6 +1366,11 @@ pub enum TpmStatus {
         pcr: u8,
         /// The log reached its cap: loads after it are not measured.
         log_full: bool,
+        /// IMA's list holds the warden's own executable, with a SHA-256
+        /// file digest equal to the bytes it runs: IMA attests executables
+        /// on this host, read as evidence rather than off the kernel's
+        /// configuration.
+        executable_in_ima: bool,
     },
 }
 
@@ -1377,10 +1382,12 @@ impl std::fmt::Display for TpmStatus {
             Self::Ready {
                 pcr,
                 log_full: false,
+                ..
             } => write!(f, "TPM ready, measuring into PCR {pcr}"),
             Self::Ready {
                 pcr,
                 log_full: true,
+                ..
             } => write!(
                 f,
                 "TPM ready, PCR {pcr}; the measurement log is full and later loads are not measured"
@@ -2906,6 +2913,7 @@ mod tests {
                 status: TpmStatus::Ready {
                     pcr: 13,
                     log_full: true,
+                    executable_in_ima: true,
                 },
             },
             Response::TpmMeasured { seq: 7 },

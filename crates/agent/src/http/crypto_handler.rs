@@ -111,6 +111,11 @@ pub struct SigningPostureBody {
     /// The first condition `enforced` lacks on this host; `null` when
     /// enforced.
     pub not_enforced_because: Option<String>,
+    /// Whether the warden's guard on program loads was attached when the
+    /// first program was measured into the TPM; `null` when no program was
+    /// measured (`attestation.tpm.enabled` off, or a TPM the warden could
+    /// not use).
+    pub first_measured_under_guard: Option<bool>,
     /// The state in one sentence.
     pub reason: String,
 }
@@ -129,6 +134,7 @@ impl From<SigningPosture> for SigningPostureBody {
             unsigned_programs: posture.unsigned_programs,
             refused_programs: posture.refused_programs,
             not_enforced_because: posture.not_enforced_because,
+            first_measured_under_guard: posture.first_measured_under_guard,
             reason,
         }
     }
@@ -230,6 +236,7 @@ fn host_signing_posture() -> SigningPosture {
         adapters::ebpf::lsm_probe::status().active,
     )
     .with_loads(adapters::ebpf::signed_loader::signed_loads())
+    .with_measurement(adapters::ebpf::load_measure::first_measured_under_guard())
 }
 
 fn posture_body(
@@ -378,6 +385,24 @@ mod tests {
         );
         assert_eq!(signing["keyring_serial"], serde_json::Value::Null);
         assert_eq!(signing["certificate_sha256"], serde_json::Value::Null);
+        assert_eq!(
+            signing["first_measured_under_guard"],
+            serde_json::Value::Null,
+            "nothing measured reads null"
+        );
+    }
+
+    #[test]
+    fn the_signing_block_says_whether_the_first_measurement_was_under_the_guard() {
+        for under in [true, false] {
+            let posture = SigningPosture::derive(Some(true), true).with_measurement(Some(under));
+            let body = posture_body(PqMode::Prefer, &[], posture);
+            let json = serde_json::to_value(&body).expect("serializes");
+            assert_eq!(
+                json["signing"]["first_measured_under_guard"],
+                serde_json::json!(under)
+            );
+        }
     }
 
     #[test]

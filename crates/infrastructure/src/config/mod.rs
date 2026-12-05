@@ -7,6 +7,7 @@
 
 mod alerting;
 mod alias;
+mod attestation;
 mod attribution;
 mod audit;
 mod auth;
@@ -55,6 +56,7 @@ pub use alerting::{
     AlertRouteConfig, AlertingConfig, OtlpExportConfig, OtlpProtocol, SmtpConfig, validate_header,
 };
 pub use alias::AliasConfig;
+pub use attestation::{AttestationConfig, TpmAttestationConfig};
 pub use attribution::AttributionConfig;
 pub use audit::AuditConfig;
 pub use auth::{ApiKeyConfig, AuthConfig, JwtAlgorithm, JwtConfig, JwtKeySource, OidcConfig};
@@ -297,6 +299,11 @@ pub struct AgentConfig {
     /// interface the packet was on. On by default.
     #[serde(default)]
     pub kernel_drops: KernelDropsConfig,
+
+    /// Evidence the node gives about what it runs: each program load
+    /// measured into the TPM by the warden. Off by default.
+    #[serde(default)]
+    pub attestation: AttestationConfig,
 
     /// Changes to whole filesystems and the process behind each. Off by
     /// default.
@@ -644,6 +651,7 @@ impl AgentConfig {
         // Validate the telemetry block
         self.telemetry.validate()?;
         self.kernel_drops.validate()?;
+        self.attestation.validate()?;
         self.file_watch.validate()?;
         self.tcp_health.validate()?;
         self.network_inventory.validate()?;

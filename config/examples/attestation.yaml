@@ -1,0 +1,30 @@
+# eBPFsentinel - TPM Attestation Configuration Example
+# ====================================================
+#
+# The warden measures every program the agent loads into a PCR of the
+# node's TPM: a line naming the object, the SHA-256 of its file as read
+# from disk and the program before the load, a line with the kernel's
+# answer after it. The agent never opens the TPM itself. A host without a
+# usable TPM loads every program unmeasured and says so once. Off by
+# default.
+#
+# Usage:
+#   sudo ebpfsentinel-agent --config config/examples/attestation.yaml
+#
+# Reference: docs/configuration/attestation.md
+
+agent:
+  interfaces: [eth0]
+
+attestation:
+  tpm:
+    enabled: true
+
+    # The PCR the measurement log is extended into: 8, 9, 12, 13, 14 or 15.
+    # The firmware, the boot loader, IMA and the system extensions write
+    # the others, and the agent refuses to start on one of them.
+    pcr: 13
+
+    # The kernel's TPM resource manager, the device the warden speaks
+    # through.
+    device: /dev/tpmrm0

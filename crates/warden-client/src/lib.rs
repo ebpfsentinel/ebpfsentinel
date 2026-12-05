@@ -1458,6 +1458,7 @@ mod tpm_tests {
         let status = TpmStatus::Ready {
             pcr: 13,
             log_full: true,
+            executable_in_ima: false,
         };
         let err = tpm_unexpected(
             "TpmMeasure",

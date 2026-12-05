@@ -18,6 +18,9 @@
 use std::sync::OnceLock;
 
 use domain::ransom::refusal::WriteRefusalRoute;
+use ebpfsentinel_warden_client::TpmStatus;
+
+use crate::warden::tpm_measure::TpmReading;
 
 use super::capabilities::{CATALOGUE, Capability, KernelVersion};
 use super::dlp_record::DlpRecordStatus;
@@ -442,6 +445,44 @@ pub fn cgroup_label_evidence(probe: &CgroupLabelProbe) -> Evidence {
     }
 }
 
+/// What the warden answered about its TPM, restated as evidence for one of
+/// the two entries it answers for. The warden is asked only with TPM
+/// attestation on, so anything short of an answer is not probed.
+#[must_use]
+pub fn warden_tpm_evidence(id: &str, reading: Option<&TpmReading>) -> Evidence {
+    let not_asked = |why: &str| Evidence::Attach {
+        active: false,
+        attempted: false,
+        reason: Some(why.to_owned()),
+    };
+    let refused = |why: &str| Evidence::Attach {
+        active: false,
+        attempted: true,
+        reason: Some(why.to_owned()),
+    };
+    let in_ima = match reading {
+        None => return not_asked("startup has not asked the warden about its TPM"),
+        Some(TpmReading::NotAsked(why)) => return not_asked(why),
+        Some(TpmReading::Answered(TpmStatus::Disabled)) => {
+            return not_asked("the warden's policy does not give it the TPM");
+        }
+        Some(TpmReading::Answered(TpmStatus::Unavailable { reason })) => {
+            return if id == "ima_executables" {
+                not_asked("the warden reads IMA's list only once it reaches the TPM")
+            } else {
+                refused(reason)
+            };
+        }
+        Some(TpmReading::Answered(TpmStatus::Ready {
+            executable_in_ima, ..
+        })) => *executable_in_ima,
+    };
+    if id == "ima_executables" && !in_ima {
+        return refused("IMA's list does not hold the warden's executable with a SHA-256 digest");
+    }
+    attach_evidence(true, None)
+}
+
 /// All declared, any not declared, or unreadable.
 fn fold_declared(answers: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     let mut all = Some(true);
@@ -529,6 +570,10 @@ fn host_evidence(id: &str) -> Option<Evidence> {
                 Some(attach_evidence(s.attached, s.reason))
             }
         }
+        "tpm_quote" | "ima_executables" => Some(warden_tpm_evidence(
+            id,
+            crate::warden::tpm_measure::tpm_reading().as_ref(),
+        )),
         other => kfunc_feature_probe::cached()
             .and_then(|features| features.iter().find(|f| f.name == other))
             .map(kfunc_feature_evidence),
@@ -1141,5 +1186,62 @@ mod tests {
             Some(false)
         );
         assert_eq!(fold_declared([Some(false), None].into_iter()), None);
+    }
+
+    #[test]
+    fn the_tpm_entries_read_what_the_warden_answered() {
+        let quote = find("tpm_quote").expect("entry");
+        let ima = find("ima_executables").expect("entry");
+        let judge = |c: &Capability, reading: Option<TpmReading>| {
+            classify(c, false, &warden_tpm_evidence(c.id, reading.as_ref()))
+        };
+        let ready = |in_ima: bool| {
+            Some(TpmReading::Answered(TpmStatus::Ready {
+                pcr: 13,
+                log_full: false,
+                executable_in_ima: in_ima,
+            }))
+        };
+
+        assert_eq!(judge(quote, ready(false)), None);
+        assert_eq!(judge(ima, ready(true)), None);
+        assert_eq!(
+            judge(ima, ready(false)),
+            Some(Inactive::Refused(
+                "IMA's list does not hold the warden's executable with a SHA-256 digest".into()
+            ))
+        );
+
+        let off = Some(TpmReading::NotAsked(
+            "attestation.tpm.enabled is false".into(),
+        ));
+        for c in [quote, ima] {
+            assert_eq!(
+                judge(c, off.clone()),
+                Some(Inactive::NotProbed(
+                    "attestation.tpm.enabled is false".into()
+                ))
+            );
+            assert_eq!(judge(c, None).expect("inactive").code(), "not_probed");
+            assert_eq!(
+                judge(c, Some(TpmReading::Answered(TpmStatus::Disabled)))
+                    .expect("inactive")
+                    .code(),
+                "not_probed"
+            );
+        }
+
+        let unavailable = Some(TpmReading::Answered(TpmStatus::Unavailable {
+            reason: "no TPM at /dev/tpmrm0".into(),
+        }));
+        assert_eq!(
+            judge(quote, unavailable.clone()),
+            Some(Inactive::Refused("no TPM at /dev/tpmrm0".into()))
+        );
+        assert_eq!(
+            judge(ima, unavailable).expect("inactive").code(),
+            "not_probed",
+            "IMA is read only once the TPM answers"
+        );
     }
 }

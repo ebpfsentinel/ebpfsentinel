@@ -188,6 +188,24 @@
       "probe": "attach_status",
       "since": "6.18",
       "unlocks": "the time each write waits to be queued, handed to the driver and acknowledged, timed by the kernel per edge"
+    },
+    {
+      "condition": "attestation.tpm turned on and a TPM the warden reaches through its resource manager",
+      "fallback": "programs load unmeasured, said once in the log, and every load runs as it does without attestation",
+      "id": "tpm_quote",
+      "needs_lsm": false,
+      "probe": "warden_report",
+      "since": "6.18",
+      "unlocks": "every program the agent loads measured into a PCR of the node's TPM by the warden, before the kernel is asked and with the kernel's answer after"
+    },
+    {
+      "condition": "attestation.tpm turned on, and an IMA policy measuring executables with SHA-256 digests, such as ima_policy=tcb with ima_hash=sha256",
+      "fallback": "the PCR holds the program loads alone, and the binaries that loaded them are not attested by IMA",
+      "id": "ima_executables",
+      "needs_lsm": false,
+      "probe": "warden_report",
+      "since": "6.18",
+      "unlocks": "IMA's measurement list holding the warden's own executable with a SHA-256 digest, read as evidence that IMA attests the executables this host runs"
     }
   ],
   "floor": "6.18"

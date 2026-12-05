@@ -98,6 +98,9 @@ pub struct SigningPosture {
     pub refused_programs: u64,
     /// The condition missing for `enforced`, `None` when enforced.
     pub not_enforced_because: Option<String>,
+    /// Whether the warden's guard was attached when the first program was
+    /// measured into the TPM; `None` when no program was measured.
+    pub first_measured_under_guard: Option<bool>,
 }
 
 impl SigningPosture {
@@ -121,6 +124,7 @@ impl SigningPosture {
             unsigned_programs: 0,
             refused_programs: 0,
             not_enforced_because: None,
+            first_measured_under_guard: None,
         };
         posture.not_enforced_because = posture.missing(None, &LoadGuardReport::NotReported);
         posture
@@ -152,6 +156,15 @@ impl SigningPosture {
             self.signed_programs = loads.signed_programs;
         }
         self.not_enforced_because = self.missing(loads.keyring_serial, &loads.load_guard);
+        self
+    }
+
+    /// Fold in whether the guard was attached when the first program was
+    /// measured, `None` when nothing was measured. Independent of the state:
+    /// a measured load is recorded whatever the kernel checks.
+    #[must_use]
+    pub fn with_measurement(mut self, first_measured_under_guard: Option<bool>) -> Self {
+        self.first_measured_under_guard = first_measured_under_guard;
         self
     }
 
@@ -479,7 +492,23 @@ mod tests {
                 "unsigned_programs": 0,
                 "refused_programs": 0,
                 "not_enforced_because": "the warden handed over no loader keyring to hold the loads to",
+                "first_measured_under_guard": null,
             })
+        );
+    }
+
+    #[test]
+    fn the_first_measurement_is_folded_in_whatever_the_state() {
+        let unsupported = SigningPosture::derive(Some(false), false).with_measurement(Some(false));
+        assert_eq!(unsupported.first_measured_under_guard, Some(false));
+        let enforced = SigningPosture::derive(Some(true), true)
+            .with_loads(loads(Some(42), 7, 0, LoadGuardReport::Attached))
+            .with_measurement(Some(true));
+        assert_eq!(enforced.state, SigningState::Enforced);
+        assert_eq!(enforced.first_measured_under_guard, Some(true));
+        assert_eq!(
+            SigningPosture::derive(None, true).first_measured_under_guard,
+            None
         );
     }
 
