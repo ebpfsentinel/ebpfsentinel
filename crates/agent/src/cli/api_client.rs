@@ -2888,7 +2888,7 @@ pub struct CapabilityEntry {
     pub hint: Option<String>,
 }
 
-/// The kernel facts a future program would rest on, as the node answered.
+/// The kernel facts a shipped program rests on, as the node answered.
 #[derive(Deserialize, Serialize)]
 pub struct KfuncFeaturesReport {
     pub probed: bool,

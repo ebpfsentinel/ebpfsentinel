@@ -5850,7 +5850,7 @@ fn print_lsm_blocks(resp: &crate::cli::api_client::KernelFeaturesResponse) {
     }
     match &resp.kfunc_features {
         Some(report) => print_kfunc_features(report),
-        None => println!("\nKernel facts not yet used\n  Not reported by this agent."),
+        None => println!("\nKernel facts\n  Not reported by this agent."),
     }
     match &resp.capabilities {
         Some(entries) => print_capabilities(entries),
@@ -5907,10 +5907,10 @@ fn print_capabilities(entries: &[crate::cli::api_client::CapabilityEntry]) {
     }
 }
 
-/// Print each kernel fact no shipped program uses yet: whether this host
-/// offers it, how that was established, and what it would be used for.
+/// Print each kernel fact a shipped program rests on: whether this host
+/// offers it, how that was established, and the program it serves.
 fn print_kfunc_features(report: &crate::cli::api_client::KfuncFeaturesReport) {
-    println!("\nKernel facts not yet used");
+    println!("\nKernel facts");
     if !report.probed {
         println!("  Not probed: startup has not run the probe.");
         return;

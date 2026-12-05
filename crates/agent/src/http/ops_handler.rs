@@ -213,8 +213,8 @@ pub struct KernelFeaturesResponse {
     /// kernel's BTF, and usable only where a sleepable LSM program loads and
     /// the BPF LSM is active, so the report says which of the three failed.
     pub file_kfuncs: FileKfuncReport,
-    /// Kernel facts no shipped program uses yet, each with what it would be
-    /// used for, so the day one is wired this host's answer is already here.
+    /// Kernel facts a shipped program rests on, each with the program it
+    /// serves, which is attached only where this host confirmed the fact.
     pub kfunc_features: KfuncFeaturesReport,
     /// Every capability above the kernel floor, active or not, with why not
     /// and how to switch it on. The blocks above are the detail each probe
@@ -1706,40 +1706,32 @@ mod tests {
     }
 
     #[test]
-    fn kfunc_features_keep_the_difference_between_refused_and_unconfirmed() {
+    fn kfunc_features_keep_the_difference_between_confirmed_and_unprobed() {
         use adapters::ebpf::kfunc_feature_probe::{DeclaredKfunc, KfuncFeature};
+        let copy = |usable, reason: Option<&str>| KfuncFeature {
+            name: "copy_from_user_str",
+            consumer: "the real argument vector of a process, read at exec",
+            kfuncs: vec![DeclaredKfunc {
+                name: "bpf_copy_from_user_task_str",
+                declared: Some(true),
+            }],
+            load_tested: true,
+            usable,
+            reason: reason.map(str::to_string),
+        };
         let features = vec![
-            KfuncFeature {
-                name: "kprobe_session",
-                consumer: "one program on entry and return",
-                kfuncs: vec![DeclaredKfunc {
-                    name: "bpf_session_cookie",
-                    declared: Some(true),
-                }],
-                load_tested: true,
-                usable: Some(true),
-                reason: None,
-            },
-            KfuncFeature {
-                name: "tcp_reqsk_assign",
-                consumer: "a SYN cookie as a request socket",
-                kfuncs: vec![DeclaredKfunc {
-                    name: "bpf_sk_assign_tcp_reqsk",
-                    declared: Some(true),
-                }],
-                load_tested: false,
-                usable: None,
-                reason: Some("declared, not confirmed".to_string()),
-            },
+            copy(Some(true), None),
+            copy(None, Some("the probe could not load it")),
         ];
         let report = KfuncFeaturesReport::from(Some(features.as_slice()));
         let json = serde_json::to_value(&report).expect("serialise");
         assert_eq!(json["probed"], true);
         assert_eq!(json["features"][0]["usable"], true);
+        assert_eq!(json["features"][0]["load_tested"], true);
         assert_eq!(json["features"][0]["kfuncs"][0]["declared"], true);
-        assert_eq!(json["features"][1]["load_tested"], false);
+        assert!(json["features"][0]["reason"].is_null());
         assert!(json["features"][1]["usable"].is_null());
-        assert_eq!(json["features"][1]["reason"], "declared, not confirmed");
+        assert_eq!(json["features"][1]["reason"], "the probe could not load it");
     }
 
     #[test]

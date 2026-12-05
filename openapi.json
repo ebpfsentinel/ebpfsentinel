@@ -16482,7 +16482,7 @@
           },
           "kfunc_features": {
             "$ref": "#/components/schemas/KfuncFeaturesReport",
-            "description": "Kernel facts no shipped program uses yet, each with what it would be\nused for, so the day one is wired this host's answer is already here."
+            "description": "Kernel facts a shipped program rests on, each with the program it\nserves, which is attached only where this host confirmed the fact."
           },
           "load_mode": {
             "type": "string",
