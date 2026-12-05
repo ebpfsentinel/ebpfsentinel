@@ -99,6 +99,8 @@ data:
       enabled: {{ .Values.zones.enabled }}
     qos:
       enabled: {{ .Values.qos.enabled }}
+    telemetry:
+      enabled: {{ .Values.telemetry.enabled }}
     {{- if .Values.attestation.tpm.enabled }}
     attestation:
       tpm:

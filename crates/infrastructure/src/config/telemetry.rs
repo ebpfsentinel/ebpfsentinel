@@ -4,10 +4,13 @@
 //! and `EBPFSENTINEL_TELEMETRY_DISABLE`, which exists because a container image
 //! is often the only thing an operator can change.
 //!
-//! What it reports is fixed in `domain::telemetry`: a random installation
-//! identifier, the agent version, and which eBPF programs are loaded. There is
-//! no key here to widen that with, because widening it is a decision taken in
-//! the domain rather than in somebody's configuration file.
+//! What it reports is fixed in `domain::telemetry`: an installation
+//! identifier, the agent version, and which eBPF programs are loaded. The
+//! identifier is a keyed one-way hash (HMAC-SHA256) of the machine's own
+//! `/etc/machine-id`, and sixteen random bytes only on a machine that has none
+//! or when `machine_id_path` is empty. There is no key here to widen what is
+//! sent, because widening it is a decision taken in the domain rather than in
+//! somebody's configuration file.
 
 use serde::{Deserialize, Serialize};
 

@@ -289,8 +289,9 @@ pub struct AgentConfig {
     #[serde(default)]
     pub management: ManagementConfig,
 
-    /// Anonymous usage telemetry: a random installation identifier, the agent
-    /// version, and which eBPF programs are loaded. On by default, and what it
+    /// Anonymous usage telemetry: an installation identifier hashed one way
+    /// from `/etc/machine-id` (random where there is none), the agent version,
+    /// and which eBPF programs are loaded. On by default, and what it
     /// reports is fixed in the domain rather than widenable from here.
     #[serde(default)]
     pub telemetry: TelemetryConfig,

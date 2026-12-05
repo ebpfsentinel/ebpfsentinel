@@ -191,6 +191,13 @@
     "geoip": { "$ref": "#/$defs/domainToggle" },
     "zones": { "$ref": "#/$defs/domainToggle" },
     "qos": { "$ref": "#/$defs/domainToggle" },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true }
+      }
+    },
     "attestation": {
       "type": "object",
       "additionalProperties": false,
