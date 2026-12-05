@@ -5,9 +5,10 @@
 //! file the agent owns, `0600` inside a `0700` directory, because the key is
 //! what the firewall, the IPS and config reload answer to.
 //!
-//! The file is the key's only home: it is printed once, when it is drawn, and
-//! never again. A restart reads it back rather than drawing another, so the
-//! tooling an operator wrote on the first day keeps working on the hundredth.
+//! The file is the key's only home: the log names the file and never the key,
+//! not even when it is drawn. A restart reads it back rather than drawing
+//! another, so the tooling an operator wrote on the first day keeps working on
+//! the hundredth.
 
 use std::fs;
 use std::io::Read as _;
@@ -39,7 +40,7 @@ const MAX_FILE_BYTES: u64 = 512;
 pub enum KeyOrigin {
     /// Read from the file a previous start wrote.
     Loaded,
-    /// Drawn now, and printed once by the caller.
+    /// Drawn now, on this start.
     Generated,
 }
 

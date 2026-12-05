@@ -246,9 +246,10 @@ pub(crate) fn static_ml_dsa_key(auth: &AuthConfig) -> anyhow::Result<Option<MlDs
 ///
 /// Yields `None` when another method is configured or when the operator
 /// emptied `auth.bootstrap_key_path` to refuse the generated key. The key is
-/// printed exactly once, on the start that drew it: every later start says
-/// only where it lives, because a credential repeated in a log is a
-/// credential in every log shipper that reads it.
+/// never written to the log, not even on the start that drew it: the log says
+/// where the file is, and the file, `0600` to the agent, is the one place to
+/// read it, because a credential in a log is a credential in every log shipper
+/// that reads it.
 fn generated_key(auth: &AuthConfig) -> anyhow::Result<Option<String>> {
     if auth.bootstrap_key_path.is_empty() {
         return Ok(None);
@@ -274,10 +275,9 @@ fn generated_key(auth: &AuthConfig) -> anyhow::Result<Option<String>> {
     match drawn.origin {
         KeyOrigin::Generated => info!(
             path = %file.path().display(),
-            api_key = %drawn.key,
-            "no authentication method was configured, so an API key was generated: \
-             send it as 'Authorization: Bearer <key>'. It is shown this once and kept \
-             at the path above"
+            "no authentication method was configured, so an API key was generated and \
+             kept at this path, readable by the agent's user alone: read it there and \
+             send it as 'Authorization: Bearer <key>'"
         ),
         KeyOrigin::Loaded => info!(
             path = %file.path().display(),
@@ -387,6 +387,58 @@ mod tests {
         let claims = provider.validate_token(&key).await.unwrap();
         assert_eq!(claims.role.as_deref(), Some("admin"));
         assert!(provider.validate_token("sk-nonsense").await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Collects every formatted line a subscriber writes.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_drawn_key_is_never_written_to_the_log() {
+        let (auth, dir) = with_key_file("never-logged");
+        let sink = Captured::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+
+        let (drawn, reread) = tracing::subscriber::with_default(subscriber, || {
+            (
+                generated_key(&auth).unwrap().expect("drawn"),
+                generated_key(&auth).unwrap().expect("read back"),
+            )
+        });
+        assert_eq!(drawn, reread);
+
+        let log = String::from_utf8(
+            sink.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("utf-8");
+        assert!(!log.contains(&drawn), "the key reached the log: {log}");
+        assert!(
+            log.contains(&auth.bootstrap_key_path),
+            "the log must say where the key is: {log}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
