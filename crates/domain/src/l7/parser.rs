@@ -381,11 +381,18 @@ pub fn parse_payload_with(protocol: DetectedProtocol, payload: &[u8]) -> ParsedP
 ///
 /// Extracts the request line (method, path, version) and headers.
 /// `Host` and `Content-Type` headers are promoted to dedicated fields.
+///
+/// Only the request line and the header block are read, up to the empty
+/// line or the end of the payload: a body that is not UTF-8 does not stop
+/// the request from being judged, and a byte of the head that is not UTF-8
+/// reads as U+FFFD. A header value is stripped of spaces and tabs only, the
+/// optional whitespace of RFC 9110. When `Host` or `Content-Type` appears
+/// twice the first one is kept: a server answers such a request with 400,
+/// and the first is the one a reader of the opening segment sees.
 pub fn parse_http(payload: &[u8]) -> Result<HttpRequest, L7Error> {
-    let text = core::str::from_utf8(payload).map_err(|_| L7Error::InvalidFormat {
-        protocol: "HTTP",
-        detail: "payload is not valid UTF-8".to_string(),
-    })?;
+    let head_end = find_bytes(payload, b"\r\n\r\n").map_or(payload.len(), |at| at + 2);
+    let head = String::from_utf8_lossy(&payload[..head_end]);
+    let text = head.as_ref();
 
     // Find end of request line
     let req_line_end = text.find("\r\n").ok_or(L7Error::InvalidFormat {
@@ -429,12 +436,12 @@ pub fn parse_http(payload: &[u8]) -> Result<HttpRequest, L7Error> {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
+            let name = trim_ows(name);
+            let value = trim_ows(value);
             if name.eq_ignore_ascii_case("Host") {
-                host = Some(value.to_string());
+                host.get_or_insert_with(|| value.to_string());
             } else if name.eq_ignore_ascii_case("Content-Type") {
-                content_type = Some(value.to_string());
+                content_type.get_or_insert_with(|| value.to_string());
             }
             headers.push((name.to_string(), value.to_string()));
         }
@@ -448,6 +455,19 @@ pub fn parse_http(payload: &[u8]) -> Result<HttpRequest, L7Error> {
         content_type,
         headers,
     })
+}
+
+/// Strip the optional whitespace of RFC 9110 (spaces and tabs) around a
+/// header name or value, and nothing else.
+fn trim_ows(field: &str) -> &str {
+    field.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+/// Offset of the first occurrence of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 // ── TLS/SNI parser ─────────────────────────────────────────────────
@@ -1511,6 +1531,54 @@ mod tests {
     fn parse_http_truncated_request_line() {
         let payload = b"GET\r\n";
         assert!(parse_http(payload).is_err());
+    }
+
+    #[test]
+    fn a_binary_body_does_not_hide_the_request() {
+        let mut payload = b"POST /admin/upload HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec();
+        payload.extend_from_slice(&[0xff, 0xfe, 0x00, 0x80, 0xc3]);
+        let req = parse_http(&payload).expect("a request with a binary body is parsed");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/admin/upload");
+        assert_eq!(req.host.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn a_capture_cut_inside_a_character_keeps_what_came_before() {
+        // The capture ends in the middle of a two-byte character of a header
+        // that follows Host.
+        let payload = b"GET /a HTTP/1.1\r\nHost: example.com\r\nX-Name: caf\xc3";
+        let req = parse_http(payload).expect("a cut capture is parsed");
+        assert_eq!(req.path, "/a");
+        assert_eq!(req.host.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn a_byte_of_the_head_that_is_not_utf8_reads_as_a_replacement() {
+        let payload = b"GET /x\xff/y HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let req = parse_http(payload).expect("parsed");
+        assert_eq!(req.path, "/x\u{fffd}/y");
+    }
+
+    #[test]
+    fn the_first_host_is_the_one_judged() {
+        let payload = b"GET / HTTP/1.1\r\nHost: first.example\r\nHost: second.example\r\n\r\n";
+        let req = parse_http(payload).expect("parsed");
+        assert_eq!(req.host.as_deref(), Some("first.example"));
+    }
+
+    #[test]
+    fn a_header_value_loses_spaces_and_tabs_only() {
+        let payload = b"GET / HTTP/1.1\r\nHost:\t example.com \t\r\n\r\n";
+        let req = parse_http(payload).expect("parsed");
+        assert_eq!(req.host.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn headers_after_the_empty_line_are_body() {
+        let payload = b"GET / HTTP/1.1\r\n\r\nHost: smuggled.example\r\n";
+        let req = parse_http(payload).expect("parsed");
+        assert_eq!(req.host, None);
     }
 
     // ── parse_tls_client_hello ─────────────────────────────────────

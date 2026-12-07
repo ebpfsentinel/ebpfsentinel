@@ -379,14 +379,17 @@ impl L7Rule {
     /// Check if the L3/L4 header fields of a `PacketEvent` match this rule.
     ///
     /// Returns `true` if all specified L3/L4 constraints match (or are `None`).
+    /// A network is compared in the packet's family: a v4 network never
+    /// matches an IPv6 packet and a v6 network never matches an IPv4 one.
     pub fn matches_l3l4(&self, header: &PacketEvent) -> bool {
+        let ipv6 = header.is_ipv6();
         if let Some(ref cidr) = self.src_ip
-            && !cidr.contains_v4(header.src_ip())
+            && !cidr.contains_addr(&header.src_addr, ipv6)
         {
             return false;
         }
         if let Some(ref cidr) = self.dst_ip
-            && !cidr.contains_v4(header.dst_ip())
+            && !cidr.contains_addr(&header.dst_addr, ipv6)
         {
             return false;
         }
@@ -952,6 +955,34 @@ mod tests {
         // L3/L4 mismatch (wrong source IP)
         let header_wrong = make_packet_header(0xC0A8_0001, 0xC0A8_0001, 8080);
         assert!(!rule.matches_l3l4(&header_wrong));
+    }
+
+    #[test]
+    fn a_network_is_compared_in_the_packet_family() {
+        // 2001:db8::1, whose first 32 bits read as 10.0.0.0/8 would not
+        // match, and 0a00:0001::1, whose first 32 bits read as 10.0.0.1.
+        let v6_doc = [0x2001_0db8, 0, 0, 1];
+        let v6_ten = [0x0a00_0001, 0, 0, 1];
+        let mut v6_header = make_packet_header(0, 0, 8080);
+        v6_header.flags = ebpf_common::event::FLAG_IPV6;
+
+        let mut rule = make_http_rule("l7-family", 10);
+        rule.src_ip = Some(IpNetwork::V4 {
+            addr: 0x0A00_0000,
+            prefix_len: 8,
+        });
+        v6_header.src_addr = v6_ten;
+        assert!(!rule.matches_l3l4(&v6_header));
+
+        rule.src_ip = Some(IpNetwork::V6 {
+            addr: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            prefix_len: 32,
+        });
+        v6_header.src_addr = v6_doc;
+        assert!(rule.matches_l3l4(&v6_header));
+        v6_header.src_addr = v6_ten;
+        assert!(!rule.matches_l3l4(&v6_header));
+        assert!(!rule.matches_l3l4(&make_packet_header(0x2001_0db8, 0, 8080)));
     }
 
     #[test]
