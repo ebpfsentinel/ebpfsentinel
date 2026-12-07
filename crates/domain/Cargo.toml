@@ -76,6 +76,10 @@ name = "l7_parsers"
 harness = false
 
 [[bench]]
+name = "l7_edge_reader"
+harness = false
+
+[[bench]]
 name = "feed_parser"
 harness = false
 

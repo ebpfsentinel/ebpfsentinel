@@ -1344,3 +1344,75 @@ fn past_the_bucket_the_request_is_shot_without_an_answer() {
         assert_eq!(held, 1, "v6 {v6}: the withheld answer counted");
     }
 }
+
+/// What reading a first segment costs `tc_ids` in the kernel, against the
+/// same segment once the connection's first data was judged (the reader
+/// does not run again). Prints the medians over `ROUNDS` openings, the
+/// figure the performance record carries, and holds the judged pass under a
+/// bound far above it, so a reader that grew a loop per byte squared fails.
+#[test]
+fn the_first_segment_cost_in_the_kernel() {
+    const ROUNDS: usize = 400;
+    let rules: Vec<EdgeRule> = (0..64u32)
+        .map(|i| {
+            let kind = if i % 2 == 0 {
+                EDGE_PROTO_HTTP
+            } else {
+                EDGE_PROTO_TLS
+            };
+            edge_rule(
+                kind,
+                EDGE_ACTION_DENY,
+                "",
+                "/never",
+                (HOST_EXACT, &format!("host-{i:02}.example.net")),
+            )
+        })
+        .collect();
+    let fixtures = [
+        ("curl-get.bin", 80),
+        ("openssl-classical.bin", 443),
+        ("chrome.bin", 443),
+    ];
+    for (name, port) in fixtures {
+        let Some(loaded) = edge_loaded(&rules) else {
+            return;
+        };
+        let fd = loaded
+            .program_fd_owned("tc_ids")
+            .expect("tc_ids entry program");
+        let payload = first_segment(name);
+        let [syn, data] = <[Vec<u8>; 2]>::try_from(opening(false, port, &payload))
+            .expect("a SYN and a data segment");
+        let mut judged = Vec::with_capacity(ROUNDS);
+        let mut later = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            for (packet, into) in [
+                (&syn, None),
+                (&data, Some(&mut judged)),
+                (&data, Some(&mut later)),
+            ] {
+                match prog_test_run::run(borrow(&fd), packet, 1) {
+                    Ok(outcome) => {
+                        if let Some(into) = into {
+                            into.push(outcome.duration_ns);
+                        }
+                    }
+                    Err(e) => {
+                        assert!(e.is_unavailable(), "tc_ids could not be run: {e}");
+                        eprintln!("skipped: {e}");
+                        return;
+                    }
+                }
+            }
+        }
+        judged.sort_unstable();
+        later.sort_unstable();
+        let (judged, later) = (judged[ROUNDS / 2], later[ROUNDS / 2]);
+        println!("l7 edge {name}: first segment {judged} ns, later segment {later} ns, 64 rules");
+        assert!(
+            judged < 100_000,
+            "{name}: the first segment took {judged} ns in tc_ids"
+        );
+    }
+}

@@ -138,6 +138,40 @@ How to read it:
 - The programs that carry no packet have no row here; the next section
   covers them.
 
+### What reading the first segment costs
+
+`tc_ids` reads the first data segment of a flow on a listed L7 port and judges
+it against the rules that compile to it; every later segment of the flow skips
+the reader. The test `the_first_segment_cost_in_the_kernel` in
+`crates/adapters/tests/ebpf_prog_test_run.rs` runs, four hundred times, a SYN,
+the recorded first segment, then that segment again as a later one, through
+`BPF_PROG_TEST_RUN` with 64 deny rules that never match (every rule is read
+and none ends the walk), and prints the medians. Measured on the agent VM
+(Ubuntu 24.04, hardware enablement kernel):
+
+| first segment | judged | later segment | added by the reader |
+|---|---:|---:|---:|
+| curl GET (port 80) | 2297 ns | 1167 ns | 1130 ns |
+| OpenSSL, classical groups (443) | 1936 ns | 1175 ns | 761 ns |
+| Chrome (443) | 1736 ns | 1140 ns | 596 ns |
+
+The test fails above 100 microseconds for one segment. The same reader runs in userspace
+as `judge()`, benched by `cargo bench -p ebpfsentinel-domain --bench
+l7_edge_reader` (criterion, median, workstation):
+
+| first segment | 3 rules | 64 rules |
+|---|---:|---:|
+| curl GET | 170 ns | 743 ns |
+| curl POST | 145 ns | 1585 ns |
+| OpenSSL, classical groups | 109 ns | 644 ns |
+| OpenSSL, hybrid group | 73 ns | 114 ns |
+| Chrome | 118 ns | 121 ns |
+| HTTP/2 preface | 22 ns | 14 ns |
+
+Every fixture here is read and walks the whole list without a match, the
+costliest outcome. Only a flow's first segment pays the reader, so a
+connection pays it once.
+
 ## Programs that carry no packet
 
 `BPF_PROG_TEST_RUN` times a program only where it hands it a packet. The kernel
