@@ -55,11 +55,14 @@ teardown_file() {
 
 # ── HTTP path enforcement ────────────────────────────────────────
 
-# An L7 deny judges a copy of the payload: the segment that carried it has
-# already been forwarded, so the server receives the matching request. What the
-# deny refuses is the rest of the connection: once the verdict is written,
-# tc-ids drops every packet of it both ways. A listener on the agent side
-# completes the handshake, without which no payload segment is ever written.
+# A deny the classifier holds is refused in the kernel before the server reads
+# the request (suite 172). A deny below the first rule it cannot judge, such
+# as one naming an alias, is judged by the agent on a copy of the payload: the
+# segment that carried it has already been forwarded, so the server receives
+# the matching request, and what the deny refuses is the rest of the
+# connection: once the verdict is written, tc-ids drops every packet of it
+# both ways. A listener on the agent side completes the handshake, without
+# which no payload segment is ever written.
 
 # _http_exchange <port> <path> [wait] - one HTTP/1.1 request on a fresh
 # connection from the attacking side; prints "answered" when the server's
@@ -114,7 +117,7 @@ _l7_refusals() {
     assert_alert_has_mitre_technique T1071 15
 }
 
-@test "L7 HTTP path deny refuses the connection: the answer never arrives" {
+@test "L7 HTTP path deny judged after the request refuses the connection: the answer never arrives" {
     require_root
     require_tool ncat
     require_tool python3
@@ -125,12 +128,12 @@ _l7_refusals() {
     dropped_before="${dropped_before:-0}"
     refused_before="$(_l7_refusals)"
 
-    wire_start_listener 8888 "${FIXTURE_DIR}/l7-late-http-responder.sh"
+    wire_start_listener 8890 "${FIXTURE_DIR}/l7-late-http-responder.sh"
 
     # The same responder answers an allowed path on its own connection, so a
     # silence below is the refusal, not a server that never answers.
     local allowed
-    allowed="$(_http_exchange 8888 /api/health 4)"
+    allowed="$(_http_exchange 8890 /api/health 4)"
     [ "$allowed" = "answered" ] || {
         wire_stop_listeners
         echo "the responder did not answer an allowed request: ${allowed}" >&2
@@ -138,17 +141,17 @@ _l7_refusals() {
     }
 
     local denied
-    denied="$(_http_exchange 8888 /admin 4)"
+    denied="$(_http_exchange 8890 /aliased 4)"
     wire_stop_listeners
     [ "$denied" != "answered" ] || {
-        echo "GET /admin was denied but its answer reached the client" >&2
+        echo "GET /aliased was denied but its answer reached the client" >&2
         return 1
     }
 
     local refused_after
     refused_after="$(_l7_refusals)"
     [ "${refused_after%.*}" -gt "${refused_before%.*}" ] || {
-        echo "no refusal written for GET /admin: ${refused_before} -> ${refused_after}" >&2
+        echo "no refusal written for GET /aliased: ${refused_before} -> ${refused_after}" >&2
         scrape_metrics | grep l7_flow_refusals >&2 || true
         return 1
     }
