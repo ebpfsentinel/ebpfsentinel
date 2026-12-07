@@ -162,6 +162,34 @@ impl DomainMatcher {
     pub fn pattern(&self) -> &str {
         &self.pattern
     }
+
+    /// How the pattern compares, its text lowercased: what a matcher outside
+    /// this type (the kernel's first-segment list) needs to compare the same
+    /// way, or to know it cannot.
+    pub fn shape(&self) -> DomainShape<'_> {
+        match &self.kind {
+            DomainMatcherKind::Exact(name) => DomainShape::Exact(name),
+            DomainMatcherKind::WildcardPrefix { suffix } => DomainShape::Under(suffix),
+            DomainMatcherKind::WildcardSuffix { prefix } => DomainShape::Starting(prefix),
+            DomainMatcherKind::Regex(_) => DomainShape::Regex,
+            DomainMatcherKind::Substring(needle) => DomainShape::Contains(needle),
+        }
+    }
+}
+
+/// The comparison a [`DomainMatcher`] makes, lowercased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainShape<'a> {
+    /// The whole name equals this.
+    Exact(&'a str),
+    /// The name ends with `.` and this (`*.x`).
+    Under(&'a str),
+    /// The name starts with this and `.` (`x.*`).
+    Starting(&'a str),
+    /// A regular expression.
+    Regex,
+    /// The name contains this anywhere.
+    Contains(&'a str),
 }
 
 fn compile_domain_regex(pattern: &str) -> Result<Regex, String> {

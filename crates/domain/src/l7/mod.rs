@@ -1,5 +1,6 @@
 pub mod crypto_posture;
 pub mod domain_matcher;
+pub mod edge;
 pub mod engine;
 pub mod entity;
 pub mod error;

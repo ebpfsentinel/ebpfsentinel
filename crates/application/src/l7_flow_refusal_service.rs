@@ -69,13 +69,7 @@ impl L7FlowRefusalService {
     }
 }
 
-/// FNV-1a over the rule id: a stable 32-bit name for the rule in a kernel
-/// table, where a string does not fit.
-pub fn rule_hash(rule_id: &str) -> u32 {
-    rule_id.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    })
-}
+pub use domain::l7::edge::rule_hash;
 
 #[cfg(test)]
 mod tests {
