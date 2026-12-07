@@ -1344,6 +1344,14 @@ coverage:
     notes: "A host rule refused at bprm_check_security, socket_connect, socket_bind and path_chroot with EPERM in 171, counted and let through in shadow, the agent's own connect never refused; the enforce half skips where the BPF LSM is not active"
 
   - kind: capability
+    feature: host_refuse_host_hooks
+    suites: ["171"]
+    topology: none
+    kernel_min: "6.18"
+    profile: datapath
+    notes: "A setuid back to root, a module handed over in memory, an open of another process's memory and a tmpfs mount counted and let through in shadow and refused with EPERM in enforce in 171; without the BPF LSM the four intents are not applicable and say why"
+
+  - kind: capability
     feature: bpf_lsm
     suites: ["83", "86"]
     topology: none
