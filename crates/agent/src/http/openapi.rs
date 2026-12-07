@@ -503,6 +503,7 @@ use super::zone_handler;
         lb_handler::LbBackendResponse,
         lb_handler::CreateLbServiceRequest,
         lb_handler::CreateLbBackendRequest,
+        lb_handler::CreateLbHealthCheckRequest,
         lb_handler::LbVipStatusResponse,
         lb_handler::LbVipBgpResponse,
         lb_handler::LbVipBgpSessionResponse,

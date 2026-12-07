@@ -13103,6 +13103,37 @@
         },
         "additionalProperties": false
       },
+      "CreateLbHealthCheckRequest": {
+        "type": "object",
+        "description": "A backend probe, with the defaults the configuration file uses.\n\nIt carries no target of its own: every enabled backend is reached on the\naddress and port it serves on.",
+        "properties": {
+          "failure_threshold": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "interval_secs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`tcp` (connect to the backend's port) or `icmp` (echo)."
+          },
+          "recovery_threshold": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateLbServiceRequest": {
         "type": "object",
         "required": [
@@ -13124,6 +13155,17 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "health_check": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CreateLbHealthCheckRequest",
+                "description": "Probe run against every enabled backend, which leaves the balancing\nset past `failure_threshold` failures and comes back after\n`recovery_threshold` successes. Omitted, nothing probes the backends."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "type": "string"

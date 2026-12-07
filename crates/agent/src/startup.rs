@@ -1495,7 +1495,7 @@ pub async fn run(
     crate::lifecycle::report_previous(&previous_run, &alert_tx).await;
 
     // ── Multi-WAN and load-balancer health probes ───────────────────
-    spawn_health_probes(&config, &routing_svc, &lb_svc, &alert_tx).await;
+    spawn_health_probes(&config, &routing_svc, &lb_svc, &alert_tx);
 
     // ── 5b. Wire DNS intelligence and domain reputation services ────
     let mut dns_blocklist_ref: Option<Arc<DnsBlocklistAppService>> = None;
@@ -4915,7 +4915,7 @@ async fn lb_backend_echo(
 /// own boot over [`crate::runtime::ServiceHandles`] calls it once, with a
 /// sender that lives as long as the process.
 #[allow(clippy::too_many_lines)] // one probe loop per section, in the order the sections start
-pub async fn spawn_health_probes(
+pub fn spawn_health_probes(
     config: &AgentConfig,
     routing_svc: &Arc<RwLock<RoutingAppService>>,
     lb_svc: &Arc<RwLock<application::lb_service_impl::LbAppService>>,
@@ -5137,8 +5137,9 @@ pub async fn spawn_health_probes(
     // flag into eBPF, so an unreachable backend stops receiving traffic
     // without an operator editing anything.
     //
-    // The spec is a startup snapshot: a service created through the HTTP
-    // API carries no health check, so there is nothing later to pick up.
+    // The service list is read afresh on every tick, as for the WAN gateways:
+    // a service created through the HTTP API carries a health check of its
+    // own, and one removed must stop being probed.
     if config.loadbalancer.enabled {
         type LbBackendProbe = (String, std::net::IpAddr, u16);
         type LbProbeSpec = (
@@ -5161,102 +5162,96 @@ pub async fn spawn_health_probes(
             }
         });
 
-        let probe_specs: Vec<LbProbeSpec> = {
-            let svc = lb_svc.read().await;
-            svc.services()
-                .into_iter()
-                .filter(|s| s.enabled)
-                .filter_map(|s| {
-                    let hc = s.health_check.clone()?;
-                    let backends: Vec<LbBackendProbe> = s
-                        .backends
-                        .iter()
-                        .filter(|b| b.enabled)
-                        .map(|b| (b.id.clone(), b.addr, b.port))
-                        .collect();
-                    (!backends.is_empty()).then(|| (s.id.to_string(), hc, backends))
-                })
-                .collect()
-        };
-
-        if !probe_specs.is_empty() {
-            let probe_lb = Arc::clone(lb_svc);
-            let tick_secs = probe_specs
-                .iter()
-                .map(|(_, hc, _)| u64::from(hc.interval_secs).max(1))
-                .min()
-                .unwrap_or(10);
-            let backend_count: usize = probe_specs.iter().map(|(_, _, b)| b.len()).sum();
-            let service_count = probe_specs.len();
-            // Same reason as the WAN probe: a rootless agent cannot send an
-            // echo, its warden does, out of whichever interface the route to
-            // the backend picks.
-            let warden_probe = warden_sock_from_env()
-                .map(|sock| Arc::new(adapters::warden::icmp_probe::WardenIcmpProbe::new(sock)));
-            tokio::spawn(async move {
-                use domain::routing::entity::HealthCheckProto;
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
-                loop {
-                    tick.tick().await;
-                    for (service_id, hc, backends) in &probe_specs {
-                        let timeout =
-                            std::time::Duration::from_secs(u64::from(hc.timeout_secs).max(1));
-                        for (backend_id, addr, port) in backends {
-                            let ok = match hc.protocol {
-                                // The health check carries no target of
-                                // its own: each backend is probed on the
-                                // address and port it serves on.
-                                HealthCheckProto::Tcp { .. } => {
-                                    let target = std::net::SocketAddr::new(*addr, *port);
-                                    matches!(
-                                        tokio::time::timeout(
-                                            timeout,
-                                            tokio::net::TcpStream::connect(target)
-                                        )
-                                        .await,
-                                        Ok(Ok(_))
-                                    )
-                                }
-                                HealthCheckProto::Icmp => {
-                                    lb_backend_echo(
-                                        warden_probe.as_ref(),
-                                        *addr,
+        let probe_lb = Arc::clone(lb_svc);
+        // Same reason as the WAN probe: a rootless agent cannot send an
+        // echo, its warden does, out of whichever interface the route to
+        // the backend picks.
+        let warden_probe = warden_sock_from_env()
+            .map(|sock| Arc::new(adapters::warden::icmp_probe::WardenIcmpProbe::new(sock)));
+        tokio::spawn(async move {
+            use domain::routing::entity::HealthCheckProto;
+            use std::collections::HashMap;
+            // One tick a second, with each service probed on the interval it
+            // carries.
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut due: HashMap<String, tokio::time::Instant> = HashMap::new();
+            loop {
+                tick.tick().await;
+                let probe_specs: Vec<LbProbeSpec> = {
+                    let svc = probe_lb.read().await;
+                    svc.services()
+                        .into_iter()
+                        .filter(|s| s.enabled)
+                        .filter_map(|s| {
+                            let hc = s.health_check.clone()?;
+                            let backends: Vec<LbBackendProbe> = s
+                                .backends
+                                .iter()
+                                .filter(|b| b.enabled)
+                                .map(|b| (b.id.clone(), b.addr, b.port))
+                                .collect();
+                            (!backends.is_empty()).then(|| (s.id.to_string(), hc, backends))
+                        })
+                        .collect()
+                };
+                due.retain(|id, _| probe_specs.iter().any(|(spec_id, _, _)| spec_id == id));
+                for (service_id, hc, backends) in &probe_specs {
+                    let now = tokio::time::Instant::now();
+                    let next = due.entry(service_id.clone()).or_insert(now);
+                    if *next > now {
+                        continue;
+                    }
+                    *next = now + Duration::from_secs(u64::from(hc.interval_secs).max(1));
+                    let timeout = Duration::from_secs(u64::from(hc.timeout_secs).max(1));
+                    for (backend_id, addr, port) in backends {
+                        let ok = match hc.protocol {
+                            // The health check carries no target of its
+                            // own: each backend is probed on the address
+                            // and port it serves on.
+                            HealthCheckProto::Tcp { .. } => {
+                                let target = std::net::SocketAddr::new(*addr, *port);
+                                matches!(
+                                    tokio::time::timeout(
                                         timeout,
-                                        service_id,
-                                        backend_id,
+                                        tokio::net::TcpStream::connect(target)
                                     )
-                                    .await
-                                }
-                            };
-
-                            let threshold = if ok {
-                                hc.recovery_threshold
-                            } else {
-                                hc.failure_threshold
-                            };
-                            let mut svc = probe_lb.write().await;
-                            if let Err(e) = svc.update_backend_health(
-                                service_id,
-                                backend_id,
-                                ok,
-                                threshold.max(1),
-                            ) {
-                                tracing::debug!(
-                                    service = %service_id,
-                                    backend = %backend_id,
-                                    "load balancer backend health update skipped: {e}"
-                                );
+                                    .await,
+                                    Ok(Ok(_))
+                                )
                             }
+                            HealthCheckProto::Icmp => {
+                                lb_backend_echo(
+                                    warden_probe.as_ref(),
+                                    *addr,
+                                    timeout,
+                                    service_id,
+                                    backend_id,
+                                )
+                                .await
+                            }
+                        };
+
+                        let threshold = if ok {
+                            hc.recovery_threshold
+                        } else {
+                            hc.failure_threshold
+                        };
+                        let mut svc = probe_lb.write().await;
+                        if let Err(e) =
+                            svc.update_backend_health(service_id, backend_id, ok, threshold.max(1))
+                        {
+                            tracing::debug!(
+                                service = %service_id,
+                                backend = %backend_id,
+                                "load balancer backend health update skipped: {e}"
+                            );
                         }
                     }
                 }
-            });
-            info!(
-                services = service_count,
-                backends = backend_count,
-                "load balancer backend health-probe loop started"
-            );
-        }
+            }
+        });
+        info!("load balancer backend health-probe loop started");
     }
 }
 

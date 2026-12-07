@@ -148,6 +148,31 @@ pub struct CreateLbServiceRequest {
     pub backends: Vec<CreateLbBackendRequest>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Probe run against every enabled backend, which leaves the balancing
+    /// set past `failure_threshold` failures and comes back after
+    /// `recovery_threshold` successes. Omitted, nothing probes the backends.
+    #[serde(default)]
+    pub health_check: Option<CreateLbHealthCheckRequest>,
+}
+
+/// A backend probe, with the defaults the configuration file uses.
+///
+/// It carries no target of its own: every enabled backend is reached on the
+/// address and port it serves on.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateLbHealthCheckRequest {
+    /// `tcp` (connect to the backend's port) or `icmp` (echo).
+    #[serde(default = "default_hc_protocol")]
+    pub protocol: String,
+    #[serde(default = "default_hc_interval")]
+    pub interval_secs: u32,
+    #[serde(default = "default_hc_timeout")]
+    pub timeout_secs: u32,
+    #[serde(default = "default_hc_threshold")]
+    pub failure_threshold: u32,
+    #[serde(default = "default_hc_threshold")]
+    pub recovery_threshold: u32,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -172,6 +197,18 @@ fn default_mode() -> String {
 }
 fn default_weight() -> u32 {
     1
+}
+fn default_hc_protocol() -> String {
+    "tcp".to_string()
+}
+fn default_hc_interval() -> u32 {
+    10
+}
+fn default_hc_timeout() -> u32 {
+    5
+}
+fn default_hc_threshold() -> u32 {
+    3
 }
 fn default_enabled() -> bool {
     true
@@ -931,7 +968,11 @@ fn parse_create_request(req: CreateLbServiceRequest) -> Result<LbService, ApiErr
         mode,
         backends,
         enabled: req.enabled,
-        health_check: None,
+        health_check: req
+            .health_check
+            .as_ref()
+            .map(parse_health_check)
+            .transpose()?,
     };
     // Enforce the l2dsr same-segment invariant before the engine sees it.
     service.validate().map_err(|e| ApiError::BadRequest {
@@ -941,12 +982,68 @@ fn parse_create_request(req: CreateLbServiceRequest) -> Result<LbService, ApiErr
     Ok(service)
 }
 
+/// The probe a request asks for, refused where the probe loop could not run it.
+///
+/// A zero interval would spin the loop, a zero timeout fail every probe on the
+/// spot, a zero threshold never let a backend change state, and a timeout
+/// longer than the interval a probe that never settles: the same rules the
+/// configuration file is held to.
+fn parse_health_check(req: &CreateLbHealthCheckRequest) -> Result<HealthCheck, ApiError> {
+    validate_string_length(
+        "health_check.protocol",
+        &req.protocol,
+        MAX_SHORT_STRING_LENGTH,
+    )?;
+    let protocol = match req.protocol.to_lowercase().as_str() {
+        // Port 0: the probe loop dials each backend's own port.
+        "tcp" => HealthCheckProto::Tcp { port: 0 },
+        "icmp" => HealthCheckProto::Icmp,
+        other => {
+            return Err(ApiError::BadRequest {
+                code: "VALIDATION_ERROR",
+                message: format!("health_check.protocol '{other}' is not one of: tcp, icmp"),
+            });
+        }
+    };
+    for (field, value) in [
+        ("interval_secs", req.interval_secs),
+        ("timeout_secs", req.timeout_secs),
+        ("failure_threshold", req.failure_threshold),
+        ("recovery_threshold", req.recovery_threshold),
+    ] {
+        if value == 0 {
+            return Err(ApiError::BadRequest {
+                code: "VALIDATION_ERROR",
+                message: format!("health_check.{field} must be > 0"),
+            });
+        }
+    }
+    if req.timeout_secs > req.interval_secs {
+        return Err(ApiError::BadRequest {
+            code: "VALIDATION_ERROR",
+            message: format!(
+                "health_check.timeout_secs ({}) must not exceed interval_secs ({})",
+                req.timeout_secs, req.interval_secs
+            ),
+        });
+    }
+    Ok(HealthCheck {
+        target: String::new(),
+        protocol,
+        interval_secs: req.interval_secs,
+        timeout_secs: req.timeout_secs,
+        failure_threshold: req.failure_threshold,
+        recovery_threshold: req.recovery_threshold,
+    })
+}
+
 /// Whether anything ever probes this service's backends.
 ///
-/// A probe is built at startup for an enabled service carrying a health check,
-/// over its enabled backends. Everything outside that set keeps the status it
-/// was created with, which is `healthy`, so a status read off an unprobed
-/// backend is a default rather than a measurement.
+/// The probe loop reads the services afresh every second and probes every
+/// enabled service carrying a health check, over its enabled backends.
+/// Everything outside that set keeps the status it was created with, which is
+/// `healthy`, so a status read off an unprobed backend is a default rather
+/// than a measurement.
 fn probes_backends(service: &LbService) -> bool {
     service.enabled && service.health_check.is_some()
 }
@@ -955,9 +1052,14 @@ fn probes_backends(service: &LbService) -> bool {
 mod tests {
     use super::*;
 
-    /// A service as `parse_create_request` builds one: no health check.
+    /// A service as `parse_create_request` builds one from a request asking for
+    /// no health check.
     fn a_service(enabled: bool) -> LbService {
-        parse_create_request(CreateLbServiceRequest {
+        parse_create_request(a_request(enabled)).expect("valid service")
+    }
+
+    fn a_request(enabled: bool) -> CreateLbServiceRequest {
+        CreateLbServiceRequest {
             id: "lb-probe".to_string(),
             name: "web".to_string(),
             protocol: "tcp".to_string(),
@@ -974,16 +1076,99 @@ mod tests {
                 same_segment: false,
             }],
             enabled,
-        })
-        .expect("valid service")
+            health_check: None,
+        }
+    }
+
+    fn a_probe() -> CreateLbHealthCheckRequest {
+        CreateLbHealthCheckRequest {
+            protocol: default_hc_protocol(),
+            interval_secs: default_hc_interval(),
+            timeout_secs: default_hc_timeout(),
+            failure_threshold: default_hc_threshold(),
+            recovery_threshold: default_hc_threshold(),
+        }
     }
 
     #[test]
-    fn a_service_created_over_http_carries_no_health_check() {
+    fn a_service_created_without_a_health_check_is_not_probed() {
         let svc = a_service(true);
         assert!(svc.health_check.is_none());
         assert!(!LbServiceResponse::from_service(&svc).health_checked);
         assert!(!probes_backends(&svc));
+    }
+
+    #[test]
+    fn a_service_created_over_http_with_a_health_check_is_probed() {
+        let mut req = a_request(true);
+        req.health_check = Some(CreateLbHealthCheckRequest {
+            protocol: "ICMP".to_string(),
+            interval_secs: 4,
+            timeout_secs: 2,
+            failure_threshold: 5,
+            recovery_threshold: 1,
+        });
+        let svc = parse_create_request(req).expect("valid service");
+        let hc = svc.health_check.as_ref().expect("health check kept");
+        assert!(matches!(hc.protocol, HealthCheckProto::Icmp));
+        assert_eq!(
+            (
+                hc.interval_secs,
+                hc.timeout_secs,
+                hc.failure_threshold,
+                hc.recovery_threshold
+            ),
+            (4, 2, 5, 1)
+        );
+        assert!(hc.target.is_empty());
+        assert!(LbServiceResponse::from_service(&svc).health_checked);
+        assert!(probes_backends(&svc));
+    }
+
+    #[test]
+    fn the_request_probe_defaults_are_the_configuration_file_ones() {
+        let req: CreateLbServiceRequest = serde_json::from_value(serde_json::json!({
+            "id": "lb-1", "name": "web", "protocol": "tcp", "listen_port": 443,
+            "backends": [{"id": "be-1", "addr": "10.0.0.1", "port": 8080}],
+            "health_check": {}
+        }))
+        .expect("request parses");
+        let hc = parse_create_request(req)
+            .expect("valid service")
+            .health_check
+            .expect("health check kept");
+        assert!(matches!(hc.protocol, HealthCheckProto::Tcp { port: 0 }));
+        assert_eq!(
+            (
+                hc.interval_secs,
+                hc.timeout_secs,
+                hc.failure_threshold,
+                hc.recovery_threshold
+            ),
+            (10, 5, 3, 3)
+        );
+    }
+
+    #[test]
+    fn a_probe_the_loop_could_not_run_is_refused() {
+        let cases: [fn(&mut CreateLbHealthCheckRequest); 6] = [
+            |p| p.protocol = "http".to_string(),
+            |p| p.interval_secs = 0,
+            |p| p.timeout_secs = 0,
+            |p| p.failure_threshold = 0,
+            |p| p.recovery_threshold = 0,
+            |p| p.timeout_secs = p.interval_secs + 1,
+        ];
+        for break_it in cases {
+            let mut probe = a_probe();
+            break_it(&mut probe);
+            let mut req = a_request(true);
+            req.health_check = Some(probe);
+            assert!(
+                matches!(parse_create_request(req), Err(ApiError::BadRequest { .. })),
+                "a probe the loop cannot run is accepted"
+            );
+        }
     }
 
     #[test]
@@ -1041,6 +1226,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         let svc = parse_create_request(req).unwrap();
         assert_eq!(svc.id.0, "lb-001");
@@ -1068,6 +1254,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         assert!(parse_create_request(req).is_err());
     }
@@ -1091,6 +1278,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         assert!(parse_create_request(req).is_err());
     }
@@ -1114,6 +1302,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         let svc = parse_create_request(req("192.0.2.10")).unwrap();
         assert_eq!(svc.listen_addr, Some("192.0.2.10".parse().unwrap()));
@@ -1139,6 +1328,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         assert!(parse_create_request(req).is_err());
     }
@@ -1155,6 +1345,7 @@ mod tests {
             mode: "dnat".to_string(),
             backends: vec![],
             enabled: true,
+            health_check: None,
         };
         assert!(parse_create_request(req).is_err());
     }
@@ -1178,6 +1369,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         assert!(parse_create_request(req).is_err());
     }
@@ -1251,6 +1443,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         assert!(parse_create_request(req).is_err());
     }
@@ -1282,6 +1475,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         let svc = parse_create_request(req).unwrap();
         assert_eq!(svc.mode, LbForwardingMode::Dnat);
@@ -1306,6 +1500,7 @@ mod tests {
                 same_segment: false,
             }],
             enabled: true,
+            health_check: None,
         };
         assert!(parse_create_request(req).is_err());
     }
@@ -1329,6 +1524,7 @@ mod tests {
                 same_segment: true,
             }],
             enabled: true,
+            health_check: None,
         };
         let svc = parse_create_request(req).unwrap();
         assert_eq!(svc.mode, LbForwardingMode::L2Dsr);
