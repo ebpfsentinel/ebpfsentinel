@@ -63,6 +63,12 @@ pub trait PacketMetrics: Send + Sync {
     /// `evicted` when the table of connections was full.
     fn record_l7_http2_unread(&self, _reason: &str) {}
 
+    /// Add `delta` to what the classifier decided on requests' first
+    /// segments, by the label of its counter slot: a verdict (`refused`,
+    /// `allowed`, `logged`, `unmatched`, `unread`), a reason a request went
+    /// unread (`unread_` and the reason), or `rst_rate_limited`.
+    fn record_l7_edge_stat(&self, _slot: &str, _delta: u64) {}
+
     /// Record one L7 request that finished, against the service it is
     /// counted under and the side of the connection that service was on.
     ///

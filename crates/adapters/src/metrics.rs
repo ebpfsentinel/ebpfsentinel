@@ -348,6 +348,20 @@ pub struct L7FlowRefusalLabels {
     pub outcome: String,
 }
 
+/// Labels for `l7_edge_verdicts`: what the classifier decided on a
+/// request's first segment.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct L7EdgeVerdictLabels {
+    pub verdict: String,
+}
+
+/// Labels for `l7_edge_unread`: why the classifier could not judge a
+/// request's first segment.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct L7EdgeUnreadLabels {
+    pub reason: String,
+}
+
 /// Labels for `l7_http2_unread`: why a connection stopped being read.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct L7Http2UnreadLabels {
@@ -628,6 +642,14 @@ pub struct AgentMetrics {
     /// Cleartext HTTP/2 connections whose header blocks stopped being
     /// decoded, by reason.
     pub l7_http2_unread_total: Family<L7Http2UnreadLabels, Counter>,
+    /// What the classifier decided on requests' first segments, before
+    /// they reached the server.
+    pub l7_edge_verdicts_total: Family<L7EdgeVerdictLabels, Counter>,
+    /// First segments the classifier could not judge, by reason.
+    pub l7_edge_unread_total: Family<L7EdgeUnreadLabels, Counter>,
+    /// Requests refused before the server whose RST pair the per-source
+    /// throttle withheld.
+    pub l7_edge_rst_rate_limited_total: Counter,
     pub container_resolver_cache_hits_total: Counter,
     pub container_resolver_cache_misses_total: Counter,
     pub container_resolver_errors_total: Counter,
@@ -1408,6 +1430,25 @@ impl AgentMetrics {
             l7_http2_unread_total.clone(),
         );
 
+        let l7_edge_verdicts_total = Family::<L7EdgeVerdictLabels, Counter>::default();
+        registry.register(
+            "l7_edge_verdicts",
+            "What the classifier decided on requests' first segments, before they reached the server",
+            l7_edge_verdicts_total.clone(),
+        );
+        let l7_edge_unread_total = Family::<L7EdgeUnreadLabels, Counter>::default();
+        registry.register(
+            "l7_edge_unread",
+            "First segments the classifier could not judge before the server, by reason",
+            l7_edge_unread_total.clone(),
+        );
+        let l7_edge_rst_rate_limited_total = Counter::default();
+        registry.register(
+            "l7_edge_rst_rate_limited",
+            "Requests refused before the server whose RST pair the per-source throttle withheld",
+            l7_edge_rst_rate_limited_total.clone(),
+        );
+
         let l7_requests_total = Family::<L7RequestLabels, Counter>::default();
         registry.register(
             "l7_requests",
@@ -1622,6 +1663,9 @@ impl AgentMetrics {
             l7_port_promise_uncounted_total,
             l7_flow_refusals_total,
             l7_http2_unread_total,
+            l7_edge_verdicts_total,
+            l7_edge_unread_total,
+            l7_edge_rst_rate_limited_total,
             container_resolver_cache_hits_total,
             container_resolver_cache_misses_total,
             container_resolver_errors_total,
@@ -1825,6 +1869,24 @@ impl PacketMetrics for AgentMetrics {
                 reason: reason.to_string(),
             })
             .inc();
+    }
+
+    fn record_l7_edge_stat(&self, slot: &str, delta: u64) {
+        if slot == "rst_rate_limited" {
+            self.l7_edge_rst_rate_limited_total.inc_by(delta);
+        } else if let Some(reason) = slot.strip_prefix("unread_") {
+            self.l7_edge_unread_total
+                .get_or_create(&L7EdgeUnreadLabels {
+                    reason: reason.to_string(),
+                })
+                .inc_by(delta);
+        } else {
+            self.l7_edge_verdicts_total
+                .get_or_create(&L7EdgeVerdictLabels {
+                    verdict: slot.to_string(),
+                })
+                .inc_by(delta);
+        }
     }
 
     fn observe_processing_duration(&self, program: &str, duration_seconds: f64) {
@@ -2605,6 +2667,20 @@ mod tests {
     }
 
     #[test]
+    fn first_segment_slots_land_in_their_own_families() {
+        let metrics = AgentMetrics::new();
+        metrics.record_l7_edge_stat("refused", 3);
+        metrics.record_l7_edge_stat("unread", 2);
+        metrics.record_l7_edge_stat("unread_not_http1_tls", 2);
+        metrics.record_l7_edge_stat("rst_rate_limited", 1);
+        let encoded = metrics.encode();
+        assert!(encoded.contains("ebpfsentinel_l7_edge_verdicts_total{verdict=\"refused\"} 3"));
+        assert!(encoded.contains("ebpfsentinel_l7_edge_verdicts_total{verdict=\"unread\"} 2"));
+        assert!(encoded.contains("ebpfsentinel_l7_edge_unread_total{reason=\"not_http1_tls\"} 2"));
+        assert!(encoded.contains("ebpfsentinel_l7_edge_rst_rate_limited_total 1"));
+    }
+
+    #[test]
     fn gauge_set_appears_in_output() {
         let metrics = AgentMetrics::new();
         metrics.set_rules_loaded("firewall", 42);
@@ -3377,6 +3453,9 @@ mod tests {
         ("l7_port_promise_uncounted", "counter"),
         ("l7_flow_refusals", "counter"),
         ("l7_http2_unread", "counter"),
+        ("l7_edge_verdicts", "counter"),
+        ("l7_edge_unread", "counter"),
+        ("l7_edge_rst_rate_limited", "counter"),
         ("learning_edges", "gauge"),
         ("learning_observations", "counter"),
         ("link_attach_gap_seconds", "histogram"),
@@ -3743,6 +3822,9 @@ mod tests {
         m.record_l7_port_promise(443, "mismatch");
         m.record_l7_flow_refusal("refused");
         m.record_l7_http2_unread("lost_bytes");
+        m.record_l7_edge_stat("refused", 2);
+        m.record_l7_edge_stat("unread_segmented", 1);
+        m.record_l7_edge_stat("rst_rate_limited", 1);
         m.record_file_changes("written", 1);
         m.record_file_drifts("content", 1);
         m.dlp_scan_duration_seconds.observe(0.000_01);

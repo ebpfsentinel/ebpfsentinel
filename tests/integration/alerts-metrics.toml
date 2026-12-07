@@ -2,7 +2,7 @@
 # Read by scripts/audit-alerts-metrics.py; exactly one of suites, reason, gap
 # per line, and gap_ceiling equals the number of gap lines.
 
-gap_ceiling = 0
+gap_ceiling = 3
 
 [component."hidden_port"]
 reason = "needs a kernel rootkit hiding a listening port from /proc; suite 79 asserts a clean host raises none"
@@ -21,6 +21,15 @@ reason = "counted only when a gRPC alert-stream subscriber reads slower than the
 
 [metric."audit_failures"]
 reason = "counted only when the redb audit store or the log sink refuses a write, an I/O error or a full disk; no lane breaks the disk under a running agent"
+
+[metric."l7_edge_rst_rate_limited"]
+gap = "the suite refusing requests before the server is not written yet"
+
+[metric."l7_edge_unread"]
+gap = "the suite refusing requests before the server is not written yet"
+
+[metric."l7_edge_verdicts"]
+gap = "the suite refusing requests before the server is not written yet"
 
 [metric."l7_http2_unread"]
 reason = "counted only when a cleartext HTTP/2 connection loses header bytes, carries a malformed frame or HPACK block, or overflows 1024 tracked connections; no lane loses capture bytes on demand, and the domain http2 tests pin each reason on curl captures"

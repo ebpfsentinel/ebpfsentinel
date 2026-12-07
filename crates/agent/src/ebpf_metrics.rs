@@ -73,7 +73,11 @@ pub async fn run_kernel_metrics_loop(
                         // tell those apart, and the second read as the first
                         // is how a counter nobody measured gets defended as a
                         // clean run.
-                        metrics.record_packets_by(map_name, action, delta);
+                        if map_name == "L7_EDGE_STATS" {
+                            metrics.record_l7_edge_stat(action, delta);
+                        } else {
+                            metrics.record_packets_by(map_name, action, delta);
+                        }
                         last.insert(key, value);
                     }
                     Err(e) => {
