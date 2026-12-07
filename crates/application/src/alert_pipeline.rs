@@ -1598,6 +1598,7 @@ mod tests {
             ja4_fingerprint: None,
             container: None,
             kill_process,
+            refused_at: None,
         }
     }
 

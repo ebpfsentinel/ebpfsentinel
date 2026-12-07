@@ -56,6 +56,13 @@ struct PreventionMatch {
     kill_process: bool,
 }
 
+/// What an L7 refusal says when the classifier refused the request on its
+/// first segment, before the server read it.
+const REFUSED_BEFORE_SERVER: &str = "refused_before_server";
+/// What an L7 refusal says when the request reached the server and the rest
+/// of the connection was refused.
+const REFUSED_AFTER_REQUEST: &str = "refused_after_request";
+
 /// Routes eBPF events by `event_type` to the correct domain engine.
 ///
 /// Consumes `PacketEvent`s from the event channel, dispatches IDS events
@@ -1635,6 +1642,56 @@ impl EventDispatcher {
             .map_err(|e| e.to_string())
     }
 
+    /// What an L7 rule's match did to the flow: the audit action, where a
+    /// refusal took effect, and the line that says so.
+    fn l7_refusal_outcome(
+        &self,
+        header: &PacketEvent,
+        refusing: bool,
+        before_server: bool,
+        protocol_label: &str,
+        action_label: &str,
+        rule_id: &str,
+    ) -> (AuditAction, Option<&'static str>, String) {
+        // A request the classifier refused on its first segment never
+        // reached the server, and the classifier already holds the flow
+        // refused. Otherwise the request that matched is on its way and
+        // what a refusal stops is the rest of the connection, both
+        // directions: a drop only once the classifier holds it.
+        let enforcement = if before_server {
+            Some(Ok(()))
+        } else if refusing {
+            Some(self.refuse_l7_flow(header, rule_id))
+        } else {
+            None
+        };
+        let audit_action = match enforcement {
+            Some(Ok(())) => AuditAction::Drop,
+            Some(Err(_)) => AuditAction::Alert,
+            None => AuditAction::Pass,
+        };
+        let refused_at = if before_server {
+            Some(REFUSED_BEFORE_SERVER)
+        } else if matches!(enforcement, Some(Ok(()))) {
+            Some(REFUSED_AFTER_REQUEST)
+        } else {
+            None
+        };
+        let detail = match (&enforcement, before_server) {
+            (_, true) => format!(
+                "L7 {protocol_label} {action_label} rule={rule_id}: request refused before the server ({REFUSED_BEFORE_SERVER})"
+            ),
+            (Some(Ok(())), false) => format!(
+                "L7 {protocol_label} {action_label} rule={rule_id}: connection refused in the datapath ({REFUSED_AFTER_REQUEST})"
+            ),
+            (Some(Err(reason)), false) => {
+                format!("L7 {protocol_label} {action_label} rule={rule_id}: not enforced, {reason}")
+            }
+            (None, false) => format!("L7 {protocol_label} {action_label} rule={rule_id}"),
+        };
+        (audit_action, refused_at, detail)
+    }
+
     /// Log, audit, alert, and record metrics for the outcome of evaluating
     /// the L7 rule engine against a parsed payload.
     fn apply_l7_rule_result(
@@ -1684,29 +1741,17 @@ impl EventDispatcher {
                 );
             }
 
-            // The request that matched is already on its way; what a refusal
-            // stops is the rest of the connection, both directions. It is a
-            // drop only once the classifier holds it, and says so otherwise.
             let refusing = action == FirewallAction::Deny || action == FirewallAction::Reject;
-            let enforcement = if refusing {
-                Some(self.refuse_l7_flow(header, &rule_id.0))
-            } else {
-                None
-            };
-            let audit_action = match enforcement {
-                Some(Ok(())) => AuditAction::Drop,
-                Some(Err(_)) => AuditAction::Alert,
-                None => AuditAction::Pass,
-            };
-            let detail = match &enforcement {
-                Some(Ok(())) => format!(
-                    "L7 {protocol_label} {action_label} rule={rule_id}: connection refused in the datapath"
-                ),
-                Some(Err(reason)) => format!(
-                    "L7 {protocol_label} {action_label} rule={rule_id}: not enforced, {reason}"
-                ),
-                None => format!("L7 {protocol_label} {action_label} rule={rule_id}"),
-            };
+            let before_server =
+                header.action == ebpf_common::event::L7_ACTION_REFUSED_BEFORE_SERVER;
+            let (audit_action, refused_at, detail) = self.l7_refusal_outcome(
+                header,
+                refusing,
+                before_server,
+                protocol_label,
+                action_label,
+                &rule_id.0,
+            );
             self.audit_service.record_security_decision(
                 AuditComponent::L7,
                 audit_action,
@@ -1721,14 +1766,24 @@ impl EventDispatcher {
                 &detail,
             );
 
-            if refusing {
-                self.emit_packet_security_alert(
+            // The classifier refuses from the list compiled off these rules,
+            // so a refusal the engine does not repeat means the rules changed
+            // between the two; the alert still says what the kernel did.
+            if refusing || before_server {
+                let psa = self.packet_security_alert(
                     domain::alert::entity::PacketAlertComponent::L7,
                     header,
                     &rule_id.0,
                     action_label,
                     &detail,
+                    domain::common::entity::Severity::Medium,
                 );
+                self.send_alert(AlertEvent::PacketSecurity(
+                    domain::alert::entity::PacketSecurityAlert {
+                        refused_at: refused_at.map(str::to_string),
+                        ..psa
+                    },
+                ));
             }
 
             self.metrics.record_packet("l7", action_label);
@@ -1911,6 +1966,7 @@ impl EventDispatcher {
             ja4_fingerprint,
             container,
             kill_process: false,
+            refused_at: None,
         }
     }
 
@@ -4178,6 +4234,20 @@ mod tests {
         Vec<String>,
         bool,
     ) {
+        let (flows, entries, outcomes, alert) = refuse_admin_alert(action, header, wired);
+        (flows, entries, outcomes, alert.is_some())
+    }
+
+    fn refuse_admin_alert(
+        action: FirewallAction,
+        header: PacketEvent,
+        wired: bool,
+    ) -> (
+        Vec<ports::secondary::l7_flow_refusal_port::RefusedL7Flow>,
+        Vec<AuditEntry>,
+        Vec<String>,
+        Option<AlertEvent>,
+    ) {
         let table = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::new(AuditCapture(std::sync::Mutex::new(Vec::new())));
         let metrics = Arc::new(TestMetrics::new());
@@ -4202,11 +4272,18 @@ mod tests {
             segment: None,
             payload,
         });
-        let alerted = alert_rx.try_recv().is_ok();
+        let mut alert = None;
+        while let Ok(event) = alert_rx.try_recv() {
+            let l7 = matches!(&event, AlertEvent::PacketSecurity(psa)
+                if psa.component == domain::alert::entity::PacketAlertComponent::L7);
+            if l7 || alert.is_none() {
+                alert = Some(event);
+            }
+        }
         let flows = table.lock().unwrap().clone();
         let entries = sink.0.lock().unwrap().clone();
         let outcomes = metrics.l7_refusals.lock().unwrap().clone();
-        (flows, entries, outcomes, alerted)
+        (flows, entries, outcomes, alert)
     }
 
     fn l7_entries(entries: &[AuditEntry]) -> Vec<&AuditEntry> {
@@ -4325,6 +4402,45 @@ mod tests {
         assert!(l7[0].detail.contains("connection refused in the datapath"));
         assert_eq!(outcomes, vec!["refused".to_string()]);
         assert!(alerted, "a refusal still raises its alert");
+    }
+
+    fn refused_at(alert: Option<AlertEvent>) -> Option<String> {
+        match alert {
+            Some(AlertEvent::PacketSecurity(psa)) => psa.refused_at,
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_the_request_says_so_on_its_alert() {
+        let (_, _, _, alert) =
+            refuse_admin_alert(FirewallAction::Deny, make_event(EVENT_TYPE_L7, 0), true);
+        assert_eq!(refused_at(alert).as_deref(), Some("refused_after_request"));
+    }
+
+    #[tokio::test]
+    async fn a_request_the_classifier_refused_is_not_refused_again() {
+        let mut header = make_event(EVENT_TYPE_L7, 0);
+        header.action = ebpf_common::event::L7_ACTION_REFUSED_BEFORE_SERVER;
+        let (flows, entries, outcomes, alert) =
+            refuse_admin_alert(FirewallAction::Deny, header, true);
+
+        assert!(flows.is_empty(), "the classifier already holds the flow");
+        assert!(outcomes.is_empty());
+        let l7 = l7_entries(&entries);
+        assert_eq!(l7[0].action, AuditAction::Drop);
+        assert!(l7[0].detail.contains("refused_before_server"));
+        assert_eq!(refused_at(alert).as_deref(), Some("refused_before_server"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_the_rules_no_longer_make_still_raises_its_alert() {
+        let mut header = make_event(EVENT_TYPE_L7, 0);
+        header.action = ebpf_common::event::L7_ACTION_REFUSED_BEFORE_SERVER;
+        let (_, entries, _, alert) = refuse_admin_alert(FirewallAction::Allow, header, true);
+
+        assert_eq!(l7_entries(&entries)[0].action, AuditAction::Drop);
+        assert_eq!(refused_at(alert).as_deref(), Some("refused_before_server"));
     }
 
     #[tokio::test]

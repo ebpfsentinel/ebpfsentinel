@@ -1561,6 +1561,7 @@ mod tests {
             ja4_fingerprint: None,
             container: None,
             kill_process: false,
+            refused_at: None,
         });
 
         let frame: serde_json::Value =

@@ -68,6 +68,12 @@ pub struct PacketSecurityAlert {
     /// The rule that fired asks for the process behind the flow to be
     /// stopped. Only a prevention rule in block mode sets it.
     pub kill_process: bool,
+    /// Where an L7 refusal took effect: `refused_before_server` when the
+    /// classifier refused the request on its first segment,
+    /// `refused_after_request` when the request reached the server and the
+    /// rest of the connection was refused. Carried as the alert's
+    /// `mitigation_status`.
+    pub refused_at: Option<String>,
 }
 
 /// Full-context alert: everything an operator needs to act on it.
@@ -712,7 +718,7 @@ impl Alert {
             attack_type: None,
             peak_pps: None,
             current_pps: None,
-            mitigation_status: None,
+            mitigation_status: psa.refused_at.clone(),
             total_packets: None,
             mitre_attack: Some(mitre::lookup(&mitre_context)),
             ja4_fingerprint: psa.ja4_fingerprint.clone(),
@@ -2443,6 +2449,7 @@ mod tests {
             ja4_fingerprint: None,
             container: None,
             kill_process: false,
+            refused_at: None,
         }
     }
 
