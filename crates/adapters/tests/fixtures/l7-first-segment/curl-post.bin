@@ -1,0 +1,8 @@
+POST /api/v1/users HTTP/1.1
+Host: app.example.com
+User-Agent: curl/8.18.0
+Accept: */*
+Content-Length: 17
+Content-Type: application/x-www-form-urlencoded
+
+name=a&role=admin

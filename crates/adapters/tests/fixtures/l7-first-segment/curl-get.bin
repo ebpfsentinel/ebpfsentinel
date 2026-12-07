@@ -1,0 +1,5 @@
+GET /admin/users?id=7 HTTP/1.1
+Host: app.example.com
+User-Agent: curl/8.18.0
+Accept: */*
+

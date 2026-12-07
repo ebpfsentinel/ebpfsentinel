@@ -21,8 +21,14 @@ use adapters::ebpf::prog_test_run::{
     self, TC_ACT_OK, TC_ACT_SHOT, XDP_ABORTED, XDP_DROP, XDP_PASS, XDP_REDIRECT, XDP_TX,
 };
 use aya::maps::lpm_trie::Key;
-use aya::maps::{Array, HashMap, LpmTrie, MapData};
+use aya::maps::{Array, HashMap, LpmTrie, MapData, PerCpuArray};
 use ebpf_common::config_flags::ConfigFlags;
+use ebpf_common::l7edge::{
+    EDGE_ACTION_ALLOW, EDGE_ACTION_DENY, EDGE_PROTO_HTTP, EDGE_PROTO_TLS, EDGE_STAT_ALLOWED,
+    EDGE_STAT_COUNT, EDGE_STAT_REFUSED, EDGE_STAT_UNMATCHED, EDGE_STAT_UNREAD,
+    EDGE_STAT_UNREAD_BASE, EDGE_VERDICT_UNREAD, EdgeFlow, EdgeRule, EdgeWork, HOST_ANY, HOST_EXACT,
+    HOST_SUFFIX, UNREAD_SEGMENTED, judge, reason_stat, verdict_stat,
+};
 use ebpf_common::threatintel::{
     THREATINTEL_ACTION_DROP, THREATINTEL_SLOT_A, THREATINTEL_SLOT_B, ThreatIntelKey,
     ThreatIntelKeyV6, ThreatIntelValue,
@@ -689,5 +695,359 @@ fn scrub_clears_reserved_tcp_bits_and_keeps_ecn_negotiation_on_syn() {
     assert!(
         ipv4_tcp_verifies(&out, 14),
         "TCP checksum after SYN flag scrub"
+    );
+}
+
+/// What real clients send first on a new connection, recorded by
+/// `fixtures/l7-first-segment/make-fixtures.sh`.
+fn first_segment(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/l7-first-segment")
+        .join(name);
+    std::fs::read(&path).expect("a recorded first segment under tests/fixtures/l7-first-segment")
+}
+
+/// A TCP segment from `10.0.0.1:40000` (or `fd00::1`) to the service port,
+/// carrying `payload`, over Ethernet. Checksums are left at zero: the
+/// classifier never verifies them.
+fn tcp_segment(v6: bool, dst_port: u16, flags: u8, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(74 + payload.len());
+    pkt.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
+    pkt.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
+    let tcp_len = 20 + payload.len();
+    if v6 {
+        pkt.extend_from_slice(&[0x86, 0xdd]);
+        pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+        pkt.extend_from_slice(&u16::try_from(tcp_len).expect("fits").to_be_bytes());
+        pkt.extend_from_slice(&[0x06, 0x40]);
+        pkt.extend_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt.extend_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    } else {
+        pkt.extend_from_slice(&[0x08, 0x00]);
+        pkt.extend_from_slice(&[0x45, 0x00]);
+        pkt.extend_from_slice(&u16::try_from(20 + tcp_len).expect("fits").to_be_bytes());
+        pkt.extend_from_slice(&[0x00, 0x01, 0x40, 0x00]);
+        pkt.extend_from_slice(&[0x40, 0x06, 0x00, 0x00]);
+        pkt.extend_from_slice(&[10, 0, 0, 1]);
+        pkt.extend_from_slice(&[10, 0, 0, 2]);
+    }
+    pkt.extend_from_slice(&40000u16.to_be_bytes());
+    pkt.extend_from_slice(&dst_port.to_be_bytes());
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0, 0, 0]);
+    pkt.extend_from_slice(&[0x50, flags, 0x20, 0x00]);
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+const TCP_SYN: u8 = 0x02;
+const TCP_PSH_ACK: u8 = 0x18;
+const TCP_ACK: u8 = 0x10;
+
+/// `tc-ids` loaded with ports 80 and 443 as L7 services and `rules` in the
+/// first-segment list.
+fn edge_loaded(rules: &[EdgeRule]) -> Option<EbpfLoader> {
+    let dir = objects_dir();
+    let Ok(bytes) = std::fs::read(dir.join("tc-ids")) else {
+        no_objects(&dir);
+        return None;
+    };
+    let Ok(mut loaded) = EbpfLoader::load_unpinned(&bytes) else {
+        eprintln!("skipped: cannot load eBPF objects here");
+        return None;
+    };
+    let maps = loaded.ebpf_mut();
+    let mut ports: HashMap<MapData, u16, u8> =
+        HashMap::try_from(maps.take_map("L7_PORTS").expect("L7_PORTS map")).expect("typed");
+    for port in [80u16, 443] {
+        ports.insert(&port, &1, 0).expect("port insert");
+    }
+    let mut list: Array<MapData, EdgeRule> =
+        Array::try_from(maps.take_map("L7_EDGE_RULES").expect("L7_EDGE_RULES map")).expect("typed");
+    for (i, rule) in rules.iter().enumerate() {
+        list.set(u32::try_from(i).expect("fits"), rule, 0)
+            .expect("rule write");
+    }
+    let mut count: Array<MapData, u32> =
+        Array::try_from(maps.take_map("L7_EDGE_COUNT").expect("L7_EDGE_COUNT map")).expect("typed");
+    count
+        .set(0, &u32::try_from(rules.len()).expect("fits"), 0)
+        .expect("count write");
+    Some(loaded)
+}
+
+/// Run `packets` through `tc_ids` in order and read back the reader's
+/// counters, summed over CPUs. `None` when the host cannot run it.
+fn edge_counts(loaded: &mut EbpfLoader, packets: &[Vec<u8>]) -> Option<Vec<u64>> {
+    let fd = loaded
+        .program_fd_owned("tc_ids")
+        .expect("tc_ids entry program");
+    for packet in packets {
+        match prog_test_run::run(borrow(&fd), packet, 1) {
+            Ok(outcome) => assert!(
+                outcome.retval == TC_ACT_OK || outcome.retval == u32::MAX,
+                "the reader only counts for now; got {}",
+                outcome.retval
+            ),
+            Err(e) => {
+                assert!(e.is_unavailable(), "tc_ids could not be run: {e}");
+                eprintln!("skipped: {e}");
+                return None;
+            }
+        }
+    }
+    let stats: PerCpuArray<&MapData, u64> = PerCpuArray::try_from(
+        loaded
+            .ebpf_mut()
+            .map("L7_EDGE_STATS")
+            .expect("L7_EDGE_STATS"),
+    )
+    .expect("typed");
+    Some(
+        (0..EDGE_STAT_COUNT)
+            .map(|slot| stats.get(&slot, 0).expect("stat read").iter().sum())
+            .collect(),
+    )
+}
+
+/// The slot the user-space model counts for `payload` under `rules`.
+fn model_slots(payload: &[u8], v6: bool, rules: &[EdgeRule]) -> Vec<u32> {
+    let flow = if v6 {
+        EdgeFlow {
+            src_addr: [0xfd00_0000, 0, 0, 1],
+            dst_addr: [0xfd00_0000, 0, 0, 2],
+            dst_port: 443,
+            family: 6,
+            _pad: 0,
+        }
+    } else {
+        EdgeFlow {
+            src_addr: [0x0a00_0001, 0, 0, 0],
+            dst_addr: [0x0a00_0002, 0, 0, 0],
+            dst_port: 443,
+            family: 4,
+            _pad: 0,
+        }
+    };
+    let mut w = EdgeWork::new();
+    let out = judge(&mut w, payload, flow, rules);
+    let mut slots: Vec<u32> = verdict_stat(out.verdict).into_iter().collect();
+    if out.verdict == EDGE_VERDICT_UNREAD {
+        slots.extend(reason_stat(out.reason));
+    }
+    slots
+}
+
+/// A rule of `kind` with `action` and the given patterns, lowercased as the
+/// agent compiles them.
+fn edge_rule(kind: u8, action: u8, method: &str, path: &str, host: (u8, &str)) -> EdgeRule {
+    let mut rule = EdgeRule::any(kind, action, 0x0e0e_0001);
+    rule.method[..method.len()].copy_from_slice(method.to_ascii_lowercase().as_bytes());
+    rule.method_len = u8::try_from(method.len()).expect("fits");
+    rule.path[..path.len()].copy_from_slice(path.to_ascii_lowercase().as_bytes());
+    rule.path_len = u8::try_from(path.len()).expect("fits");
+    rule.host_mode = host.0;
+    rule.host[..host.1.len()].copy_from_slice(host.1.as_bytes());
+    rule.host_len = u8::try_from(host.1.len()).expect("fits");
+    rule
+}
+
+/// The handshake's SYN, then the first data segment, as the client sends
+/// them.
+fn opening(v6: bool, port: u16, payload: &[u8]) -> Vec<Vec<u8>> {
+    vec![
+        tcp_segment(v6, port, TCP_SYN, 1000, &[]),
+        tcp_segment(v6, port, TCP_PSH_ACK, 1001, payload),
+    ]
+}
+
+/// Every recorded client, through the kernel and through the user-space
+/// reader the agent's parser is checked against: the same counter moves.
+#[test]
+fn the_kernel_reader_counts_what_the_model_decides_on_real_clients() {
+    let rules = [
+        edge_rule(
+            EDGE_PROTO_HTTP,
+            EDGE_ACTION_DENY,
+            "",
+            "/admin",
+            (HOST_ANY, ""),
+        ),
+        edge_rule(
+            EDGE_PROTO_TLS,
+            EDGE_ACTION_DENY,
+            "",
+            "",
+            (HOST_EXACT, "api.example.com"),
+        ),
+        edge_rule(
+            EDGE_PROTO_TLS,
+            EDGE_ACTION_ALLOW,
+            "",
+            "",
+            (HOST_SUFFIX, ".example.org"),
+        ),
+    ];
+    let fixtures = [
+        ("curl-get.bin", 80),
+        ("curl-post.bin", 80),
+        ("openssl-classical.bin", 443),
+        ("openssl-hybrid.bin", 443),
+        ("chrome.bin", 443),
+    ];
+    for v6 in [false, true] {
+        for (name, port) in fixtures {
+            let payload = first_segment(name);
+            let Some(mut loaded) = edge_loaded(&rules) else {
+                return;
+            };
+            let Some(counts) = edge_counts(&mut loaded, &opening(v6, port, &payload)) else {
+                return;
+            };
+            let mut want = vec![0u64; usize::try_from(EDGE_STAT_COUNT).expect("fits")];
+            for slot in model_slots(&payload, v6, &rules) {
+                want[usize::try_from(slot).expect("fits")] += 1;
+            }
+            assert_eq!(
+                counts, want,
+                "{name}, v6 {v6}: kernel counters against the model"
+            );
+        }
+    }
+}
+
+/// The verdicts the fixtures were recorded to show, named.
+#[test]
+fn a_denied_path_and_a_denied_server_name_are_refused_and_an_allowed_one_is_not() {
+    let path_deny = [edge_rule(
+        EDGE_PROTO_HTTP,
+        EDGE_ACTION_DENY,
+        "GET",
+        "/ADMIN",
+        (HOST_EXACT, "app.example.com"),
+    )];
+    let sni_deny = [edge_rule(
+        EDGE_PROTO_TLS,
+        EDGE_ACTION_DENY,
+        "",
+        "",
+        (HOST_EXACT, "api.example.com"),
+    )];
+    let sni_allow = [edge_rule(
+        EDGE_PROTO_TLS,
+        EDGE_ACTION_ALLOW,
+        "",
+        "",
+        (HOST_SUFFIX, ".example.com"),
+    )];
+    let cases: [(&str, u16, &[EdgeRule], u32); 5] = [
+        ("curl-get.bin", 80, &path_deny, EDGE_STAT_REFUSED),
+        ("openssl-hybrid.bin", 443, &sni_allow, EDGE_STAT_ALLOWED),
+        ("curl-post.bin", 80, &path_deny, EDGE_STAT_UNMATCHED),
+        ("openssl-classical.bin", 443, &sni_deny, EDGE_STAT_REFUSED),
+        ("curl-get.bin", 80, &sni_deny, EDGE_STAT_UNMATCHED),
+    ];
+    for (name, port, rules, slot) in cases {
+        let Some(mut loaded) = edge_loaded(rules) else {
+            return;
+        };
+        let Some(counts) = edge_counts(&mut loaded, &opening(false, port, &first_segment(name)))
+        else {
+            return;
+        };
+        assert_eq!(
+            counts[usize::try_from(slot).expect("fits")],
+            1,
+            "{name}: counters {counts:?}"
+        );
+    }
+}
+
+/// Only the segment the handshake announced is judged: a later segment, a
+/// segment whose handshake was not seen, and a port that is no L7 service
+/// move no counter.
+#[test]
+fn only_the_first_data_segment_of_a_seen_handshake_is_judged() {
+    let rules = [edge_rule(
+        EDGE_PROTO_HTTP,
+        EDGE_ACTION_DENY,
+        "",
+        "/admin",
+        (HOST_ANY, ""),
+    )];
+    let request = first_segment("curl-get.bin");
+    let runs: [(&str, Vec<Vec<u8>>, u64); 4] = [
+        ("first segment", opening(false, 80, &request), 1),
+        (
+            "same request again",
+            {
+                let mut p = opening(false, 80, &request);
+                p.push(tcp_segment(false, 80, TCP_PSH_ACK, 1001, &request));
+                p
+            },
+            1,
+        ),
+        (
+            "no handshake seen",
+            vec![tcp_segment(false, 80, TCP_PSH_ACK, 1001, &request)],
+            0,
+        ),
+        (
+            "not at the announced sequence",
+            vec![
+                tcp_segment(false, 80, TCP_SYN, 1000, &[]),
+                tcp_segment(false, 80, TCP_ACK, 1001, &[]),
+                tcp_segment(false, 80, TCP_PSH_ACK, 1100, &request),
+            ],
+            0,
+        ),
+    ];
+    for (what, packets, refused) in runs {
+        let Some(mut loaded) = edge_loaded(&rules) else {
+            return;
+        };
+        let Some(counts) = edge_counts(&mut loaded, &packets) else {
+            return;
+        };
+        assert_eq!(counts[0], refused, "{what}: counters {counts:?}");
+    }
+    let Some(mut loaded) = edge_loaded(&rules) else {
+        return;
+    };
+    let Some(counts) = edge_counts(&mut loaded, &opening(false, 8080, &request)) else {
+        return;
+    };
+    assert!(
+        counts.iter().all(|c| *c == 0),
+        "a port that is no service: {counts:?}"
+    );
+}
+
+/// A request line cut by the end of the segment is passed and counted unread.
+#[test]
+fn a_cut_request_line_is_counted_unread_and_passes() {
+    let rules = [edge_rule(
+        EDGE_PROTO_HTTP,
+        EDGE_ACTION_DENY,
+        "",
+        "/admin",
+        (HOST_ANY, ""),
+    )];
+    let Some(mut loaded) = edge_loaded(&rules) else {
+        return;
+    };
+    let Some(counts) = edge_counts(&mut loaded, &opening(false, 80, b"GET /adm")) else {
+        return;
+    };
+    assert_eq!(
+        counts[usize::try_from(EDGE_STAT_UNREAD).expect("fits")],
+        1,
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts[usize::try_from(EDGE_STAT_UNREAD_BASE + u32::from(UNREAD_SEGMENTED)).expect("fits")],
+        1,
+        "{counts:?}"
     );
 }
