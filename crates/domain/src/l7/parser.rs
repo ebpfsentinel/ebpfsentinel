@@ -749,6 +749,7 @@ fn parse_extensions(hs: &[u8], mut pos: usize, ext_end: usize) -> ExtensionField
         alpn_protocols: Vec::new(),
         supported_versions: Vec::new(),
     };
+    let mut sni_seen = false;
 
     while pos + 4 <= ext_end {
         let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
@@ -763,7 +764,13 @@ fn parse_extensions(hs: &[u8], mut pos: usize, ext_end: usize) -> ExtensionField
         }
 
         match ext_type {
-            0x0000 => fields.sni = extract_sni(ext_data),
+            // The first server name extension decides, as the first `Host`
+            // header does: a hello repeating it (which TLS forbids) cannot
+            // name one server to the kernel reader and another here.
+            0x0000 if !sni_seen => {
+                sni_seen = true;
+                fields.sni = extract_sni(ext_data);
+            }
             0x000A => fields.supported_groups = parse_u16_list_with_len(ext_data),
             0x000D => fields.signature_algorithms = parse_u16_list_with_len(ext_data),
             0x0010 => fields.alpn_protocols = parse_alpn(ext_data),
@@ -1652,6 +1659,31 @@ mod tests {
         let payload = build_client_hello_with_sni("example.com");
         let result = parse_tls_client_hello(&payload).unwrap();
         assert_eq!(result.sni.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn the_first_server_name_extension_decides() {
+        let mut pkt = build_client_hello_with_sni("first.test");
+        let name = b"second.test";
+        let mut ext = vec![0x00, 0x00];
+        ext.extend_from_slice(&((5 + name.len()) as u16).to_be_bytes());
+        ext.extend_from_slice(&((3 + name.len()) as u16).to_be_bytes());
+        ext.push(0x00);
+        ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        ext.extend_from_slice(name);
+        let grow = ext.len();
+        pkt.extend_from_slice(&ext);
+        let bump16 = |pkt: &mut Vec<u8>, at: usize| {
+            let v = u16::from_be_bytes([pkt[at], pkt[at + 1]]) as usize + grow;
+            pkt[at..at + 2].copy_from_slice(&(v as u16).to_be_bytes());
+        };
+        bump16(&mut pkt, 3);
+        bump16(&mut pkt, 7);
+        // Extensions length: after version, random, empty session id, two
+        // cipher bytes and one compression method.
+        bump16(&mut pkt, 9 + 2 + 32 + 1 + 4 + 2);
+        let result = parse_tls_client_hello(&pkt).unwrap();
+        assert_eq!(result.sni.as_deref(), Some("first.test"));
     }
 
     #[test]
