@@ -183,7 +183,9 @@ try:
     elif kind == "module":
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
-        image = b"not a module"
+        # Longer than an ELF header: a shorter image is refused with ENOEXEC
+        # before the kernel asks the security modules.
+        image = b"\0" * 128
         if libc.init_module(image, len(image), b"") != 0:
             raise OSError(ctypes.get_errno(), "init_module")
     elif kind == "trace":
@@ -387,7 +389,10 @@ _promote() {
     run python3 -c "import socket; socket.create_connection(('127.0.0.1', ${CONNECT_PORT}), timeout=3).close()"
     [ "$status" -eq 0 ]
 
-    _host_hooks EPERM EPERM EPERM EPERM
+    # The trace is an open of /proc/<pid>/mem, which the kernel answers
+    # with EACCES whatever refused the access (mm_access); ptrace(2) itself
+    # returns the hook's EPERM.
+    _host_hooks EPERM EPERM EACCES EPERM
 
     local rule
     for rule in hr-exec hr-connect hr-bind hr-chroot hr-root hr-module hr-trace hr-mount; do
