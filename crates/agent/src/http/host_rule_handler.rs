@@ -167,7 +167,28 @@ pub fn reported_sources<S: std::hash::BuildHasher>(
     // Either route serves the chroot and `AF_ALG` intents: the LSM before
     // the act, the `sys_enter` fallback after it.
     let refusal = adapters::ebpf::host_refuse::status();
-    host = attach(host, Source::HostRefusal, refusal.attached, refusal.reason);
+    host = attach(
+        host,
+        Source::HostRefusal,
+        refusal.attached,
+        refusal.reason.clone(),
+    );
+    // Gaining root, module loads, ptrace attaches and mounts have no
+    // fallback: heard at their LSM hooks or not at all.
+    host = match (refusal.route, refusal.host_hooks) {
+        (ports::secondary::host_refusal_port::HostRefusalRoute::Lsm, None) => {
+            host.present(Source::HostRefusalLsm)
+        }
+        (ports::secondary::host_refusal_port::HostRefusalRoute::Lsm, Some(reason)) => {
+            host.absent(Source::HostRefusalLsm, reason)
+        }
+        (_, _) => host.absent(
+            Source::HostRefusalLsm,
+            refusal
+                .reason
+                .unwrap_or_else(|| "the BPF LSM is not active on this host".to_string()),
+        ),
+    };
 
     host = program(host, Source::DnsCapture, programs, "tc-dns");
     host = program(host, Source::TlsCapture, programs, "tc-ids");
@@ -904,6 +925,47 @@ mod tests {
             assert_eq!(intent.state, "applicable", "{name}: {:?}", intent.reason);
         }
         assert_eq!(body.applicable, 8);
+    }
+
+    #[test]
+    fn the_host_hooks_serve_their_four_intents_only_where_the_lsm_attached_them() {
+        const HOST: [&str; 4] = [
+            "process.gains_root",
+            "kernel_module.loads",
+            "process.traces",
+            "process.mounts",
+        ];
+        let fallback = HostSources::new(Some((6, 18)))
+            .present(Source::HostRefusal)
+            .absent(
+                Source::HostRefusalLsm,
+                "the BPF LSM is not active on this host",
+            );
+        let body = intents_body(&fallback);
+        for name in HOST {
+            let intent = body.intents.iter().find(|i| i.name == name).unwrap();
+            assert_eq!(intent.state, "not_applicable", "{name}");
+            assert!(intent.fallback.is_none(), "{name} has no fallback");
+            assert_eq!(
+                intent.reason.as_deref(),
+                Some("host_refusal_lsm: the BPF LSM is not active on this host")
+            );
+        }
+        let chroots = body
+            .intents
+            .iter()
+            .find(|i| i.name == "process.chroots")
+            .unwrap();
+        assert_eq!(chroots.state, "applicable", "the fallback still hears it");
+
+        let lsm = HostSources::new(Some((6, 18)))
+            .present(Source::HostRefusal)
+            .present(Source::HostRefusalLsm);
+        let body = intents_body(&lsm);
+        for name in HOST {
+            let intent = body.intents.iter().find(|i| i.name == name).unwrap();
+            assert_eq!(intent.state, "applicable", "{name}: {:?}", intent.reason);
+        }
     }
 
     #[test]

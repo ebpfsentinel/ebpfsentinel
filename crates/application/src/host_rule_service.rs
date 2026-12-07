@@ -80,6 +80,10 @@ pub const FED_INTENTS: &[Intent] = &[
     Intent::ProcessHidden,
     Intent::ProcessChroots,
     Intent::CryptoSocketBinds,
+    Intent::ProcessGainsRoot,
+    Intent::KernelModuleLoads,
+    Intent::ProcessTraces,
+    Intent::ProcessMounts,
 ];
 
 /// Why an intention outside [`FED_INTENTS`] is not applicable.
