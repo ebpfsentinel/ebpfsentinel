@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
 # 171-host-refuse.bats - a host rule asking for `refuse` is decided in the
 # kernel, at bprm_check_security, socket_connect, socket_bind and
-# path_chroot.
+# path_chroot, and, with no fallback, at task_fix_setuid,
+# kernel_load_data, ptrace_access_check and sb_mount.
 #
 # The suite asserts:
 #
@@ -22,6 +23,10 @@
 #     reverse, on the route the host loads and, with `bpf` left out of the
 #     security modules the agent reads, on the sys_enter fallback, which
 #     reads the protocol from the socket the descriptor names.
+#   * Through the BPF LSM, a set*uid back to root, a module handed over in
+#     memory, an open of another process's memory and a tmpfs mount are
+#     counted in shadow and go through, and refused with EPERM in enforce.
+#     Without it, the four intents are not applicable and say why.
 #
 # The shadow half runs wherever the refusal program loads: through the BPF
 # LSM, or through the sys_enter fallback, which reports the connect, the
@@ -60,6 +65,8 @@ setup_file() {
     install -m 0755 "$(readlink -f "$(command -v python3)")" "${DATA_DIR}/hr-py"
     install -m 0755 "$(readlink -f "$(command -v bash)")" "${DATA_DIR}/hr-exec"
     install -m 0755 "$(readlink -f "$(command -v bash)")" "${DATA_DIR}/hr-notice"
+    install -m 0755 "$(readlink -f "$(command -v sleep)")" "${DATA_DIR}/hr-sleep"
+    mkdir -p "${DATA_DIR}/mnt"
 
     export MAIL_LOG="${DATA_DIR}/mail.jsonl"
     setsid python3 "${BATS_TEST_DIRNAME}/../scripts/smtp-sink.py" \
@@ -102,18 +109,19 @@ teardown_file() {
     for pid in mail listener; do
         [ -f "${DATA_DIR}/${pid}.pid" ] && kill "$(cat "${DATA_DIR}/${pid}.pid")" 2>/dev/null || true
     done
+    umount "${DATA_DIR}/mnt" 2>/dev/null || true
     rm -rf "${DATA_DIR:-/var/tmp/ebpfsentinel-test-data-host-refuse-$$}"
     rm -f "${PREPARED_CONFIG:-}"
 }
 
 # ── Helpers (suite-local) ───────────────────────────────────────────
 
-# _wait_refusals - poll until the seven kernel rules are listed. The host
+# _wait_refusals - poll until the eleven kernel rules are listed. The host
 # rules are loaded after the datapath reports itself up.
 _wait_refusals() {
     local attempt=0
     while [ "${attempt}" -lt 30 ]; do
-        [ "$(api_get /api/v1/host-rules/refusals 2>/dev/null | jq '.rules | length' 2>/dev/null)" = "7" ] \
+        [ "$(api_get /api/v1/host-rules/refusals 2>/dev/null | jq '.rules | length' 2>/dev/null)" = "11" ] \
             && return 0
         sleep 0.5
         attempt=$((attempt + 1))
@@ -143,7 +151,7 @@ _route() {
     api_get /api/v1/host-rules/refusals | jq -r '.route'
 }
 
-# _act <exec|connect|connect-udp|bind|chroot> [arg] - make the call as the suite's copy
+# _act <exec|connect|connect-udp|bind|chroot|root|module|trace|mount> [arg] - make the call as the suite's copy
 # of python3 and print `ok`, or the error the call returned by name.
 _act() {
     "${DATA_DIR}/hr-py" - "$@" 2>/dev/null <<'PY'
@@ -168,6 +176,25 @@ try:
         s.close()
     elif kind == "chroot":
         os.chroot("/")
+    elif kind == "root":
+        # Not root any more but able to come back: the saved id stays 0.
+        os.setresuid(65534, 65534, 0)
+        os.setresuid(0, 0, 0)
+    elif kind == "module":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        image = b"not a module"
+        if libc.init_module(image, len(image), b"") != 0:
+            raise OSError(ctypes.get_errno(), "init_module")
+    elif kind == "trace":
+        with open(f"/proc/{arg}/mem", "rb"):
+            pass
+    elif kind == "mount":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mount(b"hr-tmpfs", arg.encode(), b"tmpfs", 0, None) != 0:
+            raise OSError(ctypes.get_errno(), "mount")
+        libc.umount2(arg.encode(), 0)
     print("ok")
 except OSError as e:
     print(errno.errorcode.get(e.errno, str(e.errno)))
@@ -218,6 +245,25 @@ _protocol_narrows() {
     [ "$(_count hr-udp "${field}")" -eq $((udp_before + 1)) ]
 }
 
+# _host_hooks <pattern...> - the four host hooks give, in order, root,
+# module, trace and mount an outcome the glob matches.
+_host_hooks() {
+    "${DATA_DIR}/hr-sleep" 60 &
+    local target=$!
+    local root module trace mount
+    root="$(_act root)"
+    module="$(_act module)"
+    trace="$(_act trace "${target}")"
+    mount="$(_act mount "${DATA_DIR}/mnt")"
+    kill "${target}" 2>/dev/null || true
+    wait "${target}" 2>/dev/null || true
+    echo "root=${root} module=${module} trace=${trace} mount=${mount}" >&2
+    [[ "${root}" == $1 ]]
+    [[ "${module}" == $2 ]]
+    [[ "${trace}" == $3 ]]
+    [[ "${mount}" == $4 ]]
+}
+
 _promote() {
     stop_ebpf_agent
     sed -i 's/^      mode: shadow$/      mode: enforce/' "${PREPARED_CONFIG}"
@@ -236,7 +282,7 @@ _promote() {
     body="$(api_get /api/v1/host-rules/refusals)"
     echo "${body}" >&2
     jq -e '.route | IN("lsm", "tracepoint", "none")' <<<"${body}"
-    jq -e '[.rules[].id] == ["hr-exec", "hr-connect", "hr-bind", "hr-chroot", "hr-tcp", "hr-udp", "hr-agent"]' <<<"${body}"
+    jq -e '[.rules[].id] == ["hr-exec", "hr-connect", "hr-bind", "hr-chroot", "hr-tcp", "hr-udp", "hr-agent", "hr-root", "hr-module", "hr-trace", "hr-mount"]' <<<"${body}"
     if [ "$(jq -r '.route' <<<"${body}")" = "lsm" ]; then
         jq -e '.attached and (.reason == null) and (.fallback == null)' <<<"${body}"
     else
@@ -292,6 +338,35 @@ _promote() {
     _protocol_narrows would_have
 }
 
+@test "the host hooks are served through the BPF LSM only, and say why elsewhere" {
+    local intents
+    intents="$(api_get /api/v1/host-rules/intents)"
+    local name
+    for name in process.gains_root kernel_module.loads process.traces process.mounts; do
+        if [ "$(_route)" = "lsm" ]; then
+            jq -e --arg n "${name}" '.intents[] | select(.name == $n) | .state == "applicable"' <<<"${intents}"
+        else
+            jq -e --arg n "${name}" '.intents[] | select(.name == $n) | .state == "not_applicable" and (.reason | startswith("host_refusal_lsm:"))' <<<"${intents}"
+        fi
+    done
+}
+
+@test "in shadow the host hooks count the act they would have refused and let it through" {
+    _requires_bpf_lsm
+    local rule
+    declare -A before
+    for rule in hr-root hr-module hr-trace hr-mount; do
+        before[${rule}]="$(_count "${rule}" would_have)"
+    done
+    # The module is no module: in shadow the kernel goes on and refuses it,
+    # as malformed or unsigned, so the call fails whichever way it does.
+    _host_hooks ok 'E*' ok ok
+    for rule in hr-root hr-module hr-trace hr-mount; do
+        _wait_count "${rule}" would_have $((before[${rule}] + 1))
+        [ "$(_count "${rule}" refused)" -eq 0 ]
+    done
+}
+
 @test "in enforce each hook refuses with EPERM and counts it refused" {
     _requires_bpf_lsm
     _promote
@@ -312,10 +387,13 @@ _promote() {
     run python3 -c "import socket; socket.create_connection(('127.0.0.1', ${CONNECT_PORT}), timeout=3).close()"
     [ "$status" -eq 0 ]
 
+    _host_hooks EPERM EPERM EPERM EPERM
+
     local rule
-    for rule in hr-exec hr-connect hr-bind hr-chroot; do
+    for rule in hr-exec hr-connect hr-bind hr-chroot hr-root hr-module hr-trace hr-mount; do
         _wait_count "${rule}" refused 1
     done
+    wait_for_alert '.[] | select(.rule_id == "hr-mount" and .component == "host_rule")' 15 1
     wait_for_alert '.[] | select(.rule_id == "hr-chroot" and .component == "host_rule")' 15 1
 
     local metrics

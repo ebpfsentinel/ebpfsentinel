@@ -3108,7 +3108,7 @@ mod tests {
     }
 
     #[test]
-    fn the_built_host_refuse_object_names_its_four_hooks() {
+    fn the_built_host_refuse_object_names_its_eleven_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/bpfel-unknown-none/release/lsm-host-refuse"
@@ -3123,9 +3123,16 @@ mod tests {
             hooks,
             vec![
                 "bprm_check_security",
+                "bprm_creds_from_file",
+                "kernel_load_data",
+                "kernel_read_file",
+                "move_mount",
                 "path_chroot",
+                "ptrace_access_check",
+                "sb_mount",
                 "socket_bind",
-                "socket_connect"
+                "socket_connect",
+                "task_fix_setuid"
             ]
         );
     }

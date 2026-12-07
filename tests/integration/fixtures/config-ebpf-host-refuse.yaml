@@ -14,6 +14,11 @@
 # suite's SMTP sink listens on, the port the agent itself connects to to
 # deliver an alert by mail. hr-notice raises that alert. The agent's own
 # connect must go through while the suite's is refused.
+#
+# hr-root, hr-module, hr-trace and hr-mount are heard at their LSM hooks
+# only: a set*uid back to root, a module handed over in memory (a buffer
+# the kernel refuses to parse, so nothing is ever loaded), an open of
+# another process's memory, a tmpfs mount.
 
 agent:
   interfaces:
@@ -83,6 +88,36 @@ host_rules:
       when:
         process.connects:
           remote_port: [47187]
+      then: [refuse]
+      mode: shadow
+    - id: hr-root
+      description: the suite's copy of python3 setting its user id back to root
+      when:
+        process.gains_root:
+          exe: [__DATA_DIR__/hr-py]
+      then: [refuse]
+      mode: shadow
+    - id: hr-module
+      description: the suite's copy of python3 handing the kernel a module
+      when:
+        kernel_module.loads:
+          exe: [__DATA_DIR__/hr-py]
+      then: [refuse]
+      mode: shadow
+    - id: hr-trace
+      description: the suite's copy of python3 opening the memory of its copy of sleep
+      when:
+        process.traces:
+          exe: [__DATA_DIR__/hr-py]
+          target_exe: [__DATA_DIR__/hr-sleep]
+      then: [refuse]
+      mode: shadow
+    - id: hr-mount
+      description: the suite's copy of python3 mounting a tmpfs
+      when:
+        process.mounts:
+          exe: [__DATA_DIR__/hr-py]
+          fs_type: [tmpfs]
       then: [refuse]
       mode: shadow
     - id: hr-notice

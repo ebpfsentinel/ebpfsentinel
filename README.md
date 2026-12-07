@@ -164,7 +164,7 @@ flowchart TB
             loadguard["lsm-bpf-load-guard\n(warden-loaded: a token load passes only signed)"]
             tamper["lsm-tamper-guard\n(no unsigned stop, trace or unpin; licensed)"]
             wref["lsm-write-refusal\n(a writer past a count under watched directories)"]
-            hrefuse["lsm-host-refuse\n(host rules refused at exec, connect, bind, chroot)"]
+            hrefuse["lsm-host-refuse\n(host rules refused at exec, connect, bind, chroot, setuid, module, ptrace, mount)"]
             redir["cgroup-connect-redirect\n(selected workloads to the TLS proxy)"]
             cip["cgroup-clusterip\n(opted-in workloads' cluster addresses at connect)"]
         end

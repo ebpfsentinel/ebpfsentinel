@@ -263,7 +263,7 @@ verdict = "refused"
 because = "bpf_probe_read_kernel on the task, the file, the socket and the path, and current_pid_tgid"
 status = "lsm-host-refuse"
 asked = false
-loses = "host rules refused in the kernel: exec, connect, bind, chroot and AF_ALG binds"
+loses = "host rules refused in the kernel: exec, connect, bind, chroot, AF_ALG binds, gaining root, module loads, ptrace attaches and mounts"
 
 [[program]]
 name = "lsm-tamper-guard"
