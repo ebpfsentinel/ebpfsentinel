@@ -87,7 +87,7 @@ jobs:
             exit 1
           fi
           read -r caught timeout missed < <(jq -s -r \
-            '[map(.caught // 0) | add, map(.timeout // 0) | add, map(.missed // 0) | add] | @tsv' \
+            '[(map(.caught // 0) | add), (map(.timeout // 0) | add), (map(.missed // 0) | add)] | @tsv' \
             "${files[@]}")
           killed=$((caught + timeout))
           total=$((killed + missed))
