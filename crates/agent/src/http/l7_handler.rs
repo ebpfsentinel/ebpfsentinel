@@ -8,6 +8,7 @@ use domain::auth::entity::JwtClaims;
 use domain::common::entity::RuleId;
 use domain::firewall::entity::{FirewallAction, IpCidr, IpNetwork, PortRange};
 use domain::l7::domain_matcher::DomainMatcher;
+use domain::l7::edge::{EdgePlan, EnforcedAt};
 use domain::l7::entity::{L7Matcher, L7Rule};
 use infrastructure::config::parse_cidr;
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,14 @@ pub struct L7RuleResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dst_port_alias: Option<String>,
     pub enabled: bool,
+    /// Where a refusal by this rule happens first: `before_server` when the
+    /// classifier judges it on the request's first segment and refuses a
+    /// match before the server receives it, `after_request` when the agent
+    /// judges the captured request and refuses the rest of the connection.
+    /// A rule enforced before the server is still judged by the agent on
+    /// every request the classifier let through.
+    #[schema(example = "before_server")]
+    pub enforced_at: String,
 }
 
 // ── Conversion helpers ──────────────────────────────────────────────
@@ -278,6 +287,17 @@ impl From<&L7Rule> for L7RuleResponse {
             dst_ip_alias: rule.dst_ip_alias.clone(),
             dst_port_alias: rule.dst_port_alias.clone(),
             enabled: rule.enabled,
+            enforced_at: EnforcedAt::AfterRequest.as_str().to_string(),
+        }
+    }
+}
+
+impl L7RuleResponse {
+    /// The rule as served, saying where the plan enforces it.
+    fn in_plan(rule: &L7Rule, plan: &EdgePlan) -> Self {
+        Self {
+            enforced_at: plan.enforced_at(&rule.id).as_str().to_string(),
+            ..Self::from(rule)
         }
     }
 }
@@ -299,7 +319,12 @@ impl From<&L7Rule> for L7RuleResponse {
 )]
 pub async fn list_l7_rules(State(state): State<Arc<AppState>>) -> Json<Vec<L7RuleResponse>> {
     let svc = state.l7_service.load();
-    let rules: Vec<L7RuleResponse> = svc.rules().iter().map(L7RuleResponse::from).collect();
+    let plan = svc.edge_plan();
+    let rules: Vec<L7RuleResponse> = svc
+        .rules()
+        .iter()
+        .map(|rule| L7RuleResponse::in_plan(rule, &plan))
+        .collect();
     Json(rules)
 }
 
@@ -326,15 +351,16 @@ pub async fn create_l7_rule(
     Json(req): Json<CreateL7RuleRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let rule = req.into_domain_rule()?;
-    let response = L7RuleResponse::from(&rule);
     let rule_id = rule.id.0.clone();
     let after_json = serde_json::to_string(&rule).ok();
-    {
+    let response = {
         let _serial = state.swap_writes.lock().await;
         let mut svc = (**state.l7_service.load()).clone();
-        svc.add_rule(rule)?;
+        svc.add_rule(rule.clone())?;
+        let response = L7RuleResponse::in_plan(&rule, &svc.edge_plan());
         state.l7_service.store(Arc::new(svc));
-    }
+        response
+    };
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::L7,
@@ -718,6 +744,14 @@ mod tests {
         assert!(resp.matcher.is_object());
         assert!(resp.src_country_codes.is_none());
         assert!(resp.src_ip_alias.is_none());
+        assert_eq!(resp.enforced_at, "after_request");
+
+        let plan = domain::l7::edge::compile(std::slice::from_ref(&rule));
+        assert_eq!(
+            L7RuleResponse::in_plan(&rule, &plan).enforced_at,
+            "before_server",
+            "a DELETE on a path prefix is judged on the first segment"
+        );
     }
 
     /// A rule the configuration file narrowed to three countries and an

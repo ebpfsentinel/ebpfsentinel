@@ -459,6 +459,7 @@ pub async fn cmd_l7_list(client: &ApiClient, output: OutputFormat) -> Result<()>
         ("DST IP", Align::Left),
         ("DST PORT", Align::Right),
         ("ENABLED", Align::Left),
+        ("ENFORCED AT", Align::Left),
     ]);
 
     for rule in &rules {
@@ -469,7 +470,8 @@ pub async fn cmd_l7_list(client: &ApiClient, output: OutputFormat) -> Result<()>
             rule.src_ip.as_deref().unwrap_or("-"),
             rule.dst_ip.as_deref().unwrap_or("-"),
             rule.dst_port.as_deref().unwrap_or("-"),
-            yes_no(rule.enabled)
+            yes_no(rule.enabled),
+            rule.enforced_at.as_deref().unwrap_or("-")
         ]);
     }
     table.print();

@@ -16662,7 +16662,8 @@
           "priority",
           "action",
           "matcher",
-          "enabled"
+          "enabled",
+          "enforced_at"
         ],
         "properties": {
           "action": {
@@ -16706,6 +16707,11 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "enforced_at": {
+            "type": "string",
+            "description": "Where a refusal by this rule happens first: `before_server` when the\nclassifier judges it on the request's first segment and refuses a\nmatch before the server receives it, `after_request` when the agent\njudges the captured request and refuses the rest of the connection.\nA rule enforced before the server is still judged by the agent on\nevery request the classifier let through.",
+            "example": "before_server"
           },
           "id": {
             "type": "string"

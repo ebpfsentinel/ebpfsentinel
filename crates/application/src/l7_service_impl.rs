@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use domain::common::entity::RuleId;
 use domain::common::error::DomainError;
 use domain::firewall::entity::FirewallAction;
-use domain::l7::edge::compile;
+use domain::l7::edge::{EdgePlan, compile};
 use domain::l7::engine::L7Engine;
 use domain::l7::entity::{L7Rule, ParsedProtocol};
 use ebpf_common::event::PacketEvent;
@@ -57,11 +57,7 @@ impl L7AppService {
         let Some(edge) = &self.edge else {
             return;
         };
-        let plan = if self.enabled {
-            compile(self.engine.rules())
-        } else {
-            compile(&[])
-        };
+        let plan = self.edge_plan();
         // The list is rewritten whole on every write, so a write cut short
         // by a panic leaves nothing the next write does not replace.
         let mut port = edge.lock().unwrap_or_else(PoisonError::into_inner);
@@ -142,6 +138,17 @@ impl L7AppService {
         self.update_metrics();
         self.sync_edge();
         Ok(())
+    }
+
+    /// The first-segment list the classifier holds and which rules it
+    /// covers: empty while no classifier is attached or the service is
+    /// disabled, every rule then enforced after the request.
+    pub fn edge_plan(&self) -> EdgePlan {
+        if self.edge.is_some() && self.enabled {
+            compile(self.engine.rules())
+        } else {
+            EdgePlan::default()
+        }
     }
 
     /// Return a slice of all loaded rules.

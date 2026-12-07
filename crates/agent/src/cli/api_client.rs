@@ -454,6 +454,9 @@ pub struct L7RuleResponse {
     pub dst_ip: Option<String>,
     pub dst_port: Option<String>,
     pub enabled: bool,
+    /// `before_server` or `after_request`; absent from an older agent.
+    #[serde(default)]
+    pub enforced_at: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
