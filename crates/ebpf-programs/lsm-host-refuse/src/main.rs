@@ -24,6 +24,13 @@ use ebpf_common::host_refuse::{
     HOST_REFUSE_METRIC_WOULD_REFUSE, HOST_REFUSE_NAME_BYTES, HOST_REFUSE_PROTOCOL_TCP,
     HOST_REFUSE_PROTOCOL_UDP, HOST_REFUSE_REFUSAL, HOST_REFUSE_S_IFMT, HOST_REFUSE_S_IFSOCK,
     HOST_REFUSE_SOURCE_LSM, HOST_REFUSE_SOURCE_TRACEPOINT, HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey,
+    HOST_REFUSE_FS_TYPE_BYTES, HOST_REFUSE_HOOK_GAINS_ROOT, HOST_REFUSE_HOOK_MODULE_LOAD,
+    HOST_REFUSE_HOOK_MOUNT, HOST_REFUSE_HOOK_PTRACE, HOST_REFUSE_MODULE_FROM_FILE,
+    HOST_REFUSE_MODULE_FROM_MEMORY, HOST_REFUSE_MOUNT_ATTACH, HOST_REFUSE_MOUNT_BIND,
+    HOST_REFUSE_MOUNT_MOVE, HOST_REFUSE_MOUNT_NEW, HOST_REFUSE_MOUNT_PROPAGATION,
+    HOST_REFUSE_MOUNT_REMOUNT, HOST_REFUSE_MS_BIND, HOST_REFUSE_MS_MOVE,
+    HOST_REFUSE_MS_PROPAGATION, HOST_REFUSE_MS_REMOUNT, HOST_REFUSE_PTRACE_MODE_ATTACH,
+    HOST_REFUSE_ROOT_BY_CALL, HOST_REFUSE_ROOT_BY_EXEC, fs_type_key,
     HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue,
 };
 use ebpf_helpers::increment_metric;
@@ -109,6 +116,8 @@ pub fn host_refuse_bprm_check(ctx: LsmContext) -> i32 {
         source: HOST_REFUSE_SOURCE_LSM,
         alg: false,
         name: Name::None,
+        subject: None,
+        detail: 0,
     };
     decide(config, &act)
 }
@@ -154,8 +163,336 @@ pub fn host_refuse_path_chroot(ctx: LsmContext) -> i32 {
         source: HOST_REFUSE_SOURCE_LSM,
         alg: false,
         name,
+        subject: None,
+        detail: 0,
     };
     decide(config, &act)
+}
+
+/// `LSM_HOOK(int, 0, task_fix_setuid, struct cred *new, const struct cred *old, int flags)`
+///
+/// A `set*uid` call taking a process that was not root to a real or
+/// effective user id of 0. The ids are the kernel's, so root inside a user
+/// namespace, mapped to another id on the host, is not root here.
+#[lsm(hook = "task_fix_setuid")]
+pub fn host_refuse_task_fix_setuid(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let new: *const u8 = ctx.arg(0);
+    let old: *const u8 = ctx.arg(1);
+    if !becomes_root(config, old, new) {
+        return 0;
+    }
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_GAINS_ROOT,
+        object: 0,
+        object_dev: 0,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name: Name::None,
+        subject: None,
+        detail: HOST_REFUSE_ROOT_BY_CALL,
+    };
+    decide(config, &act)
+}
+
+/// `LSM_HOOK(int, 0, bprm_creds_from_file, struct linux_binprm *bprm, const struct file *file)`
+///
+/// An exec whose new credentials, already computed from the file's
+/// set-user-id bit, make a caller that was not root root. Refused here,
+/// the exec fails before its point of no return. The executable gaining
+/// root is the file, so it is the record's subject.
+#[lsm(hook = "bprm_creds_from_file")]
+pub fn host_refuse_bprm_creds_from_file(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let bprm: *const u8 = ctx.arg(0);
+    let file: *const u8 = ctx.arg(1);
+    let Some(new) = read_ptr(bprm, config.bprm_cred) else {
+        return 0;
+    };
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let Some(old) = read_ptr(task, config.task_cred) else {
+        return 0;
+    };
+    if !becomes_root(config, old, new) {
+        return 0;
+    }
+    let subject = read_ptr(file, config.file_inode)
+        .and_then(|inode| inode_identity(config, inode))
+        .unwrap_or((0, 0));
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_GAINS_ROOT,
+        object: 0,
+        object_dev: 0,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name: file_name(config, file),
+        subject: Some(subject),
+        detail: HOST_REFUSE_ROOT_BY_EXEC,
+    };
+    decide(config, &act)
+}
+
+/// Whether `new` makes root, real or effective, of a task `old` shows was
+/// neither. A field that does not read decides nothing.
+#[inline(always)]
+fn becomes_root(config: &HostRefuseConfig, old: *const u8, new: *const u8) -> bool {
+    let (Some(old_uid), Some(old_euid), Some(new_uid), Some(new_euid)) = (
+        read_value::<u32>(old, config.cred_uid),
+        read_value::<u32>(old, config.cred_euid),
+        read_value::<u32>(new, config.cred_uid),
+        read_value::<u32>(new, config.cred_euid),
+    ) else {
+        return false;
+    };
+    old_uid != 0 && old_euid != 0 && (new_uid == 0 || new_euid == 0)
+}
+
+/// `LSM_HOOK(int, 0, kernel_read_file, struct file *file, enum kernel_read_file_id id, bool contents)`
+///
+/// A module read from a file by `finit_module`, compressed or not. The
+/// object is the file.
+#[lsm(hook = "kernel_read_file")]
+pub fn host_refuse_kernel_read_file(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let id: u32 = ctx.arg(1);
+    if id != config.reading_module && id != config.reading_module_compressed {
+        return 0;
+    }
+    let file: *const u8 = ctx.arg(0);
+    let (object, object_dev) = read_ptr(file, config.file_inode)
+        .and_then(|inode| inode_identity(config, inode))
+        .unwrap_or((0, 0));
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_MODULE_LOAD,
+        object,
+        object_dev,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name: file_name(config, file),
+        subject: None,
+        detail: HOST_REFUSE_MODULE_FROM_FILE,
+    };
+    decide(config, &act)
+}
+
+/// `LSM_HOOK(int, 0, kernel_load_data, enum kernel_load_data_id id, bool contents)`
+///
+/// A module handed over in memory by `init_module`: no file names it.
+#[lsm(hook = "kernel_load_data")]
+pub fn host_refuse_kernel_load_data(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let id: u32 = ctx.arg(0);
+    if id != config.loading_module {
+        return 0;
+    }
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_MODULE_LOAD,
+        object: 0,
+        object_dev: 0,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name: Name::None,
+        subject: None,
+        detail: HOST_REFUSE_MODULE_FROM_MEMORY,
+    };
+    decide(config, &act)
+}
+
+/// `LSM_HOOK(int, 0, ptrace_access_check, struct task_struct *child, unsigned int mode)`
+///
+/// Attach mode only: `ptrace` attach, and the reads and writes of another
+/// process's memory the kernel checks the same way (`process_vm_readv`,
+/// `process_vm_writev`, `/proc/<pid>/mem`, `pidfd_getfd`). The read mode,
+/// which every listing of `/proc` passes through, is not looked at. The
+/// object is the traced process's executable.
+#[lsm(hook = "ptrace_access_check")]
+pub fn host_refuse_ptrace_access_check(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let mode: u32 = ctx.arg(1);
+    if mode & HOST_REFUSE_PTRACE_MODE_ATTACH == 0 {
+        return 0;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let child: *const u8 = ctx.arg(0);
+    let (object, object_dev) = match task_executable(config, child) {
+        Executable::File(ino, dev) => (ino, dev),
+        Executable::Kernel | Executable::Unreadable => (0, 0),
+    };
+    let tgid = read_value::<u32>(child, config.task_tgid).unwrap_or(0);
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_PTRACE,
+        object,
+        object_dev,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name: Name::None,
+        subject: None,
+        detail: tgid,
+    };
+    decide(config, &act)
+}
+
+/// `LSM_HOOK(int, 0, sb_mount, const char *dev_name, const struct path *path, const char *type, unsigned long flags, void *data)`
+///
+/// The `mount` call. Only a new mount is typed: a bind, a move, a remount
+/// and a change of propagation ignore the type they are given, so their
+/// object is none and only a rule naming no `fs_type` matches them. The
+/// record names the type, or the source of a bind or a move.
+#[lsm(hook = "sb_mount")]
+pub fn host_refuse_sb_mount(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(5);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let dev_name: *const u8 = ctx.arg(0);
+    let kind: *const u8 = ctx.arg(2);
+    let flags: u64 = ctx.arg(3);
+    // The order `path_mount` tests them in.
+    let detail = if flags & HOST_REFUSE_MS_REMOUNT != 0 {
+        HOST_REFUSE_MOUNT_REMOUNT
+    } else if flags & HOST_REFUSE_MS_BIND != 0 {
+        HOST_REFUSE_MOUNT_BIND
+    } else if flags & HOST_REFUSE_MS_PROPAGATION != 0 {
+        HOST_REFUSE_MOUNT_PROPAGATION
+    } else if flags & HOST_REFUSE_MS_MOVE != 0 {
+        HOST_REFUSE_MOUNT_MOVE
+    } else {
+        HOST_REFUSE_MOUNT_NEW
+    };
+    let (object, name) = if detail == HOST_REFUSE_MOUNT_NEW {
+        (type_key(kind), kernel_name(kind))
+    } else if detail == HOST_REFUSE_MOUNT_BIND || detail == HOST_REFUSE_MOUNT_MOVE {
+        (0, kernel_name(dev_name))
+    } else {
+        (0, Name::None)
+    };
+    mount_act(config, object, name, detail)
+}
+
+/// `LSM_HOOK(int, 0, move_mount, const struct path *from_path, const struct path *to_path)`
+///
+/// The last step of the new mount interface (`fsopen`, `fsmount`,
+/// `move_mount`), and a move through it. The type is read off the mount
+/// being attached, so a move of a mount already in place carries the type
+/// of that mount.
+#[lsm(hook = "move_mount")]
+pub fn host_refuse_move_mount(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let from: *const u8 = ctx.arg(0);
+    let kind = read_ptr(from, config.path_mnt)
+        .and_then(|mnt| read_ptr(mnt, config.vfsmount_sb))
+        .and_then(|sb| read_ptr(sb, config.sb_type))
+        .and_then(|fs| read_ptr(fs, config.fs_type_name));
+    let (object, name) = match kind {
+        Some(kind) => (type_key(kind), Name::Kernel(kind)),
+        None => (0, Name::None),
+    };
+    mount_act(config, object, name, HOST_REFUSE_MOUNT_ATTACH)
+}
+
+#[inline(always)]
+fn mount_act(config: &HostRefuseConfig, object: u64, name: Name, detail: u32) -> i32 {
+    let act = Act {
+        hook: HOST_REFUSE_HOOK_MOUNT,
+        object,
+        object_dev: 0,
+        protocol: 0,
+        family: 0,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: false,
+        name,
+        subject: None,
+        detail,
+    };
+    decide(config, &act)
+}
+
+/// A kernel string as a record's name, none for a null pointer.
+#[inline(always)]
+fn kernel_name(at: *const u8) -> Name {
+    if at.is_null() {
+        Name::None
+    } else {
+        Name::Kernel(at)
+    }
+}
+
+/// The key of the filesystem type at `kind`, 0 where it does not read.
+#[inline(always)]
+fn type_key(kind: *const u8) -> u64 {
+    if kind.is_null() {
+        return 0;
+    }
+    let mut buffer = [0u8; HOST_REFUSE_FS_TYPE_BYTES];
+    let rc = unsafe {
+        bpf_probe_read_kernel_str(
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            HOST_REFUSE_FS_TYPE_BYTES as u32,
+            kind as *const core::ffi::c_void,
+        )
+    };
+    if rc <= 0 {
+        return 0;
+    }
+    fs_type_key(&buffer)
+}
+
+/// The last component of a file's path, as a record's name.
+#[inline(always)]
+fn file_name(config: &HostRefuseConfig, file: *const u8) -> Name {
+    let at = config.file_path + config.path_dentry;
+    match read_ptr(file, at).and_then(|dentry| read_ptr(dentry, config.dentry_name)) {
+        Some(name) => Name::Kernel(name),
+        None => Name::None,
+    }
 }
 
 /// Where `bpf` is not in `lsm=`: the raw `sys_enter` tracepoint, filtered to
@@ -225,6 +562,8 @@ pub fn host_refuse_sys_enter(ctx: RawTracePointContext) -> i32 {
             source: HOST_REFUSE_SOURCE_TRACEPOINT,
             alg: false,
             name: Name::User(arg0 as *const u8),
+            subject: None,
+            detail: 0,
         };
         decide(config, &act);
         return 0;
@@ -347,6 +686,8 @@ fn address_act(address: *const u8, hook: u8, protocol: u8, source: u8, user: boo
             source,
             alg: false,
             name: Name::None,
+            subject: None,
+            detail: 0,
         });
     }
     if family == HOST_REFUSE_AF_ALG && hook == HOST_REFUSE_HOOK_BIND {
@@ -370,6 +711,8 @@ fn address_act(address: *const u8, hook: u8, protocol: u8, source: u8, user: boo
             source,
             alg: true,
             name: Name::None,
+            subject: None,
+            detail: 0,
         });
     }
     None
@@ -414,6 +757,11 @@ struct Act {
     /// The bind names an algorithm, read into `HOST_REFUSE_SCRATCH`.
     alg: bool,
     name: Name,
+    /// The executable the act is about, where it is not the caller's: the
+    /// set-user-id file an exec gains root through.
+    subject: Option<(u64, u32)>,
+    /// `HostRefuseEvent::detail`.
+    detail: u32,
 }
 
 /// The slot, or `None` until userspace has written a complete one.
@@ -433,13 +781,16 @@ fn decide(config: &HostRefuseConfig, act: &Act) -> i32 {
     if tgid == config.agent_tgid || (config.warden_tgid != 0 && tgid == config.warden_tgid) {
         return 0;
     }
-    let (subject_ino, subject_dev) = match current_executable(config) {
-        Executable::Kernel => return 0,
-        Executable::File(ino, dev) => (ino, dev),
-        Executable::Unreadable => {
-            increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_UNREADABLE);
-            (0, 0)
-        }
+    let (subject_ino, subject_dev) = match act.subject {
+        Some(subject) => subject,
+        None => match current_executable(config) {
+            Executable::Kernel => return 0,
+            Executable::File(ino, dev) => (ino, dev),
+            Executable::Unreadable => {
+                increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_UNREADABLE);
+                (0, 0)
+            }
+        },
     };
     increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_CHECKED);
     let uid = bpf_get_current_uid_gid() as u32;
@@ -503,6 +854,11 @@ fn lookup(
         if let Some(value) = unsafe { HOST_REFUSE_RULES.get(&key) } {
             let value = *value;
             if holds(&value, act, uid, cgroup_id) {
+                // An exempted executable ends the lookup: the broader key
+                // after it is the rule it is exempted from.
+                if value.pass != 0 {
+                    return None;
+                }
                 return Some(value);
             }
         }
@@ -579,6 +935,12 @@ enum Executable {
 #[inline(always)]
 fn current_executable(config: &HostRefuseConfig) -> Executable {
     let task = unsafe { bpf_get_current_task() } as *const u8;
+    task_executable(config, task)
+}
+
+/// The executable of `task`, read through `task->mm->exe_file`.
+#[inline(always)]
+fn task_executable(config: &HostRefuseConfig, task: *const u8) -> Executable {
     let Some(mm) = read_value::<u64>(task, config.task_mm) else {
         return Executable::Unreadable;
     };
@@ -701,6 +1063,8 @@ fn report(r: &Report<'_>) {
         (*event)._pad = 0;
         (*event).alg_type = [0; 16];
         (*event).name = [0; HOST_REFUSE_NAME_BYTES];
+        (*event).detail = r.act.detail;
+        (*event)._pad2 = 0;
     }
     let name = unsafe { core::ptr::addr_of_mut!((*event).name) } as *mut core::ffi::c_void;
     if r.act.alg {

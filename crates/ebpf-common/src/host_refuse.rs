@@ -18,6 +18,52 @@ pub const HOST_REFUSE_HOOK_BIND: u8 = 3;
 pub const HOST_REFUSE_HOOK_CHROOT: u8 = 4;
 /// `hook`: an `AF_ALG` socket binding an algorithm, `socket_bind`.
 pub const HOST_REFUSE_HOOK_ALG_BIND: u8 = 5;
+/// `hook`: a process gaining root, `task_fix_setuid` for a `set*uid` call
+/// and `bprm_creds_from_file` for an exec of a set-user-id file.
+pub const HOST_REFUSE_HOOK_GAINS_ROOT: u8 = 6;
+/// `hook`: a kernel module loading, `kernel_read_file` for a module read
+/// from a file and `kernel_load_data` for one handed over in memory.
+pub const HOST_REFUSE_HOOK_MODULE_LOAD: u8 = 7;
+/// `hook`: a process taking hold of another one's memory,
+/// `ptrace_access_check` in attach mode.
+pub const HOST_REFUSE_HOOK_PTRACE: u8 = 8;
+/// `hook`: a process mounting, `sb_mount` and `move_mount`.
+pub const HOST_REFUSE_HOOK_MOUNT: u8 = 9;
+
+/// `detail` of a gain of root: a `set*uid` call.
+pub const HOST_REFUSE_ROOT_BY_CALL: u32 = 0;
+/// `detail` of a gain of root: an exec of a set-user-id file.
+pub const HOST_REFUSE_ROOT_BY_EXEC: u32 = 1;
+/// `detail` of a module load: read from a file.
+pub const HOST_REFUSE_MODULE_FROM_FILE: u32 = 0;
+/// `detail` of a module load: handed over in memory by `init_module`.
+pub const HOST_REFUSE_MODULE_FROM_MEMORY: u32 = 1;
+/// `detail` of a mount: a new filesystem, typed.
+pub const HOST_REFUSE_MOUNT_NEW: u32 = 0;
+/// `detail` of a mount: a bind of a tree already mounted.
+pub const HOST_REFUSE_MOUNT_BIND: u32 = 1;
+/// `detail` of a mount: a move of a mount.
+pub const HOST_REFUSE_MOUNT_MOVE: u32 = 2;
+/// `detail` of a mount: a remount.
+pub const HOST_REFUSE_MOUNT_REMOUNT: u32 = 3;
+/// `detail` of a mount: a change of propagation.
+pub const HOST_REFUSE_MOUNT_PROPAGATION: u32 = 4;
+/// `detail` of a mount: a mount attached by `move_mount`, the new mount
+/// interface's last step or a move.
+pub const HOST_REFUSE_MOUNT_ATTACH: u32 = 5;
+
+/// `MS_REMOUNT`.
+pub const HOST_REFUSE_MS_REMOUNT: u64 = 32;
+/// `MS_BIND`.
+pub const HOST_REFUSE_MS_BIND: u64 = 4096;
+/// `MS_MOVE`.
+pub const HOST_REFUSE_MS_MOVE: u64 = 8192;
+/// `MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED`.
+pub const HOST_REFUSE_MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+/// `PTRACE_MODE_ATTACH`.
+pub const HOST_REFUSE_PTRACE_MODE_ATTACH: u32 = 0x02;
+/// Bytes of a filesystem type the mount key hashes, its NUL included.
+pub const HOST_REFUSE_FS_TYPE_BYTES: usize = 32;
 
 /// `source` on a record: the BPF LSM hook, which can refuse.
 pub const HOST_REFUSE_SOURCE_LSM: u8 = 0;
@@ -43,7 +89,7 @@ pub const HOST_REFUSE_NAME_BYTES: usize = 64;
 /// Bits of `HostRefuseAlgKey` after `prefixlen`: the entry and the name.
 pub const HOST_REFUSE_ALG_KEY_BITS: u32 = 32 + 8 * HOST_REFUSE_ALG_NAME_BYTES as u32;
 
-/// Capacity of `HOST_REFUSE_EVENTS`, in bytes: a record is 144 bytes, and a
+/// Capacity of `HOST_REFUSE_EVENTS`, in bytes: a record is 152 bytes, and a
 /// shadow rule on a busy hook reports every act it matches.
 pub const HOST_REFUSE_EVENTS_RINGBUF_BYTES: u32 = 64 * 4096;
 
@@ -137,7 +183,10 @@ pub struct HostRefuseValue {
     pub protocols: u8,
     /// Non-zero when the algorithm name must be in the trie under `entry`.
     pub alg_check: u8,
-    pub _pad: [u8; 6],
+    /// Non-zero for a key that exempts its executable: found and holding,
+    /// it ends the lookup with no match.
+    pub pass: u8,
+    pub _pad: [u8; 5],
 }
 
 /// One cgroup a narrowed rule's set holds.
@@ -239,6 +288,32 @@ pub struct HostRefuseConfig {
     pub compat_nr_bind: u32,
     /// The 32-bit `chroot` number.
     pub compat_nr_chroot: u32,
+    /// `task_struct.cred`
+    pub task_cred: u32,
+    /// `task_struct.tgid`
+    pub task_tgid: u32,
+    /// `cred.uid`
+    pub cred_uid: u32,
+    /// `cred.euid`
+    pub cred_euid: u32,
+    /// `linux_binprm.cred`
+    pub bprm_cred: u32,
+    /// `file.f_path`
+    pub file_path: u32,
+    /// `path.mnt`
+    pub path_mnt: u32,
+    /// `vfsmount.mnt_sb`
+    pub vfsmount_sb: u32,
+    /// `super_block.s_type`
+    pub sb_type: u32,
+    /// `file_system_type.name`
+    pub fs_type_name: u32,
+    /// `READING_MODULE` of `enum kernel_read_file_id`.
+    pub reading_module: u32,
+    /// `READING_MODULE_COMPRESSED`, `u32::MAX` where the kernel has none.
+    pub reading_module_compressed: u32,
+    /// `LOADING_MODULE` of `enum kernel_load_data_id`.
+    pub loading_module: u32,
     /// The agent's thread group.
     pub agent_tgid: u32,
     /// The warden's thread group, 0 when none runs.
@@ -281,8 +356,15 @@ pub struct HostRefuseEvent {
     pub alg_type: [u8; 16],
     /// The algorithm name, or the new root: the last component at the LSM
     /// hook, which reads the dentry, and the caller's argument from the
-    /// `sys_enter` fallback.
+    /// `sys_enter` fallback. For a gain of root by exec and a module read
+    /// from a file, the file's last component; for a mount, the filesystem
+    /// type, or the source of a bind or a move.
     pub name: [u8; HOST_REFUSE_NAME_BYTES],
+    /// What the hook adds, by hook: `HOST_REFUSE_ROOT_*`,
+    /// `HOST_REFUSE_MODULE_*`, `HOST_REFUSE_MOUNT_*`, the traced thread
+    /// group for ptrace, 0 otherwise.
+    pub detail: u32,
+    pub _pad2: u32,
 }
 
 impl Default for HostRefuseEvent {
@@ -306,6 +388,8 @@ impl Default for HostRefuseEvent {
             _pad: 0,
             alg_type: [0; 16],
             name: [0; HOST_REFUSE_NAME_BYTES],
+            detail: 0,
+            _pad2: 0,
         }
     }
 }
@@ -326,6 +410,40 @@ pub fn pack_alg_type(bytes: &[u8]) -> Option<u64> {
         i += 1;
     }
     Some(u64::from_le_bytes(packed))
+}
+
+/// The key of a filesystem type: FNV-1a over its bytes up to the first NUL
+/// or the end of `bytes`, never 0 so that it never reads as any type. A type
+/// filling `HOST_REFUSE_FS_TYPE_BYTES` with no NUL keys as `u64::MAX`, which
+/// no rule names. Written as a bounded loop the verifier accepts, the same
+/// function running in the kernel and in userspace.
+#[must_use]
+pub fn fs_type_key(bytes: &[u8; HOST_REFUSE_FS_TYPE_BYTES]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < HOST_REFUSE_FS_TYPE_BYTES {
+        let b = bytes[i];
+        if b == 0 {
+            return if hash == 0 { 1 } else { hash };
+        }
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    u64::MAX
+}
+
+/// The key of a filesystem type given as text, `None` for an empty one or
+/// one too long for the kernel's buffer.
+#[must_use]
+pub fn fs_type_key_of(name: &str) -> Option<u64> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= HOST_REFUSE_FS_TYPE_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    let mut buffer = [0u8; HOST_REFUSE_FS_TYPE_BYTES];
+    buffer[..bytes.len()].copy_from_slice(bytes);
+    Some(fs_type_key(&buffer))
 }
 
 /// The `prefixlen` of an algorithm name of `len` bytes: the entry and the
@@ -388,13 +506,13 @@ mod tests {
 
     #[test]
     fn the_config_and_the_cgroup_key_are_plain_words() {
-        assert_eq!(mem::size_of::<HostRefuseConfig>(), 136);
+        assert_eq!(mem::size_of::<HostRefuseConfig>(), 188);
         assert_eq!(mem::size_of::<HostRefuseCgroupKey>(), 16);
     }
 
     #[test]
-    fn the_event_is_one_hundred_and_forty_four_bytes_with_no_implicit_padding() {
-        assert_eq!(mem::size_of::<HostRefuseEvent>(), 144);
+    fn the_event_is_one_hundred_and_fifty_two_bytes_with_no_implicit_padding() {
+        assert_eq!(mem::size_of::<HostRefuseEvent>(), 152);
         assert_eq!(mem::align_of::<HostRefuseEvent>(), 8);
         assert_eq!(mem::offset_of!(HostRefuseEvent, pid), 40);
         assert_eq!(mem::offset_of!(HostRefuseEvent, slot), 52);
@@ -402,6 +520,24 @@ mod tests {
         assert_eq!(mem::offset_of!(HostRefuseEvent, family), 60);
         assert_eq!(mem::offset_of!(HostRefuseEvent, alg_type), 64);
         assert_eq!(mem::offset_of!(HostRefuseEvent, name), 80);
+        assert_eq!(mem::offset_of!(HostRefuseEvent, detail), 144);
+    }
+
+    #[test]
+    fn a_filesystem_type_keys_the_same_from_the_kernel_buffer_and_from_text() {
+        let mut buffer = [0u8; HOST_REFUSE_FS_TYPE_BYTES];
+        buffer[..4].copy_from_slice(b"ext4");
+        assert_eq!(fs_type_key_of("ext4"), Some(fs_type_key(&buffer)));
+        assert_ne!(fs_type_key_of("ext4"), fs_type_key_of("nfs"));
+        assert_eq!(fs_type_key_of(""), None);
+        assert_eq!(fs_type_key_of("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), None);
+        assert_eq!(fs_type_key(&[b'x'; HOST_REFUSE_FS_TYPE_BYTES]), u64::MAX);
+        assert_ne!(fs_type_key_of("tmpfs"), Some(0));
+    }
+
+    #[test]
+    fn the_exemption_flag_takes_a_padding_byte() {
+        assert_eq!(mem::offset_of!(HostRefuseValue, pass), 50);
     }
 
     #[test]
