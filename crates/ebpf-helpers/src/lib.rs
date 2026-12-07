@@ -28,6 +28,7 @@ pub mod metrics;
 pub mod net;
 pub mod pidns;
 pub mod pktmeta;
+pub mod reject;
 pub mod ringbuf;
 pub mod tc;
 pub mod trace;

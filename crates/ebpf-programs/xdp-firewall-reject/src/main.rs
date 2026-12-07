@@ -15,7 +15,7 @@
 use aya_ebpf::{
     bindings::xdp_action,
     btf_maps::{LruHashMap, PerCpuArray},
-    helpers::{bpf_ktime_get_boot_ns, bpf_xdp_adjust_tail},
+    helpers::bpf_xdp_adjust_tail,
     macros::{btf_map, xdp},
     programs::XdpContext,
 };
@@ -29,6 +29,7 @@ use ebpf_helpers::checksum::{
     compute_tcp_csum_v6,
 };
 use ebpf_helpers::net::{Ipv6Hdr, PROTO_ICMPV6, PROTO_TCP};
+use ebpf_helpers::reject::{REJECT_RATELIMIT_ENTRIES, RejectBucket, reject_allowed, reject_key};
 use ebpf_helpers::trace::{self, NO_RULE, reason, stage};
 use ebpf_helpers::xdp::{frame_len, ptr_at, ptr_at_mut};
 use ebpf_helpers::{barrier, copy_mac_asm};
@@ -59,64 +60,9 @@ static FIREWALL_METRICS: PerCpuArray<u64, { FIREWALL_METRIC_COUNT as usize }> = 
 // line rate. A per-source token bucket caps that reflection: once a source
 // exhausts its tokens the reject is dropped silently (XDP_DROP, no TX).
 
-/// Token bucket state, keyed by the (folded) source address.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RejectBucket {
-    /// Tokens remaining; one is spent per forged reply.
-    tokens: u32,
-    _pad: u32,
-    /// Boot-time (ns) of the last refill.
-    last_refill_ns: u64,
-}
-
-/// Max reply burst held per source.
-const REJECT_RL_BURST: u32 = 20;
-/// Refill cadence: one token per 50 ms ⇒ a 20 reply/s sustained ceiling.
-const REJECT_RL_REFILL_NS: u64 = 50_000_000;
-
 #[btf_map]
-static REJECT_RATELIMIT: LruHashMap<u32, RejectBucket, 65536> = LruHashMap::new();
-
-/// Returns `true` if a reject reply may be forged for `src_key`, consuming a
-/// token. Returns `false` once the source's bucket is empty.
-///
-/// A trace reads the bucket as the next live packet would find it and takes
-/// nothing from it.
-#[inline(always)]
-fn reject_allowed(src_key: u32, traced: bool) -> bool {
-    let now = unsafe { bpf_ktime_get_boot_ns() };
-    if let Some(bucket) = REJECT_RATELIMIT.get_ptr_mut(&src_key) {
-        unsafe {
-            if traced {
-                let elapsed = now.saturating_sub((*bucket).last_refill_ns);
-                return (*bucket).tokens > 0 || elapsed >= REJECT_RL_REFILL_NS;
-            }
-            let elapsed = now.saturating_sub((*bucket).last_refill_ns);
-            let refill = (elapsed / REJECT_RL_REFILL_NS) as u32;
-            if refill > 0 {
-                (*bucket).tokens = (*bucket).tokens.saturating_add(refill).min(REJECT_RL_BURST);
-                (*bucket).last_refill_ns = now;
-            }
-            if (*bucket).tokens > 0 {
-                (*bucket).tokens -= 1;
-                return true;
-            }
-        }
-        return false;
-    }
-    if traced {
-        return true;
-    }
-    // First reply seen for this source: seed a full bucket minus this token.
-    let bucket = RejectBucket {
-        tokens: REJECT_RL_BURST - 1,
-        _pad: 0,
-        last_refill_ns: now,
-    };
-    let _ = REJECT_RATELIMIT.insert(&src_key, &bucket, 0);
-    true
-}
+static REJECT_RATELIMIT: LruHashMap<u32, RejectBucket, REJECT_RATELIMIT_ENTRIES> =
+    LruHashMap::new();
 
 /// Per-CPU scratch buffer for ICMP/ICMPv6 payload (original header bytes).
 /// Stored in a map instead of the stack to stay under the 512-byte limit.
@@ -156,8 +102,7 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
     // the full address as u32x4 for IPv6); fold it to a single key so both
     // families share one bucket scheme.
     let src = unsafe { (*pkt).src_addr };
-    let src_key = src[0] ^ src[1] ^ src[2] ^ src[3];
-    if !reject_allowed(src_key, traced) {
+    if !reject_allowed(&REJECT_RATELIMIT, reject_key(&src), traced) {
         increment_metric(traced, FIREWALL_METRIC_REJECT_THROTTLED);
         trace::xdp_record(ctx, stage::FIREWALL, ACTION_DROP, reason::RATE, NO_RULE);
         return Ok(xdp_action::XDP_DROP);
