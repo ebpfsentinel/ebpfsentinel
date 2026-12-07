@@ -143,6 +143,21 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (10, "packets_lost"),
             (11, "packets_truncated"),
         ],
+        // What tc-ids decided on a request's first segment, before the server
+        // saw it: one slot per verdict, then why a request went unread, then
+        // the refusals whose RST pair the per-source throttle withheld.
+        "L7_EDGE_STATS" => &[
+            (0, "refused"),
+            (1, "allowed"),
+            (2, "logged"),
+            (3, "unmatched"),
+            (4, "unread"),
+            (5, "unread_segmented"),
+            (6, "unread_too_long"),
+            (7, "unread_non_ascii"),
+            (8, "unread_not_http1_tls"),
+            (9, "rst_rate_limited"),
+        ],
         "THREATINTEL_METRICS" => &[
             (0, "matched"),
             (1, "dropped"),
@@ -642,6 +657,33 @@ fn xdp_mode_of(interface: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{metric_labels, xdp_mode_of};
+    use ebpf_common::l7edge::{
+        EDGE_STAT_RST_RATE_LIMITED, EDGE_STAT_UNREAD, UNREAD_NON_ASCII, UNREAD_NOT_HTTP1_TLS,
+        UNREAD_SEGMENTED, UNREAD_TOO_LONG, reason_stat,
+    };
+
+    #[test]
+    fn the_first_segment_counters_carry_the_kernel_slots() {
+        let labels = metric_labels("L7_EDGE_STATS");
+        let at = |slot: Option<u32>| {
+            labels
+                .iter()
+                .find(|(idx, _)| Some(*idx) == slot)
+                .map(|(_, l)| *l)
+        };
+        assert_eq!(at(Some(EDGE_STAT_UNREAD)), Some("unread"));
+        assert_eq!(at(reason_stat(UNREAD_SEGMENTED)), Some("unread_segmented"));
+        assert_eq!(at(reason_stat(UNREAD_TOO_LONG)), Some("unread_too_long"));
+        assert_eq!(at(reason_stat(UNREAD_NON_ASCII)), Some("unread_non_ascii"));
+        assert_eq!(
+            at(reason_stat(UNREAD_NOT_HTTP1_TLS)),
+            Some("unread_not_http1_tls")
+        );
+        assert_eq!(
+            at(Some(EDGE_STAT_RST_RATE_LIMITED)),
+            Some("rst_rate_limited")
+        );
+    }
 
     #[test]
     fn an_interface_no_kernel_knows_reports_no_mode_rather_than_an_unknown_one() {
@@ -714,6 +756,7 @@ mod tests {
             ebpf_common::ratelimit::RATELIMIT_METRIC_COUNT,
         ),
         ("IDS_METRICS", ebpf_common::ids::IDS_METRIC_COUNT),
+        ("L7_EDGE_STATS", ebpf_common::l7edge::EDGE_STAT_COUNT),
         (
             "THREATINTEL_METRICS",
             ebpf_common::threatintel::THREATINTEL_METRIC_COUNT,

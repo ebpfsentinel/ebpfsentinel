@@ -353,6 +353,9 @@ impl EbpfProgramManager {
             "tc_ids" => {
                 self.services.ids_workload_scope.clear_maps();
                 self.services.l7_flow_refusals.clear_map();
+                let mut l7 = (**self.services.l7_svc.load()).clone();
+                l7.clear_edge_port();
+                self.services.l7_svc.store(Arc::new(l7));
                 let mut svc = (**self.services.ids_svc.load()).clone();
                 svc.clear_map_port();
                 self.services.ids_svc.store(Arc::new(svc));
@@ -458,6 +461,7 @@ impl EbpfProgramManager {
 
         startup::install_ids_workload_scope(&self.services.ids_workload_scope, &mut loader);
         startup::install_l7_flow_refusals(&self.services.l7_flow_refusals, &mut loader);
+        startup::install_l7_edge_list(&self.services.l7_svc, &mut loader);
         if let Some(ids_mgr) = ids_mgr_opt {
             {
                 let mut svc = (**self.services.ids_svc.load()).clone();
@@ -468,9 +472,7 @@ impl EbpfProgramManager {
         if let Some(l7_mgr) = l7_mgr_opt {
             self.l7_ports = Some(l7_mgr);
         }
-        if let Some(rdr) = ids_rdr {
-            self.metrics_readers.write().await.push(rdr);
-        }
+        self.metrics_readers.write().await.extend(ids_rdr);
 
         self.iface_groups.add_map(loader.ebpf_mut());
         self.tenant_vlan.add_map(loader.ebpf_mut());
@@ -1504,7 +1506,7 @@ fn metrics_maps(program: &str) -> &'static [&'static str] {
         "xdp_firewall" => &["FIREWALL_METRICS"],
         "xdp_ratelimit" => &["RATELIMIT_METRICS", "DDOS_METRICS"],
         "xdp_loadbalancer" => &["LB_METRICS"],
-        "tc_ids" => &["IDS_METRICS"],
+        "tc_ids" => &["IDS_METRICS", "L7_EDGE_STATS"],
         "tc_threatintel" => &["THREATINTEL_METRICS"],
         "tc_dns" => &["DNS_METRICS"],
         "tc_conntrack" => &["CT_METRICS"],

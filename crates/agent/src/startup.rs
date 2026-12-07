@@ -641,6 +641,24 @@ pub(crate) fn install_l7_flow_refusals(
     }
 }
 
+/// Hand a freshly loaded tc-ids object's first-segment list to the L7
+/// service, which writes it from the rules loaded now and after every change.
+/// Without it the classifier refuses nothing on its own and every L7 verdict
+/// is made after the request reaches the server.
+pub(crate) fn install_l7_edge_list(l7_svc: &ArcSwap<L7AppService>, loader: &mut EbpfLoader) {
+    let mut svc = (**l7_svc.load()).clone();
+    match adapters::ebpf::L7EdgeList::new(loader.ebpf_mut()) {
+        Ok(list) => svc.set_edge_port(Box::new(list)),
+        Err(e) => {
+            svc.clear_edge_port();
+            warn!(
+                "L7 first-segment list not available, L7 verdicts are made after the request reaches the server: {e}"
+            );
+        }
+    }
+    l7_svc.store(Arc::new(svc));
+}
+
 /// Hand a freshly loaded tc-ids object's scope tables to the scope service,
 /// or tell it there are none, before the pattern map is handed over: the
 /// pattern sync is what decides whether a scoped rule can be installed.
@@ -2432,6 +2450,7 @@ pub async fn run(
                     });
                     install_ids_workload_scope(&ids_workload_scope, &mut loader);
                     install_l7_flow_refusals(&l7_flow_refusals, &mut loader);
+                    install_l7_edge_list(&l7_svc, &mut loader);
                     if let Some(ids_mgr) = ids_mgr_opt {
                         {
                             let mut svc = (**ids_svc.load()).clone();
@@ -2442,9 +2461,7 @@ pub async fn run(
                     if let Some(l7_mgr) = l7_mgr_opt {
                         ebpf_map_holder.l7_ports = Some(l7_mgr);
                     }
-                    if let Some(rdr) = ids_rdr {
-                        metrics_readers.push(rdr);
-                    }
+                    metrics_readers.extend(ids_rdr);
                     iface_groups_mgr.add_map(loader.ebpf_mut());
                     managed.push(("tc_ids", loader, ids_cancel.clone()));
                     metrics.set_ebpf_program_status("tc_ids", true);
@@ -6153,12 +6170,12 @@ pub fn try_load_xdp_ratelimit(
     Ok((loader, rl_mgr_opt, rl_lpm_opt, rdrs, reader, guards))
 }
 
-/// IDS program load result: loader, IDS map manager, L7 ports manager, metrics reader, event reader.
+/// IDS program load result: loader, IDS map manager, L7 ports manager, metrics readers, event reader.
 pub type TcIdsResult = (
     EbpfLoader,
     Option<IdsMapManager>,
     Option<L7PortsManager>,
-    Option<MetricsReader>,
+    Vec<MetricsReader>,
     EventReader,
 );
 
@@ -6212,7 +6229,15 @@ pub fn try_load_tc_ids(ebpf_dir: &str, config: &AgentConfig) -> anyhow::Result<T
             None
         }
     };
-    let ids_metrics_rdr = MetricsReader::new(loader.ebpf_mut(), "IDS_METRICS").ok();
+    // The program's counters, and what it decided on a request's first
+    // segment.
+    let ids_metrics_rdr: Vec<MetricsReader> = [
+        MetricsReader::new(loader.ebpf_mut(), "IDS_METRICS").ok(),
+        MetricsReader::new(loader.ebpf_mut(), "L7_EDGE_STATS").ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
     let reader = EventReader::new(loader.ebpf_mut())?;
 

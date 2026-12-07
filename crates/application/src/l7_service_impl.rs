@@ -1,12 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::common::entity::RuleId;
 use domain::common::error::DomainError;
 use domain::firewall::entity::FirewallAction;
+use domain::l7::edge::compile;
 use domain::l7::engine::L7Engine;
 use domain::l7::entity::{L7Rule, ParsedProtocol};
 use ebpf_common::event::PacketEvent;
 use ports::secondary::geoip_port::GeoIpPort;
+use ports::secondary::l7_edge_list_port::L7EdgeListPort;
 use ports::secondary::metrics_port::MetricsPort;
 
 /// Application-level L7 firewall service.
@@ -19,6 +21,9 @@ pub struct L7AppService {
     metrics: Arc<dyn MetricsPort>,
     enabled: bool,
     geoip: Option<Arc<dyn GeoIpPort>>,
+    /// The classifier's first-segment list, rewritten from the rule set
+    /// whenever the rules or the enabled state change.
+    edge: Option<Arc<Mutex<Box<dyn L7EdgeListPort>>>>,
 }
 
 impl L7AppService {
@@ -28,6 +33,42 @@ impl L7AppService {
             metrics,
             enabled: true,
             geoip: None,
+            edge: None,
+        }
+    }
+
+    /// Hand over the classifier's first-segment list and write it from the
+    /// rules loaded now.
+    pub fn set_edge_port(&mut self, port: Box<dyn L7EdgeListPort>) {
+        self.edge = Some(Arc::new(Mutex::new(port)));
+        self.sync_edge();
+    }
+
+    /// Forget the list (the classifier was unloaded).
+    pub fn clear_edge_port(&mut self) {
+        self.edge = None;
+    }
+
+    /// Rewrite the classifier's list from the rule set: empty while the
+    /// service is disabled, so the kernel never refuses what the engine
+    /// would not. A failed write is logged; the engine still judges every
+    /// request after it reaches the server.
+    fn sync_edge(&self) {
+        let Some(edge) = &self.edge else {
+            return;
+        };
+        let plan = if self.enabled {
+            compile(self.engine.rules())
+        } else {
+            compile(&[])
+        };
+        // The list is rewritten whole on every write, so a write cut short
+        // by a panic leaves nothing the next write does not replace.
+        let mut port = edge.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = port.replace(&plan.rules) {
+            tracing::warn!(error = %e, "L7 first-segment list not written");
+        } else {
+            tracing::debug!(rules = plan.rules.len(), "L7 first-segment list written");
         }
     }
 
@@ -82,6 +123,7 @@ impl L7AppService {
         let count = rules.len();
         self.engine.reload(rules)?;
         self.update_metrics();
+        self.sync_edge();
         tracing::info!(count, "L7 rules reloaded");
         Ok(())
     }
@@ -90,6 +132,7 @@ impl L7AppService {
     pub fn add_rule(&mut self, rule: L7Rule) -> Result<(), DomainError> {
         self.engine.add_rule(rule)?;
         self.update_metrics();
+        self.sync_edge();
         Ok(())
     }
 
@@ -97,6 +140,7 @@ impl L7AppService {
     pub fn remove_rule(&mut self, id: &RuleId) -> Result<(), DomainError> {
         self.engine.remove_rule(id)?;
         self.update_metrics();
+        self.sync_edge();
         Ok(())
     }
 
@@ -119,6 +163,7 @@ impl L7AppService {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         tracing::info!(enabled, "L7 service toggled");
+        self.sync_edge();
     }
 
     fn update_metrics(&self) {
@@ -194,6 +239,57 @@ mod tests {
             dst_ip_alias: None,
             dst_port_alias: None,
         }
+    }
+
+    /// Records every list written, as the classifier would hold it.
+    #[derive(Clone, Default)]
+    struct RecordedList(Arc<Mutex<Vec<Vec<u32>>>>);
+
+    impl L7EdgeListPort for RecordedList {
+        fn replace(&mut self, rules: &[ebpf_common::l7edge::EdgeRule]) -> Result<(), DomainError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(rules.iter().map(|r| r.rule_hash).collect());
+            Ok(())
+        }
+    }
+
+    impl RecordedList {
+        fn last(&self) -> Vec<u32> {
+            self.0.lock().unwrap().last().cloned().unwrap()
+        }
+    }
+
+    #[test]
+    fn the_first_segment_list_follows_every_change_to_the_rules() {
+        let hash = domain::l7::edge::rule_hash("l7-001");
+        let list = RecordedList::default();
+        let mut svc = make_service();
+        svc.add_rule(make_deny_rule()).unwrap();
+        svc.set_edge_port(Box::new(list.clone()));
+        assert_eq!(list.last(), vec![hash], "written when handed over");
+
+        svc.set_enabled(false);
+        assert!(list.last().is_empty(), "a disabled service refuses nothing");
+        svc.set_enabled(true);
+        assert_eq!(list.last(), vec![hash]);
+
+        svc.remove_rule(&RuleId("l7-001".to_string())).unwrap();
+        assert!(list.last().is_empty());
+        svc.reload_rules(vec![make_deny_rule()]).unwrap();
+        assert_eq!(list.last(), vec![hash]);
+
+        // A clone (the service is swapped whole on every change) writes to
+        // the same list.
+        let mut copy = svc.clone();
+        copy.remove_rule(&RuleId("l7-001".to_string())).unwrap();
+        assert!(list.last().is_empty());
+
+        copy.clear_edge_port();
+        let writes = list.0.lock().unwrap().len();
+        copy.add_rule(make_deny_rule()).unwrap();
+        assert_eq!(list.0.lock().unwrap().len(), writes, "no list, no write");
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub mod kfunc_attach;
 pub mod kfunc_feature_probe;
 pub mod kfunc_loader;
 pub mod l7_denied_flows;
+pub mod l7_edge_list;
 pub mod l7_ports_manager;
 pub mod lb_map_manager;
 pub mod link_handover;
@@ -139,6 +140,7 @@ pub use kernel_probe::{
 pub use kfunc::set_module_btf_fd;
 pub use kfunc_loader::signed as signed_loader;
 pub use l7_denied_flows::L7DeniedFlowsMap;
+pub use l7_edge_list::L7EdgeList;
 pub use l7_ports_manager::L7PortsManager;
 pub use lb_map_manager::LbMapManager;
 pub use loader::{DEFAULT_BPF_PIN_PATH, EbpfLoader, xdp_mode_to_flags};

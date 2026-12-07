@@ -1804,6 +1804,7 @@ pub async fn load_ebpf_programs(
                 });
                 startup::install_ids_workload_scope(&services.ids_workload_scope, &mut loader);
                 startup::install_l7_flow_refusals(&services.l7_flow_refusals, &mut loader);
+                startup::install_l7_edge_list(&services.l7_svc, &mut loader);
                 if let Some(ids_mgr) = ids_mgr_opt {
                     let mut svc = (**services.ids_svc.load()).clone();
                     svc.set_map_port(Box::new(ids_mgr));
@@ -1812,9 +1813,7 @@ pub async fn load_ebpf_programs(
                 if let Some(l7_mgr) = l7_mgr_opt {
                     ebpf_map_holder.l7_ports = Some(l7_mgr);
                 }
-                if let Some(rdr) = ids_rdr {
-                    metrics_readers.push(rdr);
-                }
+                metrics_readers.extend(ids_rdr);
                 // Take IDS_MIRROR_CONFIG before consuming the loader.
                 // Enterprise callers use this to enable/disable forensic
                 // packet mirroring at runtime without reloading tc-ids.
