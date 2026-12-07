@@ -226,7 +226,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `lsm-write-refusal` | 83 | none | 6.18 | datapath | A writer's write-opens and truncations under a watched directory refused past a count inside a window, nothing refused once the agent is gone, and in shadow nothing refused or raised while the reading counts it by workload. Needs the BPF LSM active at boot (lsm=bpf); the suite skips where it is not |
 | `tc-conntrack` | 18, 24, 47, 67, 77 | 3vm | 6.18 | datapath | Connection tracking; kernel-CT kill via kill_flow_via_xdp_ct/skb_ct asserted in 47; refused by name, with the module and the command loading it, when nf_conntrack is unloaded in 77 |
 | `tc-dns` | 19, 45, 67 | 3vm | 6.18 | datapath | Passive DNS capture; DoH/DoT detection via ClientHello SNI + dst_port 853 asserted in 45 |
-| `tc-ids` | 12, 25, perf/04, 39, 66, 67 | 2vm | 6.18 | datapath | Intrusion detection (TC); ringbuf overrun behaviour at >1 Mpps in perf/04; slow-attack signatures in 39; what the agent decided to drop against what the kernel confirmed it tore down in 66, driven from both sides of the tc hook so the confirmation is not read as a copy of the drop count |
+| `tc-ids` | 12, 25, perf/04, 39, 66, 67, 172 | 2vm | 6.18 | datapath | Intrusion detection (TC); ringbuf overrun behaviour at >1 Mpps in perf/04; slow-attack signatures in 39; what the agent decided to drop against what the kernel confirmed it tore down in 66, driven from both sides of the tc hook so the confirmation is not read as a copy of the drop count; an L7 deny the first segment shows reset before the server reads it in 172, read from the server's own log, with a request split over two segments left to the agent and refused after it |
 | `tc-nat-egress` | 21, 50, perf/06, 67, 77 | 2vm | 6.18 | datapath | SNAT (TC egress); NPTv6 (RFC 6296) checksum-neutral prefix swap config + CLI/REST surface asserted in 50 (wire-level swap gated on IPv6 routability); SNAT/masquerade datapath throughput overhead measured in perf/06; with fou unloaded it loads with the FOU call switched off, translation still runs and the FOU rule is named on kernel-features in 77 |
 | `tc-nat-ingress` | 21, 50, perf/06, 67 | 2vm | 6.18 | datapath | DNAT (TC ingress); NPTv6 reverse-prefix translation surface asserted via REST + CLI in 50; DNAT datapath throughput overhead measured in perf/06 |
 | `tc-qos` | 28, 67, perf/09 | 2vm | 6.18 | datapath | Traffic shaping (TC egress); reports through QOS_METRICS counters only, asserted in 28 to move under a saturated pipe while firewall alerts still arrive; the departure time it writes per cgroup, served by sch_fq, measured in perf/09 against a BPF qdisc serving it and against a BPF qdisc shaping by itself |
@@ -328,7 +328,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `inventory` | 80 | none | 6.18 | datapath | The host's dpkg database agrees with dpkg-query, a chroot's Alpine database is read under kind other with the distribution its os-release names, and a link climbing out of a root finds nothing. rpm's sqlite reader and every parser are unit-tested against databases taken from real images |
 | `ips` | 13, 16, 38, 39, 55, 59, perf/03 | 2vm | 6.18 | pr | Auto-blacklist + whitelist; MHDDoS flood matrix in 38; slowhttptest in 39; IPv6 blacklist-write surface asserted in 55; SSH brute-force auto-block under threshold count + auto-blacklist capture asserted in 59; in-kernel blacklist-injection control-plane latency (100/1K) benched in perf/03 |
 | `l2` | 37, 44, 62 | 2vm | 6.18 | nightly | L2 binding + self-whitelist; DSR end-to-end covered by suite 44; gratuitous ARP brokered through the warden (ArpAnnounce) asserted in 62 |
-| `l7` | 16, 29, 38, 39, 56 | 2vm | 6.18 | pr | HTTP/TLS/SNI/gRPC/SMTP/FTP/SMB; slow-request timeout in 39; SMTP/FTP/SMB matcher round-trip + parser robustness (truncated TCP, invalid-protocol POST rejection) asserted in 56. real swaks, lftp and smbclient dialogues on the wire asserted in 56 (SMTP EHLO on the audit trail, FTP PORT and SMB1 negotiate denied) |
+| `l7` | 16, 29, 38, 39, 56, 172 | 2vm | 6.18 | pr | HTTP/TLS/SNI/gRPC/SMTP/FTP/SMB; which rules are enforced before the server, on the API and in l7 list, in 172; slow-request timeout in 39; SMTP/FTP/SMB matcher round-trip + parser robustness (truncated TCP, invalid-protocol POST rejection) asserted in 56. real swaks, lftp and smbclient dialogues on the wire asserted in 56 (SMTP EHLO on the audit trail, FTP PORT and SMB1 negotiate denied) |
 | `learning` | 87 | none | 6.18 | datapath | Watching a node for a window and holding what it reached; 87 opens windows, restarts the agent and reads one back running with the downtime as a gap and one interrupted past its deadline, then its edges, policy, segmentation and stop |
 | `loadbalancer` | 16, 20, 37, 44, 166 | 2vm | 6.18 | pr | Maglev + DSR; 3-VM end-to-end coverage via suite 44; ICMP backend checks sent by the warden for a rootless agent in 166 |
 | `nat` | 16, 21, 50, perf/03, perf/06 | 2vm | 6.18 | pr | SNAT/DNAT/NPTv6; NPTv6 rule CRUD + tc-nat-egress config surface asserted in 50; NPTv6 control-plane add latency in perf/03; SNAT/DNAT datapath throughput overhead in perf/06 |
@@ -349,7 +349,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `workload` | 67, 70, 92, 95, 149 | none | 6.18 | datapath | The workload block naming the process, cgroup and container behind a flow; 70 asserts rules decided on its ancestry, 92 on its executable, unit and cgroup, 95 the processes allowed to resolve and the resolvers every process may use, 149 the label a cgroup directory carries |
 | `zone` | 31 | 2vm | 6.18 | datapath | Zone-based policy |
 
-#### Capabilities above the floor (22)
+#### Capabilities above the floor (23)
 
 | Feature | Suites | Topology | Kernel | Profile | Notes |
 |---|---|---|---|---|---|
@@ -362,6 +362,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `executable_digest` | 154 | none | 6.18 | datapath | 154 reads the capability active where the BPF LSM and IMA run, then the process table's digest of a started binary against sha256sum, a second exec answered from the kept entry and an append dropping it; skipped where either LSM is missing at boot |
 | `file_kfuncs` | 77 | none | 6.18 | datapath | Probed and reported in 77 |
 | `host_refuse` | 171 | none | 6.18 | datapath | A host rule refused at bprm_check_security, socket_connect, socket_bind and path_chroot with EPERM in 171, counted and let through in shadow, the agent's own connect never refused; the enforce half skips where the BPF LSM is not active |
+| `host_refuse_host_hooks` | 171 | none | 6.18 | datapath | A setuid back to root, a module handed over in memory, an open of another process's memory and a tmpfs mount counted and let through in shadow and refused with EPERM in enforce in 171; without the BPF LSM the four intents are not applicable and say why |
 | `ima_executables` | 170 | none | 6.18 | nightly | the capability's state against the warden's executable in the IMA list a quote pages out, in 170 |
 | `immediate_signal` | 82 | none | 6.18 | datapath | A run spinning without a syscall after its writes killed at once; skipped where the kernel signals at the next syscall only |
 | `network_executables` | 91, 132 | none | 6.18 | datapath | Needs the BPF LSM active at boot, which the agent VM's boot line sets; 132 has an enforcing list refuse to start where bpf is masked out of the module list, naming the lsm= parameter, an observing one start, and an enforcing one refuse to start with no BPF token rather than serve an API enforcing nothing |
@@ -399,7 +400,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `DELETE /api/v1/zones/{id}` | 31 |
 | `GET /api/v1/agent/identity` | 169, 35, 36 |
 | `GET /api/v1/agent/status` | 02, 08, 105, 130, 141, 30 |
-| `GET /api/v1/alerts` | 04, 100, 101, 102, 108, 12, 13, 130, 131, 135, 136, 138, 14, 142, 143, 150, 155, 162, 168, 17, 171, 19, 25, 27, 28, 29, 30, 38, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55, 56, 59, 60, 61, 71, 74, 75, 78, 79, 81, 82, 83, 84, 85, 88, 90, 91, 92, 93, 94, 95, 96, 97, 98 |
+| `GET /api/v1/alerts` | 04, 100, 101, 102, 108, 12, 13, 130, 131, 135, 136, 138, 14, 142, 143, 150, 155, 162, 168, 17, 171, 172, 19, 25, 27, 28, 29, 30, 38, 39, 40, 41, 43, 44, 45, 51, 52, 53, 54, 55, 56, 59, 60, 61, 71, 74, 75, 78, 79, 81, 82, 83, 84, 85, 88, 90, 91, 92, 93, 94, 95, 96, 97, 98 |
 | `GET /api/v1/alerts/stream` | 34 |
 | `GET /api/v1/alerts/{id}` | 34 |
 | `GET /api/v1/aliases/status` | 16 |
@@ -438,7 +439,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/ebpf/uprobes` | 27, 60 |
 | `GET /api/v1/exposure/listeners` | 90 |
 | `GET /api/v1/fingerprints/summary` | 41 |
-| `GET /api/v1/firewall/l7-rules` | 04, 29, 30, 56 |
+| `GET /api/v1/firewall/l7-rules` | 04, 172, 29, 30, 56 |
 | `GET /api/v1/firewall/rules` | 03, 07, 105, 11, 143, 26, 30, 55, 76 |
 | `GET /api/v1/firewall/shadow` | 76 |
 | `GET /api/v1/firewall/workload/fqdn` | 92 |
@@ -449,7 +450,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/geoip/lookup` | 30 |
 | `GET /api/v1/geoip/status` | 30 |
 | `GET /api/v1/host-rules` | 135, 171, 78 |
-| `GET /api/v1/host-rules/intents` | 78 |
+| `GET /api/v1/host-rules/intents` | 171, 78 |
 | `GET /api/v1/host-rules/mass-encryption` | 100, 104, 81 |
 | `GET /api/v1/host-rules/refusals` | 171 |
 | `GET /api/v1/host-rules/write-refusal` | 83, 84 |

@@ -260,6 +260,7 @@ suite_profiles:
   "169": pr
   "170": nightly
   "171": datapath
+  "172": datapath
   # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
@@ -339,11 +340,11 @@ coverage:
 
   - kind: ebpf_program
     feature: tc-ids
-    suites: ["12", "25", "perf/04", "39", "66", "67"]
+    suites: ["12", "25", "perf/04", "39", "66", "67", "172"]
     topology: 2vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Intrusion detection (TC); ringbuf overrun behaviour at >1 Mpps in perf/04; slow-attack signatures in 39; what the agent decided to drop against what the kernel confirmed it tore down in 66, driven from both sides of the tc hook so the confirmation is not read as a copy of the drop count"
+    notes: "Intrusion detection (TC); ringbuf overrun behaviour at >1 Mpps in perf/04; slow-attack signatures in 39; what the agent decided to drop against what the kernel confirmed it tore down in 66, driven from both sides of the tc hook so the confirmation is not read as a copy of the drop count; an L7 deny the first segment shows reset before the server reads it in 172, read from the server's own log, with a request split over two segments left to the agent and refused after it"
 
   - kind: ebpf_program
     feature: tc-threatintel
@@ -1064,11 +1065,11 @@ coverage:
 
   - kind: domain_module
     feature: l7
-    suites: ["16", "29", "38", "39", "56"]
+    suites: ["16", "29", "38", "39", "56", "172"]
     topology: 2vm
     kernel_min: "6.18"
     profile: pr
-    notes: "HTTP/TLS/SNI/gRPC/SMTP/FTP/SMB; slow-request timeout in 39; SMTP/FTP/SMB matcher round-trip + parser robustness (truncated TCP, invalid-protocol POST rejection) asserted in 56. real swaks, lftp and smbclient dialogues on the wire asserted in 56 (SMTP EHLO on the audit trail, FTP PORT and SMB1 negotiate denied)"
+    notes: "HTTP/TLS/SNI/gRPC/SMTP/FTP/SMB; which rules are enforced before the server, on the API and in l7 list, in 172; slow-request timeout in 39; SMTP/FTP/SMB matcher round-trip + parser robustness (truncated TCP, invalid-protocol POST rejection) asserted in 56. real swaks, lftp and smbclient dialogues on the wire asserted in 56 (SMTP EHLO on the audit trail, FTP PORT and SMB1 negotiate denied)"
 
   - kind: domain_module
     feature: loadbalancer

@@ -1,0 +1,251 @@
+#!/usr/bin/env bats
+# 172-l7-refused-before-the-server.bats - an L7 deny the first segment shows is
+# refused in the kernel, before the request reaches the server.
+#
+# The server is a responder that appends every request line it reads to a log
+# and answers at the end of the headers, so what reached it is read from the
+# log rather than inferred from the client's side:
+#
+#   * a denied HTTP/1.1 path and a denied TLS server name are answered with a
+#     reset, never reach the log, are counted refused by the classifier, and
+#     raise their rule's alert marked refused_before_server;
+#   * a denied request split over two segments is left to the agent: the
+#     classifier counts it unread (segmented), the server logs it, and the
+#     agent's refusal, made once the reassembler holds the whole request, is
+#     marked refused_after_request;
+#   * a cleartext HTTP/2 preface is counted unread (not_http1_tls) and reaches
+#     the server;
+#   * an allowed request is answered;
+#   * the API and `l7 list` say which rules are enforced before the server.
+#
+# The responder runs beside the agent and writes its log there, so the suite
+# runs on the one-machine lane.
+
+load '../lib/helpers'
+load '../lib/ebpf_helpers'
+load '../lib/wire_helpers'
+
+setup_file() {
+    require_root
+    require_kernel 6 18
+    require_tool curl
+    require_tool jq
+    require_tool ncat
+    require_tool python3
+    require_tool openssl
+
+    export PROJECT_ROOT
+    PROJECT_ROOT="$(find_project_root)"
+    require_ebpf_env
+
+    export DATA_DIR="/tmp/ebpfsentinel-test-data-l7-edge-$$"
+    mkdir -p "${DATA_DIR}"
+    export EBPFSENTINEL_REQUEST_LOG="${DATA_DIR}/requests.log"
+    : >"${EBPFSENTINEL_REQUEST_LOG}"
+
+    create_test_netns
+
+    PREPARED_CONFIG="$(prepare_ebpf_config "${FIXTURE_DIR}/config-ebpf-l7-before-server.yaml")"
+    export PREPARED_CONFIG
+
+    start_ebpf_agent "${PREPARED_CONFIG}"
+    wait_for_ebpf_loaded 30 || {
+        stop_ebpf_agent 2>/dev/null || true
+        destroy_test_netns 2>/dev/null || true
+        { echo "eBPF programs not loaded (degraded mode)" >&2; return 1; }
+    }
+
+    wire_start_listener 8888 "${FIXTURE_DIR}/l7-logging-http-responder.sh"
+}
+
+teardown_file() {
+    wire_stop_listeners 2>/dev/null || true
+    stop_ebpf_agent 2>/dev/null || true
+    destroy_test_netns 2>/dev/null || true
+    rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-l7-edge-$$}"
+    rm -f "${PREPARED_CONFIG:-}"
+}
+
+# _exchange <port> <first> [rest] - one connection from the attacking side,
+# writing <first>, then <rest> as a second segment a moment later. Prints
+# "answered", "closed" (an orderly end with no answer), "reset" or "silent".
+_exchange() {
+    wire_client timeout 12 python3 -c '
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+first, rest = sys.argv[3].encode(), sys.argv[4].encode()
+s = socket.create_connection((host, port), timeout=4)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+try:
+    s.sendall(first)
+    if rest:
+        time.sleep(0.5)
+        s.sendall(rest)
+    print("answered" if s.recv(4096) else "closed")
+except ConnectionResetError:
+    print("reset")
+except socket.timeout:
+    print("silent")
+' "${EBPF_HOST_IP}" "$1" "$2" "${3:-}" 2>/dev/null || echo "error"
+}
+
+# _edge_verdict <verdict> / _edge_unread <reason> - the classifier's counters.
+_edge_verdict() {
+    local value
+    value="$(get_metrics_value ebpfsentinel_l7_edge_verdicts_total "{verdict=\"$1\"}")" || true
+    echo "${value:-0}"
+}
+
+_edge_unread() {
+    local value
+    value="$(get_metrics_value ebpfsentinel_l7_edge_unread_total "{reason=\"$1\"}")" || true
+    echo "${value:-0}"
+}
+
+# _wait_above <reader> <label> <before> - poll a counter until it passes
+# <before>, for up to fifteen seconds; prints the last value read.
+_wait_above() {
+    local reader="$1" label="$2" before="$3" value i
+    for i in $(seq 1 15); do
+        value="$("${reader}" "${label}")"
+        [ "${value%.*}" -gt "${before%.*}" ] && break
+        sleep 1
+    done
+    echo "${value}"
+}
+
+_logged() {
+    grep -qF "$1" "${EBPFSENTINEL_REQUEST_LOG}"
+}
+
+@test "the API and l7 list say the denies are enforced before the server and the allow after the request" {
+    local body
+    body="$(api_get /api/v1/firewall/l7-rules)"
+    local rules
+    rules="$(echo "${body}" | jq 'if type == "array" then . else .rules end')"
+    for id in l7-edge-deny-admin l7-edge-deny-private l7-edge-deny-malware-sni; do
+        [ "$(echo "${rules}" | jq -r --arg id "${id}" '.[] | select(.id == $id) | .enforced_at')" = "before_server" ] || {
+            echo "${id} is not enforced before the server: ${rules}" >&2
+            return 1
+        }
+    done
+    [ "$(echo "${rules}" | jq -r '.[] | select(.id == "l7-edge-allow-api") | .enforced_at')" = "after_request" ]
+
+    local listed
+    listed="$(EBPFSENTINEL_HOST=127.0.0.1 EBPFSENTINEL_PORT="${AGENT_HTTP_PORT}" \
+        "${EBPFSENTINEL_AGENT_BIN}" l7 list -o json)"
+    [ "$(echo "${listed}" | jq -r '.[] | select(.id == "l7-edge-deny-admin") | .enforced_at')" = "before_server" ]
+    [ "$(echo "${listed}" | jq -r '.[] | select(.id == "l7-edge-allow-api") | .enforced_at')" = "after_request" ]
+}
+
+@test "an allowed request reaches the server and is answered" {
+    local outcome
+    outcome="$(_exchange 8888 $'GET /api/health HTTP/1.1\r\nHost: testhost\r\n\r\n')"
+    [ "${outcome}" = "answered" ] || {
+        echo "GET /api/health was not answered: ${outcome}" >&2
+        return 1
+    }
+    _logged "GET /api/health"
+}
+
+@test "a denied path is reset before the server reads it and its alert says so" {
+    local before
+    before="$(_edge_verdict refused)"
+
+    local outcome
+    outcome="$(_exchange 8888 $'GET /admin HTTP/1.1\r\nHost: testhost\r\n\r\n')"
+    [ "${outcome}" = "reset" ] || {
+        echo "GET /admin was not reset: ${outcome}" >&2
+        return 1
+    }
+
+    local after
+    after="$(_wait_above _edge_verdict refused "${before}")"
+    [ "${after%.*}" -gt "${before%.*}" ] || {
+        echo "the classifier counted no refusal: ${before} -> ${after}" >&2
+        scrape_metrics | grep l7_edge >&2 || true
+        return 1
+    }
+
+    wait_for_alert \
+        '.[] | select(.rule_id == "l7-edge-deny-admin" and .mitigation_status == "refused_before_server")' \
+        15 1 >/dev/null || {
+        echo "no l7-edge-deny-admin alert marked refused_before_server" >&2
+        api_get /api/v1/alerts >&2 || true
+        return 1
+    }
+
+    # The alert is raised from the copy of the segment the kernel shot: by
+    # then the server would have logged it, had it reached it.
+    if _logged "GET /admin"; then
+        echo "the server read the refused request:" >&2
+        cat "${EBPFSENTINEL_REQUEST_LOG}" >&2
+        return 1
+    fi
+}
+
+@test "a denied server name is reset before the server reads the hello" {
+    local before
+    before="$(_edge_verdict refused)"
+
+    wire_start_listener 8443
+    local out
+    out="$(wire_client timeout 5 openssl s_client \
+        -connect "${EBPF_HOST_IP}:8443" -servername bad.malware.com -groups X25519 \
+        </dev/null 2>&1)" || true
+
+    local after
+    after="$(_wait_above _edge_verdict refused "${before}")"
+    [ "${after%.*}" -gt "${before%.*}" ] || {
+        echo "the classifier counted no refusal for the hello: ${before} -> ${after}" >&2
+        echo "${out}" >&2
+        return 1
+    }
+
+    wait_for_alert \
+        '.[] | select(.rule_id == "l7-edge-deny-malware-sni" and .mitigation_status == "refused_before_server")' \
+        15 1 >/dev/null || {
+        echo "no l7-edge-deny-malware-sni alert marked refused_before_server" >&2
+        api_get /api/v1/alerts >&2 || true
+        return 1
+    }
+}
+
+@test "a denied request split over two segments reaches the server and is refused after it" {
+    local before
+    before="$(_edge_unread segmented)"
+
+    _exchange 8888 $'GET /pri' $'vate HTTP/1.1\r\nHost: testhost\r\n\r\n' >/dev/null
+
+    local after
+    after="$(_wait_above _edge_unread segmented "${before}")"
+    [ "${after%.*}" -gt "${before%.*}" ] || {
+        echo "the first segment was not counted unread (segmented): ${before} -> ${after}" >&2
+        scrape_metrics | grep l7_edge >&2 || true
+        return 1
+    }
+
+    wait_for_alert \
+        '.[] | select(.rule_id == "l7-edge-deny-private" and .mitigation_status == "refused_after_request")' \
+        15 1 >/dev/null || {
+        echo "no l7-edge-deny-private alert marked refused_after_request" >&2
+        api_get /api/v1/alerts >&2 || true
+        return 1
+    }
+    _logged "GET /private"
+}
+
+@test "a cleartext HTTP/2 preface is counted unread and reaches the server" {
+    local before
+    before="$(_edge_unread not_http1_tls)"
+
+    _exchange 8888 $'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' >/dev/null
+
+    local after
+    after="$(_wait_above _edge_unread not_http1_tls "${before}")"
+    [ "${after%.*}" -gt "${before%.*}" ] || {
+        echo "the preface was not counted unread (not_http1_tls): ${before} -> ${after}" >&2
+        return 1
+    }
+    _logged "PRI * HTTP/2.0"
+}
