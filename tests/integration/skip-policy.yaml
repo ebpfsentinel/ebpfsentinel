@@ -218,6 +218,7 @@ masking:
   - "the vTPM proxy module (tpm_vtpm_proxy) did not load"
   - "the software TPM did not come up behind the vTPM proxy"
   - "the refusal program did not load here ("
+  - "the sys_enter fallback did not load here ("
   - "ebpfsentinel-agent not found on agent VM"
   - "cannot SSH to agent VM at"
   # A lane provisions every tool its suites drive and runs on a kernel at the
