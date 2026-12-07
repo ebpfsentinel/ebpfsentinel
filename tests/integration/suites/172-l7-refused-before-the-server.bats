@@ -55,7 +55,11 @@ setup_file() {
         { echo "eBPF programs not loaded (degraded mode)" >&2; return 1; }
     }
 
+    # Both listeners belong to the file: one started inside a test records its
+    # process in that test's shell, which teardown_file never sees, and the
+    # orphan holds the run open.
     wire_start_listener 8888 "${FIXTURE_DIR}/l7-logging-http-responder.sh"
+    wire_start_listener 8443
 }
 
 teardown_file() {
@@ -188,7 +192,6 @@ _logged() {
     local before
     before="$(_edge_verdict refused)"
 
-    wire_start_listener 8443
     local out
     out="$(wire_client timeout 5 openssl s_client \
         -connect "${EBPF_HOST_IP}:8443" -servername bad.malware.com -groups X25519 \
