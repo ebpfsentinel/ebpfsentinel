@@ -19,6 +19,7 @@ pub mod host_refuse;
 pub mod ids;
 pub mod interface_group;
 pub mod ipv6;
+pub mod l7edge;
 pub mod load_guard;
 pub mod loadbalancer;
 pub mod nat;
