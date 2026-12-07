@@ -10,6 +10,14 @@
 //! shell handed a socket by `nc -e` holds the connection without having opened
 //! it.
 //!
+//! The interval is the backstop. The process table announces every exec, and
+//! an exec one of the detections could fire on (a shell or interpreter, a
+//! binary with no file, anything started under a server) brings a sample
+//! forward to [`EXEC_SETTLE`] later, at most one every [`EXEC_SAMPLE_GAP`]:
+//! a shell started with its streams on a socket is tested as it starts, and a
+//! process that connects out right after its exec is tested while it holds
+//! the connection.
+//!
 //! What a sample cannot see is stated rather than hidden: a connection that
 //! opens and closes between two reads is never tested. A process is reported
 //! once per detection for its lifetime; a pid reused by another process is a
@@ -39,6 +47,15 @@ use crate::workload_resolver::WorkloadResolver;
 /// Rows read from the connection table in one sample, for the reason the
 /// learning window bounds its own read.
 pub const DETECTION_SAMPLE_ROWS: usize = 16_384;
+
+/// How long after an exec worth testing the sample runs: long enough for a
+/// process to open the connection it was started for, short enough that it
+/// usually still holds it.
+pub const EXEC_SETTLE: Duration = Duration::from_millis(250);
+
+/// The shortest gap between two samples an exec brought forward, so a host
+/// starting shells in a loop costs one table read a second, not one per exec.
+pub const EXEC_SAMPLE_GAP: Duration = Duration::from_secs(1);
 
 /// A process already reported for one detection: its pid, the kernel start
 /// time that tells it apart from a later holder of the pid, and the detection.
@@ -248,11 +265,43 @@ impl ProcessDetector {
         raised
     }
 
-    /// Sample until `cancel` fires.
+    /// Whether the process `pid` has just become one a detection could fire
+    /// on, read from the table alone.
+    fn worth_testing_at_exec(&self, pid: u32) -> bool {
+        let Some(entry) = self.processes.get(pid) else {
+            return false;
+        };
+        let lineage = self.processes.lineage(pid);
+        self.policy.worth_testing_at_exec(
+            entry.identity.path(),
+            lineage.ancestors.iter().filter_map(|a| a.identity.path()),
+        )
+    }
+
+    /// Sample every `interval`, and [`EXEC_SETTLE`] after an exec worth
+    /// testing, until `cancel` fires.
     pub async fn run(self: Arc<Self>, interval: Duration, cancel: CancellationToken) {
+        use tokio::sync::broadcast::error::RecvError;
+        use tokio::time::Instant;
+
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut execs = Some(self.processes.subscribe_execs());
+        let mut due: Option<Instant> = None;
+        let mut last = Instant::now();
         loop {
+            let next_exec = async {
+                match execs.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let brought_forward = async {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 () = cancel.cancelled() => {
                     debug!("process detection stopped");
@@ -260,6 +309,27 @@ impl ProcessDetector {
                 }
                 _ = ticker.tick() => {
                     self.sample().await;
+                    last = Instant::now();
+                }
+                () = brought_forward => {
+                    due = None;
+                    self.sample().await;
+                    last = Instant::now();
+                }
+                notice = next_exec => {
+                    let worth = match notice {
+                        Ok(pid) => self.worth_testing_at_exec(pid),
+                        // Notices were dropped unread: one of them may have
+                        // been worth it.
+                        Err(RecvError::Lagged(_)) => true,
+                        Err(RecvError::Closed) => {
+                            execs = None;
+                            false
+                        }
+                    };
+                    if worth && due.is_none() {
+                        due = Some((Instant::now() + EXEC_SETTLE).max(last + EXEC_SAMPLE_GAP));
+                    }
                 }
             }
         }
@@ -285,13 +355,14 @@ mod tests {
     const WEB_SHELL: u32 = 200;
     const LOGIN_SHELL: u32 = 300;
     const NC_SHELL: u32 = 400;
+    const LATE_SHELL: u32 = 500;
 
     struct Executables;
     impl ProcessExecutableReader for Executables {
         fn read_executable(&self, pid: u32) -> Option<DlpExecutable> {
             let path = match pid {
                 NGINX => "/usr/sbin/nginx",
-                WEB_SHELL | LOGIN_SHELL | NC_SHELL => "/usr/bin/bash",
+                WEB_SHELL | LOGIN_SHELL | NC_SHELL | LATE_SHELL => "/usr/bin/bash",
                 _ => return None,
             };
             Some(DlpExecutable {
@@ -456,5 +527,40 @@ mod tests {
             rx.try_recv(),
             Ok(AlertEvent::ProcessDetection { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_shell_started_on_a_socket_is_tested_as_it_starts() {
+        let facts = HashMap::from([(
+            LATE_SHELL,
+            ProcessFacts {
+                streams_on_socket: true,
+                fileless: false,
+            },
+        )]);
+        let (detector, mut rx) = detector(facts).await;
+        let detector = Arc::new(detector);
+        let table = Arc::clone(&detector.processes);
+        let cancel = CancellationToken::new();
+        let running =
+            tokio::spawn(Arc::clone(&detector).run(Duration::from_secs(3600), cancel.clone()));
+        // The first tick runs at once and finds nothing: no shell is on a
+        // socket yet, and the next tick is an hour away.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+
+        let started = std::time::Instant::now();
+        exec(&table, LATE_SHELL, None).await;
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the exec brings a sample forward")
+            .expect("the pipeline is open");
+        assert_eq!(
+            alerts(&[event]),
+            vec![(LATE_SHELL, "process-reverse-shell".to_string(), false)]
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        cancel.cancel();
+        running.await.expect("the detector stops");
     }
 }

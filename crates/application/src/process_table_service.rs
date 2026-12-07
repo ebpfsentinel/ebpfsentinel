@@ -30,7 +30,7 @@ use ports::secondary::metadata_enricher_port::MetadataEnricher;
 use ports::secondary::metrics_port::ContainerMetrics;
 use ports::secondary::process_details_port::ProcessDetailsReader;
 use ports::secondary::process_executable_port::ProcessExecutableReader;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -80,7 +80,13 @@ pub struct ProcessTableService {
     metadata_changes: Option<watch::Receiver<u64>>,
     capture_command_line: bool,
     unheld_parents: Mutex<HashMap<domain::process::entity::ProcessKey, UnheldParent>>,
+    execs: broadcast::Sender<u32>,
 }
+
+/// Exec notices held for a subscriber that has not read them yet. One that
+/// falls further behind is told it lagged and treats that as an exec worth a
+/// look, so the bound costs a sample, never a missed process.
+const EXEC_NOTICES: usize = 1024;
 
 impl ProcessTableService {
     /// A service over a table bounded at `capacity`.
@@ -108,7 +114,16 @@ impl ProcessTableService {
             metadata_changes: None,
             capture_command_line,
             unheld_parents: Mutex::new(HashMap::new()),
+            execs: broadcast::channel(EXEC_NOTICES).0,
         }
+    }
+
+    /// The pid of every exec, sent once the table holds it with its
+    /// executable and ancestry, for a reader that tests a process as it
+    /// starts rather than at its next sample.
+    #[must_use]
+    pub fn subscribe_execs(&self) -> broadcast::Receiver<u32> {
+        self.execs.subscribe()
     }
 
     /// Resolve the binary behind each exec through `reader`.
@@ -372,6 +387,8 @@ impl ProcessTableService {
             replaced = replaced.is_some(),
             "process table recorded an exec"
         );
+        // Nobody listening is not an error: the detections may be off.
+        let _ = self.execs.send(pid);
         if rules.is_some() || ransom.is_some() {
             let lineage = self.lineage(pid);
             if let Some((rules, entry)) = rules {

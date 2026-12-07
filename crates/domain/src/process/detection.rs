@@ -152,6 +152,35 @@ impl ProcessDetectionPolicy {
         listed(&self.interpreters, exe)
     }
 
+    /// Whether a process that has just started is worth testing now rather
+    /// than at the next sample: it runs a listed shell or interpreter, a
+    /// binary with no file, or it was started under a listed server. Each of
+    /// the three detections can only fire on such a process, except a
+    /// fileless one whose path could not be read at exec.
+    #[must_use]
+    pub fn worth_testing_at_exec<'a>(
+        &self,
+        exe: Option<&str>,
+        ancestors: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let Some(exe) = exe else {
+            return false;
+        };
+        if self.fileless && (exe.starts_with("/memfd:") || exe.ends_with(" (deleted)")) {
+            return true;
+        }
+        if listed(&self.servers, exe) {
+            return false;
+        }
+        if self.reverse_shell && self.is_interpreter(exe) {
+            return true;
+        }
+        (self.reverse_shell || self.server_descendant)
+            && ancestors
+                .into_iter()
+                .any(|ancestor| listed(&self.servers, ancestor))
+    }
+
     /// Test a process holding a connection, the most specific detection
     /// first: a binary with no file is reported as that even when it is also
     /// a shell, and a shell under a server as a reverse shell rather than as
@@ -433,5 +462,30 @@ mod tests {
             assert!(kind.rule_id().0.starts_with("process-"));
             assert!(kind.mitre().technique_id.starts_with('T'));
         }
+    }
+
+    #[test]
+    fn an_exec_is_worth_testing_now_only_where_a_detection_could_fire() {
+        let policy = ProcessDetectionPolicy::default();
+        let none: [&str; 0] = [];
+        assert!(policy.worth_testing_at_exec(Some("/usr/bin/bash"), none));
+        assert!(policy.worth_testing_at_exec(Some("/memfd:x (deleted)"), none));
+        assert!(policy.worth_testing_at_exec(Some("/tmp/payload (deleted)"), none));
+        assert!(policy.worth_testing_at_exec(Some("/usr/bin/curl"), ["/usr/sbin/nginx"]));
+        assert!(!policy.worth_testing_at_exec(Some("/usr/bin/curl"), ["/usr/lib/systemd/systemd"]));
+        assert!(
+            !policy.worth_testing_at_exec(Some("/usr/sbin/nginx"), ["/usr/sbin/nginx"]),
+            "a server's own worker is the server"
+        );
+        assert!(!policy.worth_testing_at_exec(None, ["/usr/sbin/nginx"]));
+
+        let off = ProcessDetectionPolicy {
+            reverse_shell: false,
+            fileless: false,
+            server_descendant: false,
+            ..ProcessDetectionPolicy::default()
+        };
+        assert!(!off.worth_testing_at_exec(Some("/usr/bin/bash"), ["/usr/sbin/nginx"]));
+        assert!(!off.worth_testing_at_exec(Some("/memfd:x (deleted)"), none));
     }
 }
