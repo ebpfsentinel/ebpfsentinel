@@ -38,6 +38,18 @@ pub enum Intent {
     /// A process bound a kernel crypto socket to an algorithm.
     #[serde(rename = "crypto_socket.binds")]
     CryptoSocketBinds,
+    /// A process running as a user other than root became root.
+    #[serde(rename = "process.gains_root")]
+    ProcessGainsRoot,
+    /// A process asked the kernel to load a module.
+    #[serde(rename = "kernel_module.loads")]
+    KernelModuleLoads,
+    /// A process attached to another to read or change its memory.
+    #[serde(rename = "process.traces")]
+    ProcessTraces,
+    /// A process mounted, bound, moved or remounted a file system.
+    #[serde(rename = "process.mounts")]
+    ProcessMounts,
     /// A file was written to.
     #[serde(rename = "file.changes")]
     FileChanges,
@@ -103,7 +115,7 @@ impl IntentFamily {
 
 impl Intent {
     /// Every intention, in catalogue order.
-    pub const ALL: [Intent; 19] = [
+    pub const ALL: [Intent; 23] = [
         Self::ProcessStarts,
         Self::ProcessEnds,
         Self::ProcessConnects,
@@ -112,6 +124,10 @@ impl Intent {
         Self::ProcessSendsTls,
         Self::ProcessChroots,
         Self::CryptoSocketBinds,
+        Self::ProcessGainsRoot,
+        Self::KernelModuleLoads,
+        Self::ProcessTraces,
+        Self::ProcessMounts,
         Self::FileChanges,
         Self::FileAppears,
         Self::FileDisappears,
@@ -137,6 +153,10 @@ impl Intent {
             Self::ProcessSendsTls => "process.sends_tls",
             Self::ProcessChroots => "process.chroots",
             Self::CryptoSocketBinds => "crypto_socket.binds",
+            Self::ProcessGainsRoot => "process.gains_root",
+            Self::KernelModuleLoads => "kernel_module.loads",
+            Self::ProcessTraces => "process.traces",
+            Self::ProcessMounts => "process.mounts",
             Self::FileChanges => "file.changes",
             Self::FileAppears => "file.appears",
             Self::FileDisappears => "file.disappears",
@@ -178,7 +198,11 @@ impl Intent {
             | Self::ProcessResolves
             | Self::ProcessSendsTls
             | Self::ProcessChroots
-            | Self::CryptoSocketBinds => IntentFamily::Process,
+            | Self::CryptoSocketBinds
+            | Self::ProcessGainsRoot
+            | Self::KernelModuleLoads
+            | Self::ProcessTraces
+            | Self::ProcessMounts => IntentFamily::Process,
             Self::FileChanges
             | Self::FileAppears
             | Self::FileDisappears
@@ -210,6 +234,10 @@ impl Intent {
             Self::ProcessSendsTls => field::PROCESS_SENDS_TLS,
             Self::ProcessChroots => field::PROCESS_CHROOTS,
             Self::CryptoSocketBinds => field::CRYPTO_SOCKET_BINDS,
+            Self::ProcessGainsRoot => field::PROCESS_GAINS_ROOT,
+            Self::KernelModuleLoads => field::KERNEL_MODULE_LOADS,
+            Self::ProcessTraces => field::PROCESS_TRACES,
+            Self::ProcessMounts => field::PROCESS_MOUNTS,
             Self::FileChanges => field::FILE_CHANGES,
             Self::FileAppears => field::FILE_APPEARS,
             Self::FileDisappears => field::FILE_DISAPPEARS,
@@ -293,7 +321,7 @@ mod tests {
                 "package" => IntentFamily::Surface,
                 "port" | "bpf" | "packet_socket" => IntentFamily::Posture,
                 "process" if intent == Intent::ProcessHidden => IntentFamily::Posture,
-                "process" | "crypto_socket" => IntentFamily::Process,
+                "process" | "crypto_socket" | "kernel_module" => IntentFamily::Process,
                 other => panic!("subject {other} has no family"),
             };
             assert_eq!(intent.family(), expected, "{intent}");

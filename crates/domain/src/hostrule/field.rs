@@ -235,6 +235,81 @@ pub(super) const CRYPTO_SOCKET_BINDS: &[FieldSpec] = &[
     ),
 ];
 
+pub(super) const PROCESS_GAINS_ROOT: &[FieldSpec] = &[
+    FieldSpec::new(
+        "exe",
+        Ty::Path,
+        "executable gaining root: the caller of `setuid` and its kin, or the set-user-id \
+         file an exec runs",
+    ),
+    FieldSpec::new(
+        "uid",
+        Ty::Integer,
+        "user id the process ran as before it gained root",
+    ),
+    FieldSpec::new(
+        "via",
+        Ty::Text,
+        "how root was gained: `call` for `setuid` and its kin, `exec` for a set-user-id file",
+    ),
+];
+
+pub(super) const KERNEL_MODULE_LOADS: &[FieldSpec] = &[
+    EXE,
+    UID,
+    FieldSpec::new(
+        "module_file",
+        Ty::Path,
+        "module file the kernel was asked to load, where a rule names it by path",
+    ),
+    FieldSpec::new(
+        "module_name",
+        Ty::Text,
+        "last component of the module file, such as `nf_tables.ko.zst`",
+    ),
+    FieldSpec::new(
+        "loaded_from",
+        Ty::Text,
+        "`file` for `finit_module`, `memory` for `init_module`, which hands the kernel a \
+         buffer and names no file",
+    ),
+];
+
+pub(super) const PROCESS_TRACES: &[FieldSpec] = &[
+    EXE,
+    UID,
+    FieldSpec::new(
+        "target_exe",
+        Ty::Path,
+        "executable of the process attached to, where a rule names it by path",
+    ),
+    FieldSpec::new(
+        "target_pid",
+        Ty::Integer,
+        "process id of the process attached to, in the agent's namespace",
+    ),
+];
+
+pub(super) const PROCESS_MOUNTS: &[FieldSpec] = &[
+    EXE,
+    UID,
+    FieldSpec::new(
+        "fs_type",
+        Ty::Text,
+        "file system type of a new mount or of the mount attached, such as `proc` or `overlay`",
+    ),
+    FieldSpec::new(
+        "source",
+        Ty::Text,
+        "source the caller named for a bind or a move, as it passed it",
+    ),
+    FieldSpec::new(
+        "kind",
+        Ty::Text,
+        "`new`, `bind`, `move`, `remount`, `propagation` or `attach`",
+    ),
+];
+
 pub(super) const PROCESS_RESOLVES: &[FieldSpec] = &[
     EXE,
     UID,

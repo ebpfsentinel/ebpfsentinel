@@ -41,11 +41,14 @@ pub enum Source {
     /// The refusal program on the BPF LSM hooks, or its syscall tracepoints
     /// where the BPF LSM is not active.
     HostRefusal,
+    /// The refusal program on the BPF LSM hooks, with no tracepoint
+    /// standing in: absent where the BPF LSM is not active.
+    HostRefusalLsm,
 }
 
 impl Source {
     /// Every source, in a stable order.
-    pub const ALL: [Source; 11] = [
+    pub const ALL: [Source; 12] = [
         Self::ProcessTracing,
         Self::SocketAttribution,
         Self::DnsCapture,
@@ -57,6 +60,7 @@ impl Source {
         Self::HiddenPortScan,
         Self::PackageInventory,
         Self::HostRefusal,
+        Self::HostRefusalLsm,
     ];
 
     /// The name the source is reported under.
@@ -74,6 +78,7 @@ impl Source {
             Self::HiddenPortScan => "hidden_port_scan",
             Self::PackageInventory => "package_inventory",
             Self::HostRefusal => "host_refusal",
+            Self::HostRefusalLsm => "host_refusal_lsm",
         }
     }
 }
@@ -96,6 +101,7 @@ pub struct Binding {
 const PROCESS: &[Source] = &[Source::ProcessTracing];
 const SOCKET: &[Source] = &[Source::SocketAttribution];
 const FILE: &[Source] = &[Source::FileWatch];
+const LSM: &[Source] = &[Source::HostRefusalLsm];
 
 /// A binding with no fallback, the shape of most intentions.
 const fn served(sources: &'static [Source], hook: &'static str, min_kernel: (u32, u32)) -> Binding {
@@ -186,6 +192,18 @@ impl Intent {
                      where bpf is not in the lsm= kernel parameter",
                 ),
             },
+            Self::ProcessGainsRoot => served(
+                LSM,
+                "BPF LSM task_fix_setuid and bprm_creds_from_file",
+                (5, 8),
+            ),
+            Self::KernelModuleLoads => served(
+                LSM,
+                "BPF LSM kernel_read_file and kernel_load_data, module ids",
+                (5, 10),
+            ),
+            Self::ProcessTraces => served(LSM, "BPF LSM ptrace_access_check, attach mode", (5, 7)),
+            Self::ProcessMounts => served(LSM, "BPF LSM sb_mount and move_mount", (5, 7)),
             Self::PackageVulnerableReachable => served(
                 &[Source::PackageInventory],
                 "package database read joined to the listening sockets",

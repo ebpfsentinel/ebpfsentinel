@@ -7620,11 +7620,20 @@ pub(crate) fn wire_host_refuse(w: &HostRefuseWiring<'_>) -> Option<HostRefuseSta
     } = started;
     let maps = Arc::new(maps);
     let route = maps.route();
+    let host_hooks = match &attacher {
+        Some(attacher) => attacher.host_hooks(),
+        None => Some(
+            reason
+                .clone()
+                .unwrap_or_else(|| "the BPF LSM hooks are not attached".to_string()),
+        ),
+    };
     hr::publish_status(hr::HostRefuseStatus {
         attached: true,
         route,
         rules: 0,
         reason,
+        host_hooks,
     });
     match w
         .rules

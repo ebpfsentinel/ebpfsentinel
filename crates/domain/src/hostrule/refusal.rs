@@ -59,16 +59,29 @@ pub enum RefuseHook {
     Chroot,
     /// `socket_bind` on an `AF_ALG` socket.
     AlgBind,
+    /// `task_fix_setuid` and `bprm_creds_from_file`: a process becoming
+    /// root by a call or by a set-user-id file.
+    GainsRoot,
+    /// `kernel_read_file` and `kernel_load_data`, for a module.
+    ModuleLoad,
+    /// `ptrace_access_check`, in attach mode.
+    Ptrace,
+    /// `sb_mount` and `move_mount`.
+    Mount,
 }
 
 impl RefuseHook {
     /// Every hook, in a stable order.
-    pub const ALL: [RefuseHook; 5] = [
+    pub const ALL: [RefuseHook; 9] = [
         Self::Exec,
         Self::Connect,
         Self::Bind,
         Self::Chroot,
         Self::AlgBind,
+        Self::GainsRoot,
+        Self::ModuleLoad,
+        Self::Ptrace,
+        Self::Mount,
     ];
 
     /// The hook `intent` refuses at, `None` for an intention that cannot.
@@ -80,6 +93,10 @@ impl RefuseHook {
             Intent::ProcessListens => Some(Self::Bind),
             Intent::ProcessChroots => Some(Self::Chroot),
             Intent::CryptoSocketBinds => Some(Self::AlgBind),
+            Intent::ProcessGainsRoot => Some(Self::GainsRoot),
+            Intent::KernelModuleLoads => Some(Self::ModuleLoad),
+            Intent::ProcessTraces => Some(Self::Ptrace),
+            Intent::ProcessMounts => Some(Self::Mount),
             _ => None,
         }
     }
@@ -93,6 +110,10 @@ impl RefuseHook {
             Self::Bind => Intent::ProcessListens,
             Self::Chroot => Intent::ProcessChroots,
             Self::AlgBind => Intent::CryptoSocketBinds,
+            Self::GainsRoot => Intent::ProcessGainsRoot,
+            Self::ModuleLoad => Intent::KernelModuleLoads,
+            Self::Ptrace => Intent::ProcessTraces,
+            Self::Mount => Intent::ProcessMounts,
         }
     }
 
@@ -100,7 +121,15 @@ impl RefuseHook {
     /// rule naming it is compiled for the kernel even when it only alerts.
     #[must_use]
     pub fn only_source_of(intent: Intent) -> bool {
-        matches!(intent, Intent::ProcessChroots | Intent::CryptoSocketBinds)
+        matches!(
+            intent,
+            Intent::ProcessChroots
+                | Intent::CryptoSocketBinds
+                | Intent::ProcessGainsRoot
+                | Intent::KernelModuleLoads
+                | Intent::ProcessTraces
+                | Intent::ProcessMounts
+        )
     }
 
     /// The intentions that can refuse, for a refusal message.
@@ -121,6 +150,10 @@ impl RefuseHook {
             Self::Connect => "socket_connect",
             Self::Bind | Self::AlgBind => "socket_bind",
             Self::Chroot => "path_chroot",
+            Self::GainsRoot => "task_fix_setuid",
+            Self::ModuleLoad => "kernel_read_file",
+            Self::Ptrace => "ptrace_access_check",
+            Self::Mount => "sb_mount",
         }
     }
 
@@ -128,18 +161,29 @@ impl RefuseHook {
     /// them.
     fn readable(self) -> &'static str {
         match self {
-            Self::Exec => "`exe` (`in`), `parent_exe` (`in`) and `parent_uid` (`in`, `not_in`)",
+            Self::Exec => {
+                "`exe` (`in`), `parent_exe` (`in`, `not_in`) and `parent_uid` (`in`, `not_in`)"
+            }
             Self::Connect => {
-                "`exe` (`in`), `uid` (`in`, `not_in`), `remote_port` (`in`) and `protocol` (`in`)"
+                "`exe` (`in`, `not_in`), `uid` (`in`, `not_in`), `remote_port` (`in`) and \
+                 `protocol` (`in`)"
             }
             Self::Bind => {
-                "`exe` (`in`), `uid` (`in`, `not_in`), `local_port` (`in`) and `protocol` (`in`)"
+                "`exe` (`in`, `not_in`), `uid` (`in`, `not_in`), `local_port` (`in`) and \
+                 `protocol` (`in`)"
             }
-            Self::Chroot => "`exe` (`in`) and `uid` (`in`, `not_in`)",
+            Self::Chroot | Self::GainsRoot => "`exe` (`in`, `not_in`) and `uid` (`in`, `not_in`)",
             Self::AlgBind => {
-                "`exe` (`in`), `uid` (`in`, `not_in`), `algorithm_type` (`in`) and `algorithm` \
-                 (`in`, or `matches` with one trailing `*`)"
+                "`exe` (`in`, `not_in`), `uid` (`in`, `not_in`), `algorithm_type` (`in`) and \
+                 `algorithm` (`in`, or `matches` with one trailing `*`)"
             }
+            Self::ModuleLoad => {
+                "`exe` (`in`, `not_in`), `uid` (`in`, `not_in`) and `module_file` (`in`)"
+            }
+            Self::Ptrace => {
+                "`exe` (`in`, `not_in`), `uid` (`in`, `not_in`) and `target_exe` (`in`)"
+            }
+            Self::Mount => "`exe` (`in`, `not_in`), `uid` (`in`, `not_in`) and `fs_type` (`in`)",
         }
     }
 
@@ -165,12 +209,14 @@ impl RefuseHook {
 pub enum RefusalObject {
     /// Anything.
     Any,
-    /// One of these executables, by absolute path.
+    /// One of these files, by absolute path: an executable or a module.
     Executables(Vec<String>),
     /// One of these ports, none of them 0.
     Ports(Vec<u16>),
     /// One of these algorithm types.
     AlgorithmTypes(Vec<String>),
+    /// One of these file system types.
+    FsTypes(Vec<String>),
 }
 
 impl RefusalObject {
@@ -180,6 +226,7 @@ impl RefusalObject {
             Self::Executables(paths) => paths.iter().cloned().map(ObjectKey::Path).collect(),
             Self::Ports(ports) => ports.iter().copied().map(ObjectKey::Port).collect(),
             Self::AlgorithmTypes(types) => types.iter().cloned().map(ObjectKey::Type).collect(),
+            Self::FsTypes(types) => types.iter().cloned().map(ObjectKey::FsType).collect(),
         }
     }
 }
@@ -215,6 +262,9 @@ pub struct RefusalEntry {
     pub hook: RefuseHook,
     /// The caller's executable, one of these absolute paths; empty is any.
     pub subjects: Vec<String>,
+    /// Executables exempted from an entry naming no subject, by absolute
+    /// path: each writes a key that ends the kernel's lookup unmatched.
+    pub exempt: Vec<String>,
     pub object: RefusalObject,
     pub uids: RefusalUids,
     /// [`REFUSE_PROTOCOL_TCP`] and [`REFUSE_PROTOCOL_UDP`], 0 for any.
@@ -230,6 +280,7 @@ pub enum ObjectKey {
     Path(String),
     Port(u16),
     Type(String),
+    FsType(String),
 }
 
 impl RefusalEntry {
@@ -245,6 +296,22 @@ impl RefusalEntry {
         for subject in &subjects {
             for object in self.object.keys() {
                 keys.push((self.hook, subject.clone(), object));
+            }
+        }
+        keys
+    }
+
+    /// The keys exempting an executable: one per exempted executable and
+    /// object, looked up before the key naming any executable, so a match
+    /// there ends the lookup. It ends it for every rule: a rule naming the
+    /// exempted executable at the same hook and object would hold the same
+    /// key, and is refused as a collision.
+    #[must_use]
+    pub fn pass_keys(&self) -> Vec<(RefuseHook, Option<String>, ObjectKey)> {
+        let mut keys = Vec::new();
+        for subject in &self.exempt {
+            for object in self.object.keys() {
+                keys.push((self.hook, Some(subject.clone()), object));
             }
         }
         keys
@@ -292,7 +359,7 @@ impl HostRefusalPlan {
             let entries = kernel_entries(rule).map_err(refuse)?;
             for entry in &entries {
                 algorithms += entry.algorithms.len();
-                for key in entry.keys() {
+                for key in entry.keys().into_iter().chain(entry.pass_keys()) {
                     if let Some(owner) = owners.get(&key) {
                         return Err(refuse(format!(
                             "it would be looked up in the kernel under the same key as `{owner}` \
@@ -371,6 +438,7 @@ fn describe(object: &ObjectKey) -> String {
         ObjectKey::Path(path) => format!(", executable {path}"),
         ObjectKey::Port(port) => format!(", port {port}"),
         ObjectKey::Type(kind) => format!(", algorithm type {kind}"),
+        ObjectKey::FsType(kind) => format!(", file system type {kind}"),
     }
 }
 
@@ -429,6 +497,7 @@ fn entry_of(block: &IntentBlock, why: &str) -> Result<RefusalEntry, String> {
     let mut entry = RefusalEntry {
         hook,
         subjects: Vec::new(),
+        exempt: Vec::new(),
         object: RefusalObject::Any,
         uids: RefusalUids::Any,
         protocols: 0,
@@ -447,6 +516,9 @@ fn entry_of(block: &IntentBlock, why: &str) -> Result<RefusalEntry, String> {
         match (&matcher.test, field) {
             (Test::In(values), f) if f == hook.subject_field() => {
                 entry.subjects = paths(values, field)?;
+            }
+            (Test::NotIn(values), f) if f == hook.subject_field() => {
+                entry.exempt = paths(values, field)?;
             }
             (Test::In(values), "exe") if hook == RefuseHook::Exec => {
                 entry.object = RefusalObject::Executables(paths(values, field)?);
@@ -476,6 +548,15 @@ fn entry_of(block: &IntentBlock, why: &str) -> Result<RefusalEntry, String> {
                     .iter()
                     .map(|v| algorithm(v, field).map(RefusalAlgorithm::Exact))
                     .collect::<Result<_, _>>()?;
+            }
+            (Test::In(values), "module_file") if hook == RefuseHook::ModuleLoad => {
+                entry.object = RefusalObject::Executables(paths(values, field)?);
+            }
+            (Test::In(values), "target_exe") if hook == RefuseHook::Ptrace => {
+                entry.object = RefusalObject::Executables(paths(values, field)?);
+            }
+            (Test::In(values), "fs_type") if hook == RefuseHook::Mount => {
+                entry.object = RefusalObject::FsTypes(fs_types(values)?);
             }
             (Test::Matches(globs), "algorithm") if hook == RefuseHook::AlgBind => {
                 entry.algorithms = globs
@@ -562,6 +643,29 @@ fn algorithm_types(values: &[FieldValue]) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Longest file system type the kernel compares: its buffer is 32 bytes,
+/// the terminating zero included.
+pub const HOST_REFUSE_FS_TYPE_MAX: usize = 31;
+
+fn fs_types(values: &[FieldValue]) -> Result<Vec<String>, String> {
+    values
+        .iter()
+        .map(|v| match v {
+            FieldValue::Text(t)
+                if !t.is_empty()
+                    && t.len() <= HOST_REFUSE_FS_TYPE_MAX
+                    && t.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                Ok(t.clone())
+            }
+            _ => Err(format!(
+                "`fs_type`: the kernel compares a type of 1 to {HOST_REFUSE_FS_TYPE_MAX} \
+                 printable ASCII bytes, such as `proc`, `overlay` or `fuse.sshfs`"
+            )),
+        })
+        .collect()
+}
+
 fn algorithm(value: &FieldValue, field: &str) -> Result<String, String> {
     match value {
         FieldValue::Text(name)
@@ -611,6 +715,28 @@ pub enum RefusalAct {
     Algorithm {
         algorithm_type: String,
         algorithm: String,
+    },
+    /// A process becoming root, `via` `call` or `exec`.
+    GainsRoot { via: &'static str },
+    /// A module load: from a file, which a rule may name by path and whose
+    /// last component the kernel reads, or from memory, which names none.
+    ModuleLoad {
+        file: Option<String>,
+        name: Option<String>,
+        from_memory: bool,
+    },
+    /// An attach to the process `target_pid`, whose executable is named
+    /// where a rule names it by path.
+    Trace {
+        target_exe: Option<String>,
+        target_pid: u32,
+    },
+    /// A mount of `kind`: a new mount or an attached one carries its file
+    /// system type, a bind or a move the source the caller named.
+    Mount {
+        kind: &'static str,
+        fs_type: Option<String>,
+        source: Option<String>,
     },
 }
 
@@ -692,6 +818,45 @@ impl HostRefusalRecord {
                 fields.push(("algorithm_type", FieldValue::Text(algorithm_type.clone())));
                 fields.push(("algorithm", FieldValue::Text(algorithm.clone())));
             }
+            RefusalAct::GainsRoot { via } => {
+                fields.push(("via", FieldValue::Text((*via).to_string())));
+            }
+            RefusalAct::ModuleLoad {
+                file,
+                name,
+                from_memory,
+            } => {
+                if let Some(file) = file {
+                    fields.push(("module_file", FieldValue::Text(file.clone())));
+                }
+                if let Some(name) = name {
+                    fields.push(("module_name", FieldValue::Text(name.clone())));
+                }
+                let from = if *from_memory { "memory" } else { "file" };
+                fields.push(("loaded_from", FieldValue::Text(from.to_string())));
+            }
+            RefusalAct::Trace {
+                target_exe,
+                target_pid,
+            } => {
+                if let Some(exe) = target_exe {
+                    fields.push(("target_exe", FieldValue::Text(exe.clone())));
+                }
+                fields.push(("target_pid", FieldValue::Integer(i64::from(*target_pid))));
+            }
+            RefusalAct::Mount {
+                kind,
+                fs_type,
+                source,
+            } => {
+                fields.push(("kind", FieldValue::Text((*kind).to_string())));
+                if let Some(fs_type) = fs_type {
+                    fields.push(("fs_type", FieldValue::Text(fs_type.clone())));
+                }
+                if let Some(source) = source {
+                    fields.push(("source", FieldValue::Text(source.clone())));
+                }
+            }
         }
         let mut event = IntentEvent::new(self.hook.intent());
         for (name, value) in fields {
@@ -736,6 +901,158 @@ mod tests {
         assert_eq!(kernel.mode, RuleMode::Shadow);
         assert_eq!(kernel.entries[0].hook, RefuseHook::Chroot);
         assert_eq!(kernel.entries[0].subjects, vec!["/usr/bin/unshare"]);
+    }
+
+    #[test]
+    fn the_four_lsm_only_intents_compile_to_their_hooks_even_when_they_only_alert() {
+        let rules = set(r#"[
+            {"id":"root","then":["alert"],
+             "when":{"process.gains_root":{"uid_not_in":[0]}}},
+            {"id":"modules","then":["alert"],
+             "when":{"kernel_module.loads":{"module_file":"/lib/modules/x.ko"}}},
+            {"id":"trace","then":["alert"],
+             "when":{"process.traces":{"target_exe":"/usr/sbin/sshd"}}},
+            {"id":"mount","then":["alert"],
+             "when":{"process.mounts":{"fs_type_in":["proc","sysfs"]}}}]"#)
+        .unwrap();
+        let plan = rules.refusals();
+        let entry = |slot: u32| &plan.by_slot(slot).unwrap().entries[0];
+        assert_eq!(entry(1).hook, RefuseHook::GainsRoot);
+        assert_eq!(entry(1).uids, RefusalUids::NotIn(vec![0]));
+        assert_eq!(entry(2).hook, RefuseHook::ModuleLoad);
+        assert_eq!(
+            entry(2).object,
+            RefusalObject::Executables(vec!["/lib/modules/x.ko".to_string()])
+        );
+        assert_eq!(entry(3).hook, RefuseHook::Ptrace);
+        assert_eq!(
+            entry(3).object,
+            RefusalObject::Executables(vec!["/usr/sbin/sshd".to_string()])
+        );
+        assert_eq!(entry(4).hook, RefuseHook::Mount);
+        assert_eq!(
+            entry(4).object,
+            RefusalObject::FsTypes(vec!["proc".to_string(), "sysfs".to_string()])
+        );
+        assert!(plan.rules().iter().all(|r| !r.refuse));
+    }
+
+    #[test]
+    fn an_exempted_executable_writes_a_pass_key_per_object() {
+        let rules = one(r#"{"id":"m","then":["refuse"],
+                "when":{"process.mounts":{
+                    "exe_not_in":["/usr/bin/mount","/usr/lib/systemd/systemd"],
+                    "fs_type_in":["proc"]}}}"#)
+        .unwrap();
+        let entry = &rules.refusals().rules()[0].entries[0];
+        assert!(entry.subjects.is_empty());
+        assert_eq!(
+            entry.keys(),
+            vec![(
+                RefuseHook::Mount,
+                None,
+                ObjectKey::FsType("proc".to_string())
+            )]
+        );
+        assert_eq!(
+            entry.pass_keys(),
+            vec![
+                (
+                    RefuseHook::Mount,
+                    Some("/usr/bin/mount".to_string()),
+                    ObjectKey::FsType("proc".to_string())
+                ),
+                (
+                    RefuseHook::Mount,
+                    Some("/usr/lib/systemd/systemd".to_string()),
+                    ObjectKey::FsType("proc".to_string())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pass_key_colliding_with_another_rule_is_refused() {
+        let err = set(r#"[
+            {"id":"a","then":["refuse"],
+             "when":{"process.traces":{"exe_not_in":["/usr/bin/gdb"]}}},
+            {"id":"b","then":["refuse"],
+             "when":{"process.traces":{"exe":"/usr/bin/gdb"}}}]"#)
+        .unwrap_err();
+        assert!(err.contains("same key as `a`"), "{err}");
+    }
+
+    #[test]
+    fn a_field_the_new_hooks_do_not_read_is_refused_with_what_they_do() {
+        let err = one(r#"{"id":"r","then":["refuse"],
+                "when":{"process.gains_root":{"via":"exec"}}}"#)
+        .unwrap_err();
+        assert!(err.contains("`exe` (`in`, `not_in`) and `uid`"), "{err}");
+        let err = one(r#"{"id":"r","then":["refuse"],
+                "when":{"process.mounts":{"fs_type_in":["a type longer than thirty-one bytes"]}}}"#)
+        .unwrap_err();
+        assert!(err.contains("1 to 31 printable ASCII bytes"), "{err}");
+        let err = one(r#"{"id":"r","then":["refuse"],
+                "when":{"kernel_module.loads":{"module_file":"x.ko"}}}"#)
+        .unwrap_err();
+        assert!(err.contains("absolute path"), "{err}");
+    }
+
+    #[test]
+    fn a_record_of_each_new_hook_reads_as_its_intent() {
+        let record = |hook, act| HostRefusalRecord {
+            at_ns: 1,
+            slot: 1,
+            hook,
+            refused: true,
+            after_the_act: false,
+            pid: 7,
+            tgid: 7,
+            uid: 1000,
+            cgroup_id: 0,
+            subject: Some("/usr/bin/x".to_string()),
+            act,
+        };
+        let text = |event: &IntentEvent, name: &str| match event.get(name) {
+            Some(FieldValue::Text(t)) => t.clone(),
+            other => panic!("{name}: {other:?}"),
+        };
+        let event = record(RefuseHook::GainsRoot, RefusalAct::GainsRoot { via: "exec" }).event();
+        assert_eq!(event.intent(), Intent::ProcessGainsRoot);
+        assert_eq!(text(&event, "via"), "exec");
+        assert_eq!(text(&event, "exe"), "/usr/bin/x");
+        let event = record(
+            RefuseHook::ModuleLoad,
+            RefusalAct::ModuleLoad {
+                file: None,
+                name: None,
+                from_memory: true,
+            },
+        )
+        .event();
+        assert_eq!(text(&event, "loaded_from"), "memory");
+        let event = record(
+            RefuseHook::Ptrace,
+            RefusalAct::Trace {
+                target_exe: Some("/usr/sbin/sshd".to_string()),
+                target_pid: 42,
+            },
+        )
+        .event();
+        assert_eq!(text(&event, "target_exe"), "/usr/sbin/sshd");
+        assert_eq!(event.get("target_pid"), Some(&FieldValue::Integer(42)));
+        let event = record(
+            RefuseHook::Mount,
+            RefusalAct::Mount {
+                kind: "bind",
+                fs_type: None,
+                source: Some("/etc".to_string()),
+            },
+        )
+        .event();
+        assert_eq!(text(&event, "kind"), "bind");
+        assert_eq!(text(&event, "source"), "/etc");
+        assert_eq!(event.get("fs_type"), None);
     }
 
     #[test]

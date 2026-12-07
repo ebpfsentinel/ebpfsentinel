@@ -5,11 +5,13 @@
 //! The domain hands a [`HostRefusalPlan`] whose paths are still names. This
 //! adapter resolves each to the device and inode the kernel compares, writes
 //! one key per caller executable and object a rule names, and reads back
-//! what the hooks matched. Where the BPF LSM is active the four LSM programs
+//! what the hooks matched. Where the BPF LSM is active the LSM programs
 //! attach and a rule in force refuses with `EPERM`. Where it is not, the raw
 //! `sys_enter` tracepoint reports connect, bind and chroot as they are
 //! called and refuses nothing; it is attached the first time the rules need
 //! one of those hooks, since it runs on every system call of the host.
+//! Gaining root, module loads, ptrace attaches and mounts have no such
+//! fallback: they are heard at their LSM hooks or not at all.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -28,11 +30,15 @@ use ebpf_common::exec_network::kernel_dev;
 use ebpf_common::host_refuse::{
     HOST_REFUSE_ALG_NAME_BYTES, HOST_REFUSE_CONFIG_SLOT, HOST_REFUSE_HOOK_ALG_BIND,
     HOST_REFUSE_HOOK_BIND, HOST_REFUSE_HOOK_CHROOT, HOST_REFUSE_HOOK_CONNECT,
-    HOST_REFUSE_HOOK_EXEC, HOST_REFUSE_IPPROTO_TCP, HOST_REFUSE_IPPROTO_UDP, HOST_REFUSE_MAX_UIDS,
-    HOST_REFUSE_PROTOCOL_TCP, HOST_REFUSE_PROTOCOL_UDP, HOST_REFUSE_SOURCE_TRACEPOINT,
-    HOST_REFUSE_UID_ANY, HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey,
-    HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue,
-    alg_prefixlen, pack_alg_type,
+    HOST_REFUSE_HOOK_EXEC, HOST_REFUSE_HOOK_GAINS_ROOT, HOST_REFUSE_HOOK_MODULE_LOAD,
+    HOST_REFUSE_HOOK_MOUNT, HOST_REFUSE_HOOK_PTRACE, HOST_REFUSE_IPPROTO_TCP,
+    HOST_REFUSE_IPPROTO_UDP, HOST_REFUSE_MAX_UIDS, HOST_REFUSE_MODULE_FROM_MEMORY,
+    HOST_REFUSE_MOUNT_ATTACH, HOST_REFUSE_MOUNT_BIND, HOST_REFUSE_MOUNT_MOVE,
+    HOST_REFUSE_MOUNT_NEW, HOST_REFUSE_MOUNT_PROPAGATION, HOST_REFUSE_MOUNT_REMOUNT,
+    HOST_REFUSE_PROTOCOL_TCP, HOST_REFUSE_PROTOCOL_UDP, HOST_REFUSE_ROOT_BY_EXEC,
+    HOST_REFUSE_SOURCE_TRACEPOINT, HOST_REFUSE_UID_ANY, HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN,
+    HostRefuseAlgKey, HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey,
+    HostRefuseValue, alg_prefixlen, fs_type_key_of, pack_alg_type,
 };
 use ebpfsentinel_warden_client::{ReconnectingClient, TaskIdentity};
 use ports::secondary::host_refusal_port::{HostRefusalPort, HostRefusalRoute};
@@ -59,19 +65,74 @@ pub const HOST_REFUSE_CONNECT_PROGRAM: &str = "host_refuse_socket_connect";
 pub const HOST_REFUSE_BIND_PROGRAM: &str = "host_refuse_socket_bind";
 /// The program deciding a chroot.
 pub const HOST_REFUSE_CHROOT_PROGRAM: &str = "host_refuse_path_chroot";
+/// The program deciding a `setuid` and its kin that makes the caller root.
+pub const HOST_REFUSE_SETUID_PROGRAM: &str = "host_refuse_task_fix_setuid";
+/// The program deciding an exec of a set-user-id file that makes root.
+pub const HOST_REFUSE_SETUID_EXEC_PROGRAM: &str = "host_refuse_bprm_creds_from_file";
+/// The program deciding a module loaded from a file.
+pub const HOST_REFUSE_MODULE_FILE_PROGRAM: &str = "host_refuse_kernel_read_file";
+/// The program deciding a module loaded from memory.
+pub const HOST_REFUSE_MODULE_DATA_PROGRAM: &str = "host_refuse_kernel_load_data";
+/// The program deciding a ptrace attach.
+pub const HOST_REFUSE_PTRACE_PROGRAM: &str = "host_refuse_ptrace_access_check";
+/// The program deciding a mount through `mount(2)`.
+pub const HOST_REFUSE_MOUNT_PROGRAM: &str = "host_refuse_sb_mount";
+/// The program deciding a mount attached through `move_mount(2)`.
+pub const HOST_REFUSE_MOVE_MOUNT_PROGRAM: &str = "host_refuse_move_mount";
 /// The fallback, reporting without the BPF LSM.
 pub const HOST_REFUSE_TRACEPOINT_PROGRAM: &str = "host_refuse_sys_enter";
 
 /// The raw tracepoint the fallback is attached to, as the warden lists it.
 pub const HOST_REFUSE_TRACEPOINT: &str = "sys_enter";
 
-/// The four LSM programs, which load only on a kernel built with the BPF
-/// LSM: the object is still worth loading for its fallback without them.
-pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 4] = [
+/// The four LSM programs the route rests on, each with a fallback.
+pub const HOST_REFUSE_CORE_PROGRAMS: [&str; 4] = [
     HOST_REFUSE_EXEC_PROGRAM,
     HOST_REFUSE_CONNECT_PROGRAM,
     HOST_REFUSE_BIND_PROGRAM,
     HOST_REFUSE_CHROOT_PROGRAM,
+];
+
+/// The LSM programs with no fallback, each with the kernel function behind
+/// its hook and the number of parameters the program was written for: it
+/// reads the previous program's verdict from the argument after them, so a
+/// kernel whose hook takes another count is not attached to.
+pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 7] = [
+    (HOST_REFUSE_SETUID_PROGRAM, "bpf_lsm_task_fix_setuid", 3),
+    (
+        HOST_REFUSE_SETUID_EXEC_PROGRAM,
+        "bpf_lsm_bprm_creds_from_file",
+        2,
+    ),
+    (
+        HOST_REFUSE_MODULE_FILE_PROGRAM,
+        "bpf_lsm_kernel_read_file",
+        3,
+    ),
+    (
+        HOST_REFUSE_MODULE_DATA_PROGRAM,
+        "bpf_lsm_kernel_load_data",
+        2,
+    ),
+    (HOST_REFUSE_PTRACE_PROGRAM, "bpf_lsm_ptrace_access_check", 2),
+    (HOST_REFUSE_MOUNT_PROGRAM, "bpf_lsm_sb_mount", 5),
+    (HOST_REFUSE_MOVE_MOUNT_PROGRAM, "bpf_lsm_move_mount", 2),
+];
+
+/// Every LSM program, which loads only on a kernel built with the BPF LSM:
+/// the object is still worth loading for its fallback without them.
+pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 11] = [
+    HOST_REFUSE_EXEC_PROGRAM,
+    HOST_REFUSE_CONNECT_PROGRAM,
+    HOST_REFUSE_BIND_PROGRAM,
+    HOST_REFUSE_CHROOT_PROGRAM,
+    HOST_REFUSE_SETUID_PROGRAM,
+    HOST_REFUSE_SETUID_EXEC_PROGRAM,
+    HOST_REFUSE_MODULE_FILE_PROGRAM,
+    HOST_REFUSE_MODULE_DATA_PROGRAM,
+    HOST_REFUSE_PTRACE_PROGRAM,
+    HOST_REFUSE_MOUNT_PROGRAM,
+    HOST_REFUSE_MOVE_MOUNT_PROGRAM,
 ];
 
 /// What the agent can say about the refusal program, for the start-up log,
@@ -87,6 +148,9 @@ pub struct HostRefuseStatus {
     /// Why the kernel refuses nothing, in one sentence. `None` when the BPF
     /// LSM decides.
     pub reason: Option<String>,
+    /// Why gaining root, module loads, ptrace attaches and mounts are not
+    /// heard, in one sentence. `None` when their hooks are attached.
+    pub host_hooks: Option<String>,
 }
 
 impl Default for HostRefuseStatus {
@@ -96,6 +160,7 @@ impl Default for HostRefuseStatus {
             route: HostRefusalRoute::None,
             rules: 0,
             reason: None,
+            host_hooks: Some("the BPF LSM hooks are not attached".to_string()),
         }
     }
 }
@@ -155,6 +220,15 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
     let path = members("path", &["dentry"])?;
     let dentry = members("dentry", &["d_name"])?;
     let qstr = members("qstr", &["name"])?;
+    let task_more = members("task_struct", &["cred", "tgid"])?;
+    let cred = members("cred", &["uid", "euid"])?;
+    let bprm_cred = members("linux_binprm", &["cred"])?;
+    let file_path = members("file", &["f_path"])?;
+    let path_mnt = members("path", &["mnt"])?;
+    let vfsmount = members("vfsmount", &["mnt_sb"])?;
+    let sb_type = members("super_block", &["s_type"])?;
+    let fs_type = members("file_system_type", &["name"])?;
+    let modules = module_ids();
     let (regs_arg0, regs_arg1) = syscall_args().unwrap_or((0, 0));
     let compat = compat_syscalls().unwrap_or_default();
     let number = |nr: libc::c_long| u32::try_from(nr).unwrap_or(u32::MAX);
@@ -189,8 +263,49 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
         compat_nr_connect: compat.connect,
         compat_nr_bind: compat.bind,
         compat_nr_chroot: compat.chroot,
+        task_cred: task_more[0],
+        task_tgid: task_more[1],
+        cred_uid: cred[0],
+        cred_euid: cred[1],
+        bprm_cred: bprm_cred[0],
+        file_path: file_path[0],
+        path_mnt: path_mnt[0],
+        vfsmount_sb: vfsmount[0],
+        sb_type: sb_type[0],
+        fs_type_name: fs_type[0],
+        reading_module: modules.reading,
+        reading_module_compressed: modules.reading_compressed,
+        loading_module: modules.loading,
         ..HostRefuseConfig::default()
     })
+}
+
+/// The module ids of `enum kernel_read_file_id` and `enum
+/// kernel_load_data_id`, `u32::MAX` for one the kernel does not name, which
+/// no id the hook is handed equals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleIds {
+    pub reading: u32,
+    pub reading_compressed: u32,
+    pub loading: u32,
+}
+
+/// The module ids of the running kernel, read off its BTF: the enums gain
+/// members from one release to the next.
+#[must_use]
+pub fn module_ids() -> ModuleIds {
+    let value = |name: &str, member: &str| {
+        kfunc::vmlinux_enum_values(name, &[member])
+            .ok()
+            .and_then(|found| found.first().copied().flatten())
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(u32::MAX)
+    };
+    ModuleIds {
+        reading: value("kernel_read_file_id", "READING_MODULE"),
+        reading_compressed: value("kernel_read_file_id", "READING_MODULE_COMPRESSED"),
+        loading: value("kernel_load_data_id", "LOADING_MODULE"),
+    }
 }
 
 /// How a 32-bit call reaches `sys_enter` on this architecture: the word
@@ -351,6 +466,10 @@ pub fn hook_code(hook: RefuseHook) -> u8 {
         RefuseHook::Bind => HOST_REFUSE_HOOK_BIND,
         RefuseHook::Chroot => HOST_REFUSE_HOOK_CHROOT,
         RefuseHook::AlgBind => HOST_REFUSE_HOOK_ALG_BIND,
+        RefuseHook::GainsRoot => HOST_REFUSE_HOOK_GAINS_ROOT,
+        RefuseHook::ModuleLoad => HOST_REFUSE_HOOK_MODULE_LOAD,
+        RefuseHook::Ptrace => HOST_REFUSE_HOOK_PTRACE,
+        RefuseHook::Mount => HOST_REFUSE_HOOK_MOUNT,
     }
 }
 
@@ -446,7 +565,9 @@ pub fn compile(
                     out.algorithms.push(key);
                 }
             }
-            for (hook, subject, object) in refusal.keys() {
+            let keys = refusal.keys().into_iter().map(|k| (k, false));
+            let passes = refusal.pass_keys().into_iter().map(|k| (k, true));
+            for ((hook, subject, object), pass) in keys.chain(passes) {
                 let mut key = HostRefuseKey {
                     hook: hook_code(hook),
                     ..HostRefuseKey::default()
@@ -475,7 +596,7 @@ pub fn compile(
                         }
                         Err(e) => {
                             out.missing
-                                .push(format!("rule `{}`: executable {path}: {e}", rule.id));
+                                .push(format!("rule `{}`: file {path}: {e}", rule.id));
                             continue;
                         }
                     },
@@ -484,7 +605,17 @@ pub fn compile(
                         Some(packed) => key.object = packed,
                         None => continue,
                     },
+                    ObjectKey::FsType(kind) => match fs_type_key_of(kind) {
+                        Some(hashed) => key.object = hashed,
+                        None => continue,
+                    },
                 }
+                // An exempted executable that does not resolve exempts
+                // nothing, and the rule still holds: named, not failed.
+                let value = HostRefuseValue {
+                    pass: u8::from(pass),
+                    ..value
+                };
                 match owners.get(&key) {
                     Some(owner) if *owner == rule.id => {}
                     Some(owner) => out.missing.push(format!(
@@ -799,12 +930,16 @@ impl HostRefusalPort for HostRefuseMaps {
     }
 }
 
-/// Holds the four LSM links. Dropping it detaches them, which is how the
-/// refusal fails open: the links are never pinned, so an agent that is gone
-/// leaves nothing refusing.
+/// Holds the LSM links. Dropping it detaches them, which is how the refusal
+/// fails open: the links are never pinned, so an agent that is gone leaves
+/// nothing refusing.
 #[derive(Default)]
 pub struct HostRefuseAttacher {
     links: Vec<OwnedFd>,
+    /// The links of the hooks with no fallback, all or none.
+    host_links: Vec<OwnedFd>,
+    /// Why those are not attached, `None` once they are.
+    host_hooks: Option<String>,
 }
 
 impl HostRefuseAttacher {
@@ -813,14 +948,17 @@ impl HostRefuseAttacher {
         Self::default()
     }
 
-    /// Attach the four LSM hooks of `loader`, or none.
+    /// Attach the four LSM hooks the route rests on, or none, then the
+    /// hooks with no fallback, all or none: a kernel refusing one of those
+    /// leaves the four in force and says which intents it cannot hear.
     ///
     /// # Errors
     ///
-    /// Returns the reason the kernel gave for the hook it refused.
+    /// Returns the reason the kernel gave for the hook of the four it
+    /// refused.
     pub fn attach(&mut self, loader: &EbpfLoader) -> Result<(), String> {
-        let mut links = Vec::with_capacity(HOST_REFUSE_LSM_PROGRAMS.len());
-        for program in HOST_REFUSE_LSM_PROGRAMS {
+        let mut links = Vec::with_capacity(HOST_REFUSE_CORE_PROGRAMS.len());
+        for program in HOST_REFUSE_CORE_PROGRAMS {
             let prog_fd = loader
                 .program_fd(program)
                 .ok_or_else(|| format!("program `{program}` is not in the loaded object"))?;
@@ -831,14 +969,82 @@ impl HostRefuseAttacher {
             "host refusal attached on bprm_check_security, socket_connect, socket_bind and \
              path_chroot"
         );
+        match attach_host_hooks(loader, &mut |function| {
+            kfunc::vmlinux_func_param_count(function).ok().flatten()
+        }) {
+            Ok(links) => {
+                self.host_links = links;
+                self.host_hooks = None;
+                info!(
+                    "host refusal attached on task_fix_setuid, bprm_creds_from_file, \
+                     kernel_read_file, kernel_load_data, ptrace_access_check, sb_mount and \
+                     move_mount"
+                );
+            }
+            Err(reason) => {
+                warn!(
+                    "host refusal: gaining root, module loads, ptrace attaches and mounts are \
+                     not heard: {reason}"
+                );
+                self.host_hooks = Some(reason);
+            }
+        }
         Ok(())
     }
 
-    /// Whether every link is held.
+    /// Whether every link the route rests on is held.
     #[must_use]
     pub fn attached(&self) -> bool {
-        self.links.len() == HOST_REFUSE_LSM_PROGRAMS.len()
+        self.links.len() == HOST_REFUSE_CORE_PROGRAMS.len()
     }
+
+    /// Why the hooks with no fallback are not attached, `None` when they
+    /// are.
+    #[must_use]
+    pub fn host_hooks(&self) -> Option<String> {
+        if self.host_links.len() == HOST_REFUSE_HOST_PROGRAMS.len() {
+            None
+        } else {
+            Some(
+                self.host_hooks
+                    .clone()
+                    .unwrap_or_else(|| "the BPF LSM hooks are not attached".to_string()),
+            )
+        }
+    }
+}
+
+/// The reason a hook with no fallback cannot be attached on this kernel,
+/// `params` naming how many parameters a kernel function takes there.
+#[must_use]
+pub fn host_hook_mismatch(params: &mut dyn FnMut(&str) -> Option<u32>) -> Option<String> {
+    HOST_REFUSE_HOST_PROGRAMS
+        .iter()
+        .find_map(|(program, function, expected)| match params(function) {
+            Some(found) if found == *expected => None,
+            Some(found) => Some(format!(
+                "`{function}` takes {found} parameters on this kernel and `{program}` was \
+                 written for {expected}"
+            )),
+            None => Some(format!("this kernel has no `{function}`")),
+        })
+}
+
+fn attach_host_hooks(
+    loader: &EbpfLoader,
+    params: &mut dyn FnMut(&str) -> Option<u32>,
+) -> Result<Vec<OwnedFd>, String> {
+    if let Some(reason) = host_hook_mismatch(params) {
+        return Err(reason);
+    }
+    let mut links = Vec::with_capacity(HOST_REFUSE_HOST_PROGRAMS.len());
+    for (program, _, _) in HOST_REFUSE_HOST_PROGRAMS {
+        let prog_fd = loader
+            .program_fd(program)
+            .ok_or_else(|| format!("program `{program}` did not load"))?;
+        links.push(kfunc_attach::attach_lsm(program, prog_fd).map_err(|e| e.to_string())?);
+    }
+    Ok(links)
 }
 
 /// Reads the matches from `HOST_REFUSE_EVENTS`.
@@ -945,6 +1151,19 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
+/// The name of a mount kind, `None` for a code this build does not know.
+fn mount_kind(detail: u32) -> Option<&'static str> {
+    match detail {
+        HOST_REFUSE_MOUNT_NEW => Some("new"),
+        HOST_REFUSE_MOUNT_BIND => Some("bind"),
+        HOST_REFUSE_MOUNT_MOVE => Some("move"),
+        HOST_REFUSE_MOUNT_REMOUNT => Some("remount"),
+        HOST_REFUSE_MOUNT_PROPAGATION => Some("propagation"),
+        HOST_REFUSE_MOUNT_ATTACH => Some("attach"),
+        _ => None,
+    }
+}
+
 /// Turn a kernel record into the domain record, naming the executables the
 /// way the rules wrote them.
 #[must_use]
@@ -985,6 +1204,39 @@ pub fn parse(raw: &HostRefuseEvent, names: &RefusalNames) -> Option<HostRefusalR
             algorithm_type: text(&raw.alg_type),
             algorithm: text(&raw.name),
         },
+        RefuseHook::GainsRoot => RefusalAct::GainsRoot {
+            via: if raw.detail == HOST_REFUSE_ROOT_BY_EXEC {
+                "exec"
+            } else {
+                "call"
+            },
+        },
+        RefuseHook::ModuleLoad => {
+            let from_memory = raw.detail == HOST_REFUSE_MODULE_FROM_MEMORY;
+            RefusalAct::ModuleLoad {
+                file: named(raw.object, raw.object_dev),
+                name: Some(text(&raw.name)).filter(|n| !from_memory && !n.is_empty()),
+                from_memory,
+            }
+        }
+        RefuseHook::Ptrace => RefusalAct::Trace {
+            target_exe: named(raw.object, raw.object_dev),
+            target_pid: raw.detail,
+        },
+        RefuseHook::Mount => {
+            let kind = mount_kind(raw.detail)?;
+            let name = Some(text(&raw.name)).filter(|n| !n.is_empty());
+            let (fs_type, source) = match raw.detail {
+                HOST_REFUSE_MOUNT_NEW | HOST_REFUSE_MOUNT_ATTACH => (name, None),
+                HOST_REFUSE_MOUNT_BIND | HOST_REFUSE_MOUNT_MOVE => (None, name),
+                _ => (None, None),
+            };
+            RefusalAct::Mount {
+                kind,
+                fs_type,
+                source,
+            }
+        }
     };
     Some(HostRefusalRecord {
         at_ns: raw.at_ns,
@@ -1030,7 +1282,134 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), RefuseHook::ALL.len());
         assert_eq!(hook_of(0), None);
-        assert_eq!(hook_of(9), None);
+        assert_eq!(hook_of(10), None);
+    }
+
+    #[test]
+    fn an_exemption_writes_a_pass_key_and_a_mount_rule_keys_its_type() {
+        let plan = plan(
+            r#"[{"id":"no-root","then":["refuse"],
+                "when":{"process.gains_root":{"exe":{"not_in":["/usr/bin/unshare"]}}}},
+               {"id":"no-tmpfs","then":["refuse"],
+                "when":{"process.mounts":{"fs_type":["tmpfs"]}}},
+               {"id":"no-trace","then":["refuse"],
+                "when":{"process.traces":{"target_exe":["/usr/sbin/nginx"]}}}]"#,
+        );
+        let compiled = compile(&plan, &["no-root", "no-tmpfs", "no-trace"], &mut files);
+        assert!(compiled.missing.is_empty(), "{:?}", compiled.missing);
+        let root: Vec<_> = compiled
+            .rules
+            .iter()
+            .filter(|(k, _)| k.hook == HOST_REFUSE_HOOK_GAINS_ROOT)
+            .collect();
+        assert_eq!(root.len(), 2, "{root:?}");
+        let pass = root
+            .iter()
+            .find(|(k, _)| k.subject_ino == 10)
+            .expect("the exempted caller");
+        assert_eq!(pass.1.pass, 1);
+        let held = root
+            .iter()
+            .find(|(k, _)| k.subject_ino == 0)
+            .expect("everyone else");
+        assert_eq!((held.1.pass, held.1.enforce), (0, 1));
+        let mount = compiled
+            .rules
+            .keys()
+            .find(|k| k.hook == HOST_REFUSE_HOOK_MOUNT)
+            .expect("the mount key");
+        assert_eq!(Some(mount.object), fs_type_key_of("tmpfs"));
+        let trace = compiled
+            .rules
+            .keys()
+            .find(|k| k.hook == HOST_REFUSE_HOOK_PTRACE)
+            .expect("the ptrace key");
+        assert_eq!((trace.object, trace.object_dev), (30, 7));
+    }
+
+    #[test]
+    fn a_hook_of_another_arity_leaves_the_four_and_says_which() {
+        let mut all_match = |function: &str| {
+            HOST_REFUSE_HOST_PROGRAMS
+                .iter()
+                .find(|(_, f, _)| *f == function)
+                .map(|(_, _, n)| *n)
+        };
+        assert_eq!(host_hook_mismatch(&mut all_match), None);
+        let mut one_off = |function: &str| match function {
+            "bpf_lsm_sb_mount" => Some(4),
+            other => all_match(other),
+        };
+        let reason = host_hook_mismatch(&mut one_off).expect("a mismatch");
+        assert!(
+            reason.contains("bpf_lsm_sb_mount") && reason.contains('4'),
+            "{reason}"
+        );
+        let mut absent = |_: &str| None;
+        assert!(
+            host_hook_mismatch(&mut absent)
+                .expect("absent")
+                .contains("has no")
+        );
+        let attacher = HostRefuseAttacher::new();
+        assert!(attacher.host_hooks().is_some());
+    }
+
+    #[test]
+    fn a_record_of_each_host_hook_reads_back() {
+        let mut names = RefusalNames::new();
+        names.insert((30, 7), "/usr/sbin/nginx".to_string());
+        names.insert((50, 7), "/lib/modules/x.ko".to_string());
+        let mut raw = HostRefuseEvent {
+            hook: HOST_REFUSE_HOOK_GAINS_ROOT,
+            detail: HOST_REFUSE_ROOT_BY_EXEC,
+            refused: 1,
+            source: HOST_REFUSE_SOURCE_LSM,
+            ..HostRefuseEvent::default()
+        };
+        assert_eq!(
+            parse(&raw, &names).expect("root").act,
+            RefusalAct::GainsRoot { via: "exec" }
+        );
+        raw.hook = HOST_REFUSE_HOOK_MODULE_LOAD;
+        raw.detail = 0;
+        raw.object = 50;
+        raw.object_dev = 7;
+        raw.name[..4].copy_from_slice(b"x.ko");
+        assert_eq!(
+            parse(&raw, &names).expect("module").act,
+            RefusalAct::ModuleLoad {
+                file: Some("/lib/modules/x.ko".to_string()),
+                name: Some("x.ko".to_string()),
+                from_memory: false
+            }
+        );
+        raw.hook = HOST_REFUSE_HOOK_PTRACE;
+        raw.object = 30;
+        raw.detail = 77;
+        assert_eq!(
+            parse(&raw, &names).expect("ptrace").act,
+            RefusalAct::Trace {
+                target_exe: Some("/usr/sbin/nginx".to_string()),
+                target_pid: 77
+            }
+        );
+        raw.hook = HOST_REFUSE_HOOK_MOUNT;
+        raw.object = 0;
+        raw.object_dev = 0;
+        raw.detail = HOST_REFUSE_MOUNT_BIND;
+        raw.name = [0; HOST_REFUSE_NAME_BYTES];
+        raw.name[..4].copy_from_slice(b"/etc");
+        assert_eq!(
+            parse(&raw, &names).expect("bind").act,
+            RefusalAct::Mount {
+                kind: "bind",
+                fs_type: None,
+                source: Some("/etc".to_string())
+            }
+        );
+        raw.detail = 99;
+        assert!(parse(&raw, &names).is_none(), "no such mount kind");
     }
 
     #[test]
