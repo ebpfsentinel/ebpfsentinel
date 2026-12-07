@@ -704,7 +704,11 @@ harness logs, TAP files and the `/api/v1/ebpf/kernel-features` answer, and
 `kernel_probe.rs`, no release missing, floor, longterm and newest stable in the
 full tier, every `since` a listed release) in `ci.yml`, and with `--online` to
 kernel.org and kernel.ubuntu.com in `kernel-matrix.yml`, which runs the matrix
-weekly on the vagrant runner. A new stable, longterm or candidate release fails
+weekly on the vagrant runner. The same workflow boots every listed kernel on a
+hosted runner too, under virtme-ng (`run-in-floor-vm.sh run --kernel`), and runs
+the in-kernel harness on it (`kernel-matrix-guest.sh <build> harness <out>`):
+the verifier and BPF_PROG_TEST_RUN are answered for on every kernel whether or
+not a vagrant runner is registered, the suites only where one is. A new stable, longterm or candidate release fails
 the online check until it is listed; a new point release needs no edit, the
 next run boots it.
 

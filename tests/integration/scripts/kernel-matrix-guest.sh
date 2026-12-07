@@ -17,7 +17,10 @@
 #    map, a signal to a process making no syscall.
 # 3. Runs the local lane: every suite of the datapath profile for the load and
 #    preview tiers, every local suite for the full tier, strict, with the lane
-#    claims of the agent VM plus `mainline-kernel`.
+#    claims of the agent VM plus `mainline-kernel`. Not on the `harness`
+#    tier, which the hosted job of kernel-matrix.yml runs on every listed
+#    kernel under virtme-ng: steps 1 and 2 alone, the lane staying with the
+#    agent VM.
 #
 # Writes <out-dir>/summary.txt (one line per step, then the lane's per-suite
 # lines), the harness logs, the suite TAP files and the kernel-features answer
@@ -105,6 +108,10 @@ harness trace-side-effects "-p adapters --test ebpf_trace_side_effects"
 harness signal-task "-p adapters --test signal_task"
 
 # ── 3. the local lane ────────────────────────────────────────────────
+if [ "$TIER" = harness ]; then
+    chown -R "$BUILD_USER" "$OUT" 2>/dev/null || true
+    exit "$failed"
+fi
 case "$TIER" in
     full) suites="" ;;
     load|preview) suites="$(bash "${INTEG}/scripts/list-suites-by-profile.sh" --list datapath)" ;;
