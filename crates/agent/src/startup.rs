@@ -3372,10 +3372,6 @@ pub async fn run(
         readers.child_token(),
     ));
 
-    // Every probe and every attach has answered by now: say once which
-    // capability above the floor is active here and why each other one is not.
-    metrics.set_kernel_capabilities(adapters::ebpf::capability_report::init_cached());
-
     // Populate eBPF program status for the ops endpoint and the heartbeat.
     //
     // Both of those are read outside the agent, so the names here are the
@@ -4728,6 +4724,13 @@ pub async fn run(
     // The rules are in the new maps: the links adopted from the previous run
     // move onto this run's programs, and the ones nothing claimed come off.
     adapters::ebpf::link_pin::complete_adoption();
+
+    // Every probe and every attach has answered by now, the host refusal's
+    // hooks included, which load only once the process table exists: say
+    // once which capability above the floor is active here and why each
+    // other one is not. Built any earlier, the log would call inactive an
+    // entry the route, read live, already answers as active.
+    metrics.set_kernel_capabilities(adapters::ebpf::capability_report::init_cached());
 
     // ── 12. Ready - wait for cancellation ───────────────────────────
     info!("agent ready, waiting for shutdown signal");
