@@ -267,6 +267,16 @@ pub const CATALOGUE: &[Capability] = &[
                    it where response.kill_process is enabled",
     },
     Capability {
+        id: "host_refuse_host_hooks",
+        unlocks: "a host rule hearing or refusing a gain of root, a kernel module load, a \
+                  ptrace attach or a mount, before the act",
+        probe: ProbeKind::AttachStatus,
+        since: KernelVersion::FLOOR,
+        needs_lsm: true,
+        fallback: "nothing hears those acts: a rule naming them is not applicable and says \
+                   why",
+    },
+    Capability {
         id: "self_protection",
         unlocks: "the agent's own maps and links refused to every other task",
         probe: ProbeKind::AttachStatus,
@@ -406,6 +416,7 @@ mod tests {
         "executable_digest",
         "write_refusal",
         "host_refuse",
+        "host_refuse_host_hooks",
         "self_protection",
         "tamper_protection",
         "tcp_send_timestamps",

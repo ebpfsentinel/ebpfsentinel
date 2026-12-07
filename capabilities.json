@@ -155,6 +155,15 @@
     },
     {
       "condition": "the BPF LSM active at boot, with bpf listed in the lsm= kernel parameter",
+      "fallback": "nothing hears those acts: a rule naming them is not applicable and says why",
+      "id": "host_refuse_host_hooks",
+      "needs_lsm": true,
+      "probe": "attach_status",
+      "since": "6.18",
+      "unlocks": "a host rule hearing or refusing a gain of root, a kernel module load, a ptrace attach or a mount, before the act"
+    },
+    {
+      "condition": "the BPF LSM active at boot, with bpf listed in the lsm= kernel parameter",
       "fallback": "the agent's objects are guarded only by the privilege it takes to reach them, and the node reports itself unprotected",
       "id": "self_protection",
       "needs_lsm": true,

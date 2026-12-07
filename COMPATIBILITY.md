@@ -57,6 +57,7 @@ These also need the BPF LSM, `bpf` in the LSMs the kernel starts with; where `bp
 | `executable_digest` | each executable's SHA-256 taken from IMA's hash at the exec |
 | `write_refusal` | a write-open refused past a count, before a byte is written |
 | `host_refuse` | a host rule refusing an exec, a connect, a bind, a chroot or an AF_ALG bind before the act |
+| `host_refuse_host_hooks` | a host rule hearing or refusing a gain of root, a kernel module load, a ptrace attach or a mount before the act; nothing hears those acts without it |
 | `self_protection` | the agent's own maps and links refused to every other task |
 | `tamper_protection` | a signal, a trace or an unpin aimed at the agent refused unless a signed stop opened the window |
 
