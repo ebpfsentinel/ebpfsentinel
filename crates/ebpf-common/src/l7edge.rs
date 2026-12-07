@@ -447,18 +447,31 @@ pub fn edge_finish(w: &mut EdgeWork) {
 
 // ── HTTP/1.x ────────────────────────────────────────────────────────
 
-const METHODS: [&[u8]; 9] = [
-    b"GET", b"POST", b"PUT", b"DELETE", b"HEAD", b"OPTIONS", b"PATCH", b"CONNECT", b"TRACE",
+/// The methods `detect_protocol` recognises, padded to eight bytes. A table
+/// of byte arrays rather than of slices: a pointer stored in read-only data
+/// is a plain number to the kernel's verifier, which will not follow it.
+const METHODS: [[u8; 8]; 9] = [
+    *b"GET\0\0\0\0\0",
+    *b"POST\0\0\0\0",
+    *b"PUT\0\0\0\0\0",
+    *b"DELETE\0\0",
+    *b"HEAD\0\0\0\0",
+    *b"OPTIONS\0",
+    *b"PATCH\0\0\0",
+    *b"CONNECT\0",
+    *b"TRACE\0\0\0",
 ];
+const METHOD_LENS: [u8; 9] = [3, 4, 3, 6, 4, 7, 5, 7, 5];
 
 #[inline(always)]
-fn method_at_start(w: &EdgeWork, method: &[u8]) -> bool {
-    let n = method.len() as u32;
+fn method_at_start(w: &EdgeWork, m: usize) -> bool {
+    let method = &METHODS[m % METHODS.len()];
+    let n = u32::from(METHOD_LENS[m % METHOD_LENS.len()]);
     if w.scan.len < n + 1 || at(w, n) != b' ' {
         return false;
     }
     let mut i = 0;
-    while i < method.len() && i < EDGE_METHOD {
+    while i < n as usize && i < method.len() {
         if lower(at(w, i as u32)) != lower(method[i]) {
             return false;
         }
@@ -485,8 +498,8 @@ fn http_start(w: &mut EdgeWork) {
     let mut found = 0usize;
     let mut m = 0;
     while m < METHODS.len() {
-        if method_at_start(w, METHODS[m]) {
-            found = METHODS[m].len();
+        if method_at_start(w, m) {
+            found = usize::from(METHOD_LENS[m]);
             break;
         }
         m += 1;
@@ -787,12 +800,12 @@ fn tls_ext_step(w: &mut EdgeWork) {
     let ext_type = be16(w, pos);
     let ext_len = be16(w, pos + 2);
     let data = pos + 4;
-    // The agent bounds an extension's data by the handshake end, not by the
-    // list end.
-    let room = w.scan.hs_end.saturating_sub(data);
+    // The agent bounds an extension's data by the list end: it hands its
+    // extension walk the handshake cut at that end.
+    let room = ext_end.saturating_sub(data);
     let data_len = if ext_len <= room {
         ext_len
-    } else if w.scan.certain & CERTAIN_HS != 0 {
+    } else if w.scan.certain & CERTAIN_EXT != 0 {
         room
     } else {
         stop_host(w, FIELD_UNKNOWN, UNREAD_SEGMENTED);

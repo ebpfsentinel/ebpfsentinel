@@ -253,3 +253,27 @@ fn the_generators_reach_known_and_absent() {
         }
     }
 }
+
+/// An extension running past the end the list declares: the agent reads its
+/// data only up to that end, so a server name beyond it is no server name.
+#[test]
+fn an_extension_past_the_list_end_is_cut_where_the_agent_cuts_it() {
+    let (_, sni) = sni_extension(b"api.example.com", None);
+    for declared_short_by in [0usize, 1, 5, 10, sni.len()] {
+        let mut ext = vec![0x00, 0x00];
+        ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&sni);
+        let mut hs = vec![0x03, 0x03];
+        hs.extend_from_slice(&[0x5a; 32]);
+        hs.extend_from_slice(&[0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+        hs.extend_from_slice(&((ext.len() - declared_short_by) as u16).to_be_bytes());
+        hs.extend_from_slice(&ext);
+        hs.extend_from_slice(&[0u8; 8]);
+        let mut out = vec![0x16, 0x03, 0x01, 0, 0, 0x01];
+        out.extend_from_slice(&(hs.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&hs);
+        let rec = (out.len() - 5) as u16;
+        out[3..5].copy_from_slice(&rec.to_be_bytes());
+        agrees(&out, out.len()).expect("reader and agent agree");
+    }
+}
