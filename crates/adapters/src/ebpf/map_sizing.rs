@@ -60,7 +60,10 @@ pub const SIZED_MAPS: &[(&str, &str)] = &[
     ("NAT_DNAT_REVERSE_V6", "nat.enabled"),
     ("NAT_SNAT_REVERSE", "nat.enabled"),
     ("NAT_SNAT_REVERSE_V6", "nat.enabled"),
-    ("REJECT_RATELIMIT", "firewall.rules[].action"),
+    (
+        "REJECT_RATELIMIT",
+        "firewall.rules[].action, l7.rules[].action",
+    ),
     ("SOCKET_IDENTITY", "attribution.max_sockets"),
     ("SOCKET_FLOW", "attribution.max_sockets"),
     ("LB_MAGLEV", "loadbalancer.max_maglev_services"),
@@ -151,10 +154,12 @@ impl MapSizing {
             IDLE_TABLE_ENTRIES
         };
         // The reject throttle is reached only through a rule that forges a
-        // refusal. A rule added through the API after the agent started lands
-        // in the table this plan created, which is the same rule every sized
-        // map already follows: a capacity applies at the next start.
-        let reject = if config.firewall.forges_a_refusal() {
+        // refusal: a firewall reject, or an L7 deny answered with a RST pair
+        // before the server. A rule added through the API after the agent
+        // started lands in the table this plan created, which is the same
+        // rule every sized map already follows: a capacity applies at the
+        // next start.
+        let reject = if config.firewall.forges_a_refusal() || config.l7.may_refuse_before_server() {
             REJECT_RATELIMIT_ENTRIES
         } else {
             IDLE_TABLE_ENTRIES
@@ -191,7 +196,7 @@ impl MapSizing {
                     "firewall.rules[].max_states" => limit_holds,
                     "nat.hairpin.enabled" => hairpin,
                     "nat.enabled" => nat_reverse,
-                    "firewall.rules[].action" => reject,
+                    "firewall.rules[].action, l7.rules[].action" => reject,
                     "attribution.max_sockets" => sockets,
                     "loadbalancer.max_maglev_services" => maglev,
                     "loadbalancer.max_backends" => lb_backends,
@@ -409,6 +414,18 @@ mod tests {
         assert_eq!(
             MapSizing::from_config(&config).get("REJECT_RATELIMIT"),
             Some(IDLE_TABLE_ENTRIES)
+        );
+    }
+
+    #[test]
+    fn an_l7_deny_rule_brings_the_throttle_back() {
+        let config = AgentConfig::from_yaml(
+            "agent:\n  interfaces: [eth0]\nl7:\n  enabled: true\n  ports: [80]\n  rules:\n    - id: r1\n      priority: 10\n      action: deny\n      protocol: http\n      path: /admin\n",
+        )
+        .expect("config with an L7 deny rule parses");
+        assert_eq!(
+            MapSizing::from_config(&config).get("REJECT_RATELIMIT"),
+            Some(REJECT_RATELIMIT_ENTRIES)
         );
     }
 

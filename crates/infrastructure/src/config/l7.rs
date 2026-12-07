@@ -1,6 +1,7 @@
 //! L7 (Layer 7) domain configuration structs and conversion logic.
 
 use domain::common::entity::RuleId;
+use domain::firewall::entity::FirewallAction;
 use domain::l7::domain_matcher::DomainMatcher;
 use domain::l7::entity::{L7Matcher, L7Rule};
 use serde::{Deserialize, Serialize};
@@ -254,6 +255,27 @@ pub struct L7RuleConfig {
     /// Destination port alias reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_port_alias: Option<String>,
+}
+
+impl L7Config {
+    /// Whether a rule of this section may refuse a request before the server
+    /// sees it: an enabled section with an enabled rule that denies. Such a
+    /// refusal answers with a RST pair, which draws on the same per-source
+    /// throttle as the firewall's forged refusals, so the table is sized for
+    /// it. Whether a given rule is judged on the first segment is the
+    /// compiler's business; a deny rule it leaves to the agent costs a table
+    /// sized for nothing, never a refusal answered unthrottled.
+    #[must_use]
+    pub fn may_refuse_before_server(&self) -> bool {
+        self.enabled
+            && self.rules.iter().any(|rule| {
+                rule.enabled
+                    && matches!(
+                        parse_action(&rule.action),
+                        Ok(FirewallAction::Deny | FirewallAction::Reject)
+                    )
+            })
+    }
 }
 
 impl L7RuleConfig {
@@ -533,6 +555,26 @@ host: "*.example.com"
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_an_enabled_deny_rule_may_refuse_before_the_server() {
+        let mut cfg = L7Config {
+            enabled: true,
+            rules: vec![valid_http_rule()],
+            ..L7Config::default()
+        };
+        assert!(cfg.may_refuse_before_server());
+        cfg.rules[0].action = "reject".to_string();
+        assert!(cfg.may_refuse_before_server());
+        cfg.rules[0].action = "allow".to_string();
+        assert!(!cfg.may_refuse_before_server());
+        cfg.rules[0].action = "deny".to_string();
+        cfg.rules[0].enabled = false;
+        assert!(!cfg.may_refuse_before_server());
+        cfg.rules[0].enabled = true;
+        cfg.enabled = false;
+        assert!(!cfg.may_refuse_before_server());
     }
 
     // ── validate() ───────────────────────────────────────────────────
