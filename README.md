@@ -51,7 +51,7 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | **Executables Allowed on the Network** | Only listed executables open internet sockets, decided in the kernel where the BPF LSM is on at boot (`ebpfsentinel-agent ebpf host-check` answers per host) |
 | **Kubernetes NetworkPolicy** | Standard `NetworkPolicy` enforced on the node's pods through cgroup hooks where the CNI leaves it unenforced (Flannel, kubenet), no CRD |
 | **Cluster IP at connect()** | An opted-in pod's connection to a Service address sent straight to a ready backend, without kube-proxy's NAT |
-| **L7 Filtering** | Protocol-aware rules on HTTP, TLS/SNI, gRPC, SMTP, FTP and SMB, matched on the traffic the agent inspects |
+| **L7 Filtering** | Protocol-aware rules on HTTP, TLS/SNI, gRPC, SMTP, FTP and SMB, matched on the traffic the agent inspects; a deny on an HTTP/1 method, path or host or on a TLS SNI is refused in the kernel before the server reads the request |
 | **L4 Load Balancer** | TCP, UDP and TLS passthrough with five algorithms: round-robin, weighted, ip-hash, least-conn and maglev |
 | **Traffic Shaping (QoS)** | Bandwidth limits with ECN marking, EDT pacing, delay and loss emulation, and an egress ceiling per cgroup |
 | **Rate Limiting** | Four algorithms, per-CPU and lock-free in the kernel, with per-country tiers and SYN cookie protection |
