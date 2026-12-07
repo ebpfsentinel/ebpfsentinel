@@ -183,8 +183,9 @@ _inactive_in_log() {
 # release decides what the kernel alone offers: every entry asked of the kernel
 # itself (its BTF, a program it loads, its security modules) is active exactly
 # when the running release is at or above the entry's `since`, and the BPF LSM
-# is on (the agent VM boots with lsm=bpf). Entries decided by an attach depend
-# on the configuration and the deployment and are left to the first test. The
+# is on (the agent VM boots with lsm=bpf). Entries decided by an attach, and
+# the ones the warden answers about its TPM, depend on the configuration and
+# the deployment and are left to the first test. The
 # kernel matrix (scripts/run-kernel-matrix.sh) runs this on every release of
 # kernels.toml; on a distribution kernel a backport makes `since` a hint only,
 # which is why the claim is the matrix's alone.
@@ -226,7 +227,7 @@ _inactive_in_log() {
     wrong="$(jq -r --argjson major "$major" --argjson minor "$minor" --argjson answer "$body" '
         ($answer.capabilities | map({(.id): .active}) | add) as $active
         | .capabilities[]
-        | select(.probe != "attach_status")
+        | select(.probe != "attach_status" and .probe != "warden_report")
         | (.since | split(".") | map(tonumber)) as $since
         | ($since <= [$major, $minor]) as $expected
         | select($active[.id] != $expected)
