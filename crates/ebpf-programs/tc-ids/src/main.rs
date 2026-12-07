@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+use core::ffi::c_void;
+
 use aya_ebpf::helpers::generated::{
     bpf_clone_redirect, bpf_get_socket_cookie, bpf_skb_cgroup_id, bpf_skb_load_bytes,
 };
@@ -10,7 +12,7 @@ use aya_ebpf::{
     btf_maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_prandom_u32, bpf_get_smp_processor_id,
-        bpf_ktime_get_boot_ns,
+        bpf_ktime_get_boot_ns, bpf_loop,
     },
     macros::{btf_map, classifier},
     programs::TcContext,
@@ -35,6 +37,11 @@ use ebpf_common::{
         IDS_WORKLOAD_SCOPE_MAX_ENTRIES, IdsCaptureKey, IdsPatternKey, IdsPatternValue,
         IdsSamplingConfig, IdsWorkloadScopeKey, L7_DENIED_FLOWS_MAX_ENTRIES, L7FlowKey,
         L7FlowVerdict, WORKLOAD_LINK_MAX_ENTRIES, is_mirror_copy,
+    },
+    l7edge::{
+        EDGE_BUF, EDGE_MAX_RULES, EDGE_STAT_COUNT, EDGE_STEPS, EDGE_VERDICT_UNREAD, EdgeFlow,
+        EdgeRule, EdgeWork, L7_EDGE_OPEN_MAX_ENTRIES, edge_finish, edge_start, edge_step,
+        reason_stat, scan_rule, verdict_stat, walk_finish, walk_start,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -194,6 +201,35 @@ static L7_DENIED_FLOWS: LruHashMap<
 /// rather than on the stack.
 #[btf_map]
 static L7_FLOW_SCRATCH: PerCpuArray<L7FlowKey, 1> = PerCpuArray::new();
+
+/// The L7 rules the kernel judges on the first segment of a connection, in
+/// the agent's priority order, first match deciding. Only the first
+/// `L7_EDGE_COUNT[0]` entries are read; the agent writes the rules before
+/// the count, so a reader never walks a half-written list past its end.
+#[btf_map]
+static L7_EDGE_RULES: Array<EdgeRule, { EDGE_MAX_RULES as usize }> = Array::new();
+
+/// Number of rules in `L7_EDGE_RULES`. Zero, the default, turns the reader off.
+#[btf_map]
+static L7_EDGE_COUNT: Array<u32, 1> = Array::new();
+
+/// What the reader decided, one slot per verdict and per unread reason
+/// (`ebpf_common::l7edge::EDGE_STAT_*`).
+#[btf_map]
+static L7_EDGE_STATS: PerCpuArray<u64, { EDGE_STAT_COUNT as usize }> = PerCpuArray::new();
+
+/// Handshakes waiting for their first data segment: the sequence number the
+/// client's first payload byte carries, keyed by the client-to-server tuple.
+/// Only a segment starting there is judged: a later one, a retransmission
+/// after the entry went, or data in the SYN itself, is left to the agent.
+#[btf_map]
+static L7_EDGE_OPEN: LruHashMap<L7FlowKey, u32, { L7_EDGE_OPEN_MAX_ENTRIES as usize }> =
+    LruHashMap::new();
+
+/// The reader's buffer, scan state and verdict: about 1.4 KiB, nowhere near
+/// the classifier's stack.
+#[btf_map]
+static L7_EDGE_WORK: PerCpuArray<EdgeWork, 1> = PerCpuArray::new();
 
 /// Whether either end of the conversation is a configured L7 service port.
 ///
@@ -632,6 +668,7 @@ fn process_ids_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
         }
         let tcp_data_off = (unsafe { (*tcphdr).doff() } as usize) * 4;
         let l7_offset = l4_offset + tcp_data_off;
+        l7_edge_judge(ctx, &flow, tcphdr, l7_offset);
         // bpf_skb_load_bytes handles fragmented packets natively
         // (via skb_header_pointer), so linearization via
         // bpf_skb_pull_data is unnecessary and wastes ~1µs on
@@ -699,6 +736,7 @@ fn process_ids_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
         }
         let tcp_data_off = (unsafe { (*tcphdr).doff() } as usize) * 4;
         let l7_offset = l4_offset + tcp_data_off;
+        l7_edge_judge(ctx, &flow, tcphdr, l7_offset);
         // bpf_skb_load_bytes handles fragments natively - no
         // linearization needed (see IPv4 path comment).
         emit_l7_event(ctx, &flow, l7_offset, tcp_seq(tcphdr));
@@ -988,6 +1026,202 @@ fn drop_refused_l7_flow(ctx: &TcContext, flow: &FlowMeta, rule_hash: u32) -> i32
 }
 
 // ptr_at, skip_ipv6_ext_headers imported from ebpf_helpers::tc
+
+// ── First-segment reader ────────────────────────────────────────────
+
+/// Fill the per-CPU flow key with this segment's tuple.
+#[inline(always)]
+fn fill_flow_key(flow: &FlowMeta) -> Option<*mut L7FlowKey> {
+    let key = L7_FLOW_SCRATCH.get_ptr_mut(0)?;
+    // SAFETY: the per-CPU slot belongs to this program for the length of
+    // this call; the classifier does not run re-entrantly on one CPU.
+    let k = unsafe { &mut *key };
+    k.src_addr = flow.src_addr;
+    k.dst_addr = flow.dst_addr;
+    k.src_port = flow.src_port;
+    k.dst_port = flow.dst_port;
+    k.ipv6 = u8::from((flow.flags & FLAG_IPV6) != 0);
+    k._padding = [0; 3];
+    Some(key)
+}
+
+#[inline(always)]
+fn edge_count(slot: u32) {
+    if let Some(counter) = L7_EDGE_STATS.get_ptr_mut(slot) {
+        // SAFETY: a per-CPU slot, written by this CPU only.
+        unsafe { *counter += 1 };
+    }
+}
+
+/// `bpf_loop` body: open the scan (iteration 0 only).
+#[inline(never)]
+unsafe extern "C" fn edge_open_cb(_index: u32, _ctx: *mut c_void) -> i64 {
+    if let Some(w) = L7_EDGE_WORK.get_ptr_mut(0) {
+        // SAFETY: this CPU's work slot, held for the length of the judgement.
+        edge_start(unsafe { &mut *w });
+    }
+    1
+}
+
+/// `bpf_loop` body: one step of the reader, 1 once it is done.
+#[inline(never)]
+unsafe extern "C" fn edge_read_cb(_index: u32, _ctx: *mut c_void) -> i64 {
+    match L7_EDGE_WORK.get_ptr_mut(0) {
+        // SAFETY: as above.
+        Some(w) => i64::from(edge_step(unsafe { &mut *w })),
+        None => 1,
+    }
+}
+
+/// `bpf_loop` body: close the scan and set the walk up (iteration 0 only).
+#[inline(never)]
+unsafe extern "C" fn edge_close_cb(_index: u32, _ctx: *mut c_void) -> i64 {
+    let count = L7_EDGE_COUNT.get(0).copied().unwrap_or(0);
+    if let Some(w) = L7_EDGE_WORK.get_ptr_mut(0) {
+        // SAFETY: as above.
+        let w = unsafe { &mut *w };
+        edge_finish(w);
+        if !walk_start(w, count) {
+            // Nothing to walk: mark the list as read to its end.
+            w.outcome.count = 0;
+        }
+    }
+    1
+}
+
+/// `bpf_loop` body: compare one rule, 1 once the walk is decided or done.
+#[inline(never)]
+unsafe extern "C" fn edge_rule_cb(index: u32, _ctx: *mut c_void) -> i64 {
+    // The compiler knows the function answers 0 or 1 and would hand its
+    // result back untested; the verifier knows only a global function's
+    // type, and wants a callback's answer proved to be 0 or 1.
+    i64::from(opaque_usize(l7_edge_rule(index) as usize) != 0)
+}
+
+/// Compare rule `index` against the fields read; 1 once the walk is decided
+/// or done. A global function, so the verifier walks its byte loops once
+/// rather than once for every state a caller arrives in.
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn l7_edge_rule(index: u32) -> u32 {
+    let Some(w) = L7_EDGE_WORK.get_ptr_mut(0) else {
+        return 1;
+    };
+    // SAFETY: this CPU's work slot, held for the length of the judgement.
+    let w = unsafe { &mut *w };
+    if index >= w.outcome.count {
+        return 1;
+    }
+    let Some(rule) = L7_EDGE_RULES.get(index) else {
+        return 1;
+    };
+    u32::from(scan_rule(rule, &w.fields, &w.flow, &mut w.outcome))
+}
+
+/// Read the segment loaded into the work slot and walk the rules over it.
+/// A global function for the same reason as `l7_edge_rule`: the packet
+/// paths reaching it share one verification.
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn l7_edge_eval(_unused: u32) -> u32 {
+    // SAFETY: the callbacks are this program's own functions; they find the
+    // work slot themselves and take no context.
+    unsafe {
+        let none = core::ptr::null_mut();
+        bpf_loop(1, edge_open_cb as *mut c_void, none, 0);
+        bpf_loop(EDGE_STEPS, edge_read_cb as *mut c_void, none, 0);
+        bpf_loop(1, edge_close_cb as *mut c_void, none, 0);
+        bpf_loop(EDGE_MAX_RULES, edge_rule_cb as *mut c_void, none, 0);
+    }
+    let Some(w) = L7_EDGE_WORK.get_ptr_mut(0) else {
+        return 0;
+    };
+    // SAFETY: as above.
+    let w = unsafe { &mut *w };
+    walk_finish(w);
+    if let Some(slot) = verdict_stat(w.outcome.verdict) {
+        edge_count(slot);
+    }
+    if w.outcome.verdict == EDGE_VERDICT_UNREAD
+        && let Some(slot) = reason_stat(w.outcome.reason)
+    {
+        edge_count(slot);
+    }
+    0
+}
+
+/// Judge the first data segment of a client-to-server connection against
+/// the rules the kernel holds, and count the answer.
+///
+/// Fail-open by construction: every path out of here lets the segment go on
+/// to the capture and the IDS below, as before; the verdict is only counted.
+#[inline(always)]
+fn l7_edge_judge(ctx: &TcContext, flow: &FlowMeta, tcphdr: *const TcpHdr, l7_offset: usize) {
+    let Some(count) = L7_EDGE_COUNT.get(0).copied() else {
+        return;
+    };
+    if count == 0 || trace::tc(ctx) {
+        return;
+    }
+    // The client speaks first in HTTP and TLS: judge what goes to the service.
+    // SAFETY: a lookup of a local key, the value is only tested.
+    if unsafe { L7_PORTS.get(&flow.dst_port) }.is_none() {
+        return;
+    }
+    let Some(key) = fill_flow_key(flow) else {
+        return;
+    };
+    // SAFETY: the key slot filled above.
+    let key = unsafe { &*key };
+    if opening_syn(tcphdr) {
+        let next = tcp_seq(tcphdr).wrapping_add(1);
+        let _ = L7_EDGE_OPEN.insert(key, &next, 0);
+        return;
+    }
+    let pkt_len = unsafe { skb_packet_size(raw_skb(ctx) as *mut _) }
+        .map_or(ctx.len() as usize, |total| total as usize);
+    let avail = pkt_len.saturating_sub(l7_offset);
+    if avail == 0 {
+        return;
+    }
+    // SAFETY: the value is copied out before the map is touched again.
+    let Some(expected) = (unsafe { L7_EDGE_OPEN.get(key) }).copied() else {
+        return;
+    };
+    let _ = L7_EDGE_OPEN.remove(key);
+    if tcp_seq(tcphdr) != expected {
+        return;
+    }
+    let Some(w) = L7_EDGE_WORK.get_ptr_mut(0) else {
+        return;
+    };
+    let to_load = if avail > EDGE_BUF { EDGE_BUF } else { avail };
+    let to_load = opaque_usize(to_load).clamp(1, EDGE_BUF);
+    // SAFETY: the destination is this CPU's work buffer, `EDGE_BUF` bytes.
+    let loaded = unsafe {
+        bpf_skb_load_bytes(
+            raw_skb(ctx) as *const _,
+            l7_offset as u32,
+            (*w).buf.as_mut_ptr() as *mut _,
+            to_load as u32,
+        )
+    };
+    if loaded < 0 {
+        return;
+    }
+    // SAFETY: this CPU's work slot.
+    unsafe {
+        (*w).scan.len = to_load as u32;
+        (*w).flow = EdgeFlow {
+            src_addr: flow.src_addr,
+            dst_addr: flow.dst_addr,
+            dst_port: flow.dst_port,
+            family: if (flow.flags & FLAG_IPV6) != 0 { 6 } else { 4 },
+            _pad: 0,
+        };
+    }
+    l7_edge_eval(0);
+}
 
 /// Emit the IDS event for a matched packet.
 ///

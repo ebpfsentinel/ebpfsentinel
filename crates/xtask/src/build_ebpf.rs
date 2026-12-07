@@ -88,6 +88,8 @@ const GLOBAL_FUNCTION_EXPORTS: &[&str] = &[
     "fw_scan_rules_v6",
     "fw_scan_shadow_v4",
     "fw_scan_shadow_v6",
+    "l7_edge_eval",
+    "l7_edge_rule",
 ];
 
 /// Build the `CARGO_ENCODED_RUSTFLAGS` value: base flags plus a
