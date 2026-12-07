@@ -81,6 +81,8 @@ data:
       enabled: false
     qos:
       enabled: false
+    telemetry:
+      enabled: true
     auto_response:
       enabled: false
     auto_capture:
@@ -147,7 +149,7 @@ spec:
         app.kubernetes.io/name: ebpfsentinel
         app.kubernetes.io/instance: ebpfsentinel
       annotations:
-        checksum/config: 0d0106b675875e5a45f1b72cfc6a3182f7e9c796d4ab1a4a70b0f2ec2c82002b
+        checksum/config: ecfd6311a27a46656b7a1ad2d818a94c2ca42cc66329106558b3b55796374e22
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"
     spec:
