@@ -52,6 +52,15 @@ pub const FLAG_VLAN: u8 = 0x02;
 /// Flag bit: DNS event captured over TCP (payload has 2-byte length prefix).
 pub const FLAG_TCP: u8 = 0x04;
 
+/// `action` of an L7 record: the segment was captured and goes on to the
+/// service, which is what every L7 record carried before the kernel could
+/// refuse one.
+pub const L7_ACTION_CAPTURED: u8 = 0;
+/// `action` of an L7 record: the kernel matched a deny rule on the first
+/// segment and answered with the RST pair, so the request never reached the
+/// server. The record carries the segment as it arrived, before the rewrite.
+pub const L7_ACTION_REFUSED_BEFORE_SERVER: u8 = 1;
+
 /// Returns `true` if the packet is IPv6.
 #[inline]
 pub const fn is_ipv6(flags: u8) -> bool {

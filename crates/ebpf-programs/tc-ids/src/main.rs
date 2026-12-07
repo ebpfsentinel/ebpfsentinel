@@ -4,11 +4,13 @@
 use core::ffi::c_void;
 
 use aya_ebpf::helpers::generated::{
-    bpf_clone_redirect, bpf_get_socket_cookie, bpf_skb_cgroup_id, bpf_skb_load_bytes,
+    bpf_clone_redirect, bpf_csum_diff, bpf_get_socket_cookie, bpf_l4_csum_replace,
+    bpf_skb_cgroup_id, bpf_skb_change_tail, bpf_skb_load_bytes, bpf_skb_store_bytes,
 };
 use aya_ebpf::{
     bindings::TC_ACT_OK,
     bindings::TC_ACT_SHOT,
+    bindings::{__sk_buff, BPF_F_INGRESS, BPF_F_RECOMPUTE_CSUM},
     btf_maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_prandom_u32, bpf_get_smp_processor_id,
@@ -19,9 +21,9 @@ use aya_ebpf::{
 };
 use ebpf_common::{
     event::{
-        EVENT_TYPE_IDS, EVENT_TYPE_L7, EVENT_TYPE_PACKET, FLAG_IPV6, L7Segment, MAX_L7_PAYLOAD,
-        MAX_L7_PORTS, MAX_PACKET_CAPTURE, PacketCapture, PacketEvent, SMALL_L7_PAYLOAD,
-        SMALL_PACKET_CAPTURE,
+        EVENT_TYPE_IDS, EVENT_TYPE_L7, EVENT_TYPE_PACKET, FLAG_IPV6, L7_ACTION_CAPTURED,
+        L7_ACTION_REFUSED_BEFORE_SERVER, L7Segment, MAX_L7_PAYLOAD, MAX_L7_PORTS,
+        MAX_PACKET_CAPTURE, PacketCapture, PacketEvent, SMALL_L7_PAYLOAD, SMALL_PACKET_CAPTURE,
     },
     firewall::{
         FW_EMPTY_IDS_CAPTURE_PORTS, FW_EMPTY_IDS_CAPTURE_PROTOS, FW_EMPTY_IDS_PATTERNS,
@@ -35,13 +37,14 @@ use ebpf_common::{
         IDS_METRIC_PACKETS_LOST, IDS_METRIC_PACKETS_TRUNCATED, IDS_METRIC_TOTAL_SEEN,
         IDS_MIRROR_COPY_MARK, IDS_SAMPLING_RANDOM, IDS_SCOPE_WORKLOAD,
         IDS_WORKLOAD_SCOPE_MAX_ENTRIES, IdsCaptureKey, IdsPatternKey, IdsPatternValue,
-        IdsSamplingConfig, IdsWorkloadScopeKey, L7_DENIED_FLOWS_MAX_ENTRIES, L7FlowKey,
-        L7FlowVerdict, WORKLOAD_LINK_MAX_ENTRIES, is_mirror_copy,
+        IdsSamplingConfig, IdsWorkloadScopeKey, L7_DENIED_FLOW_TTL_NS, L7_DENIED_FLOWS_MAX_ENTRIES,
+        L7FlowKey, L7FlowVerdict, WORKLOAD_LINK_MAX_ENTRIES, is_mirror_copy,
     },
     l7edge::{
-        EDGE_BUF, EDGE_MAX_RULES, EDGE_STAT_COUNT, EDGE_STEPS, EDGE_VERDICT_UNREAD, EdgeFlow,
-        EdgeRule, EdgeWork, L7_EDGE_OPEN_MAX_ENTRIES, edge_finish, edge_start, edge_step,
-        reason_stat, scan_rule, verdict_stat, walk_finish, walk_start,
+        EDGE_BUF, EDGE_MAX_RULES, EDGE_STAT_COUNT, EDGE_STAT_RST_RATE_LIMITED, EDGE_STEPS,
+        EDGE_VERDICT_REFUSED, EDGE_VERDICT_UNREAD, EdgeFlow, EdgeRule, EdgeWork,
+        L7_EDGE_OPEN_MAX_ENTRIES, edge_finish, edge_start, edge_step, reason_stat, scan_rule,
+        verdict_stat, walk_finish, walk_start,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -52,6 +55,7 @@ use ebpf_helpers::net::{
 };
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
+use ebpf_helpers::reject::{REJECT_RATELIMIT_ENTRIES, RejectBucket, reject_allowed, reject_key};
 use ebpf_helpers::ringbuf::{avail_data, submit_flags};
 use ebpf_helpers::tc::{ptr_at, skip_ipv6_ext_headers};
 use ebpf_helpers::trace::{self, reason, stage};
@@ -230,6 +234,47 @@ static L7_EDGE_OPEN: LruHashMap<L7FlowKey, u32, { L7_EDGE_OPEN_MAX_ENTRIES as us
 /// the classifier's stack.
 #[btf_map]
 static L7_EDGE_WORK: PerCpuArray<EdgeWork, 1> = PerCpuArray::new();
+
+/// The per-source throttle on forged refusals, the table `xdp-firewall-reject`
+/// spends from: both programs load from the same pin path, so a source
+/// refused at L4 and at L7 draws on one bucket.
+#[btf_map]
+static REJECT_RATELIMIT: LruHashMap<u32, RejectBucket, REJECT_RATELIMIT_ENTRIES> =
+    LruHashMap::new();
+
+/// Room for the headers of the RST pair, and what the steps of the refusal
+/// hand each other, out of the classifier's frame.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RefuseWork {
+    /// The IP header as written: 20 bytes for IPv4, 40 for IPv6.
+    ip: [u8; 40],
+    /// The TCP header as written, without options.
+    tcp: [u8; 20],
+    /// The checksum field as found, then as the probe left it.
+    check: [u8; 4],
+    /// The pseudo-header the TCP checksum covers.
+    pseudo: [u8; 40],
+    /// Destination then source hardware address.
+    mac: [u8; 12],
+    /// The segment's endpoints, as the denied-flow table keys them.
+    flow: L7FlowKey,
+    l3: u32,
+    l4: u32,
+    payload_len: u32,
+    rule_hash: u32,
+    verdict: L7FlowVerdict,
+    /// Sequence and acknowledgement numbers of the refused segment.
+    client_seq: u32,
+    client_ack: u32,
+    /// The pseudo-header sum, the same for both answers.
+    pseudo_sum: u32,
+    /// Non-zero when the device still has to fill the checksum in.
+    offloaded: u32,
+}
+
+#[btf_map]
+static L7_REFUSE_WORK: PerCpuArray<RefuseWork, 1> = PerCpuArray::new();
 
 /// Whether either end of the conversation is a configured L7 service port.
 ///
@@ -608,6 +653,8 @@ struct FlowMeta {
     dst_port: u16,
     flags: u8,
     vlan_id: u16,
+    /// `action` of the L7 record this segment raises.
+    l7_action: u8,
 }
 
 /// IPv4 IDS processing path.
@@ -649,13 +696,14 @@ fn process_ids_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
         _ => (0u16, 0u16),
     };
 
-    let flow = FlowMeta {
+    let mut flow = FlowMeta {
         src_addr: [src_ip, 0, 0, 0],
         dst_addr: [dst_ip, 0, 0, 0],
         src_port,
         dst_port,
         flags,
         vlan_id,
+        l7_action: L7_ACTION_CAPTURED,
     };
 
     // L7 payload capture (independent of IDS patterns).
@@ -668,12 +716,25 @@ fn process_ids_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
         }
         let tcp_data_off = (unsafe { (*tcphdr).doff() } as usize) * 4;
         let l7_offset = l4_offset + tcp_data_off;
-        l7_edge_judge(ctx, &flow, tcphdr, l7_offset);
+        let refused = l7_edge_judge(ctx, &flow, tcphdr, l7_offset);
+        if refused.is_some() {
+            flow.l7_action = L7_ACTION_REFUSED_BEFORE_SERVER;
+        }
         // bpf_skb_load_bytes handles fragmented packets natively
         // (via skb_header_pointer), so linearization via
         // bpf_skb_pull_data is unnecessary and wastes ~1µs on
         // large packets. Removed in favour of direct load.
         emit_l7_event(ctx, &flow, l7_offset, tcp_seq(tcphdr));
+        if let Some((rule_hash, payload_len)) = refused {
+            return Ok(l7_edge_refuse_from(
+                ctx,
+                &flow,
+                l3_offset,
+                l4_offset,
+                payload_len,
+                rule_hash,
+            ));
+        }
     }
 
     if packet_captured(gates, protocol_number, src_port, dst_port) {
@@ -717,13 +778,14 @@ fn process_ids_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
         (0u16, 0u16)
     };
 
-    let flow = FlowMeta {
+    let mut flow = FlowMeta {
         src_addr,
         dst_addr,
         src_port,
         dst_port,
         flags,
         vlan_id,
+        l7_action: L7_ACTION_CAPTURED,
     };
 
     // L7 payload capture for IPv6 TCP.
@@ -736,10 +798,23 @@ fn process_ids_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
         }
         let tcp_data_off = (unsafe { (*tcphdr).doff() } as usize) * 4;
         let l7_offset = l4_offset + tcp_data_off;
-        l7_edge_judge(ctx, &flow, tcphdr, l7_offset);
+        let refused = l7_edge_judge(ctx, &flow, tcphdr, l7_offset);
+        if refused.is_some() {
+            flow.l7_action = L7_ACTION_REFUSED_BEFORE_SERVER;
+        }
         // bpf_skb_load_bytes handles fragments natively - no
         // linearization needed (see IPv4 path comment).
         emit_l7_event(ctx, &flow, l7_offset, tcp_seq(tcphdr));
+        if let Some((rule_hash, payload_len)) = refused {
+            return Ok(l7_edge_refuse_from(
+                ctx,
+                &flow,
+                l3_offset,
+                l4_offset,
+                payload_len,
+                rule_hash,
+            ));
+        }
     }
 
     if packet_captured(gates, next_hdr, src_port, dst_port) {
@@ -1025,6 +1100,368 @@ fn drop_refused_l7_flow(ctx: &TcContext, flow: &FlowMeta, rule_hash: u32) -> i32
     TC_ACT_SHOT
 }
 
+// ── Refusal before the server ───────────────────────────────────────
+
+/// TCP flags of the RST the client receives, and of the one the server does.
+const TCP_RST_ACK: u8 = 0x14;
+const TCP_RST: u8 = 0x04;
+/// Data offset byte of a 20-byte TCP header.
+const TCP_DOFF_5: u8 = 0x50;
+const TCP_HDR: u32 = 20;
+const IPV4_HDR: u32 = 20;
+const ETH_ADDRS: u32 = 12;
+/// Which answer `l7_edge_answer` writes.
+const TO_CLIENT: u32 = 0;
+const TO_SERVER: u32 = 1;
+
+/// Refuse the request the first segment carries: the client receives a RST
+/// that answers its segment, the server receives one in its place, and the
+/// connection is refused for whatever else either side sends on it.
+///
+/// The segment itself becomes both answers. Cut to its TCP header, it is
+/// turned around and cloned back the way it came with the mirror mark, which
+/// every classifier of this chain lets pass; then turned again and let go on
+/// towards the server. Every checksum is written whole: the pseudo-header and
+/// the 20-byte header are all a RST covers, so no byte the cut took away has
+/// to be accounted for. A segment whose checksum the device still has to fill
+/// in (an offloaded send, a coalesced receive) keeps that arrangement and
+/// carries the pseudo-header sum only, which is what the device adds to.
+///
+/// Past the per-source bucket, or when the segment cannot be turned (IPv4
+/// options, IPv6 extension headers, a helper refusing), the segment is shot:
+/// the refusal holds and only the answer is missing.
+///
+/// The work is three functions called one after the other, never one from
+/// another: the verifier adds the frames of a call chain together, and the
+/// classifier leaves too little of the 512 bytes for one function doing it
+/// all.
+#[inline(always)]
+fn l7_edge_refuse_from(
+    ctx: &TcContext,
+    flow: &FlowMeta,
+    l3_offset: usize,
+    l4_offset: usize,
+    payload_len: u32,
+    rule_hash: u32,
+) -> i32 {
+    let Some(w) = L7_REFUSE_WORK.get_ptr_mut(0) else {
+        return TC_ACT_SHOT;
+    };
+    // SAFETY: this CPU's refusal slot; the classifier does not run
+    // re-entrantly on one CPU.
+    unsafe {
+        (*w).flow = L7FlowKey {
+            src_addr: flow.src_addr,
+            dst_addr: flow.dst_addr,
+            src_port: flow.src_port,
+            dst_port: flow.dst_port,
+            ipv6: u8::from((flow.flags & FLAG_IPV6) != 0),
+            _padding: [0; 3],
+        };
+        (*w).l3 = l3_offset as u32;
+        (*w).l4 = l4_offset as u32;
+        (*w).payload_len = payload_len;
+        (*w).rule_hash = rule_hash;
+    }
+    let skb = raw_skb(ctx) as *mut __sk_buff;
+    if l7_edge_refuse(skb) != 0
+        || l7_edge_answer(skb, TO_CLIENT) != 0
+        || l7_edge_answer(skb, TO_SERVER) != 0
+    {
+        return TC_ACT_SHOT;
+    }
+    TC_ACT_OK
+}
+
+#[inline(always)]
+fn helper_ok(ret: i64) -> Result<(), ()> {
+    if ret < 0 { Err(()) } else { Ok(()) }
+}
+
+#[inline(always)]
+fn step(result: Result<(), ()>) -> i32 {
+    if result.is_ok() { 0 } else { -1 }
+}
+
+/// Fold a 32-bit one's complement sum to 16 bits.
+#[inline(always)]
+fn csum_fold(sum: u32) -> u16 {
+    let sum = (sum & 0xffff) + (sum >> 16);
+    ((sum & 0xffff) + (sum >> 16)) as u16
+}
+
+/// One's complement sum of `len` bytes at `at`, added to `seed`.
+#[inline(always)]
+fn csum_of(at: *mut u8, len: u32, seed: u32) -> u32 {
+    // SAFETY: `at` points into this CPU's refusal work slot and `len` bytes
+    // of it are in bounds; the helper reads them and writes nothing.
+    unsafe { bpf_csum_diff(core::ptr::null_mut(), 0, at.cast(), len, seed) as u32 }
+}
+
+#[inline(always)]
+fn refuse_work() -> Option<&'static mut RefuseWork> {
+    // SAFETY: this CPU's refusal slot, filled by the classifier just before
+    // and held by it until the refusal is over.
+    L7_REFUSE_WORK.get_ptr_mut(0).map(|w| unsafe { &mut *w })
+}
+
+/// Record the refusal, spend the source's token, and cut the segment to the
+/// headers both answers are made of. Zero when the answers may be written.
+///
+/// A global function, verified once for both families.
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn l7_edge_refuse(skb: *mut __sk_buff) -> i32 {
+    let Some(w) = refuse_work() else {
+        return -1;
+    };
+    deny_both_directions(w);
+    if !reject_allowed(&REJECT_RATELIMIT, reject_key(&w.flow.src_addr), false) {
+        edge_count(EDGE_STAT_RST_RATE_LIMITED);
+        return -1;
+    }
+    step(cut_segment(skb, w))
+}
+
+/// Record the refusal against both directions of the connection, so its
+/// retransmissions and whatever the server would still send are shot.
+#[inline(always)]
+fn deny_both_directions(w: &mut RefuseWork) {
+    // SAFETY: a helper with no argument and no side effect.
+    w.verdict.expires_boot_ns = unsafe { bpf_ktime_get_boot_ns() } + L7_DENIED_FLOW_TTL_NS;
+    w.verdict.rule_hash = w.rule_hash;
+    w.verdict._padding = 0;
+    let _ = L7_DENIED_FLOWS.insert(&w.flow, &w.verdict, 0);
+    core::mem::swap(&mut w.flow.src_addr, &mut w.flow.dst_addr);
+    core::mem::swap(&mut w.flow.src_port, &mut w.flow.dst_port);
+    let _ = L7_DENIED_FLOWS.insert(&w.flow, &w.verdict, 0);
+    core::mem::swap(&mut w.flow.src_addr, &mut w.flow.dst_addr);
+    core::mem::swap(&mut w.flow.src_port, &mut w.flow.dst_port);
+}
+
+/// Read the headers, learn who fills the checksum in, cut the payload away
+/// and prepare the IP header and pseudo-header both answers share.
+#[inline(always)]
+fn cut_segment(skb: *mut __sk_buff, w: &mut RefuseWork) -> Result<(), ()> {
+    let (l3, l4) = (w.l3, w.l4);
+    let ipv6 = w.flow.ipv6 != 0;
+    let ip_len = if ipv6 { IPV6_HDR_LEN as u32 } else { IPV4_HDR };
+    // A header the turn would have to rewrite beyond its fixed part (IPv4
+    // options, IPv6 extension headers) is not answered.
+    if l4 != l3 + ip_len {
+        return Err(());
+    }
+    let check_at = l4 + 16;
+    // SAFETY (every helper below): `skb` is this program's own context and
+    // every pointer is into the refusal slot, in bounds for its length.
+    unsafe {
+        helper_ok(bpf_skb_load_bytes(
+            skb.cast(),
+            l3,
+            w.ip.as_mut_ptr().cast(),
+            ip_len,
+        ))?;
+        helper_ok(bpf_skb_load_bytes(
+            skb.cast(),
+            l4,
+            w.tcp.as_mut_ptr().cast(),
+            TCP_HDR,
+        ))?;
+        if l3 >= ETH_ADDRS + 2 {
+            helper_ok(bpf_skb_load_bytes(
+                skb.cast(),
+                0,
+                w.mac.as_mut_ptr().cast(),
+                ETH_ADDRS,
+            ))?;
+        }
+        // Whether the device still has to fill the checksum in. A one's
+        // complement adjustment of the field reaches it unless the segment
+        // is left to the device, which then sums the bytes itself; the field
+        // is put back as it was either way.
+        w.check[0] = w.tcp[16];
+        w.check[1] = w.tcp[17];
+        helper_ok(bpf_l4_csum_replace(skb, check_at, 0, 1, 0))?;
+        helper_ok(bpf_skb_load_bytes(
+            skb.cast(),
+            check_at,
+            w.check.as_mut_ptr().add(2).cast(),
+            2,
+        ))?;
+        w.offloaded = u32::from(w.check[0] == w.check[2] && w.check[1] == w.check[3]);
+        if w.offloaded == 0 {
+            helper_ok(bpf_skb_store_bytes(
+                skb,
+                check_at,
+                w.check.as_ptr().cast(),
+                2,
+                0,
+            ))?;
+        }
+        helper_ok(bpf_skb_change_tail(skb, l4 + TCP_HDR, 0))?;
+    }
+    w.client_seq = u32::from_be_bytes([w.tcp[4], w.tcp[5], w.tcp[6], w.tcp[7]]);
+    w.client_ack = u32::from_be_bytes([w.tcp[8], w.tcp[9], w.tcp[10], w.tcp[11]]);
+
+    // The IP header as both answers carry it, less the addresses' order.
+    let pseudo_len = if ipv6 {
+        w.ip[4..6].copy_from_slice(&(TCP_HDR as u16).to_be_bytes());
+        w.pseudo[..32].copy_from_slice(&w.ip[8..40]);
+        w.pseudo[32..36].copy_from_slice(&TCP_HDR.to_be_bytes());
+        w.pseudo[36] = 0;
+        w.pseudo[37] = 0;
+        w.pseudo[38] = 0;
+        w.pseudo[39] = PROTO_TCP;
+        40
+    } else {
+        w.ip[2..4].copy_from_slice(&((IPV4_HDR + TCP_HDR) as u16).to_be_bytes());
+        w.ip[10] = 0;
+        w.ip[11] = 0;
+        let check = !csum_fold(csum_of(w.ip.as_mut_ptr(), IPV4_HDR, 0));
+        w.ip[10..12].copy_from_slice(&check.to_ne_bytes());
+        w.pseudo[..8].copy_from_slice(&w.ip[12..20]);
+        w.pseudo[8] = 0;
+        w.pseudo[9] = PROTO_TCP;
+        w.pseudo[10..12].copy_from_slice(&(TCP_HDR as u16).to_be_bytes());
+        12
+    };
+    // The pseudo-header sum does not depend on the addresses' order, so it
+    // serves both answers.
+    w.pseudo_sum = csum_of(w.pseudo.as_mut_ptr(), pseudo_len, 0);
+    Ok(())
+}
+
+/// Write one of the two RSTs into the segment, from the headers the cut
+/// prepared. The client's is turned around and cloned back the way the
+/// segment came; the server's, turned again, is the segment going on.
+///
+/// A global function, verified once for both answers and both families.
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn l7_edge_answer(skb: *mut __sk_buff, to: u32) -> i32 {
+    let Some(w) = refuse_work() else {
+        return -1;
+    };
+    swap_endpoints(w);
+    if to == TO_SERVER {
+        // The segment's own sequence number, the next the server expects, so
+        // the connection closes there too.
+        write_rst(w, w.client_seq, 0, TCP_RST);
+        return step(store_headers(skb, w));
+    }
+    // The client's acknowledgement, and the segment it answers acknowledged.
+    write_rst(
+        w,
+        w.client_ack,
+        w.client_seq.wrapping_add(w.payload_len),
+        TCP_RST_ACK,
+    );
+    if store_headers(skb, w).is_err() {
+        return -1;
+    }
+    // SAFETY: `mark`, `ifindex` and `ingress_ifindex` are fields of this
+    // program's own `__sk_buff`; the mark is put back once the clone is out.
+    unsafe {
+        let mark = (*skb).mark;
+        (*skb).mark = IDS_MIRROR_COPY_MARK;
+        // On the receiving side the RST leaves by the device the segment came
+        // in by; on the sending side it is handed back to this host's stack.
+        let ifindex = (*skb).ifindex;
+        let flags = if (*skb).ingress_ifindex == ifindex {
+            0
+        } else {
+            u64::from(BPF_F_INGRESS)
+        };
+        let sent = bpf_clone_redirect(skb, ifindex, flags);
+        (*skb).mark = mark;
+        step(helper_ok(sent))
+    }
+}
+
+/// Turn the addresses, the ports and the hardware addresses around.
+#[inline(always)]
+fn swap_endpoints(w: &mut RefuseWork) {
+    if w.flow.ipv6 != 0 {
+        swap_run::<8, 24, 16, 40>(&mut w.ip);
+    } else {
+        swap_run::<12, 16, 4, 40>(&mut w.ip);
+    }
+    swap_run::<0, 2, 2, 20>(&mut w.tcp);
+    swap_run::<0, 6, 6, 12>(&mut w.mac);
+}
+
+/// Swap the `LEN` bytes at `A` with those at `B`, at offsets the compiler
+/// can see, so no bound is left to check at run time.
+#[inline(always)]
+fn swap_run<const A: usize, const B: usize, const LEN: usize, const N: usize>(bytes: &mut [u8; N]) {
+    let mut i = 0;
+    while i < LEN {
+        let t = bytes[A + i];
+        bytes[A + i] = bytes[B + i];
+        bytes[B + i] = t;
+        i += 1;
+    }
+}
+
+/// Fill the TCP header of a RST and its checksum.
+#[inline(always)]
+fn write_rst(w: &mut RefuseWork, seq: u32, ack: u32, flags: u8) {
+    w.tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    w.tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    w.tcp[12] = TCP_DOFF_5;
+    w.tcp[13] = flags;
+    w.tcp[16] = 0;
+    w.tcp[17] = 0;
+    w.tcp[18] = 0;
+    w.tcp[19] = 0;
+    let check = if w.offloaded != 0 {
+        // The device adds the header to what the field holds.
+        csum_fold(w.pseudo_sum)
+    } else {
+        !csum_fold(csum_of(w.tcp.as_mut_ptr(), TCP_HDR, w.pseudo_sum))
+    };
+    w.tcp[16..18].copy_from_slice(&check.to_ne_bytes());
+}
+
+/// Write the turned headers into the segment. A receive checksum the device
+/// computed over the whole packet follows every byte that changes.
+#[inline(always)]
+fn store_headers(skb: *mut __sk_buff, w: &RefuseWork) -> Result<(), ()> {
+    let recompute = u64::from(BPF_F_RECOMPUTE_CSUM);
+    let ip_len = if w.flow.ipv6 != 0 {
+        IPV6_HDR_LEN as u32
+    } else {
+        IPV4_HDR
+    };
+    // SAFETY: `skb` is this program's own context and every source is in
+    // the refusal slot, in bounds for its length.
+    unsafe {
+        if w.l3 >= ETH_ADDRS + 2 {
+            helper_ok(bpf_skb_store_bytes(
+                skb,
+                0,
+                w.mac.as_ptr().cast(),
+                ETH_ADDRS,
+                0,
+            ))?;
+        }
+        helper_ok(bpf_skb_store_bytes(
+            skb,
+            w.l3,
+            w.ip.as_ptr().cast(),
+            ip_len,
+            recompute,
+        ))?;
+        helper_ok(bpf_skb_store_bytes(
+            skb,
+            w.l4,
+            w.tcp.as_ptr().cast(),
+            TCP_HDR,
+            recompute,
+        ))
+    }
+}
+
 // ptr_at, skip_ipv6_ext_headers imported from ebpf_helpers::tc
 
 // ── First-segment reader ────────────────────────────────────────────
@@ -1153,48 +1590,45 @@ extern "C" fn l7_edge_eval(_unused: u32) -> u32 {
 /// Judge the first data segment of a client-to-server connection against
 /// the rules the kernel holds, and count the answer.
 ///
-/// Fail-open by construction: every path out of here lets the segment go on
-/// to the capture and the IDS below, as before; the verdict is only counted.
+/// Fail-open by construction: a segment the reader could not read, or that
+/// no deny rule matched, goes on to the capture and the IDS below as before.
+/// A deny answers with the rule hash and the segment's payload length, for
+/// the caller to refuse it.
 #[inline(always)]
-fn l7_edge_judge(ctx: &TcContext, flow: &FlowMeta, tcphdr: *const TcpHdr, l7_offset: usize) {
-    let Some(count) = L7_EDGE_COUNT.get(0).copied() else {
-        return;
-    };
+fn l7_edge_judge(
+    ctx: &TcContext,
+    flow: &FlowMeta,
+    tcphdr: *const TcpHdr,
+    l7_offset: usize,
+) -> Option<(u32, u32)> {
+    let count = L7_EDGE_COUNT.get(0).copied()?;
     if count == 0 || trace::tc(ctx) {
-        return;
+        return None;
     }
     // The client speaks first in HTTP and TLS: judge what goes to the service.
     // SAFETY: a lookup of a local key, the value is only tested.
-    if unsafe { L7_PORTS.get(&flow.dst_port) }.is_none() {
-        return;
-    }
-    let Some(key) = fill_flow_key(flow) else {
-        return;
-    };
+    unsafe { L7_PORTS.get(&flow.dst_port) }?;
+    let key = fill_flow_key(flow)?;
     // SAFETY: the key slot filled above.
     let key = unsafe { &*key };
     if opening_syn(tcphdr) {
         let next = tcp_seq(tcphdr).wrapping_add(1);
         let _ = L7_EDGE_OPEN.insert(key, &next, 0);
-        return;
+        return None;
     }
     let pkt_len = unsafe { skb_packet_size(raw_skb(ctx) as *mut _) }
         .map_or(ctx.len() as usize, |total| total as usize);
     let avail = pkt_len.saturating_sub(l7_offset);
     if avail == 0 {
-        return;
+        return None;
     }
     // SAFETY: the value is copied out before the map is touched again.
-    let Some(expected) = (unsafe { L7_EDGE_OPEN.get(key) }).copied() else {
-        return;
-    };
+    let expected = (unsafe { L7_EDGE_OPEN.get(key) }).copied()?;
     let _ = L7_EDGE_OPEN.remove(key);
     if tcp_seq(tcphdr) != expected {
-        return;
+        return None;
     }
-    let Some(w) = L7_EDGE_WORK.get_ptr_mut(0) else {
-        return;
-    };
+    let w = L7_EDGE_WORK.get_ptr_mut(0)?;
     let to_load = if avail > EDGE_BUF { EDGE_BUF } else { avail };
     let to_load = opaque_usize(to_load).clamp(1, EDGE_BUF);
     // SAFETY: the destination is this CPU's work buffer, `EDGE_BUF` bytes.
@@ -1207,7 +1641,7 @@ fn l7_edge_judge(ctx: &TcContext, flow: &FlowMeta, tcphdr: *const TcpHdr, l7_off
         )
     };
     if loaded < 0 {
-        return;
+        return None;
     }
     // SAFETY: this CPU's work slot.
     unsafe {
@@ -1221,6 +1655,9 @@ fn l7_edge_judge(ctx: &TcContext, flow: &FlowMeta, tcphdr: *const TcpHdr, l7_off
         };
     }
     l7_edge_eval(0);
+    // SAFETY: this CPU's work slot, written by the evaluation above.
+    let outcome = unsafe { (*w).outcome };
+    (outcome.verdict == EDGE_VERDICT_REFUSED).then_some((outcome.rule_hash, avail as u32))
 }
 
 /// Emit the IDS event for a matched packet.
@@ -1563,7 +2000,7 @@ unsafe fn fill_l7_header(
         header.dst_port = dst_port;
         header.protocol = PROTO_TCP;
         header.event_type = EVENT_TYPE_L7;
-        header.action = 0;
+        header.action = flow.l7_action;
         header.flags = flags;
         header.rule_id = payload_len;
         header.vlan_id = vlan_id;

@@ -23,11 +23,12 @@ use adapters::ebpf::prog_test_run::{
 use aya::maps::lpm_trie::Key;
 use aya::maps::{Array, HashMap, LpmTrie, MapData, PerCpuArray};
 use ebpf_common::config_flags::ConfigFlags;
+use ebpf_common::ids::{L7FlowKey, L7FlowVerdict};
 use ebpf_common::l7edge::{
     EDGE_ACTION_ALLOW, EDGE_ACTION_DENY, EDGE_PROTO_HTTP, EDGE_PROTO_TLS, EDGE_STAT_ALLOWED,
-    EDGE_STAT_COUNT, EDGE_STAT_REFUSED, EDGE_STAT_UNMATCHED, EDGE_STAT_UNREAD,
-    EDGE_STAT_UNREAD_BASE, EDGE_VERDICT_UNREAD, EdgeFlow, EdgeRule, EdgeWork, HOST_ANY, HOST_EXACT,
-    HOST_SUFFIX, UNREAD_SEGMENTED, judge, reason_stat, verdict_stat,
+    EDGE_STAT_COUNT, EDGE_STAT_REFUSED, EDGE_STAT_RST_RATE_LIMITED, EDGE_STAT_UNMATCHED,
+    EDGE_STAT_UNREAD, EDGE_STAT_UNREAD_BASE, EDGE_VERDICT_UNREAD, EdgeFlow, EdgeRule, EdgeWork,
+    HOST_ANY, HOST_EXACT, HOST_SUFFIX, UNREAD_SEGMENTED, judge, reason_stat, verdict_stat,
 };
 use ebpf_common::threatintel::{
     THREATINTEL_ACTION_DROP, THREATINTEL_SLOT_A, THREATINTEL_SLOT_B, ThreatIntelKey,
@@ -785,9 +786,11 @@ fn edge_counts(loaded: &mut EbpfLoader, packets: &[Vec<u8>]) -> Option<Vec<u64>>
         .expect("tc_ids entry program");
     for packet in packets {
         match prog_test_run::run(borrow(&fd), packet, 1) {
+            // A refused request goes on as the server's RST; whatever
+            // follows on its connection is shot.
             Ok(outcome) => assert!(
-                outcome.retval == TC_ACT_OK || outcome.retval == u32::MAX,
-                "the reader only counts for now; got {}",
+                [TC_ACT_OK, TC_ACT_SHOT, u32::MAX].contains(&outcome.retval),
+                "tc_ids returned {}",
                 outcome.retval
             ),
             Err(e) => {
@@ -1050,4 +1053,294 @@ fn a_cut_request_line_is_counted_unread_and_passes() {
         1,
         "{counts:?}"
     );
+}
+
+/// What came back from refusing a request: the segment as the program let
+/// it go, and the frames the loopback device saw meanwhile.
+struct Refusal {
+    retval: u32,
+    to_server: Vec<u8>,
+    seen_on_lo: Vec<Vec<u8>>,
+}
+
+/// A packet socket on the loopback device, where a test run's clone lands.
+/// `None` without the privilege to open one.
+fn loopback_tap() -> Option<OwnedFd> {
+    let all = i32::from(u16::try_from(libc::ETH_P_ALL).expect("fits").to_be());
+    // SAFETY: plain socket creation; the descriptor is owned below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            all,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: a descriptor just returned by `socket` and owned by nobody else.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `sockaddr_ll` is plain data; zero is a valid value for it.
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = u16::try_from(libc::AF_PACKET).expect("fits");
+    addr.sll_protocol = u16::try_from(all).expect("fits");
+    addr.sll_ifindex = 1;
+    // SAFETY: `addr` is a valid `sockaddr_ll` of the length given.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            std::ptr::from_ref(&addr).cast(),
+            u32::try_from(std::mem::size_of::<libc::sockaddr_ll>()).expect("fits"),
+        )
+    };
+    (bound == 0).then_some(owned)
+}
+
+/// Every frame waiting on the tap.
+fn drain(tap: &OwnedFd) -> Vec<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    let mut frames = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        // SAFETY: `buf` is writable for its whole length.
+        let n = unsafe { libc::recv(tap.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        let Ok(n) = usize::try_from(n) else {
+            return frames;
+        };
+        frames.push(buf[..n].to_vec());
+    }
+}
+
+/// Run the handshake and `payload` through `tc_ids` under `rules`, with
+/// `bucket` written for the client's source first when given.
+fn refuse(
+    v6: bool,
+    payload: &[u8],
+    rules: &[EdgeRule],
+    bucket: Option<[u64; 2]>,
+) -> Option<(EbpfLoader, Refusal)> {
+    let mut loaded = edge_loaded(rules)?;
+    if let Some(bucket) = bucket {
+        let mut buckets: HashMap<&mut MapData, u32, [u64; 2]> = HashMap::try_from(
+            loaded
+                .ebpf_mut()
+                .map_mut("REJECT_RATELIMIT")
+                .expect("REJECT_RATELIMIT"),
+        )
+        .expect("typed");
+        let key: u32 = if v6 { 0xfd00_0000 ^ 1 } else { 0x0a00_0001 };
+        buckets.insert(&key, &bucket, 0).expect("bucket write");
+    }
+    let Some(tap) = loopback_tap() else {
+        eprintln!("skipped: no packet socket here");
+        return None;
+    };
+    let fd = loaded
+        .program_fd_owned("tc_ids")
+        .expect("tc_ids entry program");
+    let packets = opening(v6, 80, payload);
+    let mut last = None;
+    for packet in &packets {
+        match prog_test_run::run(borrow(&fd), packet, 1) {
+            Ok(outcome) => last = Some(outcome),
+            Err(e) => {
+                assert!(e.is_unavailable(), "tc_ids could not be run: {e}");
+                eprintln!("skipped: {e}");
+                return None;
+            }
+        }
+    }
+    let last = last.expect("two segments ran");
+    let refusal = Refusal {
+        retval: last.retval,
+        to_server: last.data_out,
+        seen_on_lo: drain(&tap),
+    };
+    Some((loaded, refusal))
+}
+
+/// One's complement sum of `bytes` as 16-bit words.
+fn ones_sum(bytes: &[u8], mut sum: u32) -> u32 {
+    for pair in bytes.chunks(2) {
+        let hi = u32::from(pair[0]) << 8;
+        sum += hi | pair.get(1).map_or(0, |b| u32::from(*b));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum
+}
+
+/// A RST as the wire carries it: its endpoints, sequence numbers and flags,
+/// once both checksums have been checked.
+#[derive(Debug, PartialEq, Eq)]
+struct Rst {
+    src_mac: [u8; 6],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+}
+
+/// Parse `frame` as an Ethernet frame carrying a bare TCP header and check
+/// every checksum in it.
+fn rst_of(frame: &[u8], v6: bool) -> Rst {
+    let l3 = 14;
+    let (l4, pseudo) = if v6 {
+        assert_eq!(&frame[12..14], &[0x86, 0xdd], "an IPv6 frame");
+        assert_eq!(
+            u16::from_be_bytes([frame[18], frame[19]]),
+            20,
+            "payload length"
+        );
+        let mut p = frame[l3 + 8..l3 + 40].to_vec();
+        p.extend_from_slice(&[0, 0, 0, 20, 0, 0, 0, 6]);
+        (l3 + 40, p)
+    } else {
+        assert_eq!(&frame[12..14], &[0x08, 0x00], "an IPv4 frame");
+        assert_eq!(
+            u16::from_be_bytes([frame[16], frame[17]]),
+            40,
+            "total length"
+        );
+        assert_eq!(
+            ones_sum(&frame[l3..l3 + 20], 0),
+            0xffff,
+            "IPv4 header checksum"
+        );
+        let mut p = frame[l3 + 12..l3 + 20].to_vec();
+        p.extend_from_slice(&[0, 6, 0, 20]);
+        (l3 + 20, p)
+    };
+    assert_eq!(
+        frame.len(),
+        l4 + 20,
+        "nothing past the TCP header: {frame:02x?}"
+    );
+    let tcp = &frame[l4..];
+    assert_eq!(tcp[12], 0x50, "a 20-byte header");
+    assert_eq!(ones_sum(tcp, ones_sum(&pseudo, 0)), 0xffff, "TCP checksum");
+    Rst {
+        src_mac: frame[6..12].try_into().expect("six bytes"),
+        src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+        dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+        flags: tcp[13],
+    }
+}
+
+fn admin_denied() -> [EdgeRule; 1] {
+    [edge_rule(
+        EDGE_PROTO_HTTP,
+        EDGE_ACTION_DENY,
+        "",
+        "/admin",
+        (HOST_ANY, ""),
+    )]
+}
+
+/// A refused request: the segment goes on to the server as a RST at the
+/// sequence number it expects, the client receives a RST acknowledging its
+/// request, both with every checksum right, and both directions of the
+/// connection are recorded refused.
+#[test]
+fn a_refused_request_is_answered_by_a_reset_each_way() {
+    let request = first_segment("curl-get.bin");
+    let payload_len = u32::try_from(request.len()).expect("fits");
+    for v6 in [false, true] {
+        let Some((mut loaded, refusal)) = refuse(v6, &request, &admin_denied(), None) else {
+            return;
+        };
+        assert_eq!(
+            refusal.retval,
+            u32::MAX,
+            "v6 {v6}: the server's RST goes on"
+        );
+        let to_server = rst_of(&refusal.to_server, v6);
+        assert_eq!(
+            to_server,
+            Rst {
+                src_mac: [0x02, 0, 0, 0, 0, 0x02],
+                src_port: 40000,
+                dst_port: 80,
+                seq: 1001,
+                ack: 0,
+                flags: 0x04,
+            },
+            "v6 {v6}: the server's RST"
+        );
+        let to_client: Vec<Rst> = refusal
+            .seen_on_lo
+            .iter()
+            .filter(|f| f.len() == 14 + if v6 { 40 } else { 20 } + 20)
+            .map(|f| rst_of(f, v6))
+            .collect();
+        assert_eq!(
+            to_client,
+            vec![Rst {
+                src_mac: [0x02, 0, 0, 0, 0, 0x01],
+                src_port: 80,
+                dst_port: 40000,
+                seq: 0,
+                ack: 1001 + payload_len,
+                flags: 0x14,
+            }],
+            "v6 {v6}: the client's RST, among {} frames on lo",
+            refusal.seen_on_lo.len()
+        );
+        let denied: HashMap<&MapData, L7FlowKey, L7FlowVerdict> = HashMap::try_from(
+            loaded
+                .ebpf_mut()
+                .map("L7_DENIED_FLOWS")
+                .expect("L7_DENIED_FLOWS"),
+        )
+        .expect("typed");
+        let mut hashes: Vec<(u16, u32)> = denied
+            .iter()
+            .map(|entry| {
+                let (key, verdict) = entry.expect("entry");
+                (key.src_port, verdict.rule_hash)
+            })
+            .collect();
+        hashes.sort_unstable();
+        assert_eq!(
+            hashes,
+            vec![(80, 0x0e0e_0001), (40000, 0x0e0e_0001)],
+            "v6 {v6}: both directions refused"
+        );
+    }
+}
+
+/// A source whose bucket is empty is refused without an answer: the segment
+/// is shot, nothing is sent back, and the withheld answer is counted.
+#[test]
+fn past_the_bucket_the_request_is_shot_without_an_answer() {
+    let request = first_segment("curl-get.bin");
+    for v6 in [false, true] {
+        let Some((mut loaded, refusal)) =
+            refuse(v6, &request, &admin_denied(), Some([0, u64::MAX]))
+        else {
+            return;
+        };
+        assert_eq!(refusal.retval, TC_ACT_SHOT, "v6 {v6}");
+        assert!(
+            refusal.seen_on_lo.iter().all(|f| f.len() > 74 + 20),
+            "v6 {v6}: no RST left"
+        );
+        let stats: PerCpuArray<&MapData, u64> = PerCpuArray::try_from(
+            loaded
+                .ebpf_mut()
+                .map("L7_EDGE_STATS")
+                .expect("L7_EDGE_STATS"),
+        )
+        .expect("typed");
+        let held: u64 = stats
+            .get(&EDGE_STAT_RST_RATE_LIMITED, 0)
+            .expect("stat read")
+            .iter()
+            .sum();
+        assert_eq!(held, 1, "v6 {v6}: the withheld answer counted");
+    }
 }
