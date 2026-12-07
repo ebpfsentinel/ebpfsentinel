@@ -212,3 +212,8 @@ doc = false
 name = "fuzz_tpm_attest_parse"
 path = "fuzz_targets/fuzz_tpm_attest_parse.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_l7_edge_reader"
+path = "fuzz_targets/fuzz_l7_edge_reader.rs"
+doc = false

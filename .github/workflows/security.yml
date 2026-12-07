@@ -150,6 +150,10 @@ jobs:
         run: cargo +nightly fuzz run fuzz_dns_parser -- -max_len=4096 -max_total_time=30
       - name: Fuzz L7 parsers
         run: cargo +nightly fuzz run fuzz_l7_parsers -- -max_len=2048 -max_total_time=30
+      - name: Fuzz the kernel's first-segment reader against the agent's parser
+        run: |
+          mkdir -p fuzz/corpus/fuzz_l7_edge_reader
+          cargo +nightly fuzz run fuzz_l7_edge_reader fuzz/corpus/fuzz_l7_edge_reader fuzz/seeds/fuzz_l7_edge_reader -- -max_len=2048 -max_total_time=30
       - name: Fuzz feed parser
         run: cargo +nightly fuzz run fuzz_feed_parser -- -max_len=8192 -max_total_time=30
       - name: Fuzz config
