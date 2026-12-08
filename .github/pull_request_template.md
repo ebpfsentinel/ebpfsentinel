@@ -2,6 +2,12 @@
 
 <!-- What changes and why, in a paragraph. -->
 
+## Contributor Licence Agreement
+
+This repository is also the base of the proprietary Enterprise edition, so a merged contribution ships there too ([CLA.md](https://github.com/ebpfsentinel/ebpfsentinel/blob/main/CLA.md)). Maintainers working for the publisher leave the box as it is.
+
+- [ ] I accept the eBPFsentinel Contributor Licence Agreement (CLA.md) for this contribution
+
 ## Checks
 
 CI runs these on the pull request; running them first saves a round trip (see `CONTRIBUTING.md`):

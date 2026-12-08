@@ -1,5 +1,21 @@
 # Contributing to eBPFsentinel
 
+## Licence of your contribution
+
+The agent is published under the AGPL-3.0, and the same crates are the base of
+eBPFsentinel Enterprise, the proprietary product built on them as libraries. A
+contribution merged here is therefore also shipped in Enterprise, under a
+commercial licence rather than the AGPL.
+
+That needs more than the AGPL, so every pull request accepts the
+[Contributor Licence Agreement](CLA.md) through the box that names it in the
+pull request template. You keep the copyright on what you write; you grant us a
+licence to distribute it under the AGPL and under other terms, proprietary ones
+included, and we commit that what we merge stays available under the AGPL in
+this repository. The `cla` workflow refuses a pull request whose box is not
+ticked; maintainers working for the publisher contribute under their contract
+and are not asked.
+
 ## Prerequisites
 
 | Requirement | Version | Purpose |
@@ -328,6 +344,7 @@ issue (label `ci-lane`) and closes it when it passes again.
 | `kernel-matrix.yml` | Weekly, manual; the list check on PRs touching the kernel list | One job per listed kernel on the Vagrant runner (skipped with a notice without one) |
 | `benchmarks.yml` | Weekly, manual (`base`) | One job per domain benchmark target, head against the main commit of a week ago |
 | `mutation.yml` | Weekly, manual | cargo-mutants on the critical engines, 6 shards, one score |
+| `cla.yml` | PR | The author ticked the box accepting `CLA.md` (members of the organisation and bots are not asked) |
 
 The PR workflows must pass before merging.
 
@@ -343,8 +360,8 @@ The PR workflows must pass before merging.
    cargo deny check -W unmaintained
    ```
 4. Write or update tests for your changes
-5. Open a PR targeting `main`
-6. CI must pass (format, lint, test, audit)
+5. Open a PR targeting `main` and tick the box accepting [CLA.md](CLA.md)
+6. CI must pass (format, lint, test, audit, CLA)
 
 ## Error Handling
 

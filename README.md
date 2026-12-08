@@ -587,7 +587,7 @@ has its page under
 
 ## License
 
-GNU Affero General Public License v3.0 - see [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 - see [LICENSE](LICENSE). The same crates are the base of the proprietary Enterprise edition, so contributions are accepted under the [Contributor Licence Agreement](CLA.md) - see [CONTRIBUTING.md](CONTRIBUTING.md#licence-of-your-contribution).
 
 The agent attaches uprobes to system cryptographic libraries, reads package
 databases and watches files through fanotify without linking any of them; how,

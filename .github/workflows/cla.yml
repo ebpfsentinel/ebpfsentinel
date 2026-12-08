@@ -1,0 +1,47 @@
+# Refuses a pull request whose author has not accepted CLA.md.
+#
+# The crates here are also the base of the proprietary Enterprise edition, so
+# a merged contribution ships there under a commercial licence, which the AGPL
+# alone does not allow. The author accepts the agreement by ticking its box in
+# the pull request template; the pull request is the record. Members of the
+# organisation contribute under their contract and bots carry no authorship,
+# so neither is asked.
+#
+# pull_request_target so a fork's pull request is answered too. Nothing from
+# the pull request is checked out or executed: the body is read from the event
+# through an environment variable, never interpolated into the script.
+name: cla
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  accepted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: The author ticked the agreement's box
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+        run: |
+          case "$ASSOCIATION" in
+            OWNER|MEMBER)
+              echo "::notice::author is a member of the organisation, contributing under its contract"
+              exit 0
+              ;;
+          esac
+          if [ "$AUTHOR_TYPE" = "Bot" ]; then
+            echo "::notice::author is a bot"
+            exit 0
+          fi
+          if printf '%s\n' "$BODY" | grep -Eq '^[[:space:]]*-[[:space:]]*\[[xX]\][[:space:]]*I accept the eBPFsentinel Contributor Licence Agreement'; then
+            echo "agreement accepted"
+            exit 0
+          fi
+          echo "::error::tick the box accepting the Contributor Licence Agreement (CLA.md) in the pull request description; see CONTRIBUTING.md, section Licence of your contribution"
+          exit 1

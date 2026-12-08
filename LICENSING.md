@@ -4,6 +4,16 @@ The agent is licensed under the GNU Affero General Public License v3.0, see
 [LICENSE](LICENSE). This page is for whoever reviews that licence before
 adopting it.
 
+## Contributions and the Enterprise edition
+
+eBPFsentinel Enterprise is a proprietary product built on the crates of this
+repository, used as libraries. A contribution merged here is therefore shipped
+in Enterprise as well, under a commercial licence. Contributors keep their
+copyright and grant the publisher that right through the
+[Contributor Licence Agreement](CLA.md), accepted on every pull request; the
+publisher commits that what is merged stays available under the AGPL-3.0 here.
+Nothing flows the other way: this tree carries no enterprise code.
+
 ## What the agent reads without linking
 
 Three mechanisms reach code under other licences, and none of them brings it
