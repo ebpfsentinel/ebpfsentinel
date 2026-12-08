@@ -22,9 +22,9 @@
   <a href="https://docs.ebpfsentinel.io"><img src="https://img.shields.io/badge/docs-docs.ebpfsentinel.io-7c5cff" alt="Documentation"></a>
 </p>
 
-eBPFsentinel is a network and host security agent for Linux, written in Rust. The
-31 eBPF programs a host runs take their verdicts in the kernel: an unwanted packet is dropped
-at XDP before the network stack, a TLS payload is read in the application's own
+eBPFsentinel is an open source Linux agent: firewall, NAT, load balancing, DDoS mitigation, IDS/IPS and DLP, built on eBPF programs in the kernel.
+It is written in Rust, and the 31 eBPF programs a host runs take their verdicts in the kernel:
+an unwanted packet is dropped at XDP before the network stack, a TLS payload is read in the application's own
 library without a proxy or a key, and a process is named, followed and stopped
 from the kernel.
 
