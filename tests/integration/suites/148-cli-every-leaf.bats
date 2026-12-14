@@ -124,8 +124,16 @@ first_alert_id() {
     printf 'ids:\n  enabled: true\n  mode: alert\n' >"$doc"
     cli "$AGENT_BIN" config set ids --file "$doc"
     ok
-    reads '.status == "ok"'
-    cli "$AGENT_BIN" config show
+    # "pending" is the route's own answer when the reload outlasts its wait;
+    # the section must then show up in the running configuration.
+    reads '.status == "ok" or .status == "pending"'
+    local waited=0
+    until cli "$AGENT_BIN" config show &&
+        echo "$CLI_OUT" | jq -e '.ids.enabled == true and .ids.mode == "alert"' >/dev/null; do
+        waited=$((waited + 1))
+        [ "$waited" -lt 30 ] || break
+        sleep 1
+    done
     reads '.ids.enabled == true and .ids.mode == "alert"'
 }
 

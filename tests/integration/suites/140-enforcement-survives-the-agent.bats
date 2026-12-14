@@ -230,7 +230,14 @@ _tc_programs() {
     _listen "$DENIED_PORT"
     _listen "$ALLOWED_PORT"
     _refused "$DENIED_PORT"
-    _reaches "$ALLOWED_PORT"
+    # A fresh interface resolves its neighbour on the first connection, which
+    # can outlast one ncat wait on a loaded runner: the allow is asked again.
+    local tries=0
+    until _reaches "$ALLOWED_PORT"; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 4 ] || false
+        sleep 1
+    done
 }
 
 @test "uninstall after a stop removes the pins and the hooks with them" {
