@@ -27,7 +27,7 @@ setup_file() {
     # 3>&- closes bats' TAP fd so the server can never hold it open and
     # hang teardown if a kill is missed.
     # The agent refuses a feed URL pointing at loopback/private/link-local
-    # (same SSRF guard as the webhook sender), so the bundles are served from
+    # unless egress.allow_private lists it, so the bundles are served from
     # TEST-NET-3 on a dummy interface rather than 127.0.0.1.
     export STIX_SRV_IP="203.0.113.20"
     export STIX_SRV_IFACE="ebpfsent-stix0"

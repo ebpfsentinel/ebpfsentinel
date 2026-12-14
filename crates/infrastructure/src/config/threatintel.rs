@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use domain::egress::EgressPolicy;
 use domain::threatintel::crowdsec::CROWDSEC_FEED_ID;
 use domain::threatintel::entity::{FeedConfig, FeedFormat, FieldMapping};
 use serde::{Deserialize, Serialize};
@@ -382,7 +383,9 @@ fn default_max_iocs() -> usize {
 }
 
 impl ThreatIntelFeedConfig {
-    pub fn validate(&self, idx: usize) -> Result<(), ConfigError> {
+    /// Validate the feed; its URL is held to `egress`, the policy
+    /// `egress.allow_private` describes.
+    pub fn validate(&self, idx: usize, egress: &EgressPolicy) -> Result<(), ConfigError> {
         let prefix = format!("threatintel.feeds[{idx}]");
 
         if self.id.is_empty() {
@@ -406,11 +409,14 @@ impl ThreatIntelFeedConfig {
             });
         }
 
-        // Enforce the full SSRF guard (http(s) scheme + no loopback / private /
-        // link-local / metadata targets), not just the URL scheme.
-        FeedConfig::validate_url(&self.url).map_err(|message| ConfigError::Validation {
-            field: format!("{prefix}.url"),
-            message: message.to_string(),
+        // Enforce the egress policy (http(s) scheme, no loopback or private
+        // target the operator did not list, never link-local or metadata),
+        // not just the URL scheme.
+        FeedConfig::validate_url_with(egress, &self.url).map_err(|message| {
+            ConfigError::Validation {
+                field: format!("{prefix}.url"),
+                message: message.to_string(),
+            }
         })?;
 
         if self.refresh_interval_secs == 0 {
@@ -552,7 +558,7 @@ mod tests {
         assert!(parse_feed_format("crowdsec").is_err());
         let mut feed = valid_feed();
         feed.id = CROWDSEC_FEED_ID.to_string();
-        assert!(feed.validate(0).is_err());
+        assert!(feed.validate(0, &EgressPolicy::default()).is_err());
     }
 
     #[test]
@@ -647,7 +653,7 @@ refresh_interval_secs: 3600
     fn validate_empty_id_error() {
         let mut feed = valid_feed();
         feed.id = String::new();
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("feed ID must not be empty"));
     }
 
@@ -655,7 +661,7 @@ refresh_interval_secs: 3600
     fn validate_empty_name_error() {
         let mut feed = valid_feed();
         feed.name = String::new();
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("feed name must not be empty"));
     }
 
@@ -663,7 +669,7 @@ refresh_interval_secs: 3600
     fn validate_empty_url_error() {
         let mut feed = valid_feed();
         feed.url = String::new();
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("feed URL must not be empty"));
     }
 
@@ -671,7 +677,7 @@ refresh_interval_secs: 3600
     fn validate_non_http_url_error() {
         let mut feed = valid_feed();
         feed.url = "file:///etc/passwd".to_string();
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("http:// or https://"));
     }
 
@@ -679,7 +685,7 @@ refresh_interval_secs: 3600
     fn validate_rejects_ssrf_metadata_url() {
         let mut feed = valid_feed();
         feed.url = "http://169.254.169.254/latest/meta-data/".to_string();
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("link-local"));
     }
 
@@ -687,7 +693,7 @@ refresh_interval_secs: 3600
     fn validate_rejects_loopback_url() {
         let mut feed = valid_feed();
         feed.url = "http://127.0.0.1:8080/feed".to_string();
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("loopback"));
     }
 
@@ -695,7 +701,7 @@ refresh_interval_secs: 3600
     fn validate_refresh_interval_zero_error() {
         let mut feed = valid_feed();
         feed.refresh_interval_secs = 0;
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("refresh interval must be > 0"));
     }
 
@@ -703,7 +709,7 @@ refresh_interval_secs: 3600
     fn validate_invalid_format_error() {
         let mut feed = valid_feed();
         feed.format = "xml".to_string();
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("xml"));
     }
 
@@ -711,14 +717,14 @@ refresh_interval_secs: 3600
     fn validate_invalid_default_action_error() {
         let mut feed = valid_feed();
         feed.default_action = Some("nuke".to_string());
-        let err = feed.validate(0).unwrap_err();
+        let err = feed.validate(0, &EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("nuke"));
     }
 
     #[test]
     fn validate_valid_feed_passes() {
         let feed = valid_feed();
-        feed.validate(0).unwrap();
+        feed.validate(0, &EgressPolicy::default()).unwrap();
     }
 
     // ── to_domain_feed_config() ──────────────────────────────────────

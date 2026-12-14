@@ -14,6 +14,7 @@ pub mod ddos;
 pub mod dlp;
 pub mod dns;
 pub mod drops;
+pub mod egress;
 pub mod exposure;
 pub mod file_watch;
 pub mod firewall;

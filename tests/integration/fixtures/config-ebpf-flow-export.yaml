@@ -49,6 +49,10 @@ l7:
 
 # No alert route: the block is here because the OTLP flow sink sends to the
 # collector this section names rather than carrying an address of its own.
+# The collector runs on this host, so the egress policy lists loopback.
+egress:
+  allow_private: ["127.0.0.1"]
+
 alerting:
   enabled: false
   otlp:

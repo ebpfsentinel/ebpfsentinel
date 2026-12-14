@@ -299,7 +299,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `watch` | 34 | none | n/a | pr | SSE alerts stream (tail -f) |
 | `zones` | 31 | 2vm | 6.18 | datapath | Zone, policy and status reads through /api/v1/zones in 31 |
 
-#### Domain modules (45)
+#### Domain modules (46)
 
 | Feature | Suites | Topology | Kernel | Profile | Notes |
 |---|---|---|---|---|---|
@@ -316,6 +316,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `dlp` | 16, 27, 60, 62, 150, perf/06 | 2vm | 6.18 | pr | Data loss prevention; suite 27 covers pattern match + uprobe attach, suite 60 the per-container attach path, suite 62 the brokered DlpScan + AttachUprobe half, suite 150 a secret past the first 4,096 bytes of one write and the dlp.record_bytes bounds. TLS-MITM proxy is enterprise-only; wire-level malicious-MITM + decrypted-payload assertions remain 3-VM deferrals (need mitmproxy + injected-CA topology). uprobe SSL-inspection goodput cost benched in perf/06 |
 | `dns` | 04, 19, 45, 55 | 3vm | 6.18 | pr | DNS intel; DoH/DoT detection via ClientHello SNI + dst_port 853 in 45; AAAA query parser-readiness asserted in 55 |
 | `drops` | 90 | none | 6.18 | datapath | Kernel drop reasons as readable counts, fed by tracepoint-drop-reason; 90 reads NO_SOCKET back with its description |
+| `egress` | 173 | none | n/a | datapath | The policy every agent-initiated request is held to: a feed on a private address refused at load naming egress.allow_private, then loaded once its network is listed; an entry over the link-local range refused; a feed under a name only egress.proxy resolves loaded through the proxy, its request read from the proxy's log |
 | `exposure` | 90 | none | 6.18 | datapath | What this node exposes, read off the socket hooks, and who bound it; 90 binds two listeners after start and reads one reachable by the default policy and one closed by a deny rule |
 | `file_watch` | 94, 97 | none | 6.18 | datapath | Changes to watched files and the process that made them on the host, and a change to the agent's own configuration, asserted in 94. A file a container writes, matched by a host rule at the path the container sees and never at the path under Docker storage, asserted in 97 |
 | `firewall` | 03, 11, 24, 26, 40, 47, 55 | 3vm | 6.18 | pr | Stateful L3/L4 firewall; amplification UDP-port denies in 40; mid-flow block + CT-kill in 47; IPv6 CIDR rule round-trip + v4↔v6 co-existence asserted in 55 |
@@ -493,7 +494,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/surface/packages` | 80 |
 | `GET /api/v1/surface/packages/{pid}/sbom` | 80 |
 | `GET /api/v1/threatintel/feeds` | 04, 17, 33 |
-| `GET /api/v1/threatintel/iocs` | 04, 17, 33 |
+| `GET /api/v1/threatintel/iocs` | 04, 17, 173, 33 |
 | `GET /api/v1/threatintel/status` | 04, 17, 33 |
 | `GET /api/v1/threatintel/urls` | 33 |
 | `GET /api/v1/tls/handshakes` | 89 |

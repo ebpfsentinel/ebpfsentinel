@@ -110,7 +110,7 @@ agent:
   #   outbound_pq_mode: prefer  # what the agent's own clients dial with
   # The hybrid group is TLS 1.3 only, so allow_tls12 and pq_mode: require are
   # refused together. "require" governs inbound clients; outbound connections
-  # keep the classical fallback so CTI feeds and webhooks stay reachable,
+  # keep the classical fallback so CTI feeds and collectors stay reachable,
   # unless outbound_pq_mode: require is written out. Then every link the agent
   # dials is hybrid only, a TLS flow collector that cannot answer the hybrid
   # group stops start-up with the reason, and any other peer is refused per
@@ -651,6 +651,15 @@ telemetry:
   # The machine identifier the installation identifier is derived from, so a
   # machine is counted once whatever happens to state_path. Empty reads none.
   machine_id_path: /etc/machine-id
+
+# Where the agent may connect on its own initiative (feeds, DNS blocklists,
+# the CrowdSec signal push). Absent, no loopback or private address is
+# reached and requests go direct, ignoring HTTP_PROXY and HTTPS_PROXY.
+# Link-local addresses and cloud metadata endpoints never open. Read at start.
+# See config/examples/egress.yaml.
+# egress:
+#   allow_private: [10.20.0.0/16, misp.internal, "*.corp"]
+#   proxy: http://proxy.corp:3128
 
 # ── Enterprise ────────────────────────────────────────────────────
 # Read by the Enterprise edition only. This agent accepts the block so one

@@ -15,17 +15,20 @@ use std::time::Duration;
 
 use axum::http::Uri;
 use domain::common::error::DomainError;
+use domain::egress::EgressPolicy;
 use hyper_util::rt::TokioIo;
 use infrastructure::config::{OtlpExportConfig, OtlpProtocol, PqMode};
 use opentelemetry::{InstrumentationScope, KeyValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::{LogExporter, SdkLoggerProvider};
+use tokio::net::TcpStream;
 use tokio_rustls::rustls::ClientConfig;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
 
 use crate::alert::otlp_record::{OtlpResourceEnv, resource_attributes};
+use crate::egress::EgressGuardResolver;
 use crate::tls::{self, LINK_OTLP, PeerTrust};
 
 /// A logger provider on the collector the configuration names.
@@ -40,6 +43,11 @@ use crate::tls::{self, LINK_OTLP, PeerTrust};
 /// `otlp` link, whichever protocol carries the records, so its handshakes
 /// are counted in the posture and held to `outbound_pq_mode`.
 ///
+/// Every dial is held to `egress`: the collector's name is resolved by the
+/// agent and refused when any address it resolves to is one the policy
+/// closes, on each connection rather than once at start, and no proxy is
+/// read from the environment.
+///
 /// # Errors
 ///
 /// Returns [`DomainError::EngineError`] when the protocol is not one of the
@@ -47,6 +55,7 @@ use crate::tls::{self, LINK_OTLP, PeerTrust};
 /// read, or when the exporter itself refuses to start.
 pub fn build_logger_provider(
     config: &OtlpExportConfig,
+    egress: &EgressPolicy,
     destination: &str,
 ) -> Result<SdkLoggerProvider, DomainError> {
     let protocol = config
@@ -60,6 +69,7 @@ pub fn build_logger_provider(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let collector = tls_collector(&config.endpoint);
+    let guard = EgressGuardResolver::new(egress.clone());
     if collector.is_some() && !config.verify_tls {
         tracing::warn!(
             destination,
@@ -69,30 +79,32 @@ pub fn build_logger_provider(
 
     let exporter = match protocol {
         OtlpProtocol::Http => {
-            let mut builder = opentelemetry_otlp::LogExporter::builder()
+            let builder = opentelemetry_otlp::LogExporter::builder()
                 .with_http()
                 .with_endpoint(http_logs_endpoint(&config.endpoint))
                 .with_timeout(timeout)
-                .with_headers(headers.into_iter().collect());
-            if collector.is_some() {
-                builder = builder.with_http_client(http_client(config, timeout)?);
-            }
+                .with_headers(headers.into_iter().collect())
+                .with_http_client(http_client(config, collector.is_some(), &guard, timeout)?);
             builder.build().map_err(|e| {
                 DomainError::EngineError(format!("OTLP HTTP exporter init failed: {e}"))
             })?
         }
         OtlpProtocol::Grpc => {
-            let mut builder = opentelemetry_otlp::LogExporter::builder()
+            let tls = collector.is_some();
+            let target = match collector {
+                Some(collector) => collector,
+                None => plain_collector(&config.endpoint)?,
+            };
+            opentelemetry_otlp::LogExporter::builder()
                 .with_tonic()
                 .with_endpoint(&config.endpoint)
                 .with_timeout(timeout)
-                .with_metadata(metadata(&headers)?);
-            if let Some(collector) = &collector {
-                builder = builder.with_channel(grpc_channel(config, collector, timeout)?);
-            }
-            builder.build().map_err(|e| {
-                DomainError::EngineError(format!("OTLP gRPC exporter init failed: {e}"))
-            })?
+                .with_metadata(metadata(&headers)?)
+                .with_channel(grpc_channel(config, &target, tls, guard, timeout)?)
+                .build()
+                .map_err(|e| {
+                    DomainError::EngineError(format!("OTLP gRPC exporter init failed: {e}"))
+                })?
         }
     };
 
@@ -163,6 +175,39 @@ fn tls_collector(endpoint: &str) -> Option<Collector> {
     })
 }
 
+/// The collector an `http://` endpoint names, dialled in clear.
+fn plain_collector(endpoint: &str) -> Result<Collector, DomainError> {
+    let invalid = || DomainError::EngineError(format!("OTLP endpoint '{endpoint}' names no host"));
+    let uri: Uri = endpoint.trim().parse().map_err(|_| invalid())?;
+    let authority = uri.authority().ok_or_else(invalid)?.as_str().to_owned();
+    Ok(Collector {
+        host: uri.host().ok_or_else(invalid)?.to_owned(),
+        port: uri.port_u16().unwrap_or(80),
+        authority,
+    })
+}
+
+/// Resolve `host`, keep the addresses `guard` admits or refuse the name
+/// when any is closed, and connect to the first that answers.
+async fn dial(guard: &EgressGuardResolver, host: &str, port: u16) -> io::Result<TcpStream> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare, port)).await?.collect();
+    let admitted = guard
+        .admit(bare, addrs)
+        .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
+    let mut last = io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("'{host}' resolved to nothing"),
+    );
+    for addr in admitted {
+        match TcpStream::connect(addr).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// The client configuration the collector is dialled with, under the `otlp`
 /// link: the platform roots and the configured authority, or any certificate
 /// where verification was turned off.
@@ -206,62 +251,97 @@ pub(crate) fn metadata(headers: &[(String, String)]) -> Result<MetadataMap, Doma
     Ok(map)
 }
 
-/// The gRPC channel to a collector behind `https://`, dialled under the
-/// `otlp` link and offering `h2`, as a gRPC server expects.
+/// The gRPC channel to the collector, every connection dialled by the agent
+/// under the egress policy and, behind `https://`, completed under the `otlp`
+/// link offering `h2`, as a gRPC server expects.
 ///
 /// The channel is lazy: nothing is dialled until the first export, and a
-/// handshake refused there says why in the exporter's error.
+/// refusal or a handshake refused there says why in the exporter's error.
 fn grpc_channel(
     config: &OtlpExportConfig,
     collector: &Collector,
+    tls_on: bool,
+    guard: EgressGuardResolver,
     timeout: Duration,
 ) -> Result<Channel, DomainError> {
     let mode = tls::installed_outbound_mode();
-    let tls = Arc::new(client_config(config, mode, &[b"h2"])?);
+    let tls = if tls_on {
+        Some(Arc::new(client_config(config, mode, &[b"h2"])?))
+    } else {
+        None
+    };
     let invalid =
         |e: &dyn std::fmt::Display| DomainError::EngineError(format!("OTLP endpoint: {e}"));
-    let origin: Uri = format!("https://{}", collector.authority)
+    let scheme = if tls_on { "https" } else { "http" };
+    let origin: Uri = format!("{scheme}://{}", collector.authority)
         .parse()
         .map_err(|e| invalid(&e))?;
     let host = collector.host.clone();
     let port = collector.port;
-    // The address in the endpoint is never dialled in clear: the connector
-    // decides where the bytes go, and TLS is already inside the stream it
-    // returns. The origin is what the requests name.
+    // The address in the endpoint is never dialled by tonic: the connector
+    // decides where the bytes go, held to the egress policy, and TLS is
+    // already inside the stream it returns. The origin is what the requests
+    // name.
     let channel = Endpoint::from_shared(format!("http://{}", collector.authority))
         .map_err(|e| invalid(&e))?
         .origin(origin)
         .timeout(timeout)
         .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
-            let tls = Arc::clone(&tls);
+            let tls = tls.clone();
             let host = host.clone();
+            let guard = guard.clone();
             async move {
-                tls::connect(tls, &host, port, &host)
-                    .await
-                    .map(TokioIo::new)
-                    .map_err(|e| io::Error::new(e.kind(), tls::explain_handshake_failure(mode, &e)))
+                let tcp = dial(&guard, &host, port).await?;
+                if let Some(tls) = tls {
+                    tls::handshake(tls, tcp, &host)
+                        .await
+                        .map(|stream| TokioIo::new(Box::new(stream) as Box<dyn Stream>))
+                        .map_err(|e| {
+                            io::Error::new(e.kind(), tls::explain_handshake_failure(mode, &e))
+                        })
+                } else {
+                    let _ = tcp.set_nodelay(true);
+                    Ok(TokioIo::new(Box::new(tcp) as Box<dyn Stream>))
+                }
             }
         }));
     Ok(channel)
 }
 
-/// The HTTP client the exporter posts through to a collector behind
-/// `https://`, its TLS built under the `otlp` link.
+/// A connection the gRPC channel reads and writes, in clear or under TLS.
+trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Stream for T {}
+
+/// The HTTP client the exporter posts through: names resolved under the
+/// egress policy, no redirect followed, no proxy read from the environment,
+/// and behind `https://` its TLS built under the `otlp` link.
 ///
 /// It is a blocking client on purpose. The batch processor exports from a
 /// dedicated thread of its own, which carries no Tokio reactor, so an async
 /// client would reach the connector and find nothing to register the socket
 /// with. A blocking client owns the runtime it drives, so it answers from any
 /// thread, and the export is already off the path that produced the record.
+/// An address literal is never resolved, so the configuration refuses one the
+/// policy closes before this client exists.
 fn http_client(
     config: &OtlpExportConfig,
+    tls_on: bool,
+    guard: &EgressGuardResolver,
     timeout: Duration,
 ) -> Result<reqwest::blocking::Client, DomainError> {
-    let tls = client_config(config, tls::installed_outbound_mode(), &[])?;
-    reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .tls_backend_preconfigured(tls)
-        .build()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(guard.clone()));
+    if tls_on {
+        let tls = client_config(config, tls::installed_outbound_mode(), &[])?;
+        builder = builder.tls_backend_preconfigured(tls);
+    }
+    // A blocking client refuses to be built from inside a runtime, which is
+    // where the agent wires its sinks: the build runs on a thread of its own.
+    std::thread::scope(|scope| scope.spawn(|| builder.build()).join())
+        .map_err(|_| DomainError::EngineError("OTLP HTTP client init panicked".to_owned()))?
         .map_err(|e| DomainError::EngineError(format!("OTLP HTTP client init failed: {e}")))
 }
 
@@ -351,5 +431,34 @@ mod endpoint_tests {
             http_logs_endpoint("otel-collector:4318"),
             "otel-collector:4318/v1/logs"
         );
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::{EgressGuardResolver, dial};
+    use domain::egress::EgressPolicy;
+
+    #[tokio::test]
+    async fn a_collector_the_policy_closes_is_never_dialled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let port = listener.local_addr().expect("its address").port();
+
+        let closed = EgressGuardResolver::new(EgressPolicy::default());
+        let refused = dial(&closed, "127.0.0.1", port)
+            .await
+            .expect_err("loopback is closed by default");
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            refused.to_string().contains("egress.allow_private"),
+            "{refused}"
+        );
+
+        let listed = EgressGuardResolver::new(
+            EgressPolicy::from_entries(&["127.0.0.1".to_string()]).expect("a valid entry"),
+        );
+        assert!(dial(&listed, "127.0.0.1", port).await.is_ok());
     }
 }

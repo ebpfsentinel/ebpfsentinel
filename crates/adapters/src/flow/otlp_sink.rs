@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use domain::common::error::DomainError;
+use domain::egress::EgressPolicy;
 use domain::flow::entity::FlowRecord;
 use domain::flow::otlp::{EVENT_NAME, FLOW_SAMPLING, attributes, summary};
 use infrastructure::config::{FlowExportConfig, OtlpExportConfig};
@@ -97,8 +98,9 @@ impl OtlpFlowSink {
     pub fn new(
         flow_export: &FlowExportConfig,
         collector: &OtlpExportConfig,
+        egress: &EgressPolicy,
     ) -> Result<Self, DomainError> {
-        let provider = build_logger_provider(collector, SINK_NAME)?;
+        let provider = build_logger_provider(collector, egress, SINK_NAME)?;
         let logger = provider.logger_with_scope(scope());
         Ok(Self {
             provider,
@@ -127,6 +129,7 @@ impl OtlpFlowSink {
     pub fn from_config(
         flow_export: &FlowExportConfig,
         collector: Option<&OtlpExportConfig>,
+        egress: &EgressPolicy,
     ) -> Option<Arc<Self>> {
         if !flow_export.otlp.enabled {
             return None;
@@ -135,7 +138,7 @@ impl OtlpFlowSink {
             warn!("OTLP flow export is on with no collector configured: no flow sink built");
             return None;
         };
-        match Self::new(flow_export, collector) {
+        match Self::new(flow_export, collector, egress) {
             Ok(sink) => Some(Arc::new(sink)),
             Err(error) => {
                 warn!(%error, "OTLP flow sink could not be built");
@@ -507,7 +510,12 @@ mod tests {
     fn the_sink_is_not_built_where_the_section_is_off() {
         let config = flow_config(1, false);
         assert!(
-            OtlpFlowSink::from_config(&config, Some(&collector("http://127.0.0.1:1"))).is_none()
+            OtlpFlowSink::from_config(
+                &config,
+                Some(&collector("http://127.0.0.1:1")),
+                &EgressPolicy::default()
+            )
+            .is_none()
         );
     }
 
@@ -515,7 +523,7 @@ mod tests {
     fn the_sink_is_not_built_where_no_collector_is_named() {
         let config = flow_config(1, true);
         assert!(
-            OtlpFlowSink::from_config(&config, None).is_none(),
+            OtlpFlowSink::from_config(&config, None, &EgressPolicy::default()).is_none(),
             "a sink with nowhere to send is not a sink"
         );
     }
@@ -523,8 +531,12 @@ mod tests {
     #[test]
     fn a_configured_collector_builds_a_sink_without_reaching_it() {
         let config = flow_config(1, true);
-        let sink = OtlpFlowSink::from_config(&config, Some(&collector("http://127.0.0.1:1")))
-            .expect("the exporter builds without a collector listening");
+        let sink = OtlpFlowSink::from_config(
+            &config,
+            Some(&collector("http://127.0.0.1:1")),
+            &EgressPolicy::default(),
+        )
+        .expect("the exporter builds without a collector listening");
         assert_eq!(sink.name(), "otlp");
     }
 }

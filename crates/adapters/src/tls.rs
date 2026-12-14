@@ -747,13 +747,31 @@ pub async fn connect(
     port: u16,
     server_name: &str,
 ) -> io::Result<TlsStream<TcpStream>> {
-    let unbracket = |s: &str| s.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let tcp = TcpStream::connect((unbracket(host).as_str(), port)).await?;
+    handshake(config, tcp, server_name).await
+}
+
+/// Complete a handshake with `config` over a connection already open,
+/// checking the certificate against `server_name`: for a caller that chose
+/// the address itself, such as one holding the egress policy.
+///
+/// # Errors
+///
+/// Returns the handshake error as `tokio-rustls` gives it.
+pub async fn handshake(
+    config: Arc<ClientConfig>,
+    tcp: TcpStream,
+    server_name: &str,
+) -> io::Result<TlsStream<TcpStream>> {
     let name = ServerName::try_from(unbracket(server_name))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let tcp = TcpStream::connect((unbracket(host).as_str(), port)).await?;
     // Latency matters more than segment count on a request-response link.
     let _ = tcp.set_nodelay(true);
     TlsConnector::from(config).connect(name, tcp).await
+}
+
+fn unbracket(s: &str) -> String {
+    s.trim_start_matches('[').trim_end_matches(']').to_owned()
 }
 
 /// How long a start-up policy check waits for a peer before leaving the

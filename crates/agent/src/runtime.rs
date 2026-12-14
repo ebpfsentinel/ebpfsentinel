@@ -2968,11 +2968,30 @@ fn dns_feed_specs(
         .collect()
 }
 
+/// The fetcher every agent-initiated feed download goes through, held to
+/// the egress policy `egress.allow_private` describes and sent through
+/// `egress.proxy` when one is set.
+///
+/// # Errors
+///
+/// An `allow_private` entry the policy refuses, or a proxy reqwest cannot
+/// read; the loader refuses both first, so neither is expected here.
+pub fn feed_fetcher(
+    egress: &infrastructure::config::EgressConfig,
+) -> anyhow::Result<adapters::threatintel::HttpFeedFetcher> {
+    let policy = egress
+        .policy()
+        .map_err(|e| anyhow::anyhow!("egress policy: {e}"))?;
+    adapters::threatintel::HttpFeedFetcher::with_egress(&policy, egress.proxy.as_deref())
+        .map_err(|e| anyhow::anyhow!("feed fetcher: {e}"))
+}
+
 /// Refresh the DNS blocklist from its feeds: once now, then on the shortest
 /// interval any feed asked for, never more often than a minute. Nothing runs
-/// without a blocklist or without a feed.
+/// without a blocklist or without a feed. The downloads are held to `egress`.
 pub fn spawn_dns_blocklist_feeds(
     feeds: &[infrastructure::config::DnsBlocklistFeedConfig],
+    egress: &infrastructure::config::EgressConfig,
     dns_blocklist: Option<Arc<DnsBlocklistAppService>>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -2989,7 +3008,13 @@ pub fn spawn_dns_blocklist_feeds(
         .min()
         .unwrap_or(3600)
         .max(60);
-    let fetcher = adapters::threatintel::HttpFeedFetcher::default();
+    let fetcher = match feed_fetcher(egress) {
+        Ok(fetcher) => fetcher,
+        Err(e) => {
+            warn!("DNS blocklist feed fetcher not started: {e}");
+            return None;
+        }
+    };
     info!(
         refresh_interval_secs = refresh_secs,
         feed_count = specs.len(),
@@ -3979,9 +4004,14 @@ pub async fn start_flow_export(
     // The OTLP sink carries no endpoint of its own: it exports to the
     // collector the alerting section names, so an estate that configured
     // one collector has one place where its address is written.
+    // A configuration that loaded has an egress policy that reads; the
+    // default closes every private address, so a fault here exports nowhere
+    // a closed policy would not.
+    let egress = config.egress.policy().unwrap_or_default();
     if let Some(sink) = adapters::flow::otlp_sink::OtlpFlowSink::from_config(
         &config.flow_export,
         config.alerting.otlp.as_ref(),
+        &egress,
     ) {
         sinks.push(sink as Arc<dyn ports::secondary::flow_sink_port::FlowSink>);
     }

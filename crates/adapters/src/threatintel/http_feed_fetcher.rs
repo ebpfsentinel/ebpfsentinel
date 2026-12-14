@@ -1,50 +1,17 @@
 use std::future::Future;
-use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use domain::common::error::DomainError;
+use domain::egress::EgressPolicy;
 use domain::threatintel::entity::{FeedConfig, FeedFormat};
 use ports::secondary::feed_source::FeedSource;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+use crate::egress::guarded_client_builder;
 
 /// Maximum feed response size: 100 MiB. Prevents OOM from
 /// compromised or misconfigured feeds returning unbounded data.
 const MAX_FEED_RESPONSE_SIZE: usize = 100 * 1024 * 1024;
-
-/// reqwest DNS resolver that rejects any host resolving to a loopback, private,
-/// or link-local address.
-///
-/// Validating the *resolved* address, the one reqwest will actually connect to,
-/// closes SSRF vectors that the config-time URL check alone cannot: numeric
-/// host encodings that resolve via libc `inet_aton` (`http://2130706433/`) and
-/// DNS rebinding (a public hostname whose A record points at `169.254.169.254`).
-struct SsrfGuardResolver;
-
-impl Resolve for SsrfGuardResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            // Port 0 is a placeholder; reqwest substitutes the real port.
-            let addrs = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            let mut validated: Vec<SocketAddr> = Vec::new();
-            for addr in addrs {
-                if FeedConfig::is_forbidden_ip(addr.ip()) {
-                    return Err(format!(
-                        "refusing to connect to blocked address {} for host '{host}'",
-                        addr.ip()
-                    )
-                    .into());
-                }
-                validated.push(addr);
-            }
-            Ok(Box::new(validated.into_iter()) as Addrs)
-        })
-    }
-}
 
 /// HTTP-based feed fetcher using reqwest.
 ///
@@ -61,19 +28,27 @@ pub struct HttpFeedFetcher {
 }
 
 impl HttpFeedFetcher {
-    /// Create a new fetcher with default settings (30s timeout, no redirects).
+    /// Create a fetcher held to the default egress policy, connecting
+    /// directly (30s timeout, no redirects).
     pub fn new() -> Result<Self, DomainError> {
-        let client = reqwest::Client::builder()
+        Self::with_egress(&EgressPolicy::default(), None)
+    }
+
+    /// Create a fetcher held to `policy`, through `proxy` when one is set
+    /// (30s timeout, no redirects). The proxy environment variables are
+    /// never read.
+    pub fn with_egress(policy: &EgressPolicy, proxy: Option<&str>) -> Result<Self, DomainError> {
+        let client = guarded_client_builder(policy, proxy)
+            .map_err(|e| DomainError::EngineError(format!("egress.proxy unusable: {e}")))?
             .timeout(Duration::from_secs(30))
             .user_agent("ebpfsentinel-agent/0.1")
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SsrfGuardResolver))
             .build()
             .map_err(|e| DomainError::EngineError(format!("HTTP client init failed: {e}")))?;
         let local_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent("ebpfsentinel-agent/0.1")
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| DomainError::EngineError(format!("HTTP client init failed: {e}")))?;
 
@@ -202,6 +177,13 @@ mod tests {
         // what a test can name: the TLS backend, the guarded resolver and the
         // redirect policy must all be accepted by the client builder.
         let built = HttpFeedFetcher::new();
+        assert!(built.is_ok(), "{:?}", built.err());
+    }
+
+    #[test]
+    fn the_fetcher_builds_held_to_a_listed_policy_through_a_proxy() {
+        let policy = EgressPolicy::from_entries(&["10.20.0.0/16".to_string()]).unwrap();
+        let built = HttpFeedFetcher::with_egress(&policy, Some("http://proxy.corp:3128"));
         assert!(built.is_ok(), "{:?}", built.err());
     }
 }

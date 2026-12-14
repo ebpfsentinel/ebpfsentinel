@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 use crate::common::entity::DomainMode;
+use crate::egress::EgressPolicy;
+use crate::egress::entity::url_host;
 
 // ── Threat type ─────────────────────────────────────────────────────
 
@@ -416,8 +418,9 @@ impl FeedConfig {
     ///
     /// The local API runs on the host or beside it, so the address guard every
     /// other feed is held to would refuse it by design. What is kept is the
-    /// scheme and a host, plus the refusal of cloud metadata endpoints, which
-    /// no CrowdSec installation is.
+    /// scheme and a host, plus the refusal of what no egress entry can open:
+    /// link-local addresses and cloud metadata endpoints, which no CrowdSec
+    /// installation is.
     pub fn validate_local_api_url(url: &str) -> Result<(), &'static str> {
         let rest = url
             .strip_prefix("https://")
@@ -427,99 +430,33 @@ impl FeedConfig {
         if host_port.is_empty() || host_port.contains('@') {
             return Err("local api url must name a host and carry no credentials");
         }
-        let host = host_port.to_ascii_lowercase();
-        if host.starts_with("169.254.") || host.starts_with("[fe80:") || host.contains(".internal")
-        {
+        if EgressPolicy::never_opens_host(url_host(rest)) {
             return Err("local api url must not target a metadata endpoint");
         }
         Ok(())
     }
 
-    /// Validate feed URL: must be http(s), must not target private/loopback/link-local addresses.
+    /// Validate a feed URL against the default egress policy: http(s), and
+    /// no loopback, private or link-local target.
     pub fn validate_url(url: &str) -> Result<(), &'static str> {
-        // Scheme check
-        let rest = if let Some(r) = url.strip_prefix("https://") {
-            r
-        } else if let Some(r) = url.strip_prefix("http://") {
-            r
-        } else {
-            return Err("feed url must use http:// or https:// scheme");
-        };
-
-        // Extract host (strip path, query, fragment, userinfo, port)
-        let host_port = rest.split('/').next().unwrap_or(rest);
-        let host_port = host_port.split('?').next().unwrap_or(host_port);
-        let host_port = host_port.split('#').next().unwrap_or(host_port);
-        // Strip userinfo (user:pass@host)
-        let host_port = host_port.rsplit_once('@').map_or(host_port, |(_, hp)| hp);
-
-        // Extract host, handling IPv6 brackets and port
-        let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-            // IPv6: [::1]:port
-            bracketed.split(']').next().unwrap_or(bracketed)
-        } else {
-            // IPv4 or hostname: strip trailing :port
-            host_port.rsplit_once(':').map_or(host_port, |(h, _)| h)
-        };
-
-        if host.is_empty() {
-            return Err("feed url has empty host");
-        }
-
-        // Block well-known dangerous hostnames
-        let host_lower = host.to_ascii_lowercase();
-        if host_lower == "localhost"
-            || host_lower == "metadata.google.internal"
-            || host_lower.ends_with(".internal")
-        {
-            return Err("feed url must not target localhost or metadata endpoints");
-        }
-
-        // Defense-in-depth: reject non-canonical numeric host encodings that slip
-        // past `IpAddr` parsing yet still resolve to a numeric address via the
-        // libc `inet_aton` path (decimal `2130706433`, octal, short `127.1`,
-        // hex `0x7f000001`). A dotted/all-digit or `0x`-prefixed host that does
-        // not parse as a canonical IP is never a legitimate DNS name.
-        let numericish = host_lower.starts_with("0x")
-            || (!host.contains(':') && host.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-        if numericish && host.parse::<std::net::IpAddr>().is_err() {
-            return Err("feed url uses a non-canonical numeric host encoding");
-        }
-
-        // If host parses as an IP literal, reject private/loopback/link-local ranges.
-        if let Ok(ip) = host.parse::<std::net::IpAddr>()
-            && Self::is_forbidden_ip(ip)
-        {
-            return Err("feed url must not target loopback, private, or link-local addresses");
-        }
-
-        Ok(())
+        Self::validate_url_with(&EgressPolicy::default(), url)
     }
 
-    /// Return `true` if `ip` is a loopback, private, link-local, unspecified, or
-    /// multicast address that a feed fetch must never target (SSRF guard).
+    /// Validate a feed URL against `policy`, which may open private targets
+    /// the operator listed under `egress.allow_private`.
+    pub fn validate_url_with(policy: &EgressPolicy, url: &str) -> Result<(), &'static str> {
+        policy.check_url(url).map_err(|refusal| refusal.reason())
+    }
+
+    /// Return `true` if `ip` is an address the default egress policy refuses:
+    /// loopback, private, link-local, unspecified, multicast or broadcast.
     ///
     /// IPv4-mapped / -compatible IPv6 addresses (e.g. `::ffff:127.0.0.1`) are
     /// unwrapped and re-checked as IPv4 so they cannot smuggle a blocked target
-    /// past the IPv6 arm. Used both for URL literals and for resolved addresses
-    /// at fetch time.
+    /// past the IPv6 arm.
     #[must_use]
     pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
-        use std::net::IpAddr;
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-            return true;
-        }
-        match ip {
-            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_broadcast(),
-            IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                    return Self::is_forbidden_ip(IpAddr::V4(v4));
-                }
-                // ULA (fc00::/7) and link-local (fe80::/10)
-                let first = v6.segments()[0];
-                (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
-            }
-        }
+        !EgressPolicy::default().allows(ip)
     }
 
     /// Validate auth header: must contain `:`, name/value must not contain CR/LF/NUL.
@@ -709,7 +646,7 @@ mod tests {
         f.url = "ftp://example.com/feed.csv".to_string();
         assert_eq!(
             f.validate().unwrap_err(),
-            "feed url must use http:// or https:// scheme"
+            "url must use http:// or https:// scheme"
         );
     }
 
@@ -719,7 +656,7 @@ mod tests {
         f.url = "http://127.0.0.1/feed.csv".to_string();
         assert_eq!(
             f.validate().unwrap_err(),
-            "feed url must not target loopback, private, or link-local addresses"
+            "url must not target a loopback or private address unless egress.allow_private lists it"
         );
     }
 
@@ -729,7 +666,7 @@ mod tests {
         f.url = "http://localhost/feed.csv".to_string();
         assert_eq!(
             f.validate().unwrap_err(),
-            "feed url must not target localhost or metadata endpoints"
+            "url must not target localhost or an .internal name unless egress.allow_private lists it"
         );
     }
 
@@ -797,6 +734,27 @@ mod tests {
         let mut f = make_feed();
         f.url = "http://[::ffff:7f00:0001]/feed".to_string();
         assert!(f.validate().is_err());
+    }
+
+    #[test]
+    fn feed_url_opens_a_private_target_the_egress_policy_lists() {
+        let policy =
+            EgressPolicy::from_entries(&["10.20.0.0/16".to_string(), "*.corp".to_string()])
+                .unwrap();
+        assert!(FeedConfig::validate_url_with(&policy, "https://10.20.1.1/feed").is_ok());
+        assert!(FeedConfig::validate_url_with(&policy, "https://10.21.1.1/feed").is_err());
+        assert!(FeedConfig::validate_url_with(&policy, "http://169.254.169.254/latest/").is_err());
+        assert!(FeedConfig::validate_url("https://10.20.1.1/feed").is_err());
+    }
+
+    #[test]
+    fn local_api_url_admits_the_host_and_refuses_metadata() {
+        assert!(FeedConfig::validate_local_api_url("http://127.0.0.1:8080").is_ok());
+        assert!(FeedConfig::validate_local_api_url("http://host.docker.internal:8080").is_ok());
+        assert!(FeedConfig::validate_local_api_url("http://169.254.169.254/").is_err());
+        assert!(FeedConfig::validate_local_api_url("http://[fe80::1]:8080").is_err());
+        assert!(FeedConfig::validate_local_api_url("http://metadata.google.internal/").is_err());
+        assert!(FeedConfig::validate_local_api_url("http://u:p@127.0.0.1/").is_err());
     }
 
     #[test]

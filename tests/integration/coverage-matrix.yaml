@@ -261,7 +261,13 @@ suite_profiles:
   "170": nightly
   "171": datapath
   "172": datapath
-  # 10, 134, 159 and 160 start a minikube node, 72 an LXC container, 75 a libvirt
+  "173": datapath
+  "177": datapath
+  "178": nightly
+  "179": nightly
+  "180": datapath
+  "181": nightly
+  # 10, 134, 159, 160 and 181 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
   # 38-47, 50, 107, 108, 139 and 165 need the attacker or backend VM.
@@ -1129,7 +1135,7 @@ coverage:
 
   - kind: domain_module
     feature: threatintel
-    suites: ["16", "17", "33"]
+    suites: ["16", "17", "33", "173"]
     topology: 2vm
     kernel_min: "6.18"
     profile: pr
@@ -1159,6 +1165,14 @@ coverage:
     kernel_min: "6.18"
     profile: datapath
     notes: "Kernel drop reasons as readable counts, fed by tracepoint-drop-reason; 90 reads NO_SOCKET back with its description"
+
+  - kind: domain_module
+    feature: egress
+    suites: ["173"]
+    topology: none
+    kernel_min: "n/a"
+    profile: datapath
+    notes: "The policy every agent-initiated request is held to: a feed on a private address refused at load naming egress.allow_private, then loaded once its network is listed; an entry over the link-local range refused; a feed under a name only egress.proxy resolves loaded through the proxy, its request read from the proxy's log"
 
   - kind: domain_module
     feature: tcp_health

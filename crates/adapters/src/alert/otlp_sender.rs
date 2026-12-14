@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use domain::alert::entity::{Alert, AlertRoute};
 use domain::common::error::DomainError;
+use domain::egress::EgressPolicy;
 use infrastructure::config::OtlpExportConfig;
 use opentelemetry::logs::{Logger, LoggerProvider as _};
 use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
@@ -28,7 +29,7 @@ pub struct OtlpAlertSender {
 
 impl OtlpAlertSender {
     /// Create a new OTLP sender from the collector block the configuration
-    /// carries.
+    /// carries, every connection to it held to `egress`.
     ///
     /// The block is taken whole rather than field by field because what the
     /// exporter needs is the protocol, the credential and the trust decision
@@ -41,9 +42,10 @@ impl OtlpAlertSender {
     /// be read, or when the exporter itself refuses to start.
     pub fn new(
         config: &OtlpExportConfig,
+        egress: &EgressPolicy,
         metrics: Arc<dyn MetricsPort>,
     ) -> Result<Self, DomainError> {
-        let logger_provider = build_logger_provider(config, OTLP_DESTINATION)?;
+        let logger_provider = build_logger_provider(config, egress, OTLP_DESTINATION)?;
         let logger = logger_provider.logger_with_scope(scope());
 
         Ok(Self {
@@ -345,8 +347,11 @@ mod tests {
     #[test]
     fn a_protocol_the_sender_cannot_speak_is_refused() {
         let metrics = Arc::new(crate::metrics::AgentMetrics::new());
-        let Err(error) = OtlpAlertSender::new(&collector("http://127.0.0.1:1", "kafka"), metrics)
-        else {
+        let Err(error) = OtlpAlertSender::new(
+            &collector("http://127.0.0.1:1", "kafka"),
+            &EgressPolicy::default(),
+            metrics,
+        ) else {
             panic!("a third protocol has no exporter");
         };
         assert!(
@@ -363,7 +368,7 @@ mod tests {
         let metrics = Arc::new(crate::metrics::AgentMetrics::new());
         let mut config = collector("https://127.0.0.1:1", "grpc");
         config.ca_cert = Some("/nonexistent/collector-ca.pem".to_string());
-        let Err(error) = OtlpAlertSender::new(&config, metrics) else {
+        let Err(error) = OtlpAlertSender::new(&config, &EgressPolicy::default(), metrics) else {
             panic!("the certificate authority file is not there");
         };
         assert!(
@@ -390,9 +395,12 @@ mod tests {
     #[tokio::test]
     async fn a_collector_nobody_can_reach_moves_both_series() {
         let metrics = Arc::new(crate::metrics::AgentMetrics::new());
-        let sender =
-            OtlpAlertSender::new(&collector("http://127.0.0.1:1", "http"), metrics.clone())
-                .expect("the exporter builds without reaching anything");
+        let sender = OtlpAlertSender::new(
+            &collector("http://127.0.0.1:1", "http"),
+            &EgressPolicy::default(),
+            metrics.clone(),
+        )
+        .expect("the exporter builds without reaching anything");
 
         let alert = sample_alert();
         let route = AlertRoute {

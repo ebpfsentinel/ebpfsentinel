@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 
+use domain::egress::EgressPolicy;
 use serde::{Deserialize, Serialize};
 
 use super::common::{ConfigError, check_limit, default_true};
@@ -252,9 +253,10 @@ impl ReputationSectionConfig {
 }
 
 impl DnsConfig {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+    /// Validate the section; blocklist feed URLs are held to `egress`.
+    pub(super) fn validate(&self, egress: &EgressPolicy) -> Result<(), ConfigError> {
         self.cache.validate()?;
-        self.blocklist.validate()?;
+        self.blocklist.validate(egress)?;
         self.reputation.validate()?;
         self.allowlist.validate()?;
         Ok(())
@@ -350,7 +352,7 @@ impl Default for DnsBlocklistSectionConfig {
 }
 
 impl DnsBlocklistSectionConfig {
-    fn validate(&self) -> Result<(), ConfigError> {
+    fn validate(&self, egress: &EgressPolicy) -> Result<(), ConfigError> {
         check_limit(
             "dns.blocklist.domains",
             self.domains.len(),
@@ -401,7 +403,7 @@ impl DnsBlocklistSectionConfig {
 
         // Validate feeds
         for (idx, feed) in self.feeds.iter().enumerate() {
-            feed.validate(idx)?;
+            feed.validate(idx, egress)?;
         }
 
         Ok(())
@@ -422,7 +424,7 @@ pub struct DnsBlocklistFeedConfig {
 }
 
 impl DnsBlocklistFeedConfig {
-    fn validate(&self, idx: usize) -> Result<(), ConfigError> {
+    fn validate(&self, idx: usize, egress: &EgressPolicy) -> Result<(), ConfigError> {
         let prefix = format!("dns.blocklist.feeds[{idx}]");
 
         if self.name.is_empty() {
@@ -438,13 +440,13 @@ impl DnsBlocklistFeedConfig {
             });
         }
         // The agent fetches this URL itself, so it is held to the same
-        // scheme and SSRF rules as a threat-intel feed.
-        domain::threatintel::entity::FeedConfig::validate_url(&self.url).map_err(|message| {
-            ConfigError::Validation {
+        // scheme and egress policy as a threat-intel feed.
+        domain::threatintel::entity::FeedConfig::validate_url_with(egress, &self.url).map_err(
+            |message| ConfigError::Validation {
                 field: format!("{prefix}.url"),
                 message: message.to_string(),
-            }
-        })?;
+            },
+        )?;
         if !["plaintext", "hosts"].contains(&self.format.as_str()) {
             return Err(ConfigError::InvalidValue {
                 field: format!("{prefix}.format"),
@@ -610,7 +612,7 @@ mod tests {
     fn cache_max_entries_too_low() {
         let mut cfg = valid_dns_config();
         cfg.cache.max_entries = 500;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("max_entries"), "error: {err}");
     }
 
@@ -618,7 +620,7 @@ mod tests {
     fn cache_max_entries_too_high() {
         let mut cfg = valid_dns_config();
         cfg.cache.max_entries = 2_000_000;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("max_entries"), "error: {err}");
     }
 
@@ -626,7 +628,7 @@ mod tests {
     fn cache_min_ttl_too_low() {
         let mut cfg = valid_dns_config();
         cfg.cache.min_ttl_secs = 5;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("min_ttl_secs"), "error: {err}");
     }
 
@@ -634,14 +636,14 @@ mod tests {
     fn cache_purge_interval_too_low() {
         let mut cfg = valid_dns_config();
         cfg.cache.purge_interval_secs = 5;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("purge_interval"), "error: {err}");
     }
 
     #[test]
     fn cache_valid_passes() {
         let cfg = valid_dns_config();
-        assert!(cfg.validate().is_ok());
+        assert!(cfg.validate(&EgressPolicy::default()).is_ok());
     }
 
     // ── ReputationSectionConfig::validate ──────────────────────────
@@ -650,7 +652,7 @@ mod tests {
     fn reputation_threshold_out_of_range() {
         let mut cfg = valid_dns_config();
         cfg.reputation.auto_block_threshold = 1.5;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(
             err.to_string().contains("auto_block_threshold"),
             "error: {err}"
@@ -661,7 +663,7 @@ mod tests {
     fn reputation_max_tracked_domains_out_of_range() {
         let mut cfg = valid_dns_config();
         cfg.reputation.max_tracked_domains = 500;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(
             err.to_string().contains("max_tracked_domains"),
             "error: {err}"
@@ -672,7 +674,7 @@ mod tests {
     fn reputation_auto_block_ttl_zero() {
         let mut cfg = valid_dns_config();
         cfg.reputation.auto_block_ttl_secs = 0;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("auto_block_ttl"), "error: {err}");
     }
 
@@ -680,7 +682,7 @@ mod tests {
     fn reputation_decay_half_life_zero() {
         let mut cfg = valid_dns_config();
         cfg.reputation.decay_half_life_hours = 0;
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("decay_half_life"), "error: {err}");
     }
 
@@ -690,7 +692,7 @@ mod tests {
     fn blocklist_invalid_action() {
         let mut cfg = valid_dns_config();
         cfg.blocklist.action = "nuke".to_string();
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("action"), "error: {err}");
     }
 
@@ -698,7 +700,7 @@ mod tests {
     fn blocklist_invalid_inject_target() {
         let mut cfg = valid_dns_config();
         cfg.blocklist.inject_target = "nowhere".to_string();
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("inject_target"), "error: {err}");
     }
 
@@ -713,7 +715,7 @@ mod tests {
             format: "plaintext".to_string(),
             refresh_interval_secs: 3600,
         });
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("name"), "error: {err}");
     }
 
@@ -726,7 +728,7 @@ mod tests {
             format: "csv".to_string(),
             refresh_interval_secs: 3600,
         });
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("format"), "error: {err}");
     }
 
@@ -739,7 +741,7 @@ mod tests {
             format: "plaintext".to_string(),
             refresh_interval_secs: 10,
         });
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("refresh_interval"), "error: {err}");
     }
 
@@ -752,7 +754,7 @@ mod tests {
             format: "plaintext".to_string(),
             refresh_interval_secs: 3600,
         });
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("url"), "error: {err}");
     }
 
@@ -765,7 +767,7 @@ mod tests {
             format: "plaintext".to_string(),
             refresh_interval_secs: 3600,
         });
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&EgressPolicy::default()).unwrap_err();
         assert!(err.to_string().contains("url"), "error: {err}");
     }
 

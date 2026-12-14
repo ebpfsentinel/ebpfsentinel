@@ -1,0 +1,29 @@
+# Egress policy example
+#
+# Every request the agent makes on its own initiative (a threat-intel feed,
+# a DNS blocklist, the CrowdSec signal push) is held to one policy. Without
+# this block the agent reaches no loopback or private address and connects
+# directly, ignoring HTTP_PROXY and HTTPS_PROXY from its environment.
+#
+# Link-local addresses (169.254.0.0/16, fe80::/10) and cloud metadata
+# endpoints never open: an entry covering one refuses the file. Loopback
+# opens only by naming the address or localhost exactly, never by a range.
+#
+# Read at start: a change takes effect at the next restart.
+
+agent:
+  interfaces: [eth0]
+
+egress:
+  # Private destinations the agent may reach: an address, a CIDR, a host
+  # name, or *.domain (matches misp.corp, never corp itself).
+  allow_private:
+    - 10.20.0.0/16
+    - fd12:3456::/32
+    - misp.internal
+    - "*.corp"
+
+  # Send every agent-initiated request through this HTTP(S) proxy. Its host
+  # is admitted wherever it resolves, short of a metadata endpoint. Credentials
+  # in the URL are masked wherever the configuration is served back.
+  proxy: http://proxy.corp:3128

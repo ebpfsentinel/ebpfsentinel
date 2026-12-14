@@ -155,6 +155,8 @@ flow_export:
     path: /var/log/ebpfsentinel/flows.jsonl
 
 alerting:
+  # Held to the egress policy: list the collector's range under
+  # egress.allow_private when it resolves to a private address.
   otlp:
     endpoint: http://otel-collector:4318
     protocol: http

@@ -18,6 +18,7 @@ mod container;
 mod ddos;
 mod dlp;
 mod dns;
+mod egress;
 mod file_watch;
 mod firewall;
 mod flow_export;
@@ -78,6 +79,7 @@ pub use dns::{
     DnsBlocklistFeedConfig, DnsBlocklistSectionConfig, DnsCacheConfig, DnsConfig,
     ReputationSectionConfig,
 };
+pub use egress::EgressConfig;
 pub use file_watch::{FileWatchConfig, MAX_FILE_WATCH_FILESYSTEMS, WriteRefusalConfig};
 pub use firewall::{
     DefaultPolicy, FirewallConfig, FirewallRuleConfig, PortRangeConfig, ScopeConfig, ScopeMap,
@@ -295,6 +297,13 @@ pub struct AgentConfig {
     /// reports is fixed in the domain rather than widenable from here.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+
+    /// Where the agent may connect on its own initiative: the private
+    /// destinations its feeds and pushes may reach, and the proxy they go
+    /// through. Absent, no private destination is reached and requests go
+    /// direct.
+    #[serde(default)]
+    pub egress: EgressConfig,
 
     /// The packets the kernel drops, counted by the reason it gives and the
     /// interface the packet was on. On by default.
@@ -539,6 +548,10 @@ impl AgentConfig {
         for feed in &mut sanitized.dns.blocklist.feeds {
             feed.url = url_host_only(&feed.url);
         }
+        // A proxy URL may carry its credentials as user information.
+        if let Some(ref mut proxy) = sanitized.egress.proxy {
+            *proxy = url_host_only(proxy);
+        }
         for alias in sanitized
             .aliases
             .values_mut()
@@ -651,6 +664,8 @@ impl AgentConfig {
 
         // Validate the telemetry block
         self.telemetry.validate()?;
+        self.egress.validate()?;
+        let egress = self.egress.policy()?;
         self.kernel_drops.validate()?;
         self.attestation.validate()?;
         self.file_watch.validate()?;
@@ -913,7 +928,7 @@ impl AgentConfig {
 
         // Validate threat intel feeds and the table they load into
         for (idx, feed_cfg) in self.threatintel.feeds.iter().enumerate() {
-            feed_cfg.validate(idx)?;
+            feed_cfg.validate(idx, &egress)?;
         }
         self.threatintel.crowdsec.validate()?;
         self.threatintel.validate_capacity()?;
@@ -1251,7 +1266,7 @@ impl AgentConfig {
         }
 
         // Validate DNS cache config
-        self.dns.validate()?;
+        self.dns.validate(&egress)?;
         if self.dns.allowlist.enabled && !self.container.docker.enabled {
             return Err(ConfigError::Validation {
                 field: "dns.allowlist.enabled".to_string(),
@@ -5290,6 +5305,57 @@ threatintel:
     }
 
     #[test]
+    fn sanitized_masks_the_proxy_credentials() {
+        let yaml = r"
+agent:
+  interfaces: [eth0]
+egress:
+  proxy: http://agent:proxy-secret@proxy.corp:3128
+";
+        let config = AgentConfig::from_yaml(yaml).unwrap();
+        let served = serde_json::to_string(&config.sanitized()).unwrap();
+        assert!(!served.contains("proxy-secret"), "{served}");
+        assert_eq!(
+            config.sanitized().egress.proxy.as_deref(),
+            Some("http://proxy.corp:3128/***")
+        );
+    }
+
+    #[test]
+    fn a_feed_on_a_private_address_loads_only_when_egress_lists_it() {
+        let feeds = r"
+threatintel:
+  enabled: true
+  feeds:
+    - id: misp
+      name: misp
+      url: https://10.20.0.5/feed.txt
+dns:
+  blocklist:
+    feeds:
+      - name: internal
+        url: https://lists.corp/hosts.txt
+";
+        let refused = format!("agent:\n  interfaces: [eth0]\n{feeds}");
+        let err = AgentConfig::from_yaml(&refused).unwrap_err();
+        assert!(
+            err.to_string().contains("threatintel.feeds[0].url"),
+            "{err}"
+        );
+
+        let admitted = format!(
+            "agent:\n  interfaces: [eth0]\negress:\n  allow_private: ['10.20.0.0/16', '*.corp']\n{feeds}"
+        );
+        AgentConfig::from_yaml(&admitted).unwrap();
+
+        let metadata = format!(
+            "agent:\n  interfaces: [eth0]\negress:\n  allow_private: ['169.254.0.0/16']\n{feeds}"
+        );
+        let err = AgentConfig::from_yaml(&metadata).unwrap_err();
+        assert!(err.to_string().contains("egress.allow_private"), "{err}");
+    }
+
+    #[test]
     fn sanitized_masks_blocklist_feed_and_alias_urls() {
         let yaml = r#"
 agent:
@@ -5510,6 +5576,7 @@ geoip:
             ("share_writes.rs", include_str!("share_writes.rs")),
             ("tcp_health.rs", include_str!("tcp_health.rs")),
             ("telemetry.rs", include_str!("telemetry.rs")),
+            ("egress.rs", include_str!("egress.rs")),
             ("threatintel.rs", include_str!("threatintel.rs")),
             ("zone.rs", include_str!("zone.rs")),
         ];

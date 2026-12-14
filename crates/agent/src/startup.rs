@@ -4588,7 +4588,15 @@ pub async fn run(
     });
 
     // ── 11c. Spawn threat intel feed fetcher (periodic) ───────────────
-    let _feed_fetch_handle = feed_fetcher.take().map(|fetcher| {
+    // Held to the egress policy and proxy; the loader has refused an entry
+    // or a proxy the policy cannot take, so this fails only on a TLS backend
+    // that will not start.
+    let feed_http = if feed_fetcher.is_some() {
+        Some(Arc::new(crate::runtime::feed_fetcher(&config.egress)?))
+    } else {
+        None
+    };
+    let _feed_fetch_handle = feed_fetcher.take().zip(feed_http).map(|(fetcher, http)| {
         let refresh_secs = crate::feed_fetch::refresh_interval_secs(&config);
         info!(
             refresh_interval_secs = refresh_secs,
@@ -4597,7 +4605,7 @@ pub async fn run(
             "threat intel feed fetcher starting"
         );
         fetcher.spawn(
-            Arc::new(adapters::threatintel::HttpFeedFetcher::default()),
+            http,
             crate::feed_fetch::FeedSinks {
                 ti_svc: Arc::clone(&ti_svc),
                 dns_blocklist: dns_blocklist_ref.clone(),
@@ -4611,6 +4619,7 @@ pub async fn run(
     // ── 11c¼. Spawn DNS blocklist feed fetcher (periodic) ─────────────
     let _dns_feed_handle = crate::runtime::spawn_dns_blocklist_feeds(
         &config.dns.blocklist.feeds,
+        &config.egress,
         dns_blocklist_ref.clone(),
         cancel_token.clone(),
     );

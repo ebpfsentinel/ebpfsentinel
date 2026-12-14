@@ -10,11 +10,15 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use domain::common::error::DomainError;
+use domain::egress::EgressPolicy;
+use domain::egress::entity::url_host;
 use domain::flow::siem::rfc3339_millis;
 use domain::threatintel::crowdsec::Signal;
 use ports::secondary::signal_report_port::SignalReportPort;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+
+use crate::egress::guarded_client_builder;
 
 /// Version written beside every scenario this agent reports.
 const SCENARIO_VERSION: &str = "1.0";
@@ -81,17 +85,26 @@ impl LapiSignalReporter {
     /// A reporter for the local API at `base_url` (no trailing path).
     ///
     /// The client follows no redirect: the local API is named by the operator
-    /// and must not be able to send the machine's password anywhere else.
+    /// and must not be able to send the machine's password anywhere else. It
+    /// is built from the egress guard with the local API's host exempted, so
+    /// the host or a private address answers but a name resolving to a
+    /// link-local address or a metadata endpoint does not, and it goes
+    /// through no proxy.
     pub fn new(
         base_url: &str,
         machine_id: String,
         password: String,
         decision_duration: Option<String>,
     ) -> Result<Self, DomainError> {
-        let client = reqwest::Client::builder()
+        let rest = base_url
+            .strip_prefix("http://")
+            .or_else(|| base_url.strip_prefix("https://"))
+            .unwrap_or(base_url);
+        let policy = EgressPolicy::default().exempting(url_host(rest));
+        let client = guarded_client_builder(&policy, None)
+            .map_err(|e| DomainError::EngineError(format!("HTTP client init failed: {e}")))?
             .timeout(Duration::from_secs(15))
             .user_agent("ebpfsentinel-agent/0.1")
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| DomainError::EngineError(format!("HTTP client init failed: {e}")))?;
         Ok(Self {

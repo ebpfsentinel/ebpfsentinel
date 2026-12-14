@@ -45,6 +45,10 @@ l7:
 
 # Both exporters are off; the trust anchor each would verify its collector
 # with is the certificate this suite generated, a path that exists.
+# The collector runs on this host, so the egress policy lists loopback.
+egress:
+  allow_private: ["127.0.0.1"]
+
 alerting:
   enabled: false
   otlp:

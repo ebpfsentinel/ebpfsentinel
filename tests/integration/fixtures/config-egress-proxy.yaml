@@ -1,0 +1,43 @@
+# config-egress-proxy.yaml - a feed under a name only the proxy resolves,
+# fetched through egress.proxy. The proxy's own private address needs no
+# allow_private entry: the proxy host is admitted wherever it resolves.
+# Userspace only: no eBPF program is needed to load a feed.
+
+agent:
+  interfaces:
+    - lo
+  bind_address: "0.0.0.0"
+  allow_unauthenticated_api: true
+  allow_plaintext_api: true
+  log_level: debug
+  log_format: json
+  http_port: 8080
+  grpc_port: 50051
+
+threatintel:
+  enabled: true
+  mode: alert
+  feeds:
+    - id: egress-feed
+      name: Egress test feed
+      url: "http://feeds.egress.invalid:18889/iocs.txt"
+      format: plaintext
+      refresh_interval_secs: 3600
+      min_confidence: 0
+
+egress:
+  proxy: http://10.203.0.21:18890
+
+alerting:
+  enabled: true
+  routes: []
+
+audit:
+  enabled: true
+  storage_path: __DATA_DIR__/audit.redb
+
+# The suites drive the datapath, not the control plane's identity: the
+# agent answers unauthenticated plaintext here, which the two opt-outs
+# above are what make legal on a non-loopback bind.
+auth:
+  enabled: false
