@@ -318,6 +318,182 @@ loaded, and the recorded run is in
 [BENCHMARK-RESULTS.md](BENCHMARK-RESULTS.md). It doubles as the cheapest way to
 find out whether every program still loads past the verifier.
 
+## Against what buyers already run
+
+The suites above say what the agent costs; this protocol says what it costs
+against the tool a buyer would otherwise use for the same feature: iptables
+and nftables for the firewall, `hashlimit` and an nftables limit for rate
+limiting, IPVS, nftables DNAT and HAProxy for the load balancer. Every
+comparison suite follows the rules below, and every result is published, the
+ones the agent loses included. Nothing has been measured under it yet.
+
+### Rules every comparison follows
+
+1. **One metric on both sides, read outside the thing measured.** CPU is the
+   whole node's, from `/proc/stat` (softirq + sys + user) over the window,
+   minus the same window with nothing loaded. Never `bpf_stats`, which exists
+   for eBPF alone, and never the agent's own ticks: XDP and netfilter both run
+   in softirq, which `measure_cpu_overhead` (utime + stime of one process)
+   does not see. Memory is the daemon's cgroup `memory.current` (agent,
+   HAProxy; none for netfilter or IPVS, which have no daemon) plus the kernel
+   side: the slab delta of `nf_conntrack`, `nf_tables` and `ip_vs_conn` for
+   netfilter and IPVS, the maps' `bytes_memlock` for the agent.
+2. **Same rules, same traffic, same node, same lane.** The agent runs with the
+   compared feature alone: `fixtures/config-perf-firewall-only.yaml`,
+   `fixtures/config-perf-ratelimit-only.yaml`, and a load-balancer-only
+   fixture; never `config-ebpf-benchmark.yaml`.
+3. **A fixed-rate grid.** 10, 50 and 100 % of 1 Gbps, in 1500-byte and in
+   64-byte frames, plus the saturation point where the lane reaches it. Rule
+   counts 10, 100, 1 000 and 10 000. Traffic that matches the last rule, and
+   traffic that matches none.
+4. **Competitor configuration from upstream documentation.** Each file sits in
+   `fixtures/baselines/` and cites the page it follows. Conntrack is left as
+   the distribution ships it, with a second row with it off for the stateless
+   cases.
+5. **Equivalence before timing.** Each suite first proves that both sides
+   drop, pass, limit or balance the same packets; a timing without that proof
+   fails the suite.
+6. **Raw results committed** under `results/`, the median of three windows,
+   with the lane's ceiling measured with nothing loaded on the same day.
+
+### The grid in packets per second
+
+On the wire a frame also costs 8 bytes of preamble and 12 of inter-frame gap.
+A 1500-byte packet is a 1518-byte frame (1538 on the wire), a 64-byte frame
+84 on the wire; pktgen's `pkt_size` leaves the 4-byte FCS out (1514 and 60).
+
+| share of 1 Gbps | 1500-byte packets | 64-byte frames |
+|---:|---:|---:|
+| 10 % | 8 127 pps | 148 810 pps |
+| 50 % | 40 637 pps | 744 048 pps |
+| 100 % | 81 274 pps | 1 488 095 pps |
+
+### The lane, and its ceiling
+
+The two-machine lane is two VMware guests over vmxnet3: the agent VM (4 vCPU)
+receives on `eth1`, the attacker VM (4 vCPU under VMware) sends. vmxnet3
+reports 10 Gbps, so "1 Gbps" here is the load pktgen offers, paced, not the
+speed of a link; a figure is quoted with both. What is known of the ceiling
+today: one pktgen thread reached 84 kpps of 64-byte frames with the agent on
+(`BENCHMARK-RESULTS.md`), and a single iperf3 TCP flow about 8.3 Gbps with no
+agent. Every 64-byte cell of the grid is above anything this lane has carried
+so far. The ceiling with nothing loaded is measured with several pktgen
+threads at a paced rate before any comparison, and recorded beside the
+results; a cell above it is written "not reached" with the ceiling, never
+extrapolated.
+
+The load balancer runs on the three-machine transit lane: client on the
+attacker VM (192.168.56.0/24), balancer on the agent VM, backends on the
+192.168.57.0/24 segment. That lane has one backend VM, so two backends are two
+addresses on it or a fourth guest; the result says which.
+
+### What we expect, written before measuring
+
+Written on 2026-12-09, so the result cannot be read as chosen after the fact:
+
+- **CPU at a fixed rate**: lower for the agent, the gap growing with small
+  packets and with the rule count (iptables walks its chain; nftables sets and
+  eBPF maps do not).
+- **Flood of small packets**: XDP drops before an `sk_buff` exists; this is
+  where the gap should be largest, and where 1 Gbps of 64-byte frames
+  (1.488 Mpps) can load a 4 vCPU node.
+- **Rule update**: one map write against a ruleset reload.
+- **Memory: the agent is expected to lose against netfilter.** Firewall only,
+  it holds 180 MiB steady (47.5 MB of maps, 120 MB RSS, measured 2026-11-08);
+  an nftables ruleset is kernel memory of a few hundred KiB and no daemon.
+  Against HAProxy and kube-proxy the gap is narrower. The figure is published
+  as measured.
+
+What the code already says, before any run, and what the suites therefore
+measure rather than assume:
+
+- **The agent scans some rules too.** `xdp_firewall` puts an exact five-tuple
+  rule in a hash (`FW_HASH_5TUPLE`, 65 536 entries), a protocol and port rule
+  in another (`FW_HASH_PORT`, 16 384), a CIDR-only rule in an LPM trie (131 072
+  per trie), and every other rule (a port range, TCP flags, ICMP, VLAN, MAC,
+  DSCP, negation, an alias) in an array it scans in priority order, at most
+  4 096 rules (`MAX_FIREWALL_RULES`); a hash-eligible rule placed after an
+  array rule is scanned as well. The grid therefore runs two rule shapes:
+  **exact** (one destination port per rule) and **ranged** (a source CIDR and
+  a port range per rule). At 10 000 ranged rules the agent is past its array:
+  that cell is written as the agent's limit.
+- **A rule change rewrites a bank.** A firewall reload writes the whole other
+  bank, hash keys included, then flips one generation word
+  (`crates/adapters/src/ebpf/map_manager.rs`): changing one rule among N costs
+  N writes and a flip, not one write. The update test times that, against
+  `nft add rule` / `nft add element` and `iptables-restore`.
+- **A source gets one rate-limit bucket per CPU.** `RL_BUCKETS` is a per-CPU
+  LRU hash keyed by tenant and source (kept so, `DECISIONS` 2026-11-08), so a
+  source whose flows land on several receive queues is allowed up to one
+  bucket per CPU; `hashlimit` and an nftables dynamic set hold one shared
+  bucket per source. Accuracy is measured with one flow per source and with
+  one source spread over flows; the second may be a loss, published as one.
+  The agent's bucket also reads the coarse clock (`bpf_ktime_get_coarse_ns`).
+- **The firewall defaults to alert.** With no `mode`, a `deny` rule passes the
+  packet and raises an alert (`firewall.mode: alert`); every comparison runs
+  `mode: block`. `config-perf-firewall-only.yaml` sets no mode today.
+
+### Equivalence, feature by feature
+
+What one agent rule is written as on the other side. "None" means no
+counterpart: the row is published as such and is not timed.
+
+**Firewall** (`xdp_firewall`; iptables with the nft backend and legacy; an
+nftables rule list; nftables sets)
+
+| agent | iptables | nftables rule list | nftables set |
+|---|---|---|---|
+| `action: deny` (`mode: block`) | `-j DROP` | `drop` | `drop` on the rule naming the set |
+| `action: allow` | `-j ACCEPT` | `accept` | `accept` |
+| `action: reject` | `-j REJECT --reject-with tcp-reset`, `icmp-port-unreachable` for UDP | `reject with tcp reset`, `reject with icmp type port-unreachable` | same, on the rule naming the set |
+| `action: log` (passes and reports; evaluation stops) | `-j LOG` continues to the next rule, so `LOG` then `ACCEPT` | `log accept` | `log accept` |
+| first match by `priority` | chain order | rule order | one lookup |
+| `protocol: tcp`, `dst_port: N` | `-p tcp --dport N` | `tcp dport N` | `tcp dport @ports` |
+| `dst_port: a-b` | `--dport a:b` | `tcp dport a-b` | interval set |
+| `src_ip: CIDR` alone | `-s CIDR` | `ip saddr CIDR` | `ip saddr @nets`, interval set |
+| exact five-tuple | `-s -d -p --sport --dport` | the same five matches | concatenation `ip saddr . ip daddr . tcp sport . tcp dport` |
+| source CIDR and port range | `-s CIDR -p tcp --dport a:b` | `ip saddr CIDR tcp dport a-b` | concatenated interval set `ip saddr . tcp dport` |
+| `negate_src` | `! -s CIDR` | `ip saddr != CIDR` | `ip saddr != @nets` |
+| `ct_states` | `-m conntrack --ctstate` | `ct state` | `ct state` |
+| `tcp_flags: S/SA` | `--tcp-flags SYN,ACK SYN` | `tcp flags & (syn \| ack) == syn` | same |
+| `icmp_type`, `icmp_code` | `-p icmp --icmp-type t/c` | `icmp type`, `icmp code` | same |
+| `src_mac` | `-m mac --mac-source` | `ether saddr` | `ether saddr @macs` |
+| `dscp_match` | `-m dscp --dscp N` | `ip dscp N` | same |
+| `dscp_mark` | `-t mangle -j DSCP --set-dscp N`, another table | `ip dscp set N` | same |
+| `vlan_id` on the parent interface | none: the rule goes on the VLAN sub-interface (`-i eth1.N`) | none in the `inet` family, same as iptables | none |
+| `max_states` | `-m connlimit --connlimit-above N --connlimit-mask 0` | `ct count over N` | none |
+| `schedule` | `-m time` | `meta hour`, `meta day` | none |
+| tenant, zone, interface group | none | none | none |
+
+**Rate limiting** (`xdp_ratelimit` per source; `hashlimit`; an nftables
+dynamic set with `limit`)
+
+| agent | iptables | nftables |
+|---|---|---|
+| `default_rate: R`, `default_burst: B`, `token_bucket`, per source | `-m hashlimit --hashlimit-mode srcip --hashlimit-above R/sec --hashlimit-burst B -j DROP` | `update @rl { ip saddr limit rate over R/second burst B packets } drop` (`meter` is the older spelling) |
+| a rule for one exact source | the same with `-s ADDR` | the same with `ip saddr ADDR` |
+| one bucket per source per CPU | one bucket per source | one bucket per source |
+| `fixed_window`, `sliding_window`, `leaky_bucket` | none | none |
+| a country tier (source LPM) | none | none |
+| SYN flood, per-source limit | the same `hashlimit` rule | the same dynamic set |
+
+**Load balancer** (`xdp_loadbalancer`; IPVS through `ipvsadm`; nftables DNAT
+as kube-proxy's `nftables` mode writes it; HAProxy `mode tcp`)
+
+| agent | IPVS | nftables DNAT | HAProxy `mode tcp` |
+|---|---|---|---|
+| `mode: dnat` (destination rewritten, source kept, replies route back through the balancer) | `-m` (masquerading) | `dnat to`, without the masquerade kube-proxy adds for some traffic: the row says so | none: a full proxy with two TCP connections, the backend sees HAProxy's address |
+| `mode: l2dsr` (destination MAC only, backends reply direct) | `-g` (direct routing) | none | none |
+| `algorithm: round_robin` | `-s rr` | `numgen inc mod N` | `balance roundrobin` |
+| `algorithm: weighted` | `-s wrr` | `numgen inc mod W` over weighted ranges | `balance roundrobin` with `weight` |
+| `algorithm: ip_hash` | `-s sh` | `jhash ip saddr mod N` | `balance source` |
+| `algorithm: least_conn` | `-s lc` | none | `balance leastconn` |
+| `algorithm: maglev` | `-s mh` | none | none (`hash-type consistent` is another ring) |
+| none (kube-proxy picks at random) | none | `numgen random mod N`, kube-proxy's own choice | `balance random` |
+| `protocol: tls_passthrough` | TCP service | TCP DNAT | `mode tcp` |
+| health checks | none in IPVS (keepalived, not compared) | none | `check` |
+| L4 only | L4 only | L4 only | L7 capable, stated beside its row |
+
 ## Notes
 
 - These are **nightly** in CI (heavy); they are not part of the fast PR lane.
