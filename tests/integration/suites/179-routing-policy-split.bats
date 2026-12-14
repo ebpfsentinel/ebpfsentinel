@@ -55,6 +55,9 @@ setup_file() {
 
     _client_echo on
     _agent_ssh_sudo ip addr replace "${POLICY_SOURCE}/32" dev lo
+    # Docker on the agent VM sets the forward policy to drop; let the
+    # backend-side zone through to the client's link for the zone policy.
+    _agent_ssh_sudo iptables -I DOCKER-USER -i eth2 -o eth1 -j ACCEPT
 
     PREPARED_CONFIG="$(prepare_ebpf_config "${FIXTURE_DIR}/config-routing-policy-transit.yaml")"
     export PREPARED_CONFIG
@@ -71,6 +74,7 @@ teardown_file() {
     _client_echo on
     _backend_ssh_sudo ip route del 198.51.100.0/24 via "$AGENT_BACKEND_SIDE" >/dev/null 2>&1 || true
     _agent_ssh_sudo ip addr del "${POLICY_SOURCE}/32" dev lo >/dev/null 2>&1 || true
+    _agent_ssh_sudo iptables -D DOCKER-USER -i eth2 -o eth1 -j ACCEPT >/dev/null 2>&1 || true
     # The agent leaves its rules and routes behind on stop, as it does its
     # default route.
     local pref
@@ -168,7 +172,7 @@ _seen_on() {
     _wait_for_state by-source in_force
     local rules
     rules="$(_agent_ssh_sudo ip -4 -j rule show)"
-    echo "$rules" | jq -e '.[] | select(.priority == 19999 and .table == "main" and .suppress_prefixlength == 0)' >/dev/null || {
+    echo "$rules" | jq -e '.[] | select(.priority == 19999 and .table == "main" and (.suppress_prefixlen // .suppress_prefixlength) == 0)' >/dev/null || {
         echo "no rule keeping the main table's specific routes first: ${rules}" >&2
         return 1
     }
