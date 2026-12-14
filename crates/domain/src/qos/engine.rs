@@ -147,6 +147,7 @@ impl QosEngine {
             )
             .into());
         }
+        classifier.validate()?;
         self.classifiers.push(classifier);
         Ok(())
     }
@@ -174,6 +175,7 @@ impl QosEngine {
             .into());
         }
         for (i, cls) in classifiers.iter().enumerate() {
+            cls.validate()?;
             if classifiers[i + 1..].iter().any(|c| c.id == cls.id) {
                 return Err(QosError::DuplicateClassifier { id: cls.id.clone() }.into());
             }
@@ -186,7 +188,7 @@ impl QosEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qos::entity::{QosDirection, QosMatchRule};
+    use crate::qos::entity::{QosDirection, QosMatchRule, QosMode};
 
     fn make_pipe(id: &str) -> QosPipe {
         QosPipe {
@@ -199,6 +201,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 0,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         }
     }
 
@@ -219,6 +223,7 @@ mod tests {
             priority: 100,
             group_mask: 0,
             tenant_id: 0,
+            set_dscp: None,
         }
     }
 

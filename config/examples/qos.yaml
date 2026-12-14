@@ -20,11 +20,14 @@
 # The program is attached to both TC hooks, and each pipe declares the hook
 # it shapes, so a pipe is only charged once for a forwarded packet.
 #
-# Bandwidth is enforced by dropping what exceeds the token buckets, not by
-# queueing it: a pipe sheds its excess rather than delaying it, and keeps no
-# backlog to manage. `delay` sets an EDT (Earliest Departure Time) timestamp,
-# which only paces on the way out, so it needs the `fq` qdisc on the
-# interface and has no effect on an ingress-only pipe.
+# A pipe in `shape` mode (the default) holds traffic above its rate back by
+# giving each packet a departure time (EDT), which the `fq` qdisc honours on
+# the way out: a packet that would wait past `horizon_ms` is dropped, one
+# waiting past half of it is ECN-marked. Where the interface has no `fq`
+# (and `install_fq` is off), and always on ingress, the pipe polices
+# instead: it drops what exceeds the token bucket. `mode: police` asks for
+# that everywhere. `delay` adds to the departure time, so it too needs `fq`
+# and has no effect on an ingress-only pipe.
 #
 # Fields (QosPipe):
 #   id         - Unique pipe identifier (required)
@@ -33,6 +36,8 @@
 #   loss       - Packet loss percentage, 0.0-100.0 (default: 0.0)
 #   burst      - Token bucket burst size ("64kb", "1mb", "4096b")
 #   direction  - Hook shaped: "egress", "ingress", or "both" (default: "egress")
+#   mode       - "shape" (hold back, needs fq) or "police" (drop) (default: "shape")
+#   horizon_ms - Longest a shaped packet may wait, 1-60000 (default: 2000)
 #   enabled    - Administrative enable flag (default: true)
 #
 # Fields (QosQueue):
@@ -57,6 +62,15 @@
 #     dscp       - DSCP value 0-63 (e.g. 46 = EF, 34 = AF41)
 #     vlan_id    - 802.1Q VLAN ID (0-4094); omit to match any VLAN,
 #                  0 to match untagged traffic only
+#   set_dscp   - DSCP (0-63) written on the packets the classifier matches;
+#                the ECN bits are kept
+#
+# Section keys:
+#   install_fq                - Install `fq` as root qdisc on an egress
+#                               interface that lacks one (default: false:
+#                               it replaces the root qdisc)
+#   untrusted_dscp_interfaces - Interfaces whose arriving packets have their
+#                               DSCP reset to 0 before classification
 #
 # Usage:
 #   sudo ebpfsentinel-agent --config config/examples/qos.yaml
@@ -81,6 +95,8 @@ interface_groups:
 
 qos:
   enabled: true
+  install_fq: false
+  untrusted_dscp_interfaces: [eth2]
 
   # ── Pipes ──────────────────────────────────────────────────────────
   # Each pipe is an independent shaper with its own bandwidth/delay/loss.
@@ -94,6 +110,8 @@ qos:
       burst: "128kb"
       direction: egress
       interfaces: [wan]           # Apply only to the "wan" interface group (optional, default: all)
+      mode: shape
+      horizon_ms: 2000
       enabled: true
 
     # VoIP pipe - reserved 10 Mbps
@@ -171,6 +189,13 @@ qos:
       match:
         protocol: udp
         dst_port: 5060
+
+    - id: cls-sip-mark
+      queue_id: queue-voip
+      match:
+        protocol: udp
+        src_port: 5060
+      set_dscp: 46             # Mark SIP leaving the LAN as EF
 
     - id: cls-rtp
       queue_id: queue-voip

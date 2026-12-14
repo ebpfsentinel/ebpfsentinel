@@ -110,3 +110,7 @@ harness = false
 [[bench]]
 name = "loaded_objects"
 harness = false
+
+[[bench]]
+name = "qos_shaper"
+harness = false

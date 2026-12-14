@@ -2,8 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use domain::qos::cgroup_shaping::{CgroupShapingRule, DEFAULT_HORIZON_MS, validate_rules};
-use domain::qos::entity::{QosClassifier, QosDirection, QosMatchRule, QosPipe, QosQueue};
+use domain::qos::cgroup_shaping::{
+    CgroupShapingRule, DEFAULT_HORIZON_MS, MAX_HORIZON_MS, validate_rules,
+};
+use domain::qos::entity::{
+    MAX_DSCP, QosClassifier, QosDirection, QosMatchRule, QosMode, QosPipe, QosQueue,
+};
 use serde::{Deserialize, Serialize};
 
 use domain::firewall::entity::IpNetwork;
@@ -21,6 +25,9 @@ pub(super) const MAX_QOS_QUEUES: usize = 256;
 pub(super) const MAX_QOS_CLASSIFIERS: usize = 1024;
 /// Maximum per-workload shaping rules.
 pub(super) const MAX_QOS_CGROUP_SHAPING: usize = 256;
+/// Interfaces the DSCP trust boundary may name: the size of the table the
+/// shaper reads it from.
+const MAX_QOS_DSCP_UNTRUSTED: usize = 256;
 
 // ── Serde defaults ──────────────────────────────────────────────────
 
@@ -34,6 +41,10 @@ fn default_priority() -> u8 {
 
 fn default_direction() -> String {
     "egress".to_string()
+}
+
+fn default_mode() -> String {
+    "shape".to_string()
 }
 
 fn default_horizon_ms() -> u32 {
@@ -60,6 +71,22 @@ pub struct QosSectionConfig {
     /// Rates the traffic a workload sends is held to, by its cgroup.
     #[serde(default)]
     pub cgroup_shaping: Vec<QosCgroupShapingConfig>,
+
+    /// Interfaces whose arriving DSCP is not trusted, by name. A packet
+    /// arriving on one has its code point reset to best effort before it is
+    /// classified, so a sender beyond the boundary cannot pick its own class;
+    /// a classifier's `set_dscp` still marks it afterwards. Empty (the
+    /// default) trusts every interface.
+    #[serde(default)]
+    pub untrusted_dscp_interfaces: Vec<String>,
+
+    /// Put `fq` at the root of an attached interface whose qdisc does not
+    /// honour a departure time, once a pipe in `shape` mode or a cgroup rule
+    /// is to be paced there. Off by default, because it throws away the
+    /// root qdisc that was there (often `fq_codel`); without it such an
+    /// interface is reported and its pipes police instead.
+    #[serde(default)]
+    pub install_fq: bool,
 }
 
 // ── Per-workload shaping config ─────────────────────────────────────
@@ -144,6 +171,18 @@ pub struct QosPipeConfig {
     /// unset keeps single-tenant behaviour.
     #[serde(default)]
     pub tenant_id: u32,
+
+    /// What happens to traffic above the bandwidth: "shape" (the default)
+    /// holds it back with a departure time the interface's `fq` qdisc
+    /// honours, "police" drops it. A shaped pipe polices on the ingress hook
+    /// and on an interface without `fq`, where nothing holds a packet back.
+    #[serde(default = "default_mode")]
+    pub mode: String,
+
+    /// How far ahead, in milliseconds, a shaped packet may be scheduled
+    /// before it is dropped instead (1 to 60000).
+    #[serde(default = "default_horizon_ms")]
+    pub horizon_ms: u32,
 }
 
 // ── Queue config ────────────────────────────────────────────────────
@@ -195,6 +234,11 @@ pub struct QosClassifierConfig {
     /// leaving it unset keeps single-tenant behaviour.
     #[serde(default)]
     pub tenant_id: u32,
+
+    /// DSCP code point (0-63) written into every packet this classifier
+    /// matches, ECN bits kept. Unset leaves the packet's own.
+    #[serde(default)]
+    pub set_dscp: Option<u8>,
 }
 
 // ── Match config ────────────────────────────────────────────────────
@@ -297,6 +341,15 @@ pub fn parse_bytes(s: &str) -> Result<u64, String> {
     }
 }
 
+/// Parse a mode string to a domain `QosMode`.
+pub fn parse_mode(s: &str) -> Result<QosMode, String> {
+    match s.to_lowercase().as_str() {
+        "shape" => Ok(QosMode::Shape),
+        "police" => Ok(QosMode::Police),
+        _ => Err(format!("invalid mode: '{s}' (expected shape or police)")),
+    }
+}
+
 /// Parse a direction string to a domain `QosDirection`.
 pub fn parse_direction(s: &str) -> Result<QosDirection, String> {
     match s.to_lowercase().as_str() {
@@ -370,6 +423,20 @@ impl QosSectionConfig {
             MAX_QOS_CGROUP_SHAPING,
         )?;
         self.to_domain_cgroup_shaping()?;
+
+        super::common::check_limit(
+            "qos.untrusted_dscp_interfaces",
+            self.untrusted_dscp_interfaces.len(),
+            MAX_QOS_DSCP_UNTRUSTED,
+        )?;
+        for (idx, name) in self.untrusted_dscp_interfaces.iter().enumerate() {
+            if name.is_empty() || name.len() > 15 || name.contains('/') || name.contains(' ') {
+                return Err(ConfigError::Validation {
+                    field: format!("qos.untrusted_dscp_interfaces[{idx}]"),
+                    message: format!("'{name}' is not an interface name"),
+                });
+            }
+        }
 
         // Validate individual pipes
         let mut pipe_ids = HashSet::new();
@@ -527,6 +594,22 @@ impl QosPipeConfig {
             expected: msg,
         })?;
 
+        parse_mode(&self.mode).map_err(|msg| ConfigError::InvalidValue {
+            field: format!("{prefix}.mode"),
+            value: self.mode.clone(),
+            expected: msg,
+        })?;
+
+        if self.horizon_ms == 0 || self.horizon_ms > MAX_HORIZON_MS {
+            return Err(ConfigError::Validation {
+                field: format!("{prefix}.horizon_ms"),
+                message: format!(
+                    "horizon must be 1 to {MAX_HORIZON_MS} ms, got {}",
+                    self.horizon_ms
+                ),
+            });
+        }
+
         Ok(())
     }
 
@@ -572,6 +655,12 @@ impl QosPipeConfig {
                 },
             )?,
             tenant_id: self.tenant_id,
+            mode: parse_mode(&self.mode).map_err(|msg| ConfigError::InvalidValue {
+                field: "mode".to_string(),
+                value: self.mode.clone(),
+                expected: msg,
+            })?,
+            horizon_ms: self.horizon_ms,
         })
     }
 }
@@ -673,6 +762,15 @@ impl QosClassifierConfig {
             });
         }
 
+        if let Some(dscp) = self.set_dscp
+            && dscp > MAX_DSCP
+        {
+            return Err(ConfigError::Validation {
+                field: format!("{prefix}.set_dscp"),
+                message: format!("DSCP must be 0-{MAX_DSCP}, got {dscp}"),
+            });
+        }
+
         Ok(())
     }
 
@@ -724,6 +822,7 @@ impl QosClassifierConfig {
                 },
             )?,
             tenant_id: self.tenant_id,
+            set_dscp: self.set_dscp,
         })
     }
 }
@@ -1153,6 +1252,74 @@ direction: both
         assert_eq!(domain.burst_bytes, 1_048_576);
         assert_eq!(domain.direction, QosDirection::Both);
         assert!(domain.enabled);
+    }
+
+    #[test]
+    fn a_pipe_shapes_unless_told_to_police() {
+        let shaped: QosPipeConfig = serde_norway::from_str("id: p\nbandwidth: 10mbps\n").unwrap();
+        let domain = shaped.to_domain_pipe(&HashMap::new()).unwrap();
+        assert_eq!(domain.mode, QosMode::Shape);
+        assert_eq!(domain.horizon_ms, DEFAULT_HORIZON_MS);
+
+        let policed: QosPipeConfig =
+            serde_norway::from_str("id: p\nbandwidth: 10mbps\nmode: police\nhorizon_ms: 500\n")
+                .unwrap();
+        assert!(policed.validate(0).is_ok());
+        let domain = policed.to_domain_pipe(&HashMap::new()).unwrap();
+        assert_eq!(domain.mode, QosMode::Police);
+        assert_eq!(domain.horizon_ms, 500);
+    }
+
+    #[test]
+    fn a_pipe_with_an_unknown_mode_or_a_bad_horizon_is_refused() {
+        let unknown: QosPipeConfig =
+            serde_norway::from_str("id: p\nbandwidth: 10mbps\nmode: queue\n").unwrap();
+        assert!(unknown.validate(0).is_err());
+        let zero: QosPipeConfig =
+            serde_norway::from_str("id: p\nbandwidth: 10mbps\nhorizon_ms: 0\n").unwrap();
+        assert!(zero.validate(0).is_err());
+        let long: QosPipeConfig =
+            serde_norway::from_str("id: p\nbandwidth: 10mbps\nhorizon_ms: 60001\n").unwrap();
+        assert!(long.validate(0).is_err());
+    }
+
+    #[test]
+    fn a_classifier_marks_with_a_six_bit_code_point() {
+        let marks: QosClassifierConfig =
+            serde_norway::from_str("id: c\nqueue_id: q\nset_dscp: 46\n").unwrap();
+        assert!(marks.validate(0).is_ok());
+        assert_eq!(
+            marks
+                .to_domain_classifier(&HashMap::new())
+                .unwrap()
+                .set_dscp,
+            Some(46)
+        );
+        let wide: QosClassifierConfig =
+            serde_norway::from_str("id: c\nqueue_id: q\nset_dscp: 64\n").unwrap();
+        assert!(wide.validate(0).is_err());
+    }
+
+    #[test]
+    fn the_dscp_trust_boundary_names_interfaces() {
+        let section: QosSectionConfig =
+            serde_norway::from_str("enabled: true\nuntrusted_dscp_interfaces: [eth0]\n").unwrap();
+        assert_eq!(section.untrusted_dscp_interfaces, vec!["eth0".to_string()]);
+        let default = QosSectionConfig::default();
+        assert!(default.untrusted_dscp_interfaces.is_empty());
+        let bad: QosSectionConfig =
+            serde_norway::from_str("enabled: true\nuntrusted_dscp_interfaces: [\"../eth0\"]\n")
+                .unwrap();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn fq_is_installed_only_when_asked() {
+        assert!(!QosSectionConfig::default().install_fq);
+        let asked: QosSectionConfig =
+            serde_norway::from_str("enabled: true\ninstall_fq: true\n").unwrap();
+        assert!(asked.install_fq);
+        assert!(asked.validate().is_ok());
     }
 
     #[test]

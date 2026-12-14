@@ -280,6 +280,41 @@ pub fn replace_default_route(route_spec: &RouteSpec) -> Result<(), String> {
     })
 }
 
+// ── QoS departure-time qdisc ──────────────────────────────────────────────
+
+const RTM_NEWQDISC: u16 = 36;
+const TCA_KIND: u16 = 1;
+/// `TC_H_ROOT`: the parent a root qdisc hangs from.
+const TC_H_ROOT: u32 = 0xFFFF_FFFF;
+
+/// The rtnetlink request replacing the root qdisc of the interface
+/// numbered `ifindex` with `fq` and its defaults.
+fn fq_message(ifindex: u32) -> Vec<u8> {
+    // struct tcmsg: family, pad, pad, ifindex, handle, parent, info.
+    let mut tcmsg = [0u8; 20];
+    tcmsg[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+    tcmsg[12..16].copy_from_slice(&TC_H_ROOT.to_ne_bytes());
+    let mut msg = Message::new(
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        &tcmsg,
+    );
+    msg.attr(TCA_KIND, b"fq\0");
+    msg.finish()
+}
+
+/// Put `fq` at the root of `iface`, over rtnetlink. Nothing but `fq` and
+/// nothing but the root: the policy names which interfaces.
+pub fn install_fq(iface: &str) -> Result<(), String> {
+    name_to_cbuf(iface)?;
+    let ifindex = resolve_ifindex(iface)?;
+    let sock = netlink::Socket::open(libc::NETLINK_ROUTE)
+        .map_err(|e| format!("open the route netlink socket: {e}"))?;
+    sock.exchange(&fq_message(ifindex))
+        .map(|_| ())
+        .map_err(|e| format!("replace the root qdisc of {iface} with fq: {e}"))
+}
+
 // ── gratuitous ARP ────────────────────────────────────────────────────────
 
 /// A complete 42-byte gratuitous-ARP frame (Ethernet + ARP, no padding).
@@ -433,10 +468,50 @@ pub fn open_pcap_fd(iface: &str) -> Result<OwnedFd, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_TABLE, admit_route, build_garp_frame,
-        name_to_cbuf, netlink, route_message,
+        NLM_F_ACK, NLM_F_CREATE, NLM_F_REPLACE, NLM_F_REQUEST, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY,
+        RTA_OIF, RTA_TABLE, RTM_NEWQDISC, TC_H_ROOT, TCA_KIND, admit_route, build_garp_frame,
+        fq_message, install_fq, name_to_cbuf, netlink, route_message,
     };
     use ebpfsentinel_warden_proto::RouteSpec;
+
+    #[test]
+    fn the_fq_request_replaces_the_root_qdisc_and_names_only_fq() {
+        let msg = fq_message(7);
+        // nlmsghdr: length, RTM_NEWQDISC, request + ack + create + replace.
+        assert_eq!(
+            u32::from_ne_bytes(msg[0..4].try_into().unwrap()) as usize,
+            msg.len()
+        );
+        assert_eq!(
+            u16::from_ne_bytes(msg[4..6].try_into().unwrap()),
+            RTM_NEWQDISC
+        );
+        assert_eq!(
+            u16::from_ne_bytes(msg[6..8].try_into().unwrap()),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
+        // tcmsg after the 16-byte header: ifindex, handle 0, parent root.
+        assert_eq!(i32::from_ne_bytes(msg[20..24].try_into().unwrap()), 7);
+        assert_eq!(u32::from_ne_bytes(msg[24..28].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_ne_bytes(msg[28..32].try_into().unwrap()),
+            TC_H_ROOT
+        );
+        // The one attribute: TCA_KIND "fq", NUL-terminated, padded to 8.
+        assert_eq!(u16::from_ne_bytes(msg[36..38].try_into().unwrap()), 7);
+        assert_eq!(
+            u16::from_ne_bytes(msg[38..40].try_into().unwrap()),
+            TCA_KIND
+        );
+        assert_eq!(&msg[40..43], b"fq\0");
+        assert_eq!(msg.len(), 44);
+    }
+
+    #[test]
+    fn fq_on_a_malformed_interface_name_is_refused_before_a_socket() {
+        assert!(install_fq("../eth0").is_err());
+        assert!(install_fq("").is_err());
+    }
 
     #[test]
     fn a_route_names_its_table_gateway_and_interface() {

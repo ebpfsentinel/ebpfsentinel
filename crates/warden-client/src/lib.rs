@@ -690,6 +690,16 @@ impl WardenClient {
         self.expect_ok(&Command::RouteAdd { route }, "RouteAdd")
     }
 
+    /// Replace the root qdisc of `iface` with `fq`, for the `QoS` shaper.
+    pub fn install_fq(&mut self, iface: &str) -> io::Result<()> {
+        self.expect_ok(
+            &Command::InstallFq {
+                iface: iface.to_owned(),
+            },
+            "InstallFq",
+        )
+    }
+
     /// Send one ICMP echo to `target` out of `iface` (unbound when empty) and
     /// wait at most `timeout_ms` for the reply: `Ok` when it came back. The
     /// call blocks for up to that long, so the client's own timeout must be
@@ -1246,6 +1256,12 @@ impl ReconnectingClient {
     /// Replace the main table's default route.
     pub fn route_add(&mut self, route: &RouteSpec) -> io::Result<()> {
         self.with_retry(|c| c.route_add(route.clone()))
+    }
+
+    /// Put `fq` at the root of `iface`. Replacing it twice leaves the
+    /// interface as one replace would.
+    pub fn install_fq(&mut self, iface: &str) -> io::Result<()> {
+        self.with_retry(|c| c.install_fq(iface))
     }
 
     /// Broadcast a gratuitous ARP for `ip` on `iface`.

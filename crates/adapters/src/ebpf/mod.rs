@@ -97,8 +97,8 @@ pub mod xdp_pull_probe;
 pub mod zone_map_manager;
 
 pub use attach_inspect::{
-    AttachBlock, NetlinkQdiscReader, XDP_ATTACH_MODES, XdpAttachMode, XdpAttachment,
-    blocked_attaches, clear_all_blocks as clear_attach_blocks, xdp_attachment,
+    AttachBlock, NetlinkFqInstaller, NetlinkQdiscReader, XDP_ATTACH_MODES, XdpAttachMode,
+    XdpAttachment, blocked_attaches, clear_all_blocks as clear_attach_blocks, xdp_attachment,
 };
 pub use attribution_attach::{ATTRIBUTION_JOIN_HOOK, AttributionAttacher, AttributionStatus};
 pub use bpf_token::{
@@ -158,7 +158,7 @@ pub use process_attach::{ProcessTracingAttacher, ProcessTracingStatus};
 pub use process_event_reader::ProcessEventReader;
 pub use program_name::published_program_name;
 pub use qos_cgroup_shaping::QosCgroupShapingMaps;
-pub use qos_map_manager::QosMapManager;
+pub use qos_map_manager::{QosMapManager, write_dscp_untrusted};
 pub use quarantine_map_manager::{QuarantineMapManager, QuarantineStatus};
 pub use ratelimit_lpm_manager::RateLimitLpmManager;
 pub use ratelimit_map_manager::RateLimitMapManager;

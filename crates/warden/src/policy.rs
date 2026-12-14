@@ -119,6 +119,9 @@ pub struct WardenPolicy {
     pub extensions: Vec<String>,
     /// TPM attestation; `None` turns it off.
     pub tpm: Option<TpmFence>,
+    /// The interfaces the `QoS` shaper may put `fq` at the root of; none
+    /// turns shaping's qdisc install off.
+    pub fq_interfaces: Vec<String>,
 }
 
 /// Why a command was not served.
@@ -184,6 +187,7 @@ impl WardenPolicy {
         push(self.network_inventory, Family::NetworkInventory);
         push(!self.extensions.is_empty(), Family::Extension);
         push(self.tpm.is_some(), Family::Tpm);
+        push(!self.fq_interfaces.is_empty(), Family::Shaping);
         on
     }
 
@@ -304,6 +308,19 @@ impl WardenPolicy {
             Command::TpmMeasure { .. }
             | Command::TpmEnrolment
             | Command::TpmActivateCredential { .. } => on(self.tpm.is_some(), family),
+            Command::InstallFq { iface } => {
+                if self.fq_interfaces.is_empty() {
+                    return Err(Refusal::off(family));
+                }
+                if self.fq_interfaces.contains(iface) {
+                    Ok(())
+                } else {
+                    Err(Refusal::fence(
+                        family,
+                        format!("{iface} is not an interface the shaper is attached to"),
+                    ))
+                }
+            }
             // Every other command is in no family and returned above.
             _ => Ok(()),
         }
@@ -463,6 +480,7 @@ mod tests {
                 pcr: 13,
                 device: "/dev/tpmrm0".into(),
             }),
+            fq_interfaces: vec!["eth0".into()],
         }
     }
 
@@ -541,6 +559,9 @@ mod tests {
             Command::TpmActivateCredential {
                 credential_blob: vec![1; 68],
                 encrypted_secret: vec![2; 256],
+            },
+            Command::InstallFq {
+                iface: "eth0".into(),
             },
         ]
     }
@@ -651,6 +672,12 @@ mod tests {
                 },
                 Family::Tpm,
             ),
+            (
+                Command::InstallFq {
+                    iface: "eth1".into(),
+                },
+                Family::Shaping,
+            ),
         ];
         for (cmd, family) in outside {
             let refusal = policy.check(&cmd).expect_err("outside the fence");
@@ -760,7 +787,7 @@ mod tests {
 
     #[test]
     fn the_full_policy_names_every_family() {
-        assert_eq!(full().families().len(), 14);
+        assert_eq!(full().families().len(), 15);
         assert!(WardenPolicy::default().families().is_empty());
     }
 }

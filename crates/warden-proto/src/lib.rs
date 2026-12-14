@@ -1298,6 +1298,14 @@ pub enum Command {
         /// prefix.
         encrypted_secret: Vec<u8>,
     },
+    /// Replace the root qdisc of `iface` with `fq`, so a departure time the
+    /// `QoS` shaper sets on a packet leaving it is honoured. Answered with
+    /// [`Response::Ok`]. The warden serves only the interfaces its policy
+    /// names, and nothing but `fq` at the root.
+    InstallFq {
+        /// Interface whose root qdisc is replaced.
+        iface: String,
+    },
 }
 
 /// Length of the nonce [`Command::TpmQuote`] carries.
@@ -1964,6 +1972,8 @@ pub enum Family {
     /// `TpmMeasure`, `TpmQuote`, `TpmEnrolment`, `TpmActivateCredential`:
     /// TPM attestation.
     Tpm,
+    /// `InstallFq`: the `QoS` shaper's departure-time qdisc.
+    Shaping,
 }
 
 impl Family {
@@ -1985,6 +1995,7 @@ impl Family {
             Self::NetworkInventory => "network-inventory",
             Self::Extension => "extension",
             Self::Tpm => "tpm",
+            Self::Shaping => "shaping",
         }
     }
 }
@@ -2027,6 +2038,7 @@ impl Command {
             | Self::TpmQuote { .. }
             | Self::TpmEnrolment
             | Self::TpmActivateCredential { .. } => Some(Family::Tpm),
+            Self::InstallFq { .. } => Some(Family::Shaping),
             Self::Hello { .. }
             | Self::Delegate
             | Self::ConntrackDump
@@ -2113,6 +2125,7 @@ impl Command {
             Self::TpmQuote { .. } => "TpmQuote",
             Self::TpmEnrolment => "TpmEnrolment",
             Self::TpmActivateCredential { .. } => "TpmActivateCredential",
+            Self::InstallFq { .. } => "InstallFq",
         }
     }
 
@@ -2177,7 +2190,8 @@ impl Command {
             | Self::TpmMeasure { .. }
             | Self::TpmQuote { .. }
             | Self::TpmEnrolment
-            | Self::TpmActivateCredential { .. } => CONTROL_FRAME_LEN,
+            | Self::TpmActivateCredential { .. }
+            | Self::InstallFq { .. } => CONTROL_FRAME_LEN,
         }
     }
 
@@ -2347,6 +2361,9 @@ impl Command {
             Self::TpmActivateCredential {
                 credential_blob: vec![0; 68],
                 encrypted_secret: vec![0; 256],
+            },
+            Self::InstallFq {
+                iface: "eth0".into(),
             },
         ]
     }
@@ -2755,6 +2772,9 @@ mod tests {
             Command::TpmActivateCredential {
                 credential_blob: vec![1; 68],
                 encrypted_secret: vec![2; 256],
+            },
+            Command::InstallFq {
+                iface: "enp0s2".into(),
             },
         ]
     }

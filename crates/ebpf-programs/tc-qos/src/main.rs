@@ -4,12 +4,17 @@
 use aya_ebpf::bindings::_bindgen_ty_28::BPF_SKB_TSTAMP_DELIVERY_MONO;
 use aya_ebpf::helpers::generated::{bpf_skb_cgroup_id, bpf_skb_ecn_set_ce, bpf_skb_set_tstamp};
 use aya_ebpf::{
+    EbpfContext,
     bindings::TC_ACT_OK,
     bindings::TC_ACT_SHOT,
     btf_maps::{
         Array, HashMap, LpmTrie, LruPerCpuHashMap, PerCpuArray, PerCpuHashMap, lpm_trie::Key,
     },
-    helpers::{bpf_get_prandom_u32, bpf_ktime_get_boot_ns, bpf_ktime_get_ns},
+    cty::c_void,
+    helpers::{
+        bpf_get_prandom_u32, bpf_ktime_get_boot_ns, bpf_ktime_get_ns, bpf_l3_csum_replace,
+        bpf_skb_store_bytes,
+    },
     macros::{btf_map, classifier},
     programs::TcContext,
 };
@@ -17,14 +22,16 @@ use ebpf_common::{
     event::FLAG_IPV6,
     firewall::FW_EMPTY_QOS_CLASSIFIERS,
     qos::{
-        MAX_QOS_CGROUP_LINKS, MAX_QOS_CGROUP_SHAPES, MAX_QOS_EDT_INTERFACES, QOS_METRIC_COUNT,
-        QOS_METRIC_DELAYED, QOS_METRIC_DROPPED_LOSS, QOS_METRIC_DROPPED_QUEUE, QOS_METRIC_ERRORS,
-        QOS_METRIC_SHAPED, QOS_METRIC_TOTAL_SEEN, QOS_SCOPE_MASK, QOS_SCOPE_SHAPES_EMPTY,
-        QOS_SCOPE_STRIDE, QOS_SHAPE_CATCHALL, QOS_SHAPE_DPORT, QOS_SHAPE_DSCP, QOS_SHAPE_FULL,
-        QOS_SHAPE_HOSTS, QOS_SHAPE_HOSTS_DPORT, QOS_SHAPE_NO_DSCP, QOS_SHAPE_PORTS,
-        QOS_SHAPE_PROTO, QOS_SHAPE_SPORT, QosCgroupCounters, QosCgroupShape, QosCharge,
-        QosClassifierKey, QosClassifierValue, QosFlowState, QosPipeConfig, QosPipeState,
-        QosQueueConfig, QosQueueState, VLAN_ANY, qos_charge, qos_direction_matches, qos_spacing_ns,
+        MAX_QOS_CGROUP_LINKS, MAX_QOS_CGROUP_SHAPES, MAX_QOS_DSCP_UNTRUSTED,
+        MAX_QOS_EDT_INTERFACES, QOS_METRIC_COUNT, QOS_METRIC_DELAYED, QOS_METRIC_DROPPED_LOSS,
+        QOS_METRIC_DROPPED_QUEUE, QOS_METRIC_ERRORS, QOS_METRIC_SHAPED, QOS_METRIC_TOTAL_SEEN,
+        QOS_MODE_SHAPE, QOS_SCOPE_MASK, QOS_SCOPE_SHAPES_EMPTY, QOS_SCOPE_STRIDE,
+        QOS_SHAPE_CATCHALL, QOS_SHAPE_DPORT, QOS_SHAPE_DSCP, QOS_SHAPE_FULL, QOS_SHAPE_HOSTS,
+        QOS_SHAPE_HOSTS_DPORT, QOS_SHAPE_NO_DSCP, QOS_SHAPE_PORTS, QOS_SHAPE_PROTO,
+        QOS_SHAPE_SPORT, QosCgroupCounters, QosCgroupShape, QosCharge, QosClassifierKey,
+        QosClassifierValue, QosFlowState, QosPace, QosPipeConfig, QosPipeState, QosQueueConfig,
+        QosQueueState, VLAN_ANY, qos_charge, qos_direction_matches, qos_dscp_to_set, qos_pace,
+        qos_pipe_horizon_ns, qos_spacing_ns, qos_tos_with_dscp,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -123,6 +130,21 @@ static QOS_PIPE_STATE: Array<QosPipeState, 64> = Array::new();
 /// queue_id (0-255). Shared across CPUs for the same reason as the pipe's.
 #[btf_map]
 static QOS_QUEUE_STATE: Array<QosQueueState, 256> = Array::new();
+
+/// Next free departure slot of each queue of a shaped pipe, on the
+/// monotonic clock. Index = queue_id (0-255). Shared across CPUs for the same
+/// reason as the buckets: the queue's rate caps every core together. Two
+/// cores reading the same slot at once both leave at it, which overshoots by
+/// one packet and is corrected by the next.
+#[btf_map]
+static QOS_QUEUE_EDT: Array<u64, 256> = Array::new();
+
+/// Interfaces whose arriving DSCP is not trusted. A packet arriving on one
+/// has its code point reset to best effort before it is classified, unless a
+/// classifier then writes one: a sender beyond the boundary cannot choose its
+/// own class. Key = ifindex, value unused.
+#[btf_map]
+static QOS_DSCP_UNTRUSTED: HashMap<u32, u8, { MAX_QOS_DSCP_UNTRUSTED as usize }> = HashMap::new();
 
 /// Per-flow pacing state. Per-CPU LRU eliminates cross-CPU contention, and a
 /// flow's departure times only ever matter relative to its own past packets.
@@ -434,6 +456,148 @@ fn count_cgroup(cgroup_id: u64, len: u64, dropped: bool) {
     let _ = QOS_CGROUP_COUNTERS.insert(&cgroup_id, &first, 0);
 }
 
+// ── Shaping per queue ───────────────────────────────────────────────
+
+/// Whether the interface the packet leaves on holds a packet until its
+/// departure time: only there does pacing space anything out.
+#[inline(always)]
+fn edt_honoured(ctx: &TcContext) -> bool {
+    let leaves_on = unsafe { (*raw_skb(ctx)).ifindex };
+    unsafe { QOS_EDT_INTERFACES.get(&leaves_on) }.is_some()
+}
+
+/// Earliest-departure-time pacing of a queue of a shaped pipe.
+///
+/// Returns `true` when the packet is to be dropped, because its departure
+/// would land beyond the pipe's horizon. Every other packet leaves at the
+/// queue's next free slot and moves the slot on by the time its bytes take
+/// at the queue's rate; past half the horizon it carries an ECN mark, so a
+/// sender slows before the drop. A trace reads the slot and writes nothing.
+#[inline(always)]
+fn pace_queue(
+    ctx: &TcContext,
+    queue_id: u32,
+    queue_cfg: &QosQueueConfig,
+    pipe_cfg: &QosPipeConfig,
+    traced: bool,
+) -> bool {
+    let ps_per_byte = u64::from(queue_cfg.ps_per_byte);
+    if ps_per_byte == 0 {
+        return false;
+    }
+    let Some(slot) = QOS_QUEUE_EDT.get_ptr_mut(queue_id) else {
+        return false;
+    };
+    let skb = raw_skb(ctx);
+    let wire_len = unsafe { (*skb).len };
+    let now = unsafe { bpf_ktime_get_ns() };
+    let next = unsafe { *slot };
+    match qos_pace(
+        next,
+        now,
+        delivery_time_on_packet(ctx),
+        wire_len,
+        ps_per_byte,
+        qos_pipe_horizon_ns(pipe_cfg),
+    ) {
+        QosPace::Drop => true,
+        QosPace::Leave {
+            departure,
+            next,
+            congested,
+        } => {
+            if traced {
+                return false;
+            }
+            unsafe { *slot = next };
+            if departure > now {
+                unsafe {
+                    bpf_skb_set_tstamp(skb, departure, BPF_SKB_TSTAMP_DELIVERY_MONO);
+                }
+            }
+            if congested {
+                unsafe { bpf_skb_ecn_set_ce(skb) };
+            }
+            false
+        }
+    }
+}
+
+// ── Marking ─────────────────────────────────────────────────────────
+
+/// Whether the packet arrived on an interface whose DSCP is not trusted.
+#[inline(always)]
+fn dscp_untrusted(ctx: &TcContext, is_ingress: bool) -> bool {
+    if !is_ingress {
+        return false;
+    }
+    let came_in_on = unsafe { (*raw_skb(ctx)).ifindex };
+    unsafe { QOS_DSCP_UNTRUSTED.get(&came_in_on) }.is_some()
+}
+
+/// Write `dscp` into the packet's traffic class, its two ECN bits kept.
+///
+/// The store goes through a helper, which invalidates every packet pointer
+/// taken before it: callers read the header fields they need first. IPv4
+/// carries a header checksum, patched by the one 16-bit word the TOS byte
+/// sits in; IPv6 has none.
+#[inline(always)]
+fn write_dscp(ctx: &TcContext, l3_offset: usize, is_v6: bool, dscp: u8) {
+    if is_v6 {
+        let Ok(b0) = ctx.load::<u8>(l3_offset) else {
+            return;
+        };
+        let Ok(b1) = ctx.load::<u8>(l3_offset + 1) else {
+            return;
+        };
+        let tc = ((b0 & 0x0f) << 4) | (b1 >> 4);
+        let new_tc = qos_tos_with_dscp(tc, dscp);
+        if new_tc == tc {
+            return;
+        }
+        let bytes = [
+            (b0 & 0xf0) | (new_tc >> 4),
+            ((new_tc & 0x0f) << 4) | (b1 & 0x0f),
+        ];
+        unsafe {
+            bpf_skb_store_bytes(
+                ctx.as_ptr() as *mut _,
+                l3_offset as u32,
+                bytes.as_ptr() as *const c_void,
+                2,
+                0,
+            );
+        }
+    } else {
+        let Ok(tos) = ctx.load::<u8>(l3_offset + 1) else {
+            return;
+        };
+        let new_tos = qos_tos_with_dscp(tos, dscp);
+        if new_tos == tos {
+            return;
+        }
+        unsafe {
+            bpf_skb_store_bytes(
+                ctx.as_ptr() as *mut _,
+                (l3_offset + 1) as u32,
+                &new_tos as *const u8 as *const c_void,
+                1,
+                0,
+            );
+            // The TOS byte is the low-address half of the first header word,
+            // the high byte of that word read natively on this little-endian
+            // target; the version byte beside it cancels out of the diff.
+            bpf_l3_csum_replace(
+                ctx.as_ptr() as *mut _,
+                (l3_offset + 10) as u32,
+                u64::from(tos) << 8,
+                u64::from(new_tos) << 8,
+                2,
+            );
+        }
+    }
+}
+
 // ── Packet processing ───────────────────────────────────────────────
 
 #[inline(always)]
@@ -510,6 +674,18 @@ fn process_qos_v4(
 
     let src_addr = [src_ip, 0, 0, 0];
 
+    // Past the trust boundary the code point the sender chose is reset
+    // before it can pick a class. Every header field is read above: the
+    // rewrite invalidates the header pointer.
+    let dscp = if dscp != 0 && dscp_untrusted(ctx, is_ingress) {
+        if !trace::tc(ctx) {
+            write_dscp(ctx, l3_offset, false, 0);
+        }
+        0
+    } else {
+        dscp
+    };
+
     apply_qos(
         ctx,
         &src_addr,
@@ -522,6 +698,7 @@ fn process_qos_v4(
         vlan_id,
         flags,
         is_ingress,
+        l3_offset,
     )
 }
 
@@ -580,6 +757,15 @@ fn process_qos_v6(
     let src_ip_hash = src_addr[0] ^ src_addr[1] ^ src_addr[2] ^ src_addr[3];
     let dst_ip_hash = dst_addr[0] ^ dst_addr[1] ^ dst_addr[2] ^ dst_addr[3];
 
+    let dscp = if dscp != 0 && dscp_untrusted(ctx, is_ingress) {
+        if !trace::tc(ctx) {
+            write_dscp(ctx, l3_offset, true, 0);
+        }
+        0
+    } else {
+        dscp
+    };
+
     apply_qos(
         ctx,
         &src_addr,
@@ -592,6 +778,7 @@ fn process_qos_v6(
         vlan_id,
         flags,
         is_ingress,
+        l3_offset,
     )
 }
 
@@ -808,6 +995,7 @@ fn apply_qos(
     vlan_id: u16,
     flags: u8,
     is_ingress: bool,
+    l3_offset: usize,
 ) -> Result<i32, ()> {
     let traced = trace::tc(ctx);
     // A pass anywhere below is the default: nothing classified the packet
@@ -847,6 +1035,15 @@ fn apply_qos(
     };
     if classifier_val.tenant_id != 0 && classifier_val.tenant_id != tenant_id {
         return Ok(TC_ACT_OK); // tenant mismatch -> pass
+    }
+
+    // Marking belongs to the class, not to the pipe: a classifier that names
+    // a code point writes it whatever its queue and pipe do with the packet.
+    if let Some(mark) = qos_dscp_to_set(&classifier_val)
+        && mark != dscp
+        && !traced
+    {
+        write_dscp(ctx, l3_offset, (flags & FLAG_IPV6) != 0, mark);
     }
 
     // Step 2: Get queue config -> pipe config
@@ -898,11 +1095,28 @@ fn apply_qos(
         }
     }
 
-    // Step 4: Token bucket bandwidth enforcement. The queue's own share
+    // Step 4a: Shaping. A shaped pipe paces each of its queues at the
+    // queue's share with a departure time, where the interface the packet
+    // leaves on holds it until then. Anywhere else, ingress included, the
+    // pipe polices, because a departure time there is ignored.
+    let paced = pipe_cfg.ns_per_byte > 0
+        && pipe_cfg.mode == QOS_MODE_SHAPE
+        && !is_ingress
+        && edt_honoured(ctx);
+    if paced {
+        if pace_queue(ctx, queue_id, queue_cfg, pipe_cfg, traced) {
+            increment_qos_metric(traced, QOS_METRIC_DROPPED_QUEUE);
+            trace::tc_record(ctx, stage::QOS, reason::RATE, pipe_id, queue_id);
+            return Ok(TC_ACT_SHOT);
+        }
+        increment_qos_metric(traced, QOS_METRIC_DELAYED);
+    }
+
+    // Step 4b: Token bucket bandwidth enforcement. The queue's own share
     // passes first, whatever the other queues of the pipe are doing; beyond
     // it the packet passes only on credit the pipe still holds. A trace reads
     // both buckets as they stand and writes neither back.
-    if pipe_cfg.ns_per_byte > 0 {
+    if pipe_cfg.ns_per_byte > 0 && !paced {
         let now_ns = unsafe { bpf_ktime_get_boot_ns() };
         let pkt_len = ctx.data_end().saturating_sub(ctx.data()) as u64;
 

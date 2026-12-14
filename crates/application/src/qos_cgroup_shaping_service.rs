@@ -25,7 +25,9 @@ use domain::qos::cgroup_shaping::{
 };
 use ports::secondary::ids_workload_scope_port::WorkloadLinkSink;
 use ports::secondary::metrics_port::PacketMetrics;
-use ports::secondary::qos_cgroup_shaping_port::{QdiscReaderPort, QosCgroupShapingMapPort};
+use ports::secondary::qos_cgroup_shaping_port::{
+    QdiscInstallerPort, QdiscReaderPort, QosCgroupShapingMapPort,
+};
 use tracing::{debug, warn};
 
 use crate::workload_policy_service::{ResolvedWorkload, workload_of};
@@ -41,7 +43,8 @@ pub struct InterfaceShaping {
     /// Whether a departure time is honoured here, which is whether the
     /// shaper acts on packets leaving this interface.
     pub honoured: bool,
-    /// Why the interface could not be read.
+    /// Why the interface could not be read, or why `fq` could not be put
+    /// at its root when the agent was asked to install it.
     pub error: Option<String>,
 }
 
@@ -94,6 +97,9 @@ struct Reading {
 #[derive(Debug, Default)]
 struct ShapingState {
     rules: Vec<CgroupShapingRule>,
+    /// Whether a `QoS` pipe paces its queues, which needs the same
+    /// departure-time interfaces a cgroup rule does.
+    pipes_shaped: bool,
     interface_names: Vec<String>,
     interfaces: Vec<InterfaceShaping>,
     cgroups: HashMap<u64, SeenCgroup>,
@@ -134,8 +140,12 @@ impl ShapingState {
         shapes
     }
 
+    fn shaping_wanted(&self) -> bool {
+        !self.rules.is_empty() || self.pipes_shaped
+    }
+
     fn wanted_interfaces(&self) -> Vec<u32> {
-        if self.rules.is_empty() {
+        if !self.shaping_wanted() {
             return Vec::new();
         }
         let mut ifindexes: Vec<u32> = self
@@ -155,6 +165,7 @@ impl ShapingState {
 pub struct QosCgroupShapingService {
     maps: Mutex<Option<Box<dyn QosCgroupShapingMapPort>>>,
     qdiscs: Option<Arc<dyn QdiscReaderPort>>,
+    installer: Option<Arc<dyn QdiscInstallerPort>>,
     cgroups_reader: Option<Arc<dyn CgroupReader>>,
     metrics: Option<Arc<dyn PacketMetrics>>,
     state: Mutex<ShapingState>,
@@ -173,6 +184,7 @@ impl QosCgroupShapingService {
         Self {
             maps: Mutex::new(None),
             qdiscs: None,
+            installer: None,
             cgroups_reader: None,
             metrics: None,
             state: Mutex::new(ShapingState::default()),
@@ -184,6 +196,15 @@ impl QosCgroupShapingService {
     #[must_use]
     pub fn with_qdiscs(mut self, reader: Arc<dyn QdiscReaderPort>) -> Self {
         self.qdiscs = Some(reader);
+        self
+    }
+
+    /// Put `fq` at the root of an attached interface that does not honour a
+    /// departure time, through `installer`, when something is to be shaped.
+    /// Without one, such an interface is reported and left as it is.
+    #[must_use]
+    pub fn with_fq_installer(mut self, installer: Arc<dyn QdiscInstallerPort>) -> Self {
+        self.installer = Some(installer);
         self
     }
 
@@ -235,6 +256,22 @@ impl QosCgroupShapingService {
     pub fn set_rules(&self, rules: Vec<CgroupShapingRule>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.rules = rules;
+        if self.installer.is_some() {
+            self.refresh_interfaces(&mut state);
+        }
+        self.publish(&mut state);
+    }
+
+    /// Say whether a `QoS` pipe paces its queues. A paced pipe needs the
+    /// departure-time interfaces as a cgroup rule does, so turning it on
+    /// reads the interfaces again (installing `fq` where asked to).
+    pub fn set_pipe_shaping(&self, on: bool) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.pipes_shaped == on {
+            return;
+        }
+        state.pipes_shaped = on;
+        self.refresh_interfaces(&mut state);
         self.publish(&mut state);
     }
 
@@ -413,7 +450,7 @@ impl QosCgroupShapingService {
         cgroups.sort_by_key(|shaped| shaped.cgroup_id);
         CgroupShapingReport {
             supported,
-            active: supported && !state.wanted_interfaces().is_empty(),
+            active: supported && !state.rules.is_empty() && !state.wanted_interfaces().is_empty(),
             rules: state.rules.clone(),
             interfaces: state.interfaces.clone(),
             cgroups,
@@ -451,38 +488,61 @@ impl QosCgroupShapingService {
     }
 
     fn refresh_interfaces(&self, state: &mut ShapingState) {
+        let install = self.installer.as_ref().filter(|_| state.shaping_wanted());
         state.interfaces = state
             .interface_names
             .iter()
-            .map(|name| match &self.qdiscs {
-                None => InterfaceShaping {
+            .map(|name| {
+                let read = self.read_interface(name);
+                match install {
+                    Some(installer) if !read.honoured && read.ifindex.is_some() => {
+                        match installer.install_fq(name) {
+                            Ok(()) => self.read_interface(name),
+                            Err(err) => InterfaceShaping {
+                                error: Some(format!(
+                                    "fq could not be put at the root ({err}): run \
+                                     `tc qdisc replace dev {name} root fq` by hand"
+                                )),
+                                ..read
+                            },
+                        }
+                    }
+                    _ => read,
+                }
+            })
+            .collect();
+    }
+
+    fn read_interface(&self, name: &str) -> InterfaceShaping {
+        let name = name.to_string();
+        match &self.qdiscs {
+            None => InterfaceShaping {
+                name: name.clone(),
+                ifindex: None,
+                root_qdisc: None,
+                honoured: false,
+                error: Some("qdiscs are not readable on this agent".to_string()),
+            },
+            Some(reader) => match reader.qdiscs(&name) {
+                Ok((ifindex, entries)) => {
+                    let support = edt_support(&entries);
+                    InterfaceShaping {
+                        name: name.clone(),
+                        ifindex: Some(ifindex),
+                        root_qdisc: Some(support.root),
+                        honoured: support.honoured,
+                        error: None,
+                    }
+                }
+                Err(err) => InterfaceShaping {
                     name: name.clone(),
                     ifindex: None,
                     root_qdisc: None,
                     honoured: false,
-                    error: Some("qdiscs are not readable on this agent".to_string()),
+                    error: Some(err.to_string()),
                 },
-                Some(reader) => match reader.qdiscs(name) {
-                    Ok((ifindex, entries)) => {
-                        let support = edt_support(&entries);
-                        InterfaceShaping {
-                            name: name.clone(),
-                            ifindex: Some(ifindex),
-                            root_qdisc: Some(support.root),
-                            honoured: support.honoured,
-                            error: None,
-                        }
-                    }
-                    Err(err) => InterfaceShaping {
-                        name: name.clone(),
-                        ifindex: None,
-                        root_qdisc: None,
-                        honoured: false,
-                        error: Some(err.to_string()),
-                    },
-                },
-            })
-            .collect();
+            },
+        }
     }
 
     fn publish(&self, state: &mut ShapingState) {
@@ -797,6 +857,96 @@ mod tests {
         svc.set_rules(vec![rule("web", "/system.slice", 8_000_000)]);
         assert!(recorded.lock().unwrap().interfaces.is_empty());
         assert!(svc.report().interfaces[0].error.is_some());
+    }
+
+    /// `eth1` answers `pfifo_fast` until `fq` is installed on it; `eth2`
+    /// refuses the install.
+    #[derive(Default)]
+    struct InstallingQdiscs {
+        installed: Mutex<Vec<String>>,
+    }
+
+    impl QdiscReaderPort for InstallingQdiscs {
+        fn qdiscs(&self, interface: &str) -> Result<(u32, Vec<QdiscEntry>), DomainError> {
+            let installed = self
+                .installed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|i| i == interface);
+            let kind = if installed { "fq" } else { "pfifo_fast" };
+            Ok((
+                if interface == "eth1" { 3 } else { 4 },
+                vec![QdiscEntry {
+                    handle: 0x8001_0000,
+                    parent: TC_H_ROOT,
+                    kind: kind.to_string(),
+                }],
+            ))
+        }
+    }
+
+    impl QdiscInstallerPort for InstallingQdiscs {
+        fn install_fq(&self, interface: &str) -> Result<(), DomainError> {
+            if interface == "eth2" {
+                return Err(DomainError::EngineError("refused".to_string()));
+            }
+            self.installed.lock().unwrap().push(interface.to_string());
+            Ok(())
+        }
+    }
+
+    fn installing_service() -> (
+        QosCgroupShapingService,
+        Arc<Mutex<Recorded>>,
+        Arc<InstallingQdiscs>,
+    ) {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let qdiscs = Arc::new(InstallingQdiscs::default());
+        let svc = QosCgroupShapingService::new()
+            .with_qdiscs(Arc::clone(&qdiscs) as Arc<dyn QdiscReaderPort>)
+            .with_fq_installer(Arc::clone(&qdiscs) as Arc<dyn QdiscInstallerPort>);
+        svc.set_maps(Box::new(FakeMaps(Arc::clone(&recorded))));
+        svc.set_interfaces(vec!["eth1".to_string(), "eth2".to_string()]);
+        (svc, recorded, qdiscs)
+    }
+
+    #[test]
+    fn a_paced_pipe_wants_the_departure_time_interfaces() {
+        let (svc, recorded, _) = service();
+        assert!(recorded.lock().unwrap().interfaces.is_empty());
+        svc.set_pipe_shaping(true);
+        assert_eq!(recorded.lock().unwrap().interfaces, vec![2]);
+        // A pipe is not a cgroup rule: the cgroup report stays inactive.
+        assert!(!svc.report().active);
+        svc.set_pipe_shaping(false);
+        assert!(recorded.lock().unwrap().interfaces.is_empty());
+    }
+
+    #[test]
+    fn fq_is_installed_only_when_something_is_to_be_shaped() {
+        let (svc, recorded, qdiscs) = installing_service();
+        assert!(qdiscs.installed.lock().unwrap().is_empty());
+        svc.set_pipe_shaping(true);
+        assert_eq!(*qdiscs.installed.lock().unwrap(), vec!["eth1".to_string()]);
+        assert_eq!(recorded.lock().unwrap().interfaces, vec![3]);
+        let report = svc.report();
+        assert!(report.interfaces[0].honoured);
+        assert!(!report.interfaces[1].honoured);
+        assert!(
+            report.interfaces[1]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("tc qdisc replace dev eth2 root fq"))
+        );
+    }
+
+    #[test]
+    fn a_cgroup_rule_installs_fq_too() {
+        let (svc, recorded, qdiscs) = installing_service();
+        svc.set_rules(vec![rule("web", "/system.slice", 8_000_000)]);
+        assert_eq!(*qdiscs.installed.lock().unwrap(), vec!["eth1".to_string()]);
+        assert_eq!(recorded.lock().unwrap().interfaces, vec![3]);
     }
 
     #[test]

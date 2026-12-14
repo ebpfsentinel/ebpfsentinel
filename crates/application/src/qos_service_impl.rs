@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use domain::common::error::DomainError;
 use domain::qos::engine::QosEngine;
-use domain::qos::entity::{QosClassifier, QosPipe, QosQueue};
+use domain::qos::entity::{QosClassifier, QosDirection, QosMode, QosPipe, QosQueue};
 use ports::secondary::metrics_port::MetricsPort;
 use ports::secondary::qos_map_port::QosMapPort;
+
+use crate::qos_cgroup_shaping_service::QosCgroupShapingService;
 
 /// Application-level `QoS` / traffic shaping service.
 ///
@@ -15,6 +17,9 @@ pub struct QosAppService {
     map_port: Option<Box<dyn QosMapPort + Send>>,
     metrics: Arc<dyn MetricsPort>,
     enabled: bool,
+    /// Told whether a pipe paces its queues, since pacing needs the
+    /// interfaces whose qdisc honours a departure time.
+    shaping: Option<Arc<QosCgroupShapingService>>,
 }
 
 impl QosAppService {
@@ -24,7 +29,27 @@ impl QosAppService {
             map_port: None,
             metrics,
             enabled: false,
+            shaping: None,
         }
+    }
+
+    /// Tell `shaping` whenever a pipe starts or stops pacing its queues.
+    pub fn set_shaping_service(&mut self, shaping: Arc<QosCgroupShapingService>) {
+        self.shaping = Some(shaping);
+        self.update_pipe_shaping();
+    }
+
+    /// Whether an enabled pipe with a rate paces on egress, the only
+    /// direction where a departure time is honoured.
+    #[must_use]
+    pub fn pipes_shaped(&self) -> bool {
+        self.enabled
+            && self.engine.pipes().iter().any(|pipe| {
+                pipe.enabled
+                    && pipe.mode == QosMode::Shape
+                    && pipe.rate_bps > 0
+                    && pipe.direction != QosDirection::Ingress
+            })
     }
 
     /// Set the eBPF map port and perform an initial sync.
@@ -46,6 +71,7 @@ impl QosAppService {
     /// Set the enabled state.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.update_pipe_shaping();
         tracing::info!(enabled, "qos service toggled");
     }
 
@@ -153,8 +179,15 @@ impl QosAppService {
 
     // ── Private helpers ──────────────────────────────────────────────
 
+    fn update_pipe_shaping(&self) {
+        if let Some(shaping) = &self.shaping {
+            shaping.set_pipe_shaping(self.pipes_shaped());
+        }
+    }
+
     /// Full-reload sync: push all engine state to eBPF maps.
     fn sync_maps(&mut self) {
+        self.update_pipe_shaping();
         let Some(ref mut port) = self.map_port else {
             return;
         };
@@ -184,7 +217,7 @@ impl QosAppService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::qos::entity::{QosDirection, QosMatchRule};
+    use domain::qos::entity::{QosDirection, QosMatchRule, QosMode};
     use ports::test_utils::NoopMetrics;
 
     fn make_service() -> QosAppService {
@@ -202,6 +235,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 0,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         }
     }
 
@@ -222,10 +257,30 @@ mod tests {
             priority: 100,
             group_mask: 0,
             tenant_id: 0,
+            set_dscp: None,
         }
     }
 
     // ── Pipe tests ───────────────────────────────────────────────────
+
+    #[test]
+    fn only_an_enabled_egress_pipe_in_shape_mode_paces() {
+        let mut svc = make_service();
+        svc.reload_pipes(vec![make_pipe("p", 10_000_000)]).unwrap();
+        assert!(!svc.pipes_shaped(), "the service is off");
+        svc.set_enabled(true);
+        assert!(svc.pipes_shaped());
+
+        let mut police = make_pipe("p", 10_000_000);
+        police.mode = QosMode::Police;
+        svc.reload_pipes(vec![police]).unwrap();
+        assert!(!svc.pipes_shaped());
+
+        let mut ingress = make_pipe("p", 10_000_000);
+        ingress.direction = QosDirection::Ingress;
+        svc.reload_pipes(vec![ingress]).unwrap();
+        assert!(!svc.pipes_shaped());
+    }
 
     #[test]
     fn add_pipe_succeeds() {

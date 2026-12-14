@@ -187,6 +187,7 @@ fn as_agent_document(body: &str) -> Option<(String, String)> {
 /// the type the key holding it takes.
 const FIXTURE_PLACEHOLDERS: &[(&str, &str)] = &[
     ("__INTERFACE__", "eth1"),
+    ("__QOS_MODE__", "shape"),
     ("__IFACE__", "eth1"),
     ("__HOST_IP__", "10.200.0.1"),
     ("__NS_IP__", "10.200.0.2"),

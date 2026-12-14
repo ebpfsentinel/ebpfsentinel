@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::cgroup_shaping::{DEFAULT_HORIZON_MS, MAX_HORIZON_MS};
 use super::error::QosError;
 
 /// Direction for `QoS` shaping: ingress, egress, or both.
@@ -28,6 +29,46 @@ impl std::fmt::Display for QosDirection {
     }
 }
 
+/// What a pipe does with traffic above its rate.
+///
+/// `Shape` holds it back: each packet is given a departure time on the
+/// queue's clock and the qdisc of the interface it leaves on releases it then,
+/// so a sender sees delay and slows down instead of losing packets. That needs
+/// an interface whose root qdisc honours departure times (`fq`); on any other
+/// interface, and on the ingress hook where no qdisc holds a packet, a shaped
+/// pipe polices. `Police` drops what exceeds the rate at once, the behaviour
+/// every pipe had before shaping existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QosMode {
+    #[default]
+    Shape,
+    Police,
+}
+
+impl QosMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shape => "shape",
+            Self::Police => "police",
+        }
+    }
+}
+
+impl std::fmt::Display for QosMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The horizon of a pipe that names none.
+pub const fn default_pipe_horizon_ms() -> u32 {
+    DEFAULT_HORIZON_MS
+}
+
+/// The largest DSCP code point: six bits.
+pub const MAX_DSCP: u8 = 63;
+
 /// A `QoS` pipe - bandwidth limiter with optional delay and loss.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QosPipe {
@@ -54,6 +95,15 @@ pub struct QosPipe {
     /// tenant.
     #[serde(default)]
     pub tenant_id: u32,
+    /// Shape (hold back, the default) or police (drop) traffic above the
+    /// rate.
+    #[serde(default)]
+    pub mode: QosMode,
+    /// How far ahead a shaped packet may be scheduled, in milliseconds. A
+    /// packet that would wait longer is dropped, and one waiting more than
+    /// half of it carries an ECN mark. Ignored by a policing pipe.
+    #[serde(default = "default_pipe_horizon_ms")]
+    pub horizon_ms: u32,
 }
 
 impl QosPipe {
@@ -70,6 +120,12 @@ impl QosPipe {
             return Err(QosError::InvalidBurst {
                 id: self.id.clone(),
             });
+        }
+        if self.horizon_ms == 0 || self.horizon_ms > MAX_HORIZON_MS {
+            return Err(QosError::InvalidPipe(format!(
+                "pipe '{}': horizon must be 1 to {MAX_HORIZON_MS} ms, got {}",
+                self.id, self.horizon_ms
+            )));
         }
         Ok(())
     }
@@ -167,6 +223,26 @@ pub struct QosClassifier {
     /// any other tenant.
     #[serde(default)]
     pub tenant_id: u32,
+    /// DSCP code point (0-63) written into every packet this classifier
+    /// matches, ECN bits kept. `None` leaves the packet's own code point.
+    #[serde(default)]
+    pub set_dscp: Option<u8>,
+}
+
+impl QosClassifier {
+    /// Reject a classifier the shaper could not honour: a code point wider
+    /// than six bits has nowhere to go in the header.
+    pub fn validate(&self) -> Result<(), QosError> {
+        if let Some(dscp) = self.set_dscp
+            && dscp > MAX_DSCP
+        {
+            return Err(QosError::InvalidClassifier(format!(
+                "classifier '{}': set_dscp must be 0 to {MAX_DSCP}, got {dscp}",
+                self.id
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +278,63 @@ mod tests {
             weight: 0,
         };
         assert!(queue.validate().is_err());
+    }
+
+    #[test]
+    fn a_pipe_naming_no_mode_shapes_with_the_default_horizon() {
+        let pipe: QosPipe = serde_json::from_str(
+            r#"{"id":"p","rate_bps":10000000,"burst_bytes":125000,"delay_ms":0,
+                "loss_pct":0.0,"direction":"egress","enabled":true,"group_mask":0}"#,
+        )
+        .unwrap();
+        assert_eq!(pipe.mode, QosMode::Shape);
+        assert_eq!(pipe.horizon_ms, DEFAULT_HORIZON_MS);
+        assert!(pipe.validate().is_ok());
+    }
+
+    #[test]
+    fn a_pipe_can_keep_policing() {
+        let pipe: QosPipe = serde_json::from_str(
+            r#"{"id":"p","rate_bps":10000000,"burst_bytes":125000,"delay_ms":0,
+                "loss_pct":0.0,"direction":"egress","enabled":true,"group_mask":0,
+                "mode":"police"}"#,
+        )
+        .unwrap();
+        assert_eq!(pipe.mode, QosMode::Police);
+        assert_eq!(pipe.mode.as_str(), "police");
+    }
+
+    #[test]
+    fn a_pipe_horizon_outside_its_range_is_refused() {
+        let mut pipe: QosPipe = serde_json::from_str(
+            r#"{"id":"p","rate_bps":10000000,"burst_bytes":125000,"delay_ms":0,
+                "loss_pct":0.0,"direction":"egress","enabled":true,"group_mask":0}"#,
+        )
+        .unwrap();
+        pipe.horizon_ms = 0;
+        assert!(pipe.validate().is_err());
+        pipe.horizon_ms = MAX_HORIZON_MS + 1;
+        assert!(pipe.validate().is_err());
+        pipe.horizon_ms = MAX_HORIZON_MS;
+        assert!(pipe.validate().is_ok());
+    }
+
+    #[test]
+    fn a_classifier_code_point_wider_than_six_bits_is_refused() {
+        let mut classifier = QosClassifier {
+            id: "c".into(),
+            queue_id: "q".into(),
+            match_rule: QosMatchRule::default(),
+            priority: 1,
+            group_mask: 0,
+            tenant_id: 0,
+            set_dscp: Some(46),
+        };
+        assert!(classifier.validate().is_ok());
+        classifier.set_dscp = Some(MAX_DSCP + 1);
+        assert!(classifier.validate().is_err());
+        classifier.set_dscp = None;
+        assert!(classifier.validate().is_ok());
     }
 
     #[test]

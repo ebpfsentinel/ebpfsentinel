@@ -41,6 +41,9 @@ pub trait HostOps: Send + Sync {
     fn conntrack_settings(&self, settings: &[(ConntrackSysctl, u64)]) -> Result<(), String>;
     /// Replace the main table's default route - multi-WAN gateway programming.
     fn route_add(&self, route: &RouteSpec) -> Result<(), String>;
+    /// Replace the root qdisc of `iface` with `fq`, which honours the
+    /// departure time the `QoS` shaper sets.
+    fn install_fq(&self, iface: &str) -> Result<(), String>;
     /// Broadcast a gratuitous ARP for `ip` on `iface` (VIP takeover).
     fn arp_announce(&self, iface: &str, ip: &str) -> Result<(), String>;
     /// Send one ICMP echo to `target` out of `iface` and wait for its reply
@@ -98,6 +101,9 @@ impl HostOps for LocalHostOps {
     }
     fn route_add(&self, route: &RouteSpec) -> Result<(), String> {
         net_ops::replace_default_route(route)
+    }
+    fn install_fq(&self, iface: &str) -> Result<(), String> {
+        net_ops::install_fq(iface)
     }
     fn arp_announce(&self, iface: &str, ip: &str) -> Result<(), String> {
         net_ops::arp_announce(iface, ip)

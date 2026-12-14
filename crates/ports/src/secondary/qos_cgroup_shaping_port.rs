@@ -64,6 +64,23 @@ pub trait QdiscReaderPort: Send + Sync {
     fn qdiscs(&self, interface: &str) -> Result<(u32, Vec<QdiscEntry>), DomainError>;
 }
 
+/// Puts `fq` at the root of an interface, so a departure time set on a
+/// packet leaving it is held until then.
+///
+/// Replacing a root qdisc is privileged netlink: the adapter sends it
+/// itself, or through the warden when the agent runs rootless. It is only
+/// ever called when the operator asked for it, since it throws away the
+/// qdisc that was there.
+pub trait QdiscInstallerPort: Send + Sync {
+    /// Replace the root qdisc of the interface named `interface` with `fq`.
+    ///
+    /// # Errors
+    ///
+    /// An interface that does not exist, or a change the kernel or the
+    /// warden refused.
+    fn install_fq(&self, interface: &str) -> Result<(), DomainError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +96,13 @@ mod tests {
     fn qdisc_reader_port_is_object_safe() {
         fn _check(port: &dyn QdiscReaderPort) {
             let _ = port.qdiscs("eth0");
+        }
+    }
+
+    #[test]
+    fn qdisc_installer_port_is_object_safe() {
+        fn _check(port: &dyn QdiscInstallerPort) {
+            let _ = port.install_fq("eth0");
         }
     }
 }

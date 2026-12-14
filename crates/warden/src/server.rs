@@ -1068,6 +1068,7 @@ fn dispatch(cmd: &Command, host: &dyn HostOps, proc_root: &Path) -> Response {
         Command::ConntrackFlush => result_to_response(host.conntrack_flush()),
         Command::ConntrackSettings { settings } => conntrack_settings(settings, host),
         Command::RouteAdd { route } => result_to_response(host.route_add(route)),
+        Command::InstallFq { iface } => result_to_response(host.install_fq(iface)),
         Command::ArpAnnounce { iface, ip } => result_to_response(host.arp_announce(iface, ip)),
         Command::IcmpProbe {
             iface,
@@ -1209,6 +1210,9 @@ mod tests {
             Err("unused".into())
         }
         fn route_add(&self, _route: &RouteSpec) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn install_fq(&self, _iface: &str) -> Result<(), String> {
             Err("unused".into())
         }
         fn arp_announce(&self, _iface: &str, _ip: &str) -> Result<(), String> {

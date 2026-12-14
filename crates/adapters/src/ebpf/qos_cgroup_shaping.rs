@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use aya::maps::{HashMap as AyaHashMap, MapData, PerCpuHashMap, PerCpuValues};
 use domain::common::error::DomainError;
@@ -54,6 +55,20 @@ impl QosCgroupShapingMaps {
             interfaces,
         })
     }
+}
+
+/// Whether the shaper's interface table was ever written, and how many
+/// interfaces it last held: the evidence the capability report reads.
+static EDT_PUBLISHED: AtomicBool = AtomicBool::new(false);
+static EDT_INTERFACES: AtomicUsize = AtomicUsize::new(0);
+
+/// The interfaces whose qdisc honours the departure time the shaper sets, as
+/// last written: `None` while `tc-qos` has not published the table.
+#[must_use]
+pub fn departure_time_interfaces() -> Option<usize> {
+    EDT_PUBLISHED
+        .load(Ordering::Acquire)
+        .then(|| EDT_INTERFACES.load(Ordering::Acquire))
 }
 
 impl QosCgroupShapingMapPort for QosCgroupShapingMaps {
@@ -122,6 +137,8 @@ impl QosCgroupShapingMapPort for QosCgroupShapingMaps {
                 DomainError::EngineError(format!("QOS_EDT_INTERFACES write failed: {e}"))
             })?;
         }
+        EDT_INTERFACES.store(wanted.len(), Ordering::Release);
+        EDT_PUBLISHED.store(true, Ordering::Release);
         Ok(())
     }
 

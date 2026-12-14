@@ -64,8 +64,82 @@ pub struct QosPipeConfig {
     /// pipe that does not name the hook it is running on must be skipped;
     /// without this every pipe would be applied twice, once per direction.
     pub direction: u8,
-    /// Explicit trailing padding to reach 8-byte alignment (40 bytes total).
-    pub _pad: [u8; 3],
+    /// How traffic past the rate is treated: [`QOS_MODE_POLICE`] drops it,
+    /// [`QOS_MODE_SHAPE`] holds it back with a departure time the fq qdisc
+    /// honours. Zero is policing, so a pipe written by a userspace that
+    /// predates the field keeps the behaviour it was written for.
+    pub mode: u8,
+    /// How far ahead of now a shaped packet's departure may be scheduled
+    /// before it is dropped instead, in milliseconds. Zero reads as
+    /// [`QOS_DEFAULT_HORIZON_MS`]. Ignored when policing.
+    pub horizon_ms: u16,
+}
+
+/// [`QosPipeConfig::mode`]: traffic past the rate is dropped (token bucket).
+pub const QOS_MODE_POLICE: u8 = 0;
+/// [`QosPipeConfig::mode`]: traffic past the rate is paced with an earliest
+/// departure time, on an interface whose qdisc honours one; elsewhere the
+/// pipe polices.
+pub const QOS_MODE_SHAPE: u8 = 1;
+/// The horizon a shaped pipe uses when none is written.
+pub const QOS_DEFAULT_HORIZON_MS: u16 = 2000;
+
+/// The horizon of `cfg` in nanoseconds, the default standing for zero.
+#[must_use]
+pub const fn qos_pipe_horizon_ns(cfg: &QosPipeConfig) -> u64 {
+    let ms = if cfg.horizon_ms == 0 {
+        QOS_DEFAULT_HORIZON_MS
+    } else {
+        cfg.horizon_ms
+    };
+    ms as u64 * 1_000_000
+}
+
+/// When a shaped packet leaves, and whether it leaves at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QosPace {
+    /// Leaves at `departure`; the queue's next free slot becomes `next`.
+    /// `congested` is set once the wait passes half the horizon, the point
+    /// at which the packet carries an ECN mark.
+    Leave {
+        departure: u64,
+        next: u64,
+        congested: bool,
+    },
+    /// The departure would land beyond the horizon: the packet is dropped
+    /// and the queue's clock is left where it stood.
+    Drop,
+}
+
+/// Earliest-departure-time pacing of one queue.
+///
+/// `next` is the queue's next free slot, `now` the monotonic clock, `floor`
+/// a departure already on the packet (zero for none), `len` the bytes on the
+/// wire and `ps_per_byte` the queue's rate. The packet leaves at the latest
+/// of the three times and moves the slot on by the time its bytes take, so
+/// the queue's departures are spaced at its rate whatever the burst.
+#[must_use]
+pub const fn qos_pace(
+    next: u64,
+    now: u64,
+    floor: u64,
+    len: u32,
+    ps_per_byte: u64,
+    horizon_ns: u64,
+) -> QosPace {
+    let mut departure = if next > now { next } else { now };
+    if floor > departure {
+        departure = floor;
+    }
+    let wait = departure - now;
+    if wait > horizon_ns {
+        return QosPace::Drop;
+    }
+    QosPace::Leave {
+        departure,
+        next: departure.saturating_add(qos_spacing_ns(len, ps_per_byte)),
+        congested: wait > horizon_ns / 2,
+    }
 }
 
 // ── Pipe direction ───────────────────────────────────────────────────
@@ -114,8 +188,11 @@ pub struct QosQueueConfig {
     pub pipe_id: u8,
     /// Whether this queue is enabled (1) or disabled (0).
     pub enabled: u8,
-    /// Explicit trailing padding to reach 8-byte alignment.
-    pub _padding: [u8; 4],
+    /// The queue's share as picoseconds per byte, the precision the pacing
+    /// of a shaped pipe reads (whole nanoseconds lose a third of the rate
+    /// at 3 Gbps). Held to `u32::MAX`, a rate near 1.9 kbit/s, which is
+    /// below anything a pipe is allowed. 0 = no rate.
+    pub ps_per_byte: u32,
 }
 
 /// Per-queue token bucket managed by the eBPF program: the credit for the
@@ -169,13 +246,41 @@ pub struct QosClassifierKey {
 pub struct QosClassifierValue {
     /// Queue ID this flow is assigned to.
     pub queue_id: u8,
+    /// The DSCP the classifier writes into the packet, as
+    /// [`QOS_DSCP_SET`] `|` the code point (0-63); 0 leaves the packet's own.
+    pub dscp_set: u8,
     /// Explicit padding before the 4-byte-aligned fields below.
-    pub _padding: [u8; 3],
+    pub _padding: [u8; 2],
     /// Interface group bitmask (0 = floating/all interfaces).
     /// Bits 0-30: group membership, bit 31: invert flag.
     pub group_mask: u32,
     /// Tenant ID (0 = floating rule, applies to all tenants).
     pub tenant_id: u32,
+}
+
+/// [`QosClassifierValue::dscp_set`]: the flag saying a code point is set,
+/// so DSCP 0 (best effort) can be written too.
+pub const QOS_DSCP_SET: u8 = 0x80;
+/// The six DSCP bits of a [`QosClassifierValue::dscp_set`].
+pub const QOS_DSCP_MASK: u8 = 0x3f;
+/// Interfaces whose arriving DSCP is not trusted, at once.
+pub const MAX_QOS_DSCP_UNTRUSTED: u32 = 256;
+
+/// The DSCP a classifier writes, if it writes one.
+#[must_use]
+pub const fn qos_dscp_to_set(value: &QosClassifierValue) -> Option<u8> {
+    if value.dscp_set & QOS_DSCP_SET == 0 {
+        None
+    } else {
+        Some(value.dscp_set & QOS_DSCP_MASK)
+    }
+}
+
+/// The traffic class byte (IPv4 TOS, IPv6 traffic class) carrying `dscp`,
+/// the two ECN bits of `tos` kept: a rewrite never clears a congestion mark.
+#[must_use]
+pub const fn qos_tos_with_dscp(tos: u8, dscp: u8) -> u8 {
+    ((dscp & QOS_DSCP_MASK) << 2) | (tos & 0x03)
 }
 
 /// Per-pipe token bucket state managed by the eBPF program.
@@ -650,7 +755,8 @@ mod tests {
             group_mask: 0,
             tenant_id: 0,
             direction: QOS_DIR_EGRESS,
-            _pad: [0; 3],
+            mode: QOS_MODE_POLICE,
+            horizon_ms: 0,
         }
     }
 
@@ -662,7 +768,7 @@ mod tests {
             weight: weight as u16,
             pipe_id: 0,
             enabled: 1,
-            _padding: [0; 4],
+            ps_per_byte: 0,
         }
     }
 
@@ -854,7 +960,8 @@ mod tests {
         assert_eq!(mem::offset_of!(QosPipeConfig, group_mask), 28);
         assert_eq!(mem::offset_of!(QosPipeConfig, tenant_id), 32);
         assert_eq!(mem::offset_of!(QosPipeConfig, direction), 36);
-        assert_eq!(mem::offset_of!(QosPipeConfig, _pad), 37);
+        assert_eq!(mem::offset_of!(QosPipeConfig, mode), 37);
+        assert_eq!(mem::offset_of!(QosPipeConfig, horizon_ms), 38);
     }
 
     // ── Direction ────────────────────────────────────────────────────
@@ -890,7 +997,7 @@ mod tests {
         assert_eq!(mem::offset_of!(QosQueueConfig, weight), 16);
         assert_eq!(mem::offset_of!(QosQueueConfig, pipe_id), 18);
         assert_eq!(mem::offset_of!(QosQueueConfig, enabled), 19);
-        assert_eq!(mem::offset_of!(QosQueueConfig, _padding), 20);
+        assert_eq!(mem::offset_of!(QosQueueConfig, ps_per_byte), 20);
     }
 
     #[test]
@@ -907,7 +1014,8 @@ mod tests {
     #[test]
     fn qos_classifier_value_field_offsets() {
         assert_eq!(mem::offset_of!(QosClassifierValue, queue_id), 0);
-        assert_eq!(mem::offset_of!(QosClassifierValue, _padding), 1);
+        assert_eq!(mem::offset_of!(QosClassifierValue, dscp_set), 1);
+        assert_eq!(mem::offset_of!(QosClassifierValue, _padding), 2);
         assert_eq!(mem::offset_of!(QosClassifierValue, group_mask), 4);
         assert_eq!(mem::offset_of!(QosClassifierValue, tenant_id), 8);
     }
@@ -989,5 +1097,153 @@ mod tests {
     fn metric_count_covers_all() {
         // QOS_METRIC_COUNT should be one past the last index
         const _: () = assert!(QOS_METRIC_ERRORS + 1 == QOS_METRIC_COUNT);
+    }
+
+    // ── Shaping ──────────────────────────────────────────────────────
+
+    #[test]
+    fn a_zero_horizon_reads_as_the_default() {
+        let mut cfg = pipe_cfg();
+        assert_eq!(qos_pipe_horizon_ns(&cfg), 2_000_000_000);
+        cfg.horizon_ms = 50;
+        assert_eq!(qos_pipe_horizon_ns(&cfg), 50_000_000);
+    }
+
+    #[test]
+    fn an_idle_queue_sends_now_and_books_the_bytes() {
+        // 10 Mbit/s is 800 ns a byte, 800_000 ps.
+        let pace = qos_pace(0, 1_000, 0, 1_500, 800_000, 1_000_000);
+        assert_eq!(
+            pace,
+            QosPace::Leave {
+                departure: 1_000,
+                next: 1_000 + 1_200_000,
+                congested: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_busy_queue_holds_the_packet_until_its_slot() {
+        let pace = qos_pace(5_000, 1_000, 0, 100, 1_000, 1_000_000);
+        assert!(matches!(
+            pace,
+            QosPace::Leave {
+                departure: 5_000,
+                next: 5_100,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_departure_already_on_the_packet_is_never_brought_forward() {
+        let pace = qos_pace(0, 1_000, 9_000, 100, 1_000, 1_000_000);
+        assert!(matches!(
+            pace,
+            QosPace::Leave {
+                departure: 9_000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn past_the_horizon_the_packet_is_dropped() {
+        assert_eq!(
+            qos_pace(2_000_001, 0, 0, 100, 1_000, 2_000_000),
+            QosPace::Drop
+        );
+        assert!(matches!(
+            qos_pace(2_000_000, 0, 0, 100, 1_000, 2_000_000),
+            QosPace::Leave { .. }
+        ));
+    }
+
+    #[test]
+    fn past_half_the_horizon_the_packet_is_marked() {
+        assert!(matches!(
+            qos_pace(1_000_001, 0, 0, 100, 1_000, 2_000_000),
+            QosPace::Leave {
+                congested: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            qos_pace(1_000_000, 0, 0, 100, 1_000, 2_000_000),
+            QosPace::Leave {
+                congested: false,
+                ..
+            }
+        ));
+    }
+
+    /// A sender offering twice a 10 Mbit/s pipe for ten seconds, its packets
+    /// leaving at the departure the pacer gives them: what leaves is the
+    /// rate within 1%, and nothing is dropped while the sender's backlog
+    /// stays under the horizon (TCP's window does that; here the offer
+    /// stops once the wait reaches it, as a sender blocked on its window).
+    #[test]
+    fn pacing_holds_a_greedy_sender_to_the_rate() {
+        const RATE_BPS: u64 = 10_000_000;
+        const LEN: u32 = 1_500;
+        let ps = qos_ps_per_byte(RATE_BPS);
+        let horizon = 200_000_000;
+        let mut next = 0u64;
+        let mut now = 0u64;
+        let mut sent_bytes = 0u64;
+        let mut last_departure = 0u64;
+        let mut drops = 0u32;
+        let gap = qos_spacing_ns(LEN, ps) / 2;
+        while now < SECONDS * 1_000_000_000 {
+            match qos_pace(next, now, 0, LEN, ps, horizon) {
+                QosPace::Leave {
+                    departure,
+                    next: after,
+                    ..
+                } => {
+                    next = after;
+                    last_departure = departure;
+                    sent_bytes += u64::from(LEN);
+                }
+                QosPace::Drop => drops += 1,
+            }
+            now += gap;
+            // The window: never more than half the horizon queued.
+            if next > now + horizon / 2 {
+                now = next - horizon / 2;
+            }
+        }
+        assert_eq!(drops, 0);
+        let achieved = sent_bytes * 8 * 1_000_000_000 / last_departure.max(1);
+        let lo = RATE_BPS * 99 / 100;
+        let hi = RATE_BPS * 101 / 100;
+        assert!((lo..=hi).contains(&achieved), "achieved {achieved} bps");
+    }
+
+    // ── Marking ──────────────────────────────────────────────────────
+
+    #[test]
+    fn a_classifier_value_without_the_flag_sets_no_dscp() {
+        let mut value = QosClassifierValue {
+            queue_id: 0,
+            dscp_set: 0,
+            _padding: [0; 2],
+            group_mask: 0,
+            tenant_id: 0,
+        };
+        assert_eq!(qos_dscp_to_set(&value), None);
+        value.dscp_set = QOS_DSCP_SET;
+        assert_eq!(qos_dscp_to_set(&value), Some(0));
+        value.dscp_set = QOS_DSCP_SET | 46;
+        assert_eq!(qos_dscp_to_set(&value), Some(46));
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_ecn_bits() {
+        // EF (46) over a CE-marked best-effort byte.
+        assert_eq!(qos_tos_with_dscp(0x03, 46), 0xbb);
+        assert_eq!(qos_tos_with_dscp(0xb8, 0), 0x00);
+        assert_eq!(qos_tos_with_dscp(0x01, 63), 0xfd);
     }
 }

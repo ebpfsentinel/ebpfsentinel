@@ -1,18 +1,24 @@
 use std::sync::Arc;
 
 use application::qos_cgroup_shaping_service::CgroupShapingReport;
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use domain::qos::entity::{QosClassifier, QosDirection, QosMatchRule, QosPipe, QosQueue};
-use infrastructure::config::group_mask_words;
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
+use domain::overlay::OverlaySection;
+use domain::qos::entity::{QosClassifier, QosDirection, QosMatchRule, QosMode, QosPipe, QosQueue};
+use infrastructure::config::{
+    QosClassifierConfig, QosMatchConfig, QosPipeConfig, QosQueueConfig, group_mask_words,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
 use super::validation::{MAX_ID_LENGTH, validate_string_length};
+use super::write_lifetime::Lifetime;
 
 // ── Request / Response DTOs ─────────────────────────────────────────
 
@@ -34,6 +40,11 @@ pub struct QosPipeResponse {
     pub delay_ms: u32,
     pub loss_pct: f32,
     pub enabled: bool,
+    /// `shape` holds traffic above the rate back with a departure time where
+    /// the interface's qdisc honours one, `police` drops it.
+    pub mode: String,
+    /// How far ahead a shaped packet may be scheduled before it is dropped.
+    pub horizon_ms: u32,
     /// The interface groups this rule is scoped to, in the words the
     /// configuration file used, `!` prefix included. Empty is a floating
     /// rule, which shapes every interface the programs are on.
@@ -56,6 +67,10 @@ pub struct QosClassifierResponse {
     pub queue_id: String,
     pub priority: u32,
     pub match_rule: QosMatchRuleResponse,
+    /// DSCP code point written into every matched packet, absent when the
+    /// packet keeps its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_dscp: Option<u8>,
     /// The interface groups this rule is scoped to, in the words the
     /// configuration file used, `!` prefix included. Empty is a floating
     /// rule, which shapes every interface the programs are on.
@@ -96,6 +111,14 @@ pub struct CreateQosPipeRequest {
     /// Random packet loss, 0.0 to 100.0.
     #[serde(default)]
     pub loss_pct: f32,
+    /// `shape` (the default) holds traffic above the rate back, `police`
+    /// drops it.
+    #[serde(default)]
+    #[schema(value_type = String)]
+    pub mode: QosMode,
+    /// How far ahead a shaped packet may be scheduled, 1 to 60000 ms.
+    #[serde(default = "domain::qos::entity::default_pipe_horizon_ms")]
+    pub horizon_ms: u32,
 }
 
 /// Same 64 KiB default as the `burst` key of the configuration file.
@@ -126,6 +149,9 @@ pub struct CreateQosClassifierRequest {
     pub priority: u32,
     #[serde(default)]
     pub match_rule: Option<CreateQosMatchRuleRequest>,
+    /// DSCP code point, 0 to 63, written into every matched packet.
+    #[serde(default)]
+    pub set_dscp: Option<u8>,
 }
 
 fn default_priority() -> u32 {
@@ -164,6 +190,8 @@ impl QosPipeResponse {
             delay_ms: pipe.delay_ms,
             loss_pct: pipe.loss_pct,
             enabled: pipe.enabled,
+            mode: pipe.mode.as_str().to_string(),
+            horizon_ms: pipe.horizon_ms,
             interfaces: Vec::new(),
         }
     }
@@ -195,6 +223,7 @@ impl QosClassifierResponse {
                 dscp: cls.match_rule.dscp,
                 vlan_id: cls.match_rule.vlan_id,
             },
+            set_dscp: cls.set_dscp,
             interfaces: Vec::new(),
         }
     }
@@ -427,6 +456,7 @@ pub async fn list_qos_pipes(
 )]
 pub async fn create_qos_pipe(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateQosPipeRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_string_length("id", &req.id, MAX_ID_LENGTH)?;
@@ -463,18 +493,30 @@ pub async fn create_qos_pipe(
         enabled: true,
         group_mask: 0,
         tenant_id: 0,
+        mode: req.mode,
+        horizon_ms: req.horizon_ms,
     };
 
     let svc = state.qos_service()?;
+    refuse_if_file_only(&state, OverlaySection::QosPipes).await?;
     let mut svc = svc.write().await;
     svc.add_pipe(pipe.clone())?;
     drop(svc);
 
     tracing::info!(pipe_id = %pipe.id, "qos pipe created via API");
+    let lifetime = keep_put(
+        OverlaySection::QosPipes,
+        &pipe.id,
+        &pipe_file_entry(&pipe),
+        claims.as_ref(),
+    );
 
-    Ok((
-        StatusCode::CREATED,
-        Json(QosPipeResponse::from_domain(&pipe)),
+    Ok(said(
+        lifetime,
+        (
+            StatusCode::CREATED,
+            Json(QosPipeResponse::from_domain(&pipe)),
+        ),
     ))
 }
 
@@ -496,15 +538,18 @@ pub async fn create_qos_pipe(
 )]
 pub async fn delete_qos_pipe(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let svc = state.qos_service()?;
+    refuse_if_file_only(&state, OverlaySection::QosPipes).await?;
     let mut svc = svc.write().await;
     svc.remove_pipe(&id)?;
     drop(svc);
 
     tracing::info!(pipe_id = %id, "qos pipe deleted via API");
-    Ok(StatusCode::NO_CONTENT)
+    let lifetime = keep_remove(OverlaySection::QosPipes, &id, claims.as_ref());
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
 }
 
 /// `GET /api/v1/qos/queues` -- list all `QoS` queues.
@@ -552,6 +597,7 @@ pub async fn list_qos_queues(
 )]
 pub async fn create_qos_queue(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateQosQueueRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_string_length("id", &req.id, MAX_ID_LENGTH)?;
@@ -565,15 +611,30 @@ pub async fn create_qos_queue(
     };
 
     let svc = state.qos_service()?;
+    refuse_if_file_only(&state, OverlaySection::QosQueues).await?;
     let mut svc = svc.write().await;
     svc.add_queue(queue.clone())?;
     drop(svc);
 
     tracing::info!(queue_id = %queue.id, "qos queue created via API");
+    let lifetime = keep_put(
+        OverlaySection::QosQueues,
+        &queue.id,
+        &QosQueueConfig {
+            id: queue.id.clone(),
+            pipe_id: queue.pipe_id.clone(),
+            enabled: queue.enabled,
+            weight: queue.weight,
+        },
+        claims.as_ref(),
+    );
 
-    Ok((
-        StatusCode::CREATED,
-        Json(QosQueueResponse::from_domain(&queue)),
+    Ok(said(
+        lifetime,
+        (
+            StatusCode::CREATED,
+            Json(QosQueueResponse::from_domain(&queue)),
+        ),
     ))
 }
 
@@ -595,15 +656,18 @@ pub async fn create_qos_queue(
 )]
 pub async fn delete_qos_queue(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let svc = state.qos_service()?;
+    refuse_if_file_only(&state, OverlaySection::QosQueues).await?;
     let mut svc = svc.write().await;
     svc.remove_queue(&id)?;
     drop(svc);
 
     tracing::info!(queue_id = %id, "qos queue deleted via API");
-    Ok(StatusCode::NO_CONTENT)
+    let lifetime = keep_remove(OverlaySection::QosQueues, &id, claims.as_ref());
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
 }
 
 /// `GET /api/v1/qos/classifiers` -- list all `QoS` classifiers.
@@ -658,6 +722,7 @@ pub async fn list_qos_classifiers(
 )]
 pub async fn create_qos_classifier(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateQosClassifierRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_string_length("id", &req.id, MAX_ID_LENGTH)?;
@@ -684,18 +749,34 @@ pub async fn create_qos_classifier(
         priority: req.priority,
         group_mask: 0,
         tenant_id: 0,
+        set_dscp: req.set_dscp,
     };
 
     let svc = state.qos_service()?;
+    refuse_if_file_only(&state, OverlaySection::QosClassifiers).await?;
     let mut svc = svc.write().await;
     svc.add_classifier(classifier.clone())?;
     drop(svc);
 
     tracing::info!(classifier_id = %classifier.id, "qos classifier created via API");
+    // A priority above what the file can carry stays in the running agent
+    // only, and the answer says so.
+    let lifetime = match classifier_file_entry(&classifier) {
+        Some(entry) => keep_put(
+            OverlaySection::QosClassifiers,
+            &classifier.id,
+            &entry,
+            claims.as_ref(),
+        ),
+        None => Lifetime::UntilReload,
+    };
 
-    Ok((
-        StatusCode::CREATED,
-        Json(QosClassifierResponse::from_domain(&classifier)),
+    Ok(said(
+        lifetime,
+        (
+            StatusCode::CREATED,
+            Json(QosClassifierResponse::from_domain(&classifier)),
+        ),
     ))
 }
 
@@ -717,15 +798,66 @@ pub async fn create_qos_classifier(
 )]
 pub async fn delete_qos_classifier(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let svc = state.qos_service()?;
+    refuse_if_file_only(&state, OverlaySection::QosClassifiers).await?;
     let mut svc = svc.write().await;
     svc.remove_classifier(&id)?;
     drop(svc);
 
     tracing::info!(classifier_id = %id, "qos classifier deleted via API");
-    Ok(StatusCode::NO_CONTENT)
+    let lifetime = keep_remove(OverlaySection::QosClassifiers, &id, claims.as_ref());
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
+}
+
+// ── The shape the configuration file gives a write ──────────────────
+
+/// A pipe as the configuration file carries it.
+fn pipe_file_entry(pipe: &QosPipe) -> QosPipeConfig {
+    QosPipeConfig {
+        id: pipe.id.clone(),
+        bandwidth: format!("{}bps", pipe.rate_bps),
+        delay: pipe.delay_ms,
+        loss: pipe.loss_pct,
+        burst: format!("{}b", pipe.burst_bytes),
+        direction: match pipe.direction {
+            QosDirection::Ingress => "ingress",
+            QosDirection::Egress => "egress",
+            QosDirection::Both => "both",
+        }
+        .to_string(),
+        enabled: pipe.enabled,
+        interfaces: Vec::new(),
+        tenant_id: pipe.tenant_id,
+        mode: pipe.mode.as_str().to_string(),
+        horizon_ms: pipe.horizon_ms,
+    }
+}
+
+/// A classifier as the configuration file carries it, or `None` when its
+/// priority is above what the file's key holds.
+fn classifier_file_entry(classifier: &QosClassifier) -> Option<QosClassifierConfig> {
+    let m = &classifier.match_rule;
+    let some = |v: u16| (v != 0).then_some(v);
+    Some(QosClassifierConfig {
+        id: classifier.id.clone(),
+        queue_id: classifier.queue_id.clone(),
+        priority: u8::try_from(classifier.priority).ok()?,
+        match_rule: QosMatchConfig {
+            src_ip: m.src_ip.clone(),
+            dst_ip: m.dst_ip.clone(),
+            src_port: some(m.src_port),
+            dst_port: some(m.dst_port),
+            protocol: (m.protocol != 0).then(|| m.protocol.to_string()),
+            dscp: (m.dscp != 0).then_some(m.dscp),
+            vlan_id: m.vlan_id,
+        },
+        interfaces: Vec::new(),
+        tenant_id: classifier.tenant_id,
+        set_dscp: classifier.set_dscp,
+    })
 }
 
 #[cfg(test)]
@@ -744,6 +876,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 0,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         };
         let resp = QosPipeResponse::from_domain(&pipe);
         assert_eq!(resp.id, "p-1");
@@ -786,6 +920,7 @@ mod tests {
             priority: 100,
             group_mask: 0,
             tenant_id: 0,
+            set_dscp: None,
         };
         let resp = QosClassifierResponse::from_domain(&cls);
         assert_eq!(resp.id, "c-1");
@@ -807,6 +942,8 @@ mod tests {
             delay_ms: 20,
             loss_pct: 0.5,
             enabled: true,
+            mode: "shape".to_string(),
+            horizon_ms: 2_000,
             interfaces: Vec::new(),
         };
         let json = serde_json::to_value(&resp).unwrap();
@@ -847,6 +984,7 @@ mod tests {
                 dscp: 0,
                 vlan_id: None,
             },
+            set_dscp: None,
             interfaces: Vec::new(),
         };
         let json = serde_json::to_value(&resp).unwrap();
@@ -886,6 +1024,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 0,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         };
         let mut resp = QosPipeResponse::from_domain(&pipe);
         assert!(

@@ -467,7 +467,7 @@ pub(crate) fn cgroup_shaping_service(
     metrics: &Arc<AgentMetrics>,
 ) -> anyhow::Result<Arc<application::qos_cgroup_shaping_service::QosCgroupShapingService>> {
     let proc_root = resolver_proc_path(&config.container.resolver.proc_path, &host_proc_root());
-    let service =
+    let mut service =
         application::qos_cgroup_shaping_service::QosCgroupShapingService::new()
             .with_qdiscs(Arc::new(adapters::ebpf::NetlinkQdiscReader))
             .with_cgroups(Arc::new(adapters::container::ProcContainerResolver::new(
@@ -476,6 +476,10 @@ pub(crate) fn cgroup_shaping_service(
             .with_metrics(
                 Arc::clone(metrics) as Arc<dyn ports::secondary::metrics_port::PacketMetrics>
             );
+    // `fq` replaces the root qdisc, so it is put there only when asked.
+    if config.qos.enabled && config.qos.install_fq {
+        service = service.with_fq_installer(Arc::new(adapters::ebpf::NetlinkFqInstaller::new()));
+    }
     if config.qos.enabled {
         service.set_rules(config.qos.to_domain_cgroup_shaping()?);
     }
@@ -1022,15 +1026,18 @@ pub async fn run(
     );
 
     // ── 5c⅝½. Build QoS service ──────────────────────────────────────
+    // The shaper is built first: a pipe that paces asks it for the
+    // interfaces whose qdisc honours a departure time.
+    let cgroup_shaping = cgroup_shaping_service(&config, &metrics)?;
     let qos_svc = {
         let mut svc = application::qos_service_impl::QosAppService::new(
             Arc::clone(&metrics) as Arc<dyn MetricsPort>
         );
+        svc.set_shaping_service(Arc::clone(&cgroup_shaping));
         svc.set_enabled(config.qos.enabled);
         Arc::new(RwLock::new(svc))
     };
     info!(enabled = config.qos.enabled, "QoS service initialized");
-    let cgroup_shaping = cgroup_shaping_service(&config, &metrics)?;
 
     // ── 5c¾. Build DLP service ──────────────────────────────────────
     let mut dlp_engine = DlpEngine::new();
@@ -10010,6 +10017,14 @@ pub fn try_load_tc_qos(
 
     let qos_mgr = QosMapManager::new(loader.ebpf_mut())?;
     let qos_metrics_rdr = MetricsReader::new(loader.ebpf_mut(), "QOS_METRICS").ok();
+    // The DSCP trust boundary is read here, when the program loads: an
+    // interface left unresolved keeps its senders' marks, and says so.
+    if let Err(e) = adapters::ebpf::write_dscp_untrusted(
+        loader.ebpf_mut(),
+        &config.qos.untrusted_dscp_interfaces,
+    ) {
+        warn!("QoS DSCP trust boundary incomplete: {e}");
+    }
 
     Ok((loader, qos_mgr, qos_metrics_rdr))
 }

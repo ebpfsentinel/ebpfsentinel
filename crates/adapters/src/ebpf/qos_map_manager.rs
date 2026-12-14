@@ -2,11 +2,12 @@ use crate::ebpf::feature_gates::{self, Feature};
 use crate::ebpf::map_store::MapStore;
 use aya::maps::{Array, HashMap, MapData, PerCpuHashMap};
 use domain::common::error::DomainError;
-use domain::qos::entity::{QosClassifier, QosDirection, QosPipe, QosQueue};
+use domain::qos::entity::{QosClassifier, QosDirection, QosMode, QosPipe, QosQueue};
 use ebpf_common::qos::{
-    QOS_DIR_BOTH, QOS_DIR_EGRESS, QOS_DIR_INGRESS, QOS_SCOPE_STRIDE, QOS_SHAPE_NO_DSCP,
-    QOS_SHAPES_ALL_EMPTY, QosClassifierKey, QosClassifierValue, QosFlowState, QosPipeConfig,
-    QosPipeState, QosQueueConfig, QosQueueState, VLAN_ANY, qos_shape_of,
+    QOS_DIR_BOTH, QOS_DIR_EGRESS, QOS_DIR_INGRESS, QOS_DSCP_MASK, QOS_DSCP_SET, QOS_MODE_POLICE,
+    QOS_MODE_SHAPE, QOS_SCOPE_STRIDE, QOS_SHAPE_NO_DSCP, QOS_SHAPES_ALL_EMPTY, QosClassifierKey,
+    QosClassifierValue, QosFlowState, QosPipeConfig, QosPipeState, QosQueueConfig, QosQueueState,
+    VLAN_ANY, qos_shape_of,
 };
 use ports::secondary::qos_map_port::QosMapPort;
 use tracing::info;
@@ -173,7 +174,9 @@ impl QosMapManager {
             group_mask: pipe.group_mask,
             tenant_id: pipe.tenant_id,
             direction: direction_to_ebpf(pipe.direction),
-            _pad: [0; 3],
+            mode: mode_to_ebpf(pipe.mode),
+            // Validated to at most a minute, which a u16 of milliseconds holds.
+            horizon_ms: u16::try_from(pipe.horizon_ms).unwrap_or(u16::MAX),
         }
     }
 
@@ -193,7 +196,7 @@ impl QosMapManager {
             weight: queue.weight,
             pipe_id: pipe_index,
             enabled: u8::from(queue.enabled),
-            _padding: [0; 4],
+            ps_per_byte: queue_share_ps(pipe, queue.weight, total_weight),
         }
     }
 
@@ -226,7 +229,10 @@ impl QosMapManager {
         };
         let value = QosClassifierValue {
             queue_id: queue_index,
-            _padding: [0; 3],
+            dscp_set: cls
+                .set_dscp
+                .map_or(0, |dscp| QOS_DSCP_SET | (dscp & QOS_DSCP_MASK)),
+            _padding: [0; 2],
             group_mask: cls.group_mask,
             tenant_id: cls.tenant_id,
         };
@@ -323,7 +329,8 @@ impl QosMapManager {
             group_mask: 0,
             tenant_id: 0,
             direction: QOS_DIR_EGRESS,
-            _pad: [0; 3],
+            mode: QOS_MODE_POLICE,
+            horizon_ms: 0,
         };
         for i in 0..count {
             let _ = self.pipe_config.set(i, &zero, 0);
@@ -355,6 +362,48 @@ impl QosMapManager {
         if let Some(state) = self.state.as_mut() {
             state.reset();
         }
+    }
+}
+
+/// Write the interfaces whose arriving DSCP the shaper does not trust into
+/// `QOS_DSCP_UNTRUSTED`, read once when `tc-qos` loads. A packet arriving on
+/// one has its code point reset to best effort unless a classifier sets one.
+/// An interface that cannot be resolved is skipped and named in the error.
+///
+/// # Errors
+///
+/// The map absent from the object, an interface left unresolved, or a
+/// write the kernel refused.
+pub fn write_dscp_untrusted(
+    ebpf: &mut dyn MapStore,
+    interfaces: &[String],
+) -> Result<usize, anyhow::Error> {
+    if interfaces.is_empty() {
+        return Ok(0);
+    }
+    let map = ebpf
+        .take_map("QOS_DSCP_UNTRUSTED")
+        .ok_or_else(|| anyhow::anyhow!("map 'QOS_DSCP_UNTRUSTED' not found in eBPF object"))?;
+    let mut untrusted: HashMap<MapData, u32, u8> = HashMap::try_from(map)?;
+    let mut written = 0;
+    let mut unresolved = Vec::new();
+    for name in interfaces {
+        match crate::net::iface_mac::resolve_ifindex(name) {
+            Ok(ifindex) => {
+                untrusted.insert(&ifindex, &1, 0)?;
+                written += 1;
+            }
+            Err(e) => unresolved.push(format!("{name}: {e}")),
+        }
+    }
+    if unresolved.is_empty() {
+        info!(interfaces = written, "QoS DSCP trust boundary written");
+        Ok(written)
+    } else {
+        Err(anyhow::anyhow!(
+            "DSCP left trusted on {}",
+            unresolved.join(", ")
+        ))
     }
 }
 
@@ -506,7 +555,7 @@ const QUEUE_UNSET: QosQueueConfig = QosQueueConfig {
     weight: 0,
     pipe_id: 0,
     enabled: 0,
-    _padding: [0; 4],
+    ps_per_byte: 0,
 };
 
 /// The smallest burst a queue's share is given: one full Ethernet frame, so
@@ -532,6 +581,32 @@ fn queue_share(pipe: &QosPipe, weight: u16, total_weight: u64) -> (u64, u64) {
         ns_per_byte,
         burst.max(MIN_SHARE_BURST.min(pipe.burst_bytes)),
     )
+}
+
+/// A queue's share of `pipe` as the picoseconds each byte takes on the wire,
+/// the spacing a shaped pipe puts between the queue's departures.
+///
+/// Picoseconds keep a share above 8 Gbit/s from rounding to zero, which would
+/// read as unpaced. A share so thin a byte takes longer than the field holds
+/// (under about 1.9 kbit/s) is held at the field's ceiling.
+fn queue_share_ps(pipe: &QosPipe, weight: u16, total_weight: u64) -> u32 {
+    if pipe.rate_bps == 0 {
+        return 0;
+    }
+    let weight = u128::from(weight.max(1));
+    let total = u128::from(total_weight).max(weight);
+    let share_bps = (u128::from(pipe.rate_bps) * weight / total).max(1);
+    u32::try_from(8_000_000_000_000u128 / share_bps)
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+/// Encode a domain mode for the eBPF pipe config.
+fn mode_to_ebpf(mode: QosMode) -> u8 {
+    match mode {
+        QosMode::Shape => QOS_MODE_SHAPE,
+        QosMode::Police => QOS_MODE_POLICE,
+    }
 }
 
 /// Encode a domain direction for the eBPF pipe config.
@@ -671,6 +746,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 0,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         };
         let config = QosMapManager::pipe_to_ebpf(&pipe, 0);
         assert_eq!(config.pipe_id, 0);
@@ -692,6 +769,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 0,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         };
         let config = QosMapManager::pipe_to_ebpf(&pipe, 5);
         assert_eq!(config.ns_per_byte, 0);
@@ -710,6 +789,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 4,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         };
         assert_eq!(QosMapManager::pipe_to_ebpf(&pipe, 0).tenant_id, 4);
     }
@@ -731,10 +812,58 @@ mod tests {
                 enabled: true,
                 group_mask: 0,
                 tenant_id: 0,
+                mode: QosMode::Shape,
+                horizon_ms: 2_000,
             };
             let config = QosMapManager::pipe_to_ebpf(&pipe, 1);
             assert_eq!(config.direction, expected, "direction {direction}");
         }
+    }
+
+    #[test]
+    fn pipe_to_ebpf_carries_the_mode_and_the_horizon() {
+        let mut p = pipe("p-mode", 10_000_000, 125_000);
+        let shaped = QosMapManager::pipe_to_ebpf(&p, 0);
+        assert_eq!(shaped.mode, QOS_MODE_SHAPE);
+        assert_eq!(shaped.horizon_ms, 2_000);
+        p.mode = QosMode::Police;
+        p.horizon_ms = 60_000;
+        let policed = QosMapManager::pipe_to_ebpf(&p, 0);
+        assert_eq!(policed.mode, QOS_MODE_POLICE);
+        assert_eq!(policed.horizon_ms, 60_000);
+    }
+
+    #[test]
+    fn a_queue_is_paced_in_picoseconds_at_its_share() {
+        let p = pipe("p-1", 10_000_000, 125_000);
+        // Alone: 10 Mbit/s is 800 ns, 800_000 ps a byte.
+        let alone = QosMapManager::queue_to_ebpf(&queue("q"), 0, &p, 1);
+        assert_eq!(alone.ps_per_byte, 800_000);
+        // A quarter of it: 2.5 Mbit/s, 3.2 us a byte.
+        let quarter = QosMapManager::queue_to_ebpf(&queue("q"), 0, &p, 4);
+        assert_eq!(quarter.ps_per_byte, 3_200_000);
+        // Above 8 Gbit/s nanoseconds would round to zero, picoseconds do not.
+        let fast = QosMapManager::queue_to_ebpf(&queue("q"), 0, &pipe("p", 100_000_000_000, 1), 1);
+        assert_eq!(fast.ps_per_byte, 80);
+        // No rate, no pacing.
+        let none = QosMapManager::queue_to_ebpf(&queue("q"), 0, &pipe("p", 0, 0), 1);
+        assert_eq!(none.ps_per_byte, 0);
+        // A share too thin for the field is held at its ceiling, never zero.
+        let thin = QosMapManager::queue_to_ebpf(&queue("q"), 0, &pipe("p", 1_000, 1), 1);
+        assert_eq!(thin.ps_per_byte, u32::MAX);
+    }
+
+    #[test]
+    fn a_classifier_code_point_is_flagged_so_zero_can_be_written() {
+        let mut cls = classifier_on_port("c", "q", 443, 1);
+        let (_, unset) = QosMapManager::classifier_to_ebpf(&cls, 0);
+        assert_eq!(unset.dscp_set, 0);
+        cls.set_dscp = Some(0);
+        let (_, zero) = QosMapManager::classifier_to_ebpf(&cls, 0);
+        assert_eq!(zero.dscp_set, QOS_DSCP_SET);
+        cls.set_dscp = Some(46);
+        let (_, ef) = QosMapManager::classifier_to_ebpf(&cls, 0);
+        assert_eq!(ef.dscp_set, QOS_DSCP_SET | 0x2e);
     }
 
     fn pipe(id: &str, rate_bps: u64, burst_bytes: u64) -> QosPipe {
@@ -748,6 +877,8 @@ mod tests {
             enabled: true,
             group_mask: 0,
             tenant_id: 0,
+            mode: QosMode::Shape,
+            horizon_ms: 2_000,
         }
     }
 
@@ -861,6 +992,7 @@ mod tests {
             priority: 100,
             group_mask: 0,
             tenant_id: 0,
+            set_dscp: None,
         };
         let (key, value) = QosMapManager::classifier_to_ebpf(&cls, 2);
         assert_eq!(key.src_ip, 0);
@@ -883,6 +1015,7 @@ mod tests {
             priority: 100,
             group_mask: 0,
             tenant_id: 4,
+            set_dscp: None,
         };
         let (_, value) = QosMapManager::classifier_to_ebpf(&cls, 0);
         assert_eq!(value.tenant_id, 4);
@@ -906,6 +1039,7 @@ mod tests {
             priority: 300,
             group_mask: 0,
             tenant_id: 0,
+            set_dscp: None,
         };
         let (key, value) = QosMapManager::classifier_to_ebpf(&cls, 0);
         assert_eq!(key.src_ip, 0x0A00_0000);
@@ -931,6 +1065,7 @@ mod tests {
             priority,
             group_mask: 0,
             tenant_id: 0,
+            set_dscp: None,
         }
     }
 

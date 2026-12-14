@@ -68,6 +68,13 @@ pub fn derive(config: &AgentConfig) -> WardenPolicy {
             pcr: config.attestation.tpm.pcr,
             device: config.attestation.tpm.device.clone(),
         }),
+        // `fq` goes only where the shaper is attached, and only when the
+        // configuration asked for it to be installed.
+        fq_interfaces: if config.qos.enabled && config.qos.install_fq {
+            config.agent.interfaces.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -210,6 +217,7 @@ mod tests {
             Family::Resolver,
             Family::Extension,
             Family::Tpm,
+            Family::Shaping,
         ] {
             assert!(!policy.families().contains(&family), "{family}");
         }
@@ -353,6 +361,17 @@ mod tests {
         ));
         write(&policy, Some(&path)).expect("write");
         assert_eq!(WardenPolicy::load(&path).expect("load"), policy);
+    }
+
+    #[test]
+    fn the_shaper_may_install_fq_only_on_its_interfaces_when_asked() {
+        let asked = derive(&config("qos:\n  enabled: true\n  install_fq: true\n"));
+        assert_eq!(asked.fq_interfaces, vec!["eth0".to_string()]);
+        assert!(asked.families().contains(&Family::Shaping));
+        let not_asked = derive(&config("qos:\n  enabled: true\n"));
+        assert!(not_asked.fq_interfaces.is_empty());
+        let off = derive(&config("qos:\n  enabled: false\n  install_fq: true\n"));
+        assert!(off.fq_interfaces.is_empty());
     }
 
     #[test]
