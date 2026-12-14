@@ -80,8 +80,10 @@ EBPF_DIR="${PROJECT_ROOT}/target/bpfel-unknown-none/release"
 # Built unprivileged, once: the binaries do not depend on the kernel, so the
 # first kernel of a run pays for them and the others find them fresh.
 build() {
-    # build <cargo test args...>: prints the test executable cargo built
-    sudo -u "$BUILD_USER" -H bash -lc "cd '${PROJECT_ROOT}' && cargo test $* --no-run --message-format=json" 2>>"${OUT}/harness-build.log" |
+    # build <cargo test args...>: prints the test executable cargo built.
+    # The login shell reads no profile naming the toolchain on a hosted
+    # runner, where rustup only extends the step's PATH, hence the prefix.
+    sudo -u "$BUILD_USER" -H bash -lc "export PATH=\"\$HOME/.cargo/bin:\$PATH\"; cd '${PROJECT_ROOT}' && cargo test $* --no-run --message-format=json" 2>>"${OUT}/harness-build.log" |
         jq -r 'select(.executable != null and .profile.test) | .executable' | tail -1
 }
 
