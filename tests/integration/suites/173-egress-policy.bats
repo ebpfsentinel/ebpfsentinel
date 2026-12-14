@@ -14,6 +14,7 @@
 # the suite runs on the one-machine lane. No eBPF program is loaded.
 
 load '../lib/helpers'
+load '../lib/ebpf_helpers'
 
 FEED_IP="10.203.0.20"
 PROXY_IP="10.203.0.21"
