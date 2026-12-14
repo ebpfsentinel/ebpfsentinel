@@ -390,8 +390,16 @@ pub fn parse_payload_with(protocol: DetectedProtocol, payload: &[u8]) -> ParsedP
 /// twice the first one is kept: a server answers such a request with 400,
 /// and the first is the one a reader of the opening segment sees.
 pub fn parse_http(payload: &[u8]) -> Result<HttpRequest, L7Error> {
-    let head_end = find_bytes(payload, b"\r\n\r\n").map_or(payload.len(), |at| at + 2);
-    let head = String::from_utf8_lossy(&payload[..head_end]);
+    // A payload that is UTF-8 throughout is read in place: the header loop
+    // stops at the empty line, so the body is never looked at. Otherwise the
+    // head alone is converted, the body left out of it.
+    let head = core::str::from_utf8(payload).map_or_else(
+        |_| {
+            let head_end = find_bytes(payload, b"\r\n\r\n").map_or(payload.len(), |at| at + 2);
+            String::from_utf8_lossy(&payload[..head_end])
+        },
+        std::borrow::Cow::Borrowed,
+    );
     let text = head.as_ref();
 
     // Find end of request line
@@ -465,9 +473,7 @@ fn trim_ows(field: &str) -> &str {
 
 /// Offset of the first occurrence of `needle` in `haystack`.
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 // ── TLS/SNI parser ─────────────────────────────────────────────────
