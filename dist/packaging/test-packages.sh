@@ -474,7 +474,10 @@ for format in deb rpm tarball; do
   echo "== ${format} on ${image}"
   # A tmpfs at /sys/fs/bpf stands in for the node's bpffs, which an
   # unprivileged container cannot mount, so the removal's sweep is observed.
+  # Docker's default AppArmor profile refuses writes under /sys/fs, tmpfs
+  # included, on a host that enforces it; the container holds nothing else.
   if ! docker run --rm \
+      --security-opt apparmor=unconfined \
       --tmpfs /sys/fs/bpf \
       -v "${WORK}/pkgs:/pkgs:ro" \
       -v "${PACKAGING_DIR}/test-packages.sh:/test-packages.sh:ro" \
