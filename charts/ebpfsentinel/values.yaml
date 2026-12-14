@@ -266,7 +266,12 @@ daemonset:
       cpu: "1000m"
   # -- Node selector
   nodeSelector: {}
-  # -- Tolerations (default: schedule on all nodes including control-plane)
+  # -- Tolerations. The default tolerates every taint, so the agent runs on
+  # every node including the control plane: a node it skips is a node it does
+  # not protect. To keep it off the control plane, replace this list with the
+  # taints you accept and leave out `node-role.kubernetes.io/control-plane`, or
+  # set `affinity` below with a `DoesNotExist` match on that label. The
+  # uninstall hook uses the same tolerations, nodeSelector and affinity.
   tolerations:
     - operator: Exists
   # -- Affinity rules
@@ -490,6 +495,35 @@ podDisruptionBudget:
   enabled: false
   # -- Maximum number of pods that can be unavailable during voluntary disruptions
   maxUnavailable: 1
+
+# -- What `helm uninstall` does on the nodes before the release goes. The
+# agent's links are pinned under the node's /sys/fs/bpf so the datapath keeps
+# enforcing while no agent runs (`daemonset.bpfToken.pinLinksOnNode`); without
+# this hook they would keep enforcing the last policy after the release is
+# gone, until the node reboots.
+uninstall:
+  hook:
+    # -- Run `ebpfsentinel-agent uninstall` on every node the agent runs on, as
+    # a `pre-delete` hook, before the DaemonSet is deleted. Rendered only when
+    # `daemonset.bpfToken.pinLinksOnNode` is on. Skipped with `helm uninstall
+    # --no-hooks` or when this is false: then run `kubectl exec ds/<release>
+    # -c agent -- ebpfsentinel-agent uninstall` on each node first, or the
+    # links stay until reboot.
+    enabled: true
+    # -- Seconds `helm uninstall` waits for every node to finish before it
+    # reports the hook failed. A failed hook leaves the release in place; read
+    # the hook pods' logs, then `helm uninstall --no-hooks` to remove it anyway.
+    timeoutSeconds: 240
+    # -- Image of the Job that waits for the cleanup on every node. It runs
+    # `kubectl rollout status` and nothing else.
+    kubectlImage:
+      repository: registry.k8s.io/kubectl
+      tag: v1.34.2
+    # -- Image of the container that keeps each node's cleanup pod alive once
+    # the cleanup init container has finished, so the rollout counts it.
+    pauseImage:
+      repository: registry.k8s.io/pause
+      tag: "3.10"
 
 # -- Network policy (restricts pod-to-pod traffic)
 networkPolicy:

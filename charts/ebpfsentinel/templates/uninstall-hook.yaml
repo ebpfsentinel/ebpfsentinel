@@ -1,0 +1,212 @@
+{{- /*
+`helm uninstall` takes the agent's hooks off every node before the release
+goes. The links are pinned under the node's /sys/fs/bpf so the datapath keeps
+enforcing while no agent runs; once the release is gone nothing would remove
+them before the node reboots.
+
+Helm waits on a Job, never on a DaemonSet, so the hook is two parts: a
+DaemonSet whose init container runs `ebpfsentinel-agent uninstall` on every
+node the agent runs on, and a Job that waits until every one of its pods has
+finished that init container. Both go once the hook succeeded. The agents are
+still running at that point: each keeps its hooks through the descriptors it
+holds, and they come off when Helm deletes the DaemonSet right after.
+*/ -}}
+{{- $hook := .Values.uninstall.hook }}
+{{- if and $hook.enabled .Values.daemonset.bpfToken.pinLinksOnNode }}
+{{- $name := printf "%s-uninstall" (include "ebpfsentinel.fullname" . | trunc 53 | trimSuffix "-") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  # `kubectl rollout status` on the one DaemonSet the hook created.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: [{{ $name | quote }}]
+    verbs: ["get", "watch", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  selector:
+    matchLabels:
+      # Its own name, so the agent's DaemonSet never adopts these pods.
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.daemonset.priorityClassName }}
+      priorityClassName: {{ .Values.daemonset.priorityClassName | quote }}
+      {{- end }}
+      initContainers:
+        # No warden socket: the command removes the pins from the node's
+        # bpffs directly, as root, which owns them.
+        - name: uninstall
+          image: {{ include "ebpfsentinel.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["uninstall"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["DAC_OVERRIDE"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: node-bpf
+              mountPath: /sys/fs/bpf
+      containers:
+        - name: done
+          image: {{ printf "%s:%s" $hook.pauseImage.repository $hook.pauseImage.tag | quote }}
+          securityContext:
+            runAsUser: 65534
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 1m
+              memory: 4Mi
+            limits:
+              memory: 16Mi
+      terminationGracePeriodSeconds: 1
+      volumes:
+        - name: node-bpf
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
+      {{- with .Values.daemonset.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.daemonset.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.daemonset.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ add (int $hook.timeoutSeconds) 30 }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}-wait
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ $name }}
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        # Every node's pod is ready only once its init container, the
+        # uninstall, exited 0.
+        - name: wait
+          image: {{ printf "%s:%s" $hook.kubectlImage.repository $hook.kubectlImage.tag | quote }}
+          args:
+            - rollout
+            - status
+            - daemonset/{{ $name }}
+            - --namespace={{ .Release.Namespace }}
+            - --timeout={{ int $hook.timeoutSeconds }}s
+          securityContext:
+            runAsUser: 65534
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+{{- end }}

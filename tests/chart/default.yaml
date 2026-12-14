@@ -467,3 +467,184 @@ spec:
             type: File
       tolerations:
         - operator: Exists
+---
+# Source: ebpfsentinel/templates/uninstall-hook.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ebpfsentinel-uninstall
+  namespace: ebpfsentinel
+  labels:
+    app.kubernetes.io/name: ebpfsentinel-uninstall
+    app.kubernetes.io/instance: ebpfsentinel
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+---
+# Source: ebpfsentinel/templates/uninstall-hook.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ebpfsentinel-uninstall
+  namespace: ebpfsentinel
+  labels:
+    app.kubernetes.io/name: ebpfsentinel-uninstall
+    app.kubernetes.io/instance: ebpfsentinel
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  # `kubectl rollout status` on the one DaemonSet the hook created.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: ["ebpfsentinel-uninstall"]
+    verbs: ["get", "watch", "list"]
+---
+# Source: ebpfsentinel/templates/uninstall-hook.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ebpfsentinel-uninstall
+  namespace: ebpfsentinel
+  labels:
+    app.kubernetes.io/name: ebpfsentinel-uninstall
+    app.kubernetes.io/instance: ebpfsentinel
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ebpfsentinel-uninstall
+subjects:
+  - kind: ServiceAccount
+    name: ebpfsentinel-uninstall
+    namespace: ebpfsentinel
+---
+# Source: ebpfsentinel/templates/uninstall-hook.yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ebpfsentinel-uninstall
+  namespace: ebpfsentinel
+  labels:
+    app.kubernetes.io/name: ebpfsentinel-uninstall
+    app.kubernetes.io/instance: ebpfsentinel
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  selector:
+    matchLabels:
+      # Its own name, so the agent's DaemonSet never adopts these pods.
+      app.kubernetes.io/name: ebpfsentinel-uninstall
+      app.kubernetes.io/instance: ebpfsentinel
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ebpfsentinel-uninstall
+        app.kubernetes.io/instance: ebpfsentinel
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        # No warden socket: the command removes the pins from the node's
+        # bpffs directly, as root, which owns them.
+        - name: uninstall
+          image: ghcr.io/ebpfsentinel/ebpfsentinel:0.0.0-dev
+          imagePullPolicy: IfNotPresent
+          args: ["uninstall"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["DAC_OVERRIDE"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: node-bpf
+              mountPath: /sys/fs/bpf
+      containers:
+        - name: done
+          image: "registry.k8s.io/pause:3.10"
+          securityContext:
+            runAsUser: 65534
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 1m
+              memory: 4Mi
+            limits:
+              memory: 16Mi
+      terminationGracePeriodSeconds: 1
+      volumes:
+        - name: node-bpf
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
+      tolerations:
+        - operator: Exists
+---
+# Source: ebpfsentinel/templates/uninstall-hook.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ebpfsentinel-uninstall
+  namespace: ebpfsentinel
+  labels:
+    app.kubernetes.io/name: ebpfsentinel-uninstall
+    app.kubernetes.io/instance: ebpfsentinel
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 270
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ebpfsentinel-uninstall-wait
+        app.kubernetes.io/instance: ebpfsentinel
+    spec:
+      serviceAccountName: ebpfsentinel-uninstall
+      restartPolicy: Never
+      containers:
+        # Every node's pod is ready only once its init container, the
+        # uninstall, exited 0.
+        - name: wait
+          image: "registry.k8s.io/kubectl:v1.34.2"
+          args:
+            - rollout
+            - status
+            - daemonset/ebpfsentinel-uninstall
+            - --namespace=ebpfsentinel
+            - --timeout=240s
+          securityContext:
+            runAsUser: 65534
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+

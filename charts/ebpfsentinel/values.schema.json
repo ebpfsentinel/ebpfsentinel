@@ -157,6 +157,21 @@
         "maxUnavailable": { "type": ["integer", "string"] }
       }
     },
+    "uninstall": {
+      "type": "object",
+      "properties": {
+        "hook": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "timeoutSeconds": { "type": "integer", "minimum": 30 },
+            "kubectlImage": { "$ref": "#/$defs/hookImage" },
+            "pauseImage": { "$ref": "#/$defs/hookImage" }
+          }
+        }
+      }
+    },
     "networkPolicy": {
       "type": "object",
       "properties": {
@@ -279,6 +294,15 @@
     "configOverride": { "type": "string" }
   },
   "$defs": {
+    "hookImage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 }
+      }
+    },
     "labelSelector": {
       "type": "object",
       "additionalProperties": false,
