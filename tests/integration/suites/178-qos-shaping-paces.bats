@@ -4,8 +4,9 @@
 #
 # The suite asserts:
 #
-#   * With `qos.install_fq` the agent puts fq at the root of the interface it
-#     shapes, and the capability report says departure-time pacing is active.
+#   * With `qos.install_fq` the interface the agent shapes has fq at its root,
+#     or mq with fq under every queue (left as the host set it), and the
+#     capability report says departure-time pacing is active.
 #   * A TCP transfer leaving through a 10 Mbit/s pipe in shape mode arrives
 #     within 5% of the rate (the rate counts the Ethernet frame, iperf3 the
 #     TCP payload, so the expectation is scaled by 1448/1514).
@@ -98,11 +99,21 @@ _retransmits() {
     jq -r '.end.sum_sent.retransmits // 0' "${DATA_DIR}/$1.json"
 }
 
-@test "the agent puts fq at the root of the interface it shapes" {
-    local root
-    root="$(_agent_ssh tc qdisc show dev "${EBPF_AGENT_INTERFACE}" root)"
-    echo "${root}" | grep -qE '^qdisc fq ' || {
-        echo "root qdisc is not fq: ${root}" >&2
+# fq at the root, or mq with fq under every queue: the agent leaves the second
+# in place (a host whose default_qdisc is fq has it), the departure time is
+# honoured either way.
+@test "the interface the agent shapes has fq where the departure time is read" {
+    local all root children
+    all="$(_agent_ssh tc qdisc show dev "${EBPF_AGENT_INTERFACE}")"
+    root="$(echo "${all}" | grep -E ' root' | head -1)"
+    if echo "${root}" | grep -qE '^qdisc fq '; then
+        return 0
+    fi
+    children="$(echo "${all}" | grep -E ' parent :[0-9a-f]+ ' || true)"
+    echo "${root}" | grep -qE '^qdisc mq ' \
+        && [ -n "${children}" ] \
+        && ! echo "${children}" | grep -qvE '^qdisc fq ' || {
+        echo "no fq where the departure time is read: ${all}" >&2
         return 1
     }
 }
@@ -147,15 +158,21 @@ _retransmits() {
 @test "the classifier marks what it matches with its DSCP" {
     local pcap="${DATA_DIR}/dscp.pcap" marked
     # DSCP 10 is the top six bits of the TOS byte: 10 << 2 = 0x28.
-    timeout 10 tcpdump -i any -nn -c 20 -w "${pcap}" \
-        "ip and tcp dst port ${IPERF_PORT} and (ip[1] & 0xfc) == 0x28" 2>/dev/null &
+    # bats runs unprivileged on the attacker VM, so the capture takes sudo;
+    # -Z root keeps tcpdump from dropping to its own user before it opens a
+    # file in a directory that user cannot write.
+    timeout 10 sudo -n tcpdump -Z root -i any -nn -c 20 -w "${pcap}" \
+        "ip and tcp dst port ${IPERF_PORT}" 2>"${DATA_DIR}/dscp-tcpdump.txt" &
     local cap=$!
     sleep 1
-    _agent_ssh iperf3 -c "${ATTACKER_IP}" -p "${IPERF_PORT}" -t 2 >/dev/null 2>&1 || true
+    _agent_ssh iperf3 -c "${ATTACKER_IP}" -p "${IPERF_PORT}" -t 2 >"${DATA_DIR}/dscp-iperf.txt" 2>&1 || true
     wait "${cap}" 2>/dev/null || true
-    marked="$(tcpdump -nr "${pcap}" 2>/dev/null | wc -l)"
+    marked="$(tcpdump -nr "${pcap}" "(ip[1] & 0xfc) == 0x28" 2>/dev/null | wc -l)"
     [ "${marked:-0}" -ge 1 ] || {
-        echo "no packet to port ${IPERF_PORT} arrived carrying DSCP 10" >&2
+        echo "no packet to port ${IPERF_PORT} arrived carrying DSCP 10; seen:" >&2
+        tcpdump -vnr "${pcap}" 2>/dev/null | grep -o 'tos 0x[0-9a-f]*' | sort | uniq -c >&2
+        tail -3 "${DATA_DIR}/dscp-iperf.txt" >&2
+        cat "${DATA_DIR}/dscp-tcpdump.txt" >&2
         return 1
     }
 }
