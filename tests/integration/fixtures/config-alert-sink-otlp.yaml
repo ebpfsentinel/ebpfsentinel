@@ -1,13 +1,12 @@
-# config-alert-sink-webhook.yaml - outbound alert delivery (every sink)
+# config-alert-sink-otlp.yaml - outbound alert delivery over OTLP/HTTP
 #
 # One IDS rule on TCP/4444 feeds the alert pipeline; the pipeline fans the
-# alert out concurrently to a webhook, an email and an OTLP route, plus the
-# log route.
+# alert out to an OTLP collector over HTTP and to the log. Those are the two
+# destinations the open source agent delivers: a collector forwards to mail,
+# a chat or a webhook from there.
 #
-# The webhook sink address lives in TEST-NET-3 (203.0.113.0/24): that sender
-# refuses loopback/private/link-local targets (SSRF guard), so the suite
-# assigns that address to a dummy interface. The SMTP and OTLP senders have
-# no such guard, so their sinks bind loopback.
+# The collector sink binds loopback, which the OTLP exporter reaches as the
+# collector an operator configured.
 
 agent:
   interfaces:
@@ -52,14 +51,12 @@ threatintel:
 l7:
   enabled: false
 
+# The collector runs on this host, so the egress policy lists loopback.
+egress:
+  allow_private: ["127.0.0.1"]
+
 alerting:
   enabled: true
-  smtp:
-    host: "127.0.0.1"
-    port: 18087
-    from_address: "alerts@ebpfsentinel.test"
-    # Plain SMTP against the local sink: no STARTTLS, no AUTH.
-    tls: false
   otlp:
     endpoint: "http://127.0.0.1:18088"
     protocol: http
@@ -70,17 +67,6 @@ alerting:
   throttle_window_secs: 60
   throttle_max: 1000
   routes:
-    - name: it-sink-webhook
-      destination: webhook
-      min_severity: low
-      webhook_url: "http://203.0.113.10:18085/hook"
-      webhook_headers:
-        X-Auth-Token: "it-sink-token"
-        X-Tenant: "integration"
-    - name: it-sink-email
-      destination: email
-      min_severity: low
-      email_to: "soc@example.test"
     - name: it-sink-otlp
       destination: otlp
       min_severity: low

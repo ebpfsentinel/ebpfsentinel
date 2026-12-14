@@ -395,15 +395,6 @@ alerting:
     endpoint: "https://collector.it.example:4318"
     protocol: http
     verify_tls: false
-  # A mail relay no route sends to: the keys load, the password is served
-  # masked, and nothing leaves the host.
-  smtp:
-    host: 127.0.0.1
-    port: 2525
-    username: it-relay
-    password: it-relay-password
-    from_address: agent@it.example
-    tls: false
   routes:
     - name: it-route-log
       destination: log

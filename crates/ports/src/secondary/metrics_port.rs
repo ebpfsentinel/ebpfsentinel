@@ -204,7 +204,7 @@ pub trait AlertMetrics: Send + Sync {
     fn record_alert_dropped(&self, _reason: &str) {}
 
     /// Record an alert accepted by an external sender's transport, labelled
-    /// by destination (`webhook`, `email`, `otlp`).
+    /// by destination (`otlp`, or the name a build registers a sender under).
     ///
     /// Acceptance is where the destination stops being able to refuse: an HTTP
     /// 2xx for a webhook, an SMTP hand-over for an email, a place in the batch

@@ -54,7 +54,8 @@ mod zone;
 // as `infrastructure::config::X`.
 
 pub use alerting::{
-    AlertRouteConfig, AlertingConfig, OtlpExportConfig, OtlpProtocol, SmtpConfig, validate_header,
+    ALERT_NOTIFICATIONS_FEATURE, AlertRouteConfig, AlertingConfig, OtlpExportConfig, OtlpProtocol,
+    SmtpConfig, register_alert_destination, registered_alert_destinations, validate_header,
 };
 pub use alias::AliasConfig;
 pub use attestation::{AttestationConfig, TpmAttestationConfig};
@@ -1229,14 +1230,12 @@ impl AgentConfig {
             }
         }
 
-        // Validate alerting routes and the blocks they read
-        let smtp_present = self.alerting.smtp.is_some();
-        if let Some(otlp_cfg) = self.alerting.otlp.as_ref() {
-            otlp_cfg.validate()?;
-        }
-        let otlp_present = self.alerting.otlp.is_some();
-        for (idx, route_cfg) in self.alerting.routes.iter().enumerate() {
-            route_cfg.validate(idx, smtp_present, otlp_present)?;
+        // Validate alerting routes and the blocks they read, against the
+        // destinations this process registered besides log and OTLP.
+        self.alerting
+            .validate_with(&registered_alert_destinations())?;
+        if let Some(otlp) = self.alerting.otlp.as_ref() {
+            otlp.check_egress(&egress)?;
         }
 
         // Validate aliases (top-level + firewall.aliases for backward compat)
@@ -3352,105 +3351,51 @@ alerting:
   dedup_window_secs: 120
   throttle_window_secs: 600
   throttle_max: 50
-  smtp:
-    host: smtp.example.com
-    port: 587
-    from_address: alerts@example.com
-    tls: true
+  otlp:
+    endpoint: "http://otel-collector:4317"
   routes:
     - name: all-to-log
       destination: log
       min_severity: low
-    - name: critical-webhook
-      destination: webhook
+    - name: critical-collector
+      destination: otlp
       min_severity: critical
       event_types: [ids]
-      webhook_url: "https://hooks.example.com/alerts"
-    - name: critical-email
-      destination: email
-      min_severity: critical
-      email_to: admin@example.com
 "#;
         let config = AgentConfig::from_yaml(yaml).unwrap();
         assert!(config.alerting.enabled);
         assert_eq!(config.alerting.dedup_window_secs, 120);
         assert_eq!(config.alerting.throttle_window_secs, 600);
         assert_eq!(config.alerting.throttle_max, 50);
-        assert!(config.alerting.smtp.is_some());
-        let smtp = config.alerting.smtp.as_ref().unwrap();
-        assert_eq!(smtp.host, "smtp.example.com");
-        assert_eq!(smtp.port, 587);
-        assert_eq!(smtp.from_address, "alerts@example.com");
-        assert!(smtp.tls);
-        assert_eq!(config.alerting.routes.len(), 3);
+        assert!(config.alerting.smtp.is_none());
+        assert_eq!(config.alerting.routes.len(), 2);
 
         let routes = config.alerting_routes().unwrap();
-        assert_eq!(routes.len(), 3);
+        assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].name, "all-to-log");
         assert!(routes[0].event_types.is_none());
-        assert_eq!(routes[1].name, "critical-webhook");
+        assert_eq!(routes[1].name, "critical-collector");
         assert_eq!(
             routes[1].event_types.as_ref().unwrap(),
             &vec!["ids".to_string()]
         );
-        assert!(matches!(
-            routes[1].destination,
-            AlertDestination::Webhook { ref url, .. } if url == "https://hooks.example.com/alerts"
-        ));
-        assert_eq!(routes[2].name, "critical-email");
-        assert!(matches!(
-            routes[2].destination,
-            AlertDestination::Email { ref to } if to == "admin@example.com"
-        ));
+        assert_eq!(routes[1].destination, AlertDestination::Otlp);
     }
 
     #[test]
-    fn email_route_without_smtp_config_fails() {
-        let yaml = r"
-agent:
-  interfaces: [eth0]
-alerting:
-  routes:
-    - name: email-route
-      destination: email
-      min_severity: critical
-      email_to: admin@example.com
-";
-        let err = AgentConfig::from_yaml(yaml).unwrap_err();
-        assert!(err.to_string().contains("smtp"), "got: {err}");
-    }
-
-    #[test]
-    fn webhook_route_without_url_fails() {
-        let yaml = r"
-agent:
-  interfaces: [eth0]
-alerting:
-  routes:
-    - name: webhook-route
-      destination: webhook
-      min_severity: high
-";
-        let err = AgentConfig::from_yaml(yaml).unwrap_err();
-        assert!(err.to_string().contains("webhook_url"), "got: {err}");
-    }
-
-    #[test]
-    fn email_route_without_email_to_fails() {
-        let yaml = r"
-agent:
-  interfaces: [eth0]
-alerting:
-  smtp:
-    host: smtp.example.com
-    from_address: alerts@example.com
-  routes:
-    - name: email-route
-      destination: email
-      min_severity: critical
-";
-        let err = AgentConfig::from_yaml(yaml).unwrap_err();
-        assert!(err.to_string().contains("email_to"), "got: {err}");
+    fn notification_destinations_are_refused_naming_the_licence_feature() {
+        for alerting in [
+            "  routes:\n    - name: mail\n      destination: email\n      min_severity: critical\n      email_to: admin@example.com\n",
+            "  routes:\n    - name: hook\n      destination: webhook\n      min_severity: high\n      webhook_url: \"https://hooks.example.com/alerts\"\n",
+            "  smtp:\n    host: smtp.example.com\n    from_address: alerts@example.com\n",
+        ] {
+            let yaml = format!("agent:\n  interfaces: [eth0]\nalerting:\n{alerting}");
+            let err = AgentConfig::from_yaml(&yaml).unwrap_err();
+            assert!(
+                err.to_string().contains(ALERT_NOTIFICATIONS_FEATURE),
+                "the refusal did not name the licence feature: {err}"
+            );
+        }
     }
 
     #[test]
@@ -5216,7 +5161,10 @@ alerting:
     password: super-secret-password
     username: admin
 ";
-        let config = AgentConfig::from_yaml(yaml).unwrap();
+        // Parsed without validation: the open source agent refuses these
+        // blocks, but a binary that delivers them loads the same structure
+        // and the view it serves must still hide their secrets.
+        let config: AgentConfig = serde_norway::from_str(yaml).unwrap();
         let sanitized = config.sanitized();
         let smtp = sanitized.alerting.smtp.as_ref().unwrap();
         assert_eq!(smtp.password.as_deref(), Some("***"));
@@ -5240,7 +5188,10 @@ alerting:
         Authorization: "Bearer super-secret-token"
         X-Api-Key: "topsecret"
 "#;
-        let config = AgentConfig::from_yaml(yaml).unwrap();
+        // Parsed without validation: the open source agent refuses these
+        // blocks, but a binary that delivers them loads the same structure
+        // and the view it serves must still hide their secrets.
+        let config: AgentConfig = serde_norway::from_str(yaml).unwrap();
         let sanitized = config.sanitized();
         let headers = sanitized.alerting.routes[0]
             .webhook_headers
@@ -5489,7 +5440,9 @@ geoip:
 
     #[test]
     fn the_config_view_shows_no_secret_it_was_given() {
-        let config = AgentConfig::from_yaml(EVERY_SECRET_SET).unwrap();
+        // Parsed without validation, so the smtp and webhook blocks a binary
+        // delivering them would accept are part of what is searched.
+        let config: AgentConfig = serde_norway::from_str(EVERY_SECRET_SET).unwrap();
         let shown = serde_json::to_string(&config.sanitized()).unwrap();
         assert!(!shown.contains("SENTINEL"), "{shown}");
         // What a reader needs to recognise a route survives.

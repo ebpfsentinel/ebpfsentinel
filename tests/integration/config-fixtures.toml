@@ -13,6 +13,36 @@ reason = "pod profile only: the agent attaches inside the pods of a Kubernetes n
 [keys."AgentInfo.profile"]
 reason = "pod profile only: the agent attaches inside the pods of a Kubernetes node, and no lane runs an agent as a pod-profile instance"
 
+[keys."AlertRouteConfig.email_to"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."AlertRouteConfig.webhook_headers"]
+reason = "read by the enterprise agent, which delivers webhooks under the alert-notifications licence feature; this agent refuses a webhook route at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."AlertRouteConfig.webhook_url"]
+reason = "read by the enterprise agent, which delivers webhooks under the alert-notifications licence feature; this agent refuses a webhook route at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."AlertingConfig.smtp"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."SmtpConfig.from_address"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."SmtpConfig.host"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."SmtpConfig.password"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."SmtpConfig.port"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."SmtpConfig.tls"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
+[keys."SmtpConfig.username"]
+reason = "read by the enterprise agent, which delivers mail under the alert-notifications licence feature; this agent refuses the key at load, which suite 61 asserts, and the enterprise suite loads it"
+
 [keys."PodSelectorConfig.match_labels"]
 reason = "pod profile only: the selector names pods on a Kubernetes node, and no lane runs a pod-profile agent"
 

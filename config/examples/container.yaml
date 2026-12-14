@@ -169,8 +169,9 @@ conntrack:
   enabled: true
 
 alerting:
+  otlp:
+    endpoint: "https://otel-collector.example.com:4317"
   routes:
     - name: container-alerts
-      destination: webhook
+      destination: otlp
       min_severity: high
-      webhook_url: "https://hooks.example.com/container-soc"

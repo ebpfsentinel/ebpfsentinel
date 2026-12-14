@@ -43,9 +43,10 @@ pub struct AlertPipeline {
     metrics: Arc<dyn MetricsPort>,
     audit_service: Arc<AuditAppService>,
     log_sender: Option<Arc<dyn AlertSender>>,
-    webhook_sender: Option<Arc<dyn AlertSender>>,
-    email_sender: Option<Arc<dyn AlertSender>>,
     otlp_sender: Option<Arc<dyn AlertSender>>,
+    /// Senders a linking binary registered for named destinations, keyed by
+    /// the lowercase name a route's destination carries.
+    extension_senders: std::collections::HashMap<String, Arc<dyn AlertSender>>,
     /// Optional broadcast sender for gRPC alert streaming.
     /// Non-blocking: sends are best-effort (dropped if no receivers or lagged).
     stream_tx: Option<broadcast::Sender<Alert>>,
@@ -237,9 +238,8 @@ impl AlertPipeline {
             metrics,
             audit_service,
             log_sender: None,
-            webhook_sender: None,
-            email_sender: None,
             otlp_sender: None,
+            extension_senders: std::collections::HashMap::new(),
             stream_tx: None,
             replay_buffer: None,
             alert_store: None,
@@ -443,15 +443,17 @@ impl AlertPipeline {
         self
     }
 
+    /// Deliver routes whose destination is `AlertDestination::Extension(name)`
+    /// through `sender`. The name is matched without regard to case; a second
+    /// sender under the same name replaces the first.
     #[must_use]
-    pub fn with_webhook_sender(mut self, sender: Arc<dyn AlertSender>) -> Self {
-        self.webhook_sender = Some(sender);
-        self
-    }
-
-    #[must_use]
-    pub fn with_email_sender(mut self, sender: Arc<dyn AlertSender>) -> Self {
-        self.email_sender = Some(sender);
+    pub fn with_extension_sender(
+        mut self,
+        name: impl Into<String>,
+        sender: Arc<dyn AlertSender>,
+    ) -> Self {
+        self.extension_senders
+            .insert(name.into().to_ascii_lowercase(), sender);
         self
     }
 
@@ -1150,9 +1152,10 @@ impl AlertPipeline {
     fn sender_for(&self, dest: &AlertDestination) -> Option<&Arc<dyn AlertSender>> {
         match dest {
             AlertDestination::Log => self.log_sender.as_ref(),
-            AlertDestination::Webhook { .. } => self.webhook_sender.as_ref(),
-            AlertDestination::Email { .. } => self.email_sender.as_ref(),
             AlertDestination::Otlp => self.otlp_sender.as_ref(),
+            AlertDestination::Extension(name) => self
+                .extension_senders
+                .get(name.to_ascii_lowercase().as_str()),
         }
     }
 
@@ -2314,16 +2317,13 @@ mod tests {
     async fn multiple_routes_dispatch_to_senders() {
         let metrics = Arc::new(TestMetrics::new());
         let log_sender = Arc::new(MockSender::new());
-        let webhook_sender = Arc::new(MockSender::new());
+        let extension_sender = Arc::new(MockSender::new());
 
         let routes = vec![
             make_route("log-all", Severity::Low),
             AlertRoute {
-                name: "webhook-high".to_string(),
-                destination: AlertDestination::Webhook {
-                    url: "https://example.com/alerts".to_string(),
-                    headers: std::collections::BTreeMap::new(),
-                },
+                name: "chat-high".to_string(),
+                destination: AlertDestination::Extension("chat".to_string()),
                 min_severity: Severity::Low,
                 event_types: None,
             },
@@ -2331,14 +2331,39 @@ mod tests {
 
         let mut pipeline = make_pipeline(routes, Arc::clone(&metrics))
             .with_log_sender(Arc::clone(&log_sender) as Arc<dyn AlertSender>)
-            .with_webhook_sender(Arc::clone(&webhook_sender) as Arc<dyn AlertSender>);
+            .with_extension_sender(
+                "Chat",
+                Arc::clone(&extension_sender) as Arc<dyn AlertSender>,
+            );
 
         pipeline
             .process_alert(&make_ids_alert("ids-001", Severity::High))
             .await;
 
         assert_eq!(log_sender.send_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(webhook_sender.send_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(extension_sender.send_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn an_extension_nobody_registered_sends_nowhere() {
+        let metrics = Arc::new(TestMetrics::new());
+        let registered = Arc::new(MockSender::new());
+
+        let routes = vec![AlertRoute {
+            name: "pager".to_string(),
+            destination: AlertDestination::Extension("pager".to_string()),
+            min_severity: Severity::Low,
+            event_types: None,
+        }];
+
+        let mut pipeline = make_pipeline(routes, Arc::clone(&metrics))
+            .with_extension_sender("chat", Arc::clone(&registered) as Arc<dyn AlertSender>);
+
+        pipeline
+            .process_alert(&make_ids_alert("ids-001", Severity::High))
+            .await;
+
+        assert_eq!(registered.send_calls.load(Ordering::Relaxed), 0);
     }
 
     // ── Auto-capture ───────────────────────────────────────────────

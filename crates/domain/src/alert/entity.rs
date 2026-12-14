@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::alert::mitre::{self, MitreAttackInfo, MitreContext};
@@ -2027,21 +2025,31 @@ impl Alert {
 }
 
 /// Routing destination for an alert.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The open source agent delivers to its log and to an OpenTelemetry
+/// collector. Any other destination is named, not built in: a binary that
+/// links these crates registers a sender under that name, and a route naming
+/// a destination nobody registered is refused when the configuration loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlertDestination {
-    Email {
-        to: String,
-    },
-    Webhook {
-        url: String,
-        /// Extra HTTP headers to send with the request (e.g. an auth token).
-        /// Ordered so the request is reproducible. Defaults to empty, which
-        /// keeps routes serialized before this field readable.
-        #[serde(default)]
-        headers: BTreeMap<String, String>,
-    },
     Otlp,
     Log,
+    /// A destination delivered by a sender registered under this name
+    /// (lowercase). The route's own name tells the sender which of its
+    /// configured targets the alert is for.
+    Extension(String),
+}
+
+impl AlertDestination {
+    /// The name a configuration writes for this destination.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Otlp => "otlp",
+            Self::Log => "log",
+            Self::Extension(name) => name,
+        }
+    }
 }
 
 /// A route that determines which alerts go to which destination,
@@ -2080,6 +2088,24 @@ fn addr_words(addr: std::net::IpAddr) -> ([u32; 4], bool) {
 mod tests {
     use super::*;
     use crate::common::entity::DomainMode;
+
+    #[test]
+    fn destination_names_are_what_a_configuration_writes() {
+        assert_eq!(AlertDestination::Log.name(), "log");
+        assert_eq!(AlertDestination::Otlp.name(), "otlp");
+        assert_eq!(
+            AlertDestination::Extension("webhook".to_string()).name(),
+            "webhook"
+        );
+    }
+
+    #[test]
+    fn extension_destination_round_trips_through_serde() {
+        let dest = AlertDestination::Extension("email".to_string());
+        let json = serde_json::to_string(&dest).expect("serialize");
+        let back: AlertDestination = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, dest);
+    }
 
     fn sample_dlp_alert() -> DlpAlert {
         DlpAlert {

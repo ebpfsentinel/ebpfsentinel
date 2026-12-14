@@ -16,6 +16,12 @@ reason = "raised only by the enterprise ML engine through Alert::from_ml_anomaly
 [component."share_writes"]
 suites = ["85"]
 
+[metric."alert_sender_circuit_state"]
+reason = "written only by the email and webhook senders, which ship in the enterprise edition; its suite 79 reads the series for both destinations"
+
+[metric."alerts_export_failures"]
+reason = "counted for the OTLP sender, whose unit test refuses a delivery and reads the series, and for the enterprise email and webhook senders, whose suite 79 sends to a sink that is gone"
+
 [metric."alerts_grpc_missed"]
 reason = "counted only when a gRPC alert-stream subscriber reads slower than the broadcast channel fills; no lane holds a client back on demand, and the alert stream service's unit test drives a lagging subscriber through the registry"
 

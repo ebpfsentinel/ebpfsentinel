@@ -1668,7 +1668,7 @@ pub async fn run(
     }
 
     // ── 6b. Load TLS configuration ─────────────────────────────────
-    // Install the PQ-aware CryptoProvider for all outbound TLS (reqwest, lettre)
+    // Install the PQ-aware CryptoProvider for all outbound TLS (reqwest)
     // even when server-side TLS is disabled.
     crate::http::tls::install_pq_provider(config.agent.tls.effective_outbound_pq_mode());
     // The links with a client of their own are dialled once here, so a peer
@@ -4569,7 +4569,7 @@ pub async fn run(
         dns_bl.set_high_risk_countries(config.dns.reputation.high_risk_countries.clone());
     }
 
-    // Log, webhook, email and OTLP senders, as the enterprise agent wires them.
+    // Log and OTLP senders, as the enterprise agent wires them before adding its own.
     alert_pipeline = crate::runtime::with_alert_senders(
         &config,
         &(Arc::clone(&metrics) as Arc<dyn MetricsPort>),

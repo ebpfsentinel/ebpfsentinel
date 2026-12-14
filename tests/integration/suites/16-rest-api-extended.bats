@@ -267,14 +267,13 @@ teardown_file() {
         and .alerting.routes[0].event_types == ["firewall", "ids"]
         and .response.kill_process.signal == 15
         and .loadbalancer.max_backends == 1024
-        and .alerting.smtp.password == "***"
         and .threatintel.crowdsec.bouncer_key == "***"
         and .threatintel.crowdsec.report.password == "***"
         and .threatintel.feeds[0].auth_header == "***"' >/dev/null || {
         echo "the served configuration differs from config-full.yaml: ${body}" >&2
         return 1
     }
-    if echo "$body" | grep -q 'it-relay-password\|it-bouncer-key\|it-machine-password\|it-feed-token'; then
+    if echo "$body" | grep -q 'it-bouncer-key\|it-machine-password\|it-feed-token'; then
         echo "a secret from config-full.yaml is served: ${body}" >&2
         return 1
     fi

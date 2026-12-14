@@ -1,9 +1,15 @@
 # eBPFsentinel - Alert Pipeline Configuration Example
 # ===================================================
 #
-# Routes security alerts to multiple destinations (log, email, webhook, otlp)
-# based on severity and event type. Includes built-in deduplication and
-# throttling to prevent alert storms.
+# Routes security alerts to the agent's log and over OTLP, based on severity
+# and event type. Includes built-in deduplication and throttling to prevent
+# alert storms.
+#
+# A collector receiving the OTLP export forwards to any SIEM, pager, chat or
+# mailbox. Mail and webhook routes the agent delivers itself (destination
+# "email" or "webhook", the smtp block, webhook_url, webhook_headers,
+# email_to) belong to the alert-notifications licence feature, Professional
+# tier and up; this agent refuses them at load and names the feature.
 #
 # Usage:
 #   sudo ebpfsentinel-agent --config config/examples/alerting.yaml
@@ -28,34 +34,13 @@ alerting:
   throttle_window_secs: 600    # 10-minute window
   throttle_max: 50             # Max 50 alerts per route per window
 
-  # ── SMTP configuration ─────────────────────────────────────────────
-  # Required when any route uses destination: "email".
-  #
-  # Fields:
-  #   host         - SMTP server hostname (required)
-  #   port         - SMTP port (default: 587 for STARTTLS)
-  #   username     - SMTP auth username (optional)
-  #   password     - SMTP auth password (optional; masked in sanitized config)
-  #   from_address - Sender email address (required)
-  #   tls          - Enable STARTTLS (default: true)
-  smtp:
-    host: smtp.example.com
-    port: 587
-    username: alerts@example.com
-    password: "smtp-password-here"
-    from_address: ebpfsentinel-alerts@example.com
-    tls: true
-
   # ── Alert routes ───────────────────────────────────────────────────
   #
   # Fields:
   #   name            - Unique route name (required, non-empty)
-  #   destination     - "log", "email", "webhook", or "otlp"
+  #   destination     - "log" or "otlp"
   #   min_severity    - Minimum severity to route: "low", "medium", "high", "critical"
   #   event_types     - Optional filter by source domain (e.g., ["ids", "ips", "dlp"])
-  #   webhook_url     - Webhook endpoint URL (required for destination: "webhook")
-  #   email_to        - Recipient address (required for destination: "email")
-  #   webhook_headers - Optional custom HTTP headers for webhook requests
 
   # ── OTLP export ───────────────────────────────────────────────────
   # Export alerts as OpenTelemetry Logs to any OTLP-compatible backend.
@@ -70,6 +55,10 @@ alerting:
   #   ca_cert    - PEM bundle trusted on top of the system roots (default: none)
   #   verify_tls - Verify the collector certificate. Turning it off is only
   #                accepted with protocol "http" (default: true)
+  # The collector is held to the egress policy: an address in a private,
+  # loopback or link-local range, written or resolved, is refused unless
+  # egress.allow_private lists it. A collector inside the cluster needs its
+  # range listed there. It is dialled directly, never through egress.proxy.
   otlp:
     endpoint: "https://otel-collector:4317"
     protocol: grpc
@@ -85,43 +74,14 @@ alerting:
       destination: log
       min_severity: low
 
-    # Email critical alerts to the security team
-    - name: critical-email
-      destination: email
-      min_severity: critical
-      email_to: security-team@example.com
-
-    # Email high-severity IPS events to the on-call engineer
-    - name: ips-high-email
-      destination: email
-      min_severity: high
-      event_types: [ips]
-      email_to: oncall@example.com
-
-    # Webhook for all high+ alerts to Slack/PagerDuty/SIEM
-    - name: high-webhook-slack
-      destination: webhook
-      min_severity: high
-      webhook_url: "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"
-
-    # Webhook for IDS/IPS events to a SIEM collector with custom auth header
-    - name: siem-ids-ips
-      destination: webhook
-      min_severity: medium
-      event_types: [ids, ips]
-      webhook_url: "https://siem.example.com/api/v1/events"
-      webhook_headers:
-        Authorization: "Bearer siem-api-token-here"
-        X-Source: "ebpfsentinel"
-
-    # Webhook for DLP data leak alerts
-    - name: dlp-webhook
-      destination: webhook
-      min_severity: high
-      event_types: [dlp]
-      webhook_url: "https://security.example.com/api/dlp-alerts"
-
     # OTLP export - all alerts to OpenTelemetry collector (requires otlp config above)
     - name: otlp-all
       destination: otlp
       min_severity: low
+
+    # OTLP export - high-severity IDS and IPS events only, which a collector
+    # pipeline can route to a pager or a SIEM on its own
+    - name: otlp-ids-ips-high
+      destination: otlp
+      min_severity: high
+      event_types: [ids, ips]

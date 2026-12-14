@@ -251,8 +251,9 @@ fn every_integration_fixture_loads_whole() {
             yaml = yaml.replace(placeholder, value);
         }
         let result = AgentConfig::from_yaml(&yaml);
-        if name == "config-invalid.yaml" {
-            assert!(result.is_err(), "config-invalid.yaml loads");
+        // Fixtures a suite starts the agent on to see it refuse.
+        if ["config-invalid.yaml", "config-egress-closed.yaml"].contains(&name.as_str()) {
+            assert!(result.is_err(), "{name} loads");
             continue;
         }
         match result {
@@ -473,10 +474,26 @@ fn rust_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Keys no shipped configuration can show, each with why.
-const KEYS_NO_EXAMPLE_SETS: &[(&str, &str)] = &[(
-    "AgentConfig.enterprise",
-    "read by the enterprise loader only, documented with the enterprise examples",
-)];
+const KEYS_NO_EXAMPLE_SETS: &[(&str, &str)] = &[
+    (
+        "AgentConfig.enterprise",
+        "read by the enterprise loader only, documented with the enterprise examples",
+    ),
+    ("AlertRouteConfig.email_to", NOTIFICATIONS),
+    ("AlertRouteConfig.webhook_headers", NOTIFICATIONS),
+    ("AlertRouteConfig.webhook_url", NOTIFICATIONS),
+    ("AlertingConfig.smtp", NOTIFICATIONS),
+    ("SmtpConfig.from_address", NOTIFICATIONS),
+    ("SmtpConfig.host", NOTIFICATIONS),
+    ("SmtpConfig.password", NOTIFICATIONS),
+    ("SmtpConfig.port", NOTIFICATIONS),
+    ("SmtpConfig.tls", NOTIFICATIONS),
+    ("SmtpConfig.username", NOTIFICATIONS),
+];
+
+/// Why a key of the licensed mail and webhook destinations is set by no
+/// example here.
+const NOTIFICATIONS: &str = "read by the enterprise agent under the alert-notifications licence feature, documented with the enterprise examples; this agent refuses it at load";
 
 /// Every key the loader reads is set by the default configuration, an
 /// example or a host profile, so a reader looking for how a key is written

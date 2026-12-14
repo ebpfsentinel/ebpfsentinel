@@ -16,8 +16,8 @@
 #   * Promoted to enforce, each act fails with EPERM and the rule counts it
 #     refused, on the route and on ebpfsentinel_host_refusals_total.
 #   * The agent itself is never refused: a rule refusing every connect to
-#     the mail sink refuses the suite's connect while the agent's own,
-#     delivering an alert, reaches the sink.
+#     the OTLP sink refuses the suite's connect while the agent's own,
+#     exporting an alert, reaches the sink.
 #   * A rule narrowed by `protocol` matches only its protocol: a TCP connect
 #     counts on the TCP rule and not on the UDP one, a UDP connect the
 #     reverse, on the route the host loads and, with `bpf` left out of the
@@ -42,7 +42,7 @@ CONNECT_PORT=47101
 BIND_PORT=47102
 TCP_PORT=47103
 UDP_PORT=47104
-MAIL_PORT=47187
+OTLP_PORT=47187
 
 setup_file() {
     require_kernel 6 18
@@ -68,11 +68,11 @@ setup_file() {
     install -m 0755 "$(readlink -f "$(command -v sleep)")" "${DATA_DIR}/hr-sleep"
     mkdir -p "${DATA_DIR}/mnt"
 
-    export MAIL_LOG="${DATA_DIR}/mail.jsonl"
-    setsid python3 "${BATS_TEST_DIRNAME}/../scripts/smtp-sink.py" \
-        --bind 127.0.0.1 --port "${MAIL_PORT}" --log "${MAIL_LOG}" \
+    export OTLP_LOG="${DATA_DIR}/otlp.jsonl"
+    setsid python3 "${BATS_TEST_DIRNAME}/../scripts/otlp-sink.py" \
+        --bind 127.0.0.1 --port "${OTLP_PORT}" --log "${OTLP_LOG}" \
         </dev/null >>"${DATA_DIR}/sink.stderr" 2>&1 &
-    echo "$!" >"${DATA_DIR}/mail.pid"
+    echo "$!" >"${DATA_DIR}/otlp.pid"
     # The connect target: a listener the suite's copy reaches in shadow.
     setsid python3 - "${CONNECT_PORT}" >>"${DATA_DIR}/sink.stderr" 2>&1 <<'PY' &
 import socket, sys
@@ -106,7 +106,7 @@ teardown_file() {
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
     local pid
-    for pid in mail listener; do
+    for pid in otlp listener; do
         [ -f "${DATA_DIR}/${pid}.pid" ] && kill "$(cat "${DATA_DIR}/${pid}.pid")" 2>/dev/null || true
     done
     umount "${DATA_DIR}/mnt" 2>/dev/null || true
@@ -412,21 +412,22 @@ _promote() {
     [ "$(api_get /api/v1/host-rules | jq -r '.rules[] | select(.id == "hr-agent") | .mode')" = "enforce" ] \
         || _promote
 
-    # The suite's connect to the mail sink is refused.
-    [ "$(_act connect "${MAIL_PORT}")" = "EPERM" ]
+    # The suite's connect to the OTLP sink is refused.
+    [ "$(_act connect "${OTLP_PORT}")" = "EPERM" ]
     _wait_count hr-agent refused 1
 
-    # The agent's, delivering the alert hr-notice raises, reaches it.
+    # The agent's, exporting the alert hr-notice raises, reaches it. The
+    # exporter batches, so the record lands a beat after the alert.
     "${DATA_DIR}/hr-notice" -c true
     wait_for_alert '.[] | select(.rule_id == "hr-notice")' 15 1
     local attempt=0
-    while [ "${attempt}" -lt 30 ]; do
-        [ -s "${MAIL_LOG}" ] && grep -q 'hr-notice' "${MAIL_LOG}" && break
+    while [ "${attempt}" -lt 60 ]; do
+        [ -s "${OTLP_LOG}" ] && grep -q 'hr-notice' "${OTLP_LOG}" && break
         sleep 0.5
         attempt=$((attempt + 1))
     done
-    echo "mail log: $(cat "${MAIL_LOG}" 2>/dev/null)" >&2
-    grep -q 'hr-notice' "${MAIL_LOG}"
+    echo "OTLP log: $(cat "${OTLP_LOG}" 2>/dev/null)" >&2
+    grep -q 'hr-notice' "${OTLP_LOG}"
 }
 
 @test "on the sys_enter fallback a rule narrowed by protocol counts only its protocol" {

@@ -1020,79 +1020,26 @@ use crate::reload::EbpfMapHolder;
 use crate::startup::{self, EbpfState};
 
 /// The senders an alert route can name, wired onto `pipeline`: the log sender
-/// always, webhook, email and OTLP when a route names them (and, for email and
-/// OTLP, when their block is configured). The community agent and the
-/// enterprise agent both call this, so a route delivers under either.
+/// always, OTLP when a route names it and the collector block is configured.
+/// The community agent and the enterprise agent both call this, so a route
+/// delivers under either; a build offering further destinations chains
+/// `AlertPipeline::with_extension_sender` on the result.
 ///
 /// # Errors
 ///
-/// The SMTP or OTLP sender refusing its configuration.
+/// The OTLP sender refusing its configuration.
 pub fn with_alert_senders(
     config: &AgentConfig,
     metrics: &Arc<dyn MetricsPort>,
     mut pipeline: application::alert_pipeline::AlertPipeline,
 ) -> anyhow::Result<application::alert_pipeline::AlertPipeline> {
-    use adapters::alert::email_sender::EmailAlertSender;
     use adapters::alert::log_sender::LogAlertSender;
-    use adapters::alert::webhook_sender::WebhookAlertSender;
-    use domain::alert::circuit_breaker::CircuitBreaker;
-    use infrastructure::retry::RetryConfig;
     use ports::secondary::alert_sender::AlertSender;
-    use std::time::Duration;
-
-    let retry_config = RetryConfig::default();
 
     // Log sender (always available)
     let log_sender: Arc<dyn AlertSender> = Arc::new(LogAlertSender);
     pipeline = pipeline.with_log_sender(log_sender);
     info!("log alert sender initialized");
-
-    // Webhook sender (if any webhook routes exist)
-    let has_webhook_routes = config
-        .alerting
-        .routes
-        .iter()
-        .any(|r| r.destination.eq_ignore_ascii_case("webhook"));
-    if has_webhook_routes {
-        let cb = CircuitBreaker::new(5, Duration::from_mins(1));
-        let webhook_sender: Arc<dyn AlertSender> = Arc::new(WebhookAlertSender::new(
-            cb,
-            retry_config.clone(),
-            Arc::clone(metrics),
-            "webhook".to_string(),
-        ));
-        pipeline = pipeline.with_webhook_sender(webhook_sender);
-        info!("webhook alert sender initialized");
-    }
-
-    // Email sender (if SMTP config present and email routes exist)
-    let has_email_routes = config
-        .alerting
-        .routes
-        .iter()
-        .any(|r| r.destination.eq_ignore_ascii_case("email"));
-    if has_email_routes && let Some(ref smtp) = config.alerting.smtp {
-        let cb = CircuitBreaker::new(5, Duration::from_mins(1));
-        let email_sender = EmailAlertSender::new(
-            &smtp.host,
-            smtp.port,
-            smtp.username.as_deref(),
-            smtp.password.as_deref(),
-            smtp.tls,
-            smtp.from_address.clone(),
-            cb,
-            retry_config,
-            Arc::clone(metrics),
-            "email".to_string(),
-        )?;
-        let email_sender: Arc<dyn AlertSender> = Arc::new(email_sender);
-        pipeline = pipeline.with_email_sender(email_sender);
-        info!(
-            smtp_host = %smtp.host,
-            smtp_port = smtp.port,
-            "email alert sender initialized"
-        );
-    }
 
     // OTLP sender (if otlp config present and otlp routes exist)
     let has_otlp_routes = config
@@ -1104,8 +1051,12 @@ pub fn with_alert_senders(
     // rather than dropped here, so what reaches this point either exports or
     // is not asked to.
     if has_otlp_routes && let Some(ref otlp_cfg) = config.alerting.otlp {
-        let otlp_sender =
-            adapters::alert::otlp_sender::OtlpAlertSender::new(otlp_cfg, Arc::clone(metrics))?;
+        let egress = config.egress.policy()?;
+        let otlp_sender = adapters::alert::otlp_sender::OtlpAlertSender::new(
+            otlp_cfg,
+            &egress,
+            Arc::clone(metrics),
+        )?;
         pipeline = pipeline.with_otlp_sender(Arc::new(otlp_sender));
         info!(
             endpoint = %otlp_cfg.endpoint,

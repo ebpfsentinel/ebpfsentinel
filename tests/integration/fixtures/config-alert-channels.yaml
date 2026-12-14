@@ -10,10 +10,8 @@
 # of the four and must not receive the other two.
 #
 # Every alert is stored and streamed (REST, Server-Sent Events, gRPC) and then
-# routed to a webhook, an email and a log route. The webhook sink address lives
-# in TEST-NET-3 (203.0.113.0/24) because that sender refuses loopback, private
-# and link-local targets; the suite assigns it to a dummy interface on the
-# agent VM. The SMTP sink binds the agent VM's loopback.
+# routed to an OTLP collector and a log route, the two destinations this agent
+# delivers. The OTLP sink binds the agent VM's loopback.
 
 agent:
   interfaces:
@@ -86,28 +84,25 @@ threatintel:
 l7:
   enabled: false
 
+# The collector runs on this host, so the egress policy lists loopback.
+egress:
+  allow_private: ["127.0.0.1"]
+
 alerting:
   enabled: true
-  smtp:
-    host: "127.0.0.1"
-    port: 18087
-    from_address: "alerts@ebpfsentinel.test"
-    # Plain SMTP against the local sink: no STARTTLS, no AUTH.
-    tls: false
+  otlp:
+    endpoint: "http://127.0.0.1:18088"
+    protocol: http
+    timeout_ms: 2000
   # The four alerts land seconds apart and each comes from a different flow,
   # so a one-second window suppresses only the rate limit's repeats.
   dedup_window_secs: 1
   throttle_window_secs: 60
   throttle_max: 1000
   routes:
-    - name: it-channels-webhook
-      destination: webhook
+    - name: it-channels-otlp
+      destination: otlp
       min_severity: low
-      webhook_url: "http://203.0.113.10:18085/hook"
-    - name: it-channels-email
-      destination: email
-      min_severity: low
-      email_to: "soc@example.test"
     - name: it-channels-log
       destination: log
       min_severity: low

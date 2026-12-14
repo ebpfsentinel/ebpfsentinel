@@ -1,7 +1,7 @@
 # config-alert-sink-otlp-grpc.yaml - OTLP export over gRPC.
 #
-# Same IDS rule as the webhook fixture, but the only outbound route is OTLP
-# and the exporter speaks gRPC, which is the documented default protocol.
+# Same IDS rule as config-alert-sink-otlp.yaml, but the only outbound route
+# is OTLP and the exporter speaks gRPC, which is the documented default protocol.
 # The HTTP lane proves the fallback; without this fixture the transport an
 # unconfigured deployment actually uses would never be exercised.
 #
@@ -50,6 +50,10 @@ threatintel:
 
 l7:
   enabled: false
+
+# The collector runs on this host, so the egress policy lists loopback.
+egress:
+  allow_private: ["127.0.0.1"]
 
 alerting:
   enabled: true

@@ -1,10 +1,9 @@
 //! The links the agent dials without a TLS configuration of its own - threat
-//! intelligence feeds, `CrowdSec`, `GeoIP` downloads, webhooks, OIDC discovery
-//! and JWKS, the anonymous heartbeat, alias resolution and SMTP alerts - all
-//! take the process-default provider the agent installs at start-up. These
-//! tests complete a real handshake through the same two client stacks those
-//! adapters use, `reqwest` and `lettre`, against a local server, and read the
-//! group that was negotiated on both ends.
+//! intelligence feeds, `CrowdSec`, `GeoIP` downloads, OIDC discovery and JWKS,
+//! the anonymous heartbeat and alias resolution - all take the process-default
+//! provider the agent installs at start-up. These tests complete a real
+//! handshake through the client stack those adapters use, `reqwest`, against a
+//! local server, and read the group that was negotiated on both ends.
 //!
 //! The OTLP exporter and the Kubernetes client cannot take the default: the
 //! gRPC channel and the API client each need a configuration in hand. They
@@ -112,31 +111,6 @@ async fn the_default_clients_negotiate_the_hybrid_group() {
         last_handshake("test-http-peer").map(|l| l.group),
         Some(NamedGroup::X25519MLKEM768),
         "the HTTP peer did not negotiate the hybrid group with a default client"
-    );
-    assert!(outbound_count(NamedGroup::X25519MLKEM768) > before);
-
-    // lettre, as the SMTP alert sender builds it: implicit TLS on the relay.
-    let before = outbound_count(NamedGroup::X25519MLKEM768);
-    let mail = peer("test-smtp-peer", b"220 localhost ESMTP\r\n").await;
-    let tls = lettre::transport::smtp::client::TlsParameters::builder("localhost".to_owned())
-        .add_root_certificate(
-            lettre::transport::smtp::client::Certificate::from_der(mail.cert.to_vec())
-                .expect("a DER certificate"),
-        )
-        .build_rustls()
-        .expect("TLS parameters");
-    let transport: lettre::AsyncSmtpTransport<lettre::Tokio1Executor> =
-        lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("localhost")
-            .port(mail.port)
-            .tls(lettre::transport::smtp::client::Tls::Wrapper(tls))
-            .build();
-    // The peer greets and hangs up, so the test connection fails after the
-    // handshake; the handshake is what is under test.
-    let _ = transport.test_connection().await;
-    assert_eq!(
-        last_handshake("test-smtp-peer").map(|l| l.group),
-        Some(NamedGroup::X25519MLKEM768),
-        "the SMTP peer did not negotiate the hybrid group with the alert sender's client"
     );
     assert!(outbound_count(NamedGroup::X25519MLKEM768) > before);
 }

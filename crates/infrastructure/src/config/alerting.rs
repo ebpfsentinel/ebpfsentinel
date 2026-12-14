@@ -1,9 +1,71 @@
 //! Alerting domain configuration structs and conversion logic.
 
+use std::collections::BTreeSet;
+use std::sync::{PoisonError, RwLock};
+
 use domain::alert::entity::{AlertDestination, AlertRoute};
 use serde::{Deserialize, Serialize};
 
 use super::common::{ConfigError, default_true, parse_severity};
+
+/// The licence feature a refused `email` or `webhook` destination names.
+pub const ALERT_NOTIFICATIONS_FEATURE: &str = "alert-notifications";
+
+/// Destinations this agent delivers itself, whatever was registered.
+const BUILT_IN_DESTINATIONS: [&str; 2] = ["log", "otlp"];
+
+/// Destinations a binary linking these crates registered before loading its
+/// configuration. Empty in the open source agent.
+static EXTENSION_DESTINATIONS: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+
+/// Declare that this process delivers routes naming `name`, so a
+/// configuration writing it as a route destination is accepted rather than
+/// refused. Call it before the configuration is loaded, and give the alert
+/// pipeline a sender under the same name through `with_extension_sender`.
+///
+/// The name is matched without regard to case. `log` and `otlp` are built in
+/// and registering them changes nothing.
+pub fn register_alert_destination(name: &str) {
+    let name = name.trim().to_ascii_lowercase();
+    if name.is_empty() || BUILT_IN_DESTINATIONS.contains(&name.as_str()) {
+        return;
+    }
+    // A set insert leaves the set whole whatever happened to a previous
+    // holder, so a poisoned lock is still a valid set.
+    EXTENSION_DESTINATIONS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(name);
+}
+
+/// The destinations registered through [`register_alert_destination`].
+#[must_use]
+pub fn registered_alert_destinations() -> BTreeSet<String> {
+    EXTENSION_DESTINATIONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// The sentence a refused notification destination carries: which licence
+/// delivers it, and what this agent offers instead.
+fn notification_refusal(what: &str) -> String {
+    format!(
+        "{what} is delivered by the {ALERT_NOTIFICATIONS_FEATURE} licence feature \
+         (Professional tier and up); this agent sends alerts to its log and over \
+         OTLP, where a collector can forward them to mail or a webhook"
+    )
+}
+
+/// Every destination word accepted with these extensions registered.
+fn accepted_destinations(extensions: &BTreeSet<String>) -> String {
+    BUILT_IN_DESTINATIONS
+        .iter()
+        .map(|name| (*name).to_string())
+        .chain(extensions.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +171,24 @@ impl OtlpExportConfig {
             value: self.protocol.clone(),
             expected: OtlpProtocol::ACCEPTED.to_string(),
         })
+    }
+
+    /// Refuse a collector the egress policy closes, as the endpoint is
+    /// written: a loopback or private address literal, `localhost` or an
+    /// `.internal` name that `egress.allow_private` does not list, and a
+    /// link-local address or a metadata endpoint whatever is listed. A name
+    /// is asked again where it resolves, each time the exporter dials.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, on `alerting.otlp.endpoint`.
+    pub fn check_egress(&self, egress: &domain::egress::EgressPolicy) -> Result<(), ConfigError> {
+        egress
+            .check_url(self.endpoint.trim())
+            .map_err(|refusal| ConfigError::Validation {
+                field: "alerting.otlp.endpoint".to_string(),
+                message: format!("the collector is held to the egress policy: {refusal}"),
+            })
     }
 
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
@@ -218,6 +298,35 @@ fn default_alerting_routes() -> Vec<AlertRouteConfig> {
     }]
 }
 
+impl AlertingConfig {
+    /// Validate the collector block, the relay block and every route against
+    /// the destinations `extensions` names besides the built-in ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first block or route that is malformed, or that names a
+    /// destination nothing in this process delivers.
+    pub fn validate_with(&self, extensions: &BTreeSet<String>) -> Result<(), ConfigError> {
+        if let Some(otlp_cfg) = self.otlp.as_ref() {
+            otlp_cfg.validate()?;
+        }
+        // The relay block only serves the email destination, so it is
+        // refused with it: accepting it would read as mail being sent.
+        if self.smtp.is_some() && !extensions.contains("email") {
+            return Err(ConfigError::Validation {
+                field: "alerting.smtp".to_string(),
+                message: notification_refusal("the smtp relay for the email destination"),
+            });
+        }
+        let smtp_present = self.smtp.is_some();
+        let otlp_present = self.otlp.is_some();
+        for (idx, route_cfg) in self.routes.iter().enumerate() {
+            route_cfg.validate(idx, smtp_present, otlp_present, extensions)?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for AlertingConfig {
     fn default() -> Self {
         Self {
@@ -239,10 +348,12 @@ pub struct AlertRouteConfig {
     pub destination: String,
     pub min_severity: String,
     pub event_types: Option<Vec<String>>,
-    /// Webhook URL - required when `destination` is "webhook".
+    /// Webhook URL - required when `destination` is "webhook", a destination
+    /// only a binary licensed for `alert-notifications` delivers.
     #[serde(default)]
     pub webhook_url: Option<String>,
-    /// Email recipient address - required when `destination` is "email".
+    /// Email recipient address - required when `destination` is "email", a
+    /// destination only a binary licensed for `alert-notifications` delivers.
     #[serde(default)]
     pub email_to: Option<String>,
     /// Optional custom HTTP headers for webhook requests.
@@ -256,6 +367,7 @@ impl AlertRouteConfig {
         idx: usize,
         smtp_present: bool,
         otlp_present: bool,
+        extensions: &BTreeSet<String>,
     ) -> Result<(), ConfigError> {
         let prefix = format!("alerting.routes[{idx}]");
 
@@ -266,11 +378,22 @@ impl AlertRouteConfig {
             });
         }
 
-        parse_alert_destination(&self.destination).map_err(|()| ConfigError::InvalidValue {
-            field: format!("{prefix}.destination"),
-            value: self.destination.clone(),
-            expected: "log, email, webhook, otlp".to_string(),
-        })?;
+        let destination = self.destination.trim().to_ascii_lowercase();
+        if !BUILT_IN_DESTINATIONS.contains(&destination.as_str())
+            && !extensions.contains(&destination)
+        {
+            if destination == "email" || destination == "webhook" {
+                return Err(ConfigError::Validation {
+                    field: format!("{prefix}.destination"),
+                    message: notification_refusal(&format!("the {destination} destination")),
+                });
+            }
+            return Err(ConfigError::InvalidValue {
+                field: format!("{prefix}.destination"),
+                value: self.destination.clone(),
+                expected: accepted_destinations(extensions),
+            });
+        }
 
         parse_severity(&self.min_severity).map_err(|()| ConfigError::InvalidValue {
             field: format!("{prefix}.min_severity"),
@@ -346,28 +469,21 @@ impl AlertRouteConfig {
                 expected: "low, medium, high, critical".to_string(),
             })?;
 
-        let destination = match self.destination.to_lowercase().as_str() {
+        // Whether a named destination is delivered was settled by
+        // `validate`; here it only becomes the name its sender answers to.
+        // The route's own name is what tells that sender which of its
+        // targets (a URL, a recipient) the alert is for.
+        let destination = match self.destination.trim().to_ascii_lowercase().as_str() {
             "log" => AlertDestination::Log,
-            "email" => AlertDestination::Email {
-                to: self.email_to.clone().unwrap_or_default(),
-            },
-            "webhook" => AlertDestination::Webhook {
-                url: self.webhook_url.clone().unwrap_or_default(),
-                headers: self
-                    .webhook_headers
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-            },
             "otlp" => AlertDestination::Otlp,
-            _ => {
+            "" => {
                 return Err(ConfigError::InvalidValue {
                     field: "destination".to_string(),
                     value: self.destination.clone(),
-                    expected: "log, email, webhook, otlp".to_string(),
+                    expected: accepted_destinations(&registered_alert_destinations()),
                 });
             }
+            name => AlertDestination::Extension(name.to_string()),
         };
 
         Ok(AlertRoute {
@@ -413,22 +529,59 @@ pub fn validate_header(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_alert_destination(s: &str) -> Result<AlertDestination, ()> {
-    match s.to_lowercase().as_str() {
-        "log" => Ok(AlertDestination::Log),
-        "email" => Ok(AlertDestination::Email { to: String::new() }),
-        "webhook" => Ok(AlertDestination::Webhook {
-            url: String::new(),
-            headers: std::collections::BTreeMap::new(),
-        }),
-        "otlp" => Ok(AlertDestination::Otlp),
-        _ => Err(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No destination registered: the open source agent.
+    fn none() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    /// The two destinations a binary licensed for notifications registers.
+    fn notifications() -> BTreeSet<String> {
+        ["email", "webhook"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_collector_is_held_to_the_egress_policy_as_written() {
+        let otlp = |endpoint: &str| -> OtlpExportConfig {
+            serde_norway::from_str(&format!("endpoint: {endpoint}\n")).unwrap()
+        };
+        let closed = domain::egress::EgressPolicy::default();
+        let listed = domain::egress::EgressPolicy::from_entries(&[
+            "127.0.0.1".to_string(),
+            "10.0.0.0/8".to_string(),
+        ])
+        .unwrap();
+
+        for endpoint in [
+            "http://127.0.0.1:4317",
+            "https://10.1.2.3:4318",
+            "http://localhost:4317",
+        ] {
+            let refused = otlp(endpoint).check_egress(&closed).unwrap_err();
+            assert!(
+                refused.to_string().contains("alerting.otlp.endpoint"),
+                "{refused}"
+            );
+        }
+        assert!(otlp("http://127.0.0.1:4317").check_egress(&listed).is_ok());
+        assert!(otlp("https://10.1.2.3:4318").check_egress(&listed).is_ok());
+        assert!(
+            otlp("https://collector.example:4317")
+                .check_egress(&closed)
+                .is_ok()
+        );
+        assert!(
+            otlp("http://169.254.169.254:4317")
+                .check_egress(&listed)
+                .is_err()
+        );
+    }
 
     // ── Deserialization tests ────────────────────────────────────────
 
@@ -502,7 +655,7 @@ routes:
             email_to: None,
             webhook_headers: None,
         };
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &none()).is_err());
     }
 
     #[test]
@@ -516,7 +669,7 @@ routes:
             email_to: None,
             webhook_headers: None,
         };
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &none()).is_err());
     }
 
     #[test]
@@ -530,7 +683,7 @@ routes:
             email_to: None,
             webhook_headers: None,
         };
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &none()).is_err());
     }
 
     #[test]
@@ -544,7 +697,7 @@ routes:
             email_to: None,
             webhook_headers: None,
         };
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &notifications()).is_err());
     }
 
     #[test]
@@ -558,7 +711,7 @@ routes:
             email_to: None,
             webhook_headers: None,
         };
-        assert!(route.validate(0, true, true).is_err());
+        assert!(route.validate(0, true, true, &notifications()).is_err());
     }
 
     #[test]
@@ -572,7 +725,7 @@ routes:
             email_to: Some("a@b.com".to_string()),
             webhook_headers: None,
         };
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &notifications()).is_err());
     }
 
     // ── to_domain_route tests ───────────────────────────────────────
@@ -606,10 +759,10 @@ routes:
             webhook_headers: None,
         };
         let domain = route.to_domain_route().unwrap();
-        assert!(matches!(
+        assert_eq!(
             domain.destination,
-            AlertDestination::Webhook { ref url, .. } if url == "https://example.com/hook"
-        ));
+            AlertDestination::Extension("webhook".to_string())
+        );
         assert_eq!(domain.min_severity, domain::common::entity::Severity::High);
         assert_eq!(domain.event_types, Some(vec!["ids".to_string()]));
     }
@@ -626,10 +779,10 @@ routes:
             webhook_headers: None,
         };
         let domain = route.to_domain_route().unwrap();
-        assert!(matches!(
+        assert_eq!(
             domain.destination,
-            AlertDestination::Email { ref to } if to == "ops@co.com"
-        ));
+            AlertDestination::Extension("email".to_string())
+        );
         assert_eq!(
             domain.min_severity,
             domain::common::entity::Severity::Critical
@@ -690,7 +843,7 @@ routes: []
     fn to_domain_invalid_destination_is_error() {
         let route = AlertRouteConfig {
             name: "bad".to_string(),
-            destination: "fax".to_string(),
+            destination: "  ".to_string(),
             min_severity: "low".to_string(),
             event_types: None,
             webhook_url: None,
@@ -720,64 +873,126 @@ routes: []
     }
 
     #[test]
-    fn webhook_headers_reach_the_domain_route() {
+    fn a_licensed_webhook_route_names_its_sender() {
+        // The headers stay on the route's configuration, where the sender
+        // registered under `webhook` reads them by route name.
         let route = webhook_route_with_headers(&[("X-Auth-Token", "s3cret")]);
-        route.validate(0, false, true).unwrap();
+        route.validate(0, false, true, &notifications()).unwrap();
 
         let domain = route.to_domain_route().unwrap();
-        match domain.destination {
-            AlertDestination::Webhook { ref headers, .. } => {
-                assert_eq!(
-                    headers.get("X-Auth-Token").map(String::as_str),
-                    Some("s3cret")
-                );
-            }
-            other => panic!("expected a webhook destination, got {other:?}"),
+        assert_eq!(domain.name, "hook");
+        assert_eq!(
+            domain.destination,
+            AlertDestination::Extension("webhook".to_string())
+        );
+    }
+
+    #[test]
+    fn email_and_webhook_routes_are_refused_naming_the_licence_feature() {
+        for (destination, email_to, webhook_url) in [
+            ("email", Some("ops@example.com"), None),
+            ("Webhook", None, Some("https://example.com/hook")),
+        ] {
+            let route = AlertRouteConfig {
+                name: "notify".to_string(),
+                destination: destination.to_string(),
+                min_severity: "low".to_string(),
+                event_types: None,
+                webhook_url: webhook_url.map(str::to_string),
+                email_to: email_to.map(str::to_string),
+                webhook_headers: None,
+            };
+            let error = route
+                .validate(0, true, true, &none())
+                .expect_err("nothing in this agent delivers it");
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(ALERT_NOTIFICATIONS_FEATURE) && rendered.contains("OTLP"),
+                "the refusal named neither the feature nor the way out: {rendered}"
+            );
         }
     }
 
     #[test]
-    fn webhook_without_headers_yields_an_empty_map() {
+    fn an_unknown_destination_lists_what_is_accepted() {
         let route = AlertRouteConfig {
-            name: "hook".to_string(),
-            destination: "webhook".to_string(),
+            name: "r1".to_string(),
+            destination: "pager".to_string(),
             min_severity: "low".to_string(),
             event_types: None,
-            webhook_url: Some("https://example.com/hook".to_string()),
+            webhook_url: None,
             email_to: None,
             webhook_headers: None,
         };
-        let domain = route.to_domain_route().unwrap();
-        match domain.destination {
-            AlertDestination::Webhook { ref headers, .. } => assert!(headers.is_empty()),
-            other => panic!("expected a webhook destination, got {other:?}"),
-        }
+        let rendered = route
+            .validate(0, false, true, &none())
+            .expect_err("pager is not delivered")
+            .to_string();
+        assert!(rendered.contains("log, otlp"), "got: {rendered}");
+        assert!(!rendered.contains("webhook"), "got: {rendered}");
+
+        let registered: BTreeSet<String> = std::iter::once("pager".to_string()).collect();
+        route
+            .validate(0, false, true, &registered)
+            .expect("a registered destination is accepted");
+    }
+
+    #[test]
+    fn the_smtp_block_is_refused_unless_email_is_delivered() {
+        let yaml = r"
+smtp:
+  host: smtp.example.com
+  from_address: alerts@example.com
+routes:
+  - name: default-log
+    destination: log
+    min_severity: low
+";
+        let cfg: AlertingConfig = serde_norway::from_str(yaml).unwrap();
+        let error = cfg
+            .validate_with(&none())
+            .expect_err("no email destination here");
+        assert!(
+            error.to_string().contains(ALERT_NOTIFICATIONS_FEATURE),
+            "got: {error}"
+        );
+        cfg.validate_with(&notifications())
+            .expect("a binary delivering email reads the relay");
+    }
+
+    #[test]
+    fn a_registered_destination_is_normalised_and_built_ins_are_ignored() {
+        register_alert_destination("  Registry-Test-Pager ");
+        register_alert_destination("LOG");
+        let registered = registered_alert_destinations();
+        assert!(registered.contains("registry-test-pager"));
+        assert!(!registered.contains("log"));
     }
 
     #[test]
     fn webhook_header_value_with_crlf_is_rejected() {
         let route = webhook_route_with_headers(&[("X-Auth", "a\r\nX-Injected: yes")]);
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &notifications()).is_err());
     }
 
     #[test]
     fn webhook_header_name_with_separator_is_rejected() {
         let route = webhook_route_with_headers(&[("X-Bad: Name", "value")]);
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &notifications()).is_err());
     }
 
     #[test]
     fn webhook_header_cannot_override_content_type() {
         let route = webhook_route_with_headers(&[("Content-Type", "text/plain")]);
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &notifications()).is_err());
         let route = webhook_route_with_headers(&[("content-type", "text/plain")]);
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &notifications()).is_err());
     }
 
     #[test]
     fn webhook_header_with_empty_name_is_rejected() {
         let route = webhook_route_with_headers(&[("   ", "value")]);
-        assert!(route.validate(0, false, true).is_err());
+        assert!(route.validate(0, false, true, &notifications()).is_err());
     }
 
     #[test]
@@ -787,7 +1002,7 @@ routes: []
         let mut route = webhook_route_with_headers(&[("Content-Type", "text/plain")]);
         route.destination = "log".to_string();
         route.webhook_url = None;
-        assert!(route.validate(0, false, true).is_ok());
+        assert!(route.validate(0, false, true, &none()).is_ok());
     }
 
     // - OTLP collector block ------------------------------------------
@@ -881,11 +1096,11 @@ routes: []
             webhook_headers: None,
         };
         assert!(
-            route.validate(0, false, false).is_err(),
+            route.validate(0, false, false, &none()).is_err(),
             "a route with nowhere to export was accepted"
         );
         route
-            .validate(0, false, true)
+            .validate(0, false, true, &none())
             .expect("the same route with a collector configured");
     }
 }

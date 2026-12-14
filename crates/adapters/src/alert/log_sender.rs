@@ -7,8 +7,8 @@ use ports::secondary::alert_sender::AlertSender;
 
 /// Alert sender that logs alerts via tracing.
 ///
-/// Used as the default sender when no external destination (email/webhook)
-/// is configured.
+/// Used as the default sender when no external destination (OTLP or one a
+/// build registers) is configured.
 pub struct LogAlertSender;
 
 impl AlertSender for LogAlertSender {

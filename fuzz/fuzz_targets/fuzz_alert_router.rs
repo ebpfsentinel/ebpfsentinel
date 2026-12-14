@@ -1,6 +1,5 @@
 #![no_main]
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
@@ -40,17 +39,12 @@ fuzz_target!(|data: &[u8]| {
         let min_severity = Severity::from_u8(byte % 4);
         let destination = match (byte >> 2) % 3 {
             0 => AlertDestination::Log,
-            1 => AlertDestination::Email {
-                to: "test@example.com".to_string(),
-            },
-            _ => AlertDestination::Webhook {
-                url: "https://hooks.example.com/alert".to_string(),
-                headers: if byte & 0x40 != 0 {
-                    BTreeMap::from([("x-fuzz-token".to_string(), byte.to_string())])
-                } else {
-                    BTreeMap::new()
-                },
-            },
+            1 => AlertDestination::Otlp,
+            _ => AlertDestination::Extension(if byte & 0x40 != 0 {
+                "chat".to_string()
+            } else {
+                format!("ext-{byte}")
+            }),
         };
         let event_types = if byte & 0x20 != 0 {
             let types: Vec<String> = ["ids", "firewall", "dlp", "threatintel"]

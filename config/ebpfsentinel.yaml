@@ -431,6 +431,11 @@ flow_export:
     enabled: false
     path: "/var/log/ebpfsentinel/flows.jsonl"
 
+# Alert routes deliver to the agent's log and over OTLP, where a collector
+# forwards to a SIEM, a pager, a chat or a mailbox. Mail and webhook routes
+# the agent sends itself are the alert-notifications licence feature
+# (Professional tier and up); this agent refuses them at load. Every key:
+# config/examples/alerting.yaml.
 alerting:
   enabled: false
 

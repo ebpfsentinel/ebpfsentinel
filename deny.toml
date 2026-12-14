@@ -68,7 +68,6 @@ skip = [
     "foldhash",
     "getrandom",
     "hashbrown",
-    "object",
     "syn",
     "thiserror",
     "thiserror-impl",

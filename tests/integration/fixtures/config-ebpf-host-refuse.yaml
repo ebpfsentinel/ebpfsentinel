@@ -11,8 +11,8 @@
 # the reverse, through the BPF LSM and through the sys_enter fallback alike.
 #
 # hr-agent names no executable: it refuses every connect to the port the
-# suite's SMTP sink listens on, the port the agent itself connects to to
-# deliver an alert by mail. hr-notice raises that alert. The agent's own
+# suite's OTLP sink listens on, the port the agent itself connects to to
+# export an alert. hr-notice raises that alert. The agent's own
 # connect must go through while the suite's is refused.
 #
 # hr-root, hr-module, hr-trace and hr-mount are heard at their LSM hooks
@@ -84,7 +84,7 @@ host_rules:
       then: [refuse]
       mode: shadow
     - id: hr-agent
-      description: any connect to the suite's mail sink, the agent's included
+      description: any connect to the suite's OTLP sink, the agent's included
       when:
         process.connects:
           remote_port: [47187]
@@ -121,7 +121,7 @@ host_rules:
       then: [refuse]
       mode: shadow
     - id: hr-notice
-      description: the suite's copy of bash raising the alert mailed out
+      description: the suite's copy of bash raising the alert exported over OTLP
       severity: high
       when:
         process.starts:
@@ -152,20 +152,22 @@ threatintel:
 l7:
   enabled: false
 
-# Plain SMTP to the suite's sink on loopback: the connect hr-agent names.
+# OTLP over HTTP to the suite's sink on loopback: the connect hr-agent names.
+# The collector runs on this host, so the egress policy lists loopback.
+egress:
+  allow_private: ["127.0.0.1"]
+
 alerting:
   enabled: true
-  smtp:
-    host: "127.0.0.1"
-    port: 47187
-    from_address: "alerts@ebpfsentinel.test"
-    tls: false
+  otlp:
+    endpoint: "http://127.0.0.1:47187"
+    protocol: http
+    timeout_ms: 2000
   dedup_window_secs: 1
   routes:
-    - name: hr-mail
-      destination: email
+    - name: hr-otlp
+      destination: otlp
       min_severity: low
-      email_to: "soc@example.test"
 
 audit:
   enabled: true

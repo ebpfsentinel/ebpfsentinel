@@ -13,16 +13,15 @@
 #   - the REST query (GET /api/v1/alerts)
 #   - the gRPC stream (ebpfsentinel.v1.AlertStreamService/StreamAlerts)
 #   - the Server-Sent Events stream (/api/v1/alerts/stream)
-#   - the webhook route, received by webhook-receiver.py
-#   - the email route, received by smtp-sink.py
+#   - the OTLP route, received and decoded by otlp-sink.py
 #   - the log route, read from the agent's own log
 # and the kernel counter of the program that saw the packet moves by the number
 # of packets sent. A second gRPC subscription filtered on high severity must
 # carry the two high alerts and neither of the medium ones.
 #
-# Both sinks run on the agent VM: the webhook sender refuses loopback and
-# private targets, so its sink sits on a TEST-NET-3 address carried by a dummy
-# interface there, and the SMTP sink binds that VM's loopback.
+# The OTLP sink runs on the agent VM and binds its loopback, the collector an
+# operator points the exporter at. Mail, chat and webhooks are a collector's
+# to forward from there.
 
 load '../lib/ebpf_helpers'
 
@@ -34,15 +33,11 @@ if [ -n "${AGENT_CTL_URL:-}" ]; then
     BASE_URL="${AGENT_CTL_URL}"
 fi
 
-SINK_IP="203.0.113.10"
-SINK_PORT="18085"
-SINK_IFACE="ebpfsent-sink0"
-SMTP_SINK_PORT="18087"
+OTLP_SINK_PORT="18088"
 # Outside /tmp/ebpfsentinel-test-data*, which the lane rewrites and hands to
 # the agent's user.
 REMOTE_SINK_DIR="/var/tmp/ebpfsentinel-alert-channels"
-REMOTE_WEBHOOK_LOG="${REMOTE_SINK_DIR}/webhook.jsonl"
-REMOTE_SMTP_LOG="${REMOTE_SINK_DIR}/smtp.jsonl"
+REMOTE_OTLP_LOG="${REMOTE_SINK_DIR}/otlp.jsonl"
 
 FW_PORT="7790"
 IDS_PORT="4444"
@@ -54,29 +49,18 @@ LOG_ROUTE="it-channels-log"
 
 _start_remote_sinks() {
     _agent_ssh "rm -rf ${REMOTE_SINK_DIR} && mkdir -p ${REMOTE_SINK_DIR}" || return 1
-    _agent_scp "${BATS_TEST_DIRNAME}/../scripts/webhook-receiver.py" \
-        "${REMOTE_SINK_DIR}/webhook-receiver.py" || return 1
-    _agent_scp "${BATS_TEST_DIRNAME}/../scripts/smtp-sink.py" \
-        "${REMOTE_SINK_DIR}/smtp-sink.py" || return 1
+    # The sink imports its decoder from its own directory.
+    _agent_scp "${BATS_TEST_DIRNAME}/../scripts/otlp-sink.py" \
+        "${REMOTE_SINK_DIR}/otlp-sink.py" || return 1
+    _agent_scp "${BATS_TEST_DIRNAME}/../scripts/otlp_decode.py" \
+        "${REMOTE_SINK_DIR}/otlp_decode.py" || return 1
 
-    _agent_ssh_sudo ip link add "${SINK_IFACE}" type dummy 2>/dev/null || true
-    _agent_ssh_sudo ip addr add "${SINK_IP}/32" dev "${SINK_IFACE}" 2>/dev/null || true
-    _agent_ssh_sudo ip link set "${SINK_IFACE}" up || return 1
-
-    _agent_ssh "setsid python3 ${REMOTE_SINK_DIR}/webhook-receiver.py \
-        --bind ${SINK_IP} --port ${SINK_PORT} --log ${REMOTE_WEBHOOK_LOG} --fail-first 0 \
-        </dev/null >>${REMOTE_SINK_DIR}/sinks.stderr 2>&1 &" || return 1
-    _agent_ssh "setsid python3 ${REMOTE_SINK_DIR}/smtp-sink.py \
-        --bind 127.0.0.1 --port ${SMTP_SINK_PORT} --log ${REMOTE_SMTP_LOG} \
+    _agent_ssh "setsid python3 ${REMOTE_SINK_DIR}/otlp-sink.py \
+        --bind 127.0.0.1 --port ${OTLP_SINK_PORT} --log ${REMOTE_OTLP_LOG} \
         </dev/null >>${REMOTE_SINK_DIR}/sinks.stderr 2>&1 &" || return 1
 
-    _remote_listening "${SINK_IP}" "${SINK_PORT}" || {
-        echo "webhook sink did not come up on ${SINK_IP}:${SINK_PORT}" >&2
-        _agent_ssh cat "${REMOTE_SINK_DIR}/sinks.stderr" >&2 || true
-        return 1
-    }
-    _remote_listening 127.0.0.1 "${SMTP_SINK_PORT}" || {
-        echo "SMTP sink did not come up on 127.0.0.1:${SMTP_SINK_PORT}" >&2
+    _remote_listening 127.0.0.1 "${OTLP_SINK_PORT}" || {
+        echo "OTLP sink did not come up on 127.0.0.1:${OTLP_SINK_PORT}" >&2
         _agent_ssh cat "${REMOTE_SINK_DIR}/sinks.stderr" >&2 || true
         return 1
     }
@@ -84,7 +68,6 @@ _start_remote_sinks() {
 
 _stop_remote_sinks() {
     _agent_ssh "pkill -f ${REMOTE_SINK_DIR}/" 2>/dev/null || true
-    _agent_ssh_sudo ip link del "${SINK_IFACE}" 2>/dev/null || true
 }
 
 # _remote_listening <host> <port> - a plain connect from the agent VM.
@@ -172,22 +155,23 @@ _sse_frame() {
         | jq -cR --arg id "$1" 'fromjson? | select(.id == $id)' | head -1
 }
 
-_webhook_delivery() {
-    _agent_ssh cat "${REMOTE_WEBHOOK_LOG}" \
-        | jq -c --arg id "$1" 'select((.body | fromjson? | .id) == $id)' | head -1
+# _otlp_records - every decoded record the OTLP sink received, its body
+# parsed back into the alert it carries, one compact object per line.
+_otlp_records() {
+    _agent_ssh cat "${REMOTE_OTLP_LOG}" \
+        | jq -c '(.records // [])[] | . + {alert: (.body | fromjson? // {})}'
 }
 
-# _webhook_first <component> <dst_port> - the first delivery of that kind.
-_webhook_first() {
-    _agent_ssh cat "${REMOTE_WEBHOOK_LOG}" \
+_otlp_delivery() {
+    _otlp_records | jq -c --arg id "$1" 'select(.alert.id == $id)' | head -1
+}
+
+# _otlp_first <component> <dst_port> - the first export of that kind.
+_otlp_first() {
+    _otlp_records \
         | jq -c --arg c "$1" --argjson p "$2" \
-            'select((.body | fromjson? | .component) == $c and (.body | fromjson | .dst_port) == $p)' \
+            'select(.alert.component == $c and .alert.dst_port == $p)' \
         | head -1
-}
-
-_mail() {
-    _agent_ssh cat "${REMOTE_SMTP_LOG}" \
-        | jq -c --arg id "$1" 'select(.data | contains($id))' | head -1
 }
 
 _log_delivery() {
@@ -195,8 +179,8 @@ _log_delivery() {
 }
 
 # _assert_every_channel <rest row> - the alert the REST query holds arrived,
-# with the same identity, on the gRPC stream, the SSE stream, the webhook, the
-# email and the log route.
+# with the same identity, on the gRPC stream, the SSE stream, the OTLP route
+# and the log route.
 _assert_every_channel() {
     local row="$1" id component severity rule port
     id="$(jq -r '.id' <<<"${row}")"
@@ -237,33 +221,18 @@ _assert_every_channel() {
         return 1
     }
 
-    local hook
-    hook="$(_poll 30 _webhook_delivery "${id}")" || {
-        echo "alert ${id} never reached the webhook sink; it holds:" >&2
-        _agent_ssh cat "${REMOTE_WEBHOOK_LOG}" >&2 || true
+    local record
+    record="$(_poll 30 _otlp_delivery "${id}")" || {
+        echo "alert ${id} never reached the OTLP sink; it holds:" >&2
+        _agent_ssh cat "${REMOTE_OTLP_LOG}" >&2 || true
         return 1
     }
     jq -e --arg c "${component}" --arg s "${severity}" --arg r "${rule}" '
-        .method == "POST"
-        and (.body | fromjson | .component == $c
-            and (.severity | ascii_downcase) == $s and .rule_id == $r)
-    ' <<<"${hook}" >/dev/null || {
-        echo "webhook delivery and REST row disagree: ${hook}" >&2
-        return 1
-    }
-
-    local mail
-    mail="$(_poll 30 _mail "${id}")" || {
-        echo "alert ${id} never reached the SMTP sink; it holds:" >&2
-        _agent_ssh cat "${REMOTE_SMTP_LOG}" >&2 || true
-        return 1
-    }
-    jq -e --arg c "${component}" '
-        .mail_from == "alerts@ebpfsentinel.test"
-        and .rcpt_to[0] == "soc@example.test"
-        and (.data | contains("\"component\": \"" + $c + "\""))
-    ' <<<"${mail}" >/dev/null || {
-        echo "mail does not carry the alert: ${mail}" >&2
+        .alert.component == $c
+        and (.alert.severity | ascii_downcase) == $s
+        and .alert.rule_id == $r
+    ' <<<"${record}" >/dev/null || {
+        echo "OTLP record and REST row disagree: ${record}" >&2
         return 1
     }
 
@@ -540,13 +509,13 @@ teardown_file() {
     }
 
     # Every drop is stored and streamed, and the router delivers the first of
-    # each one-second window: follow the one the webhook received.
-    local hook id
-    hook="$(_poll 30 _webhook_first ratelimit "${RL_PORT}")" || {
-        echo "no ratelimit alert reached the webhook sink" >&2
+    # each one-second window: follow the one the OTLP sink received.
+    local record id
+    record="$(_poll 30 _otlp_first ratelimit "${RL_PORT}")" || {
+        echo "no ratelimit alert reached the OTLP sink" >&2
         return 1
     }
-    id="$(jq -r '.body | fromjson | .id' <<<"${hook}")"
+    id="$(jq -r '.alert.id' <<<"${record}")"
 
     local row
     row="$(_poll 20 _rest_alerts ratelimit ".id == \"${id}\"")" || {

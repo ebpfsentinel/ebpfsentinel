@@ -7,7 +7,9 @@ Two inventories, read off the code and the contracts it publishes:
   proto under `proto/cri/` is one the agent dials, not one it serves).
 - `channel`: every way an alert leaves the agent. The route destinations are
   the variants of `AlertDestination` in `crates/domain/src/alert/entity.rs`,
-  lowercased (`email`, `webhook`, `otlp`, `log`); `grpc` is there when an
+  lowercased (`otlp`, `log`; a destination an extension registers by name
+  is not a variant and is audited by the tree that delivers it); `grpc` is
+  there when an
   `rpc` returns `stream AlertEvent`; `sse` and `rest` are there when
   `openapi.json` carries `/api/v1/alerts/stream` and `GET /api/v1/alerts`.
 
@@ -15,9 +17,9 @@ The evidence is a line of `tests/integration/suites/*.bats` or
 `tests/integration/lib/*.bash` (comment lines aside):
 
 - `grpc_method`: the suite calls `<Service>/<Method>`.
-- `channel`: the suite reads what the channel delivered: the webhook
-  receiver, the SMTP sink, an OTLP sink, the log sender's line, the SSE
-  route, the alerts API, the `StreamAlerts` method.
+- `channel`: the suite reads what the channel delivered: an OTLP sink, the
+  log sender's line, the SSE route, the alerts API, the `StreamAlerts`
+  method.
 
 What no scan sees lives in `alert-channels.toml` beside the suites, one table
 per kind (`grpc_method`, `channel`), one line per surface, carrying exactly
@@ -42,12 +44,10 @@ INTEGRATION = REPO / "tests/integration"
 MANIFEST = INTEGRATION / "alert-channels.toml"
 GATE = "ebpfsentinel/alert-channels"
 KINDS = ("grpc_method", "channel")
-FLOORS = {"grpc_method": 1, "channel": 7}
+FLOORS = {"grpc_method": 1, "channel": 5}
 
 # What a suite line reads when it reads a channel's delivery.
 CHANNEL_EVIDENCE = {
-    "webhook": r"\bwebhook-receiver\.py\b",
-    "email": r"\bsmtp-sink\.py\b",
     "otlp": r"\botlp(?:-grpc)?-sink\.py\b",
     "log": r"alert sent to log|\balert_id\\?\"\s*:",
     "sse": r"/api/v1/alerts/stream\b",
