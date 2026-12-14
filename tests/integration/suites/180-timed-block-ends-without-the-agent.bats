@@ -32,7 +32,7 @@ setup_file() {
     require_tool ncat
     require_tool jq
     if [ "${EBPF_2VM_MODE:-false}" = "true" ] || [ "${EBPF_3VM_MODE:-false}" = "true" ]; then
-        skip "local lane only"
+        env_skip "suite 180 restarts the agent on its own host (local lane only)"
     fi
 
     export PROJECT_ROOT
@@ -116,7 +116,7 @@ _refused() {
     done
     local blocked_at
     blocked_at="$(cat "${DATA_DIR}/blocked-at")"
-    [ $(($(date +%s) - blocked_at)) -lt $((TTL_SECS - 2)) ] || skip "the deadline passed before the check"
+    [ $(($(date +%s) - blocked_at)) -lt $((TTL_SECS - 2)) ] || soft_skip "the deadline passed before the check"
     _listen
     _refused
 }

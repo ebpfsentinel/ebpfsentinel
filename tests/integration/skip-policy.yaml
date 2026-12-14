@@ -208,6 +208,11 @@ env:
   - "nf_conntrack is not available on this kernel"
   - "nf_conntrack is built into this kernel"
   - "nf_conntrack is held (iptables or Docker rules on this host)"
+  - "suite 140 runs this checkout's uninstall script on its own host (local lane only)"
+  - "suite 173 serves its feed and proxy beside the agent (local lane only)"
+  - "suite 178 sends from the agent's machine to another one (2VM lane only)"
+  - "suite 180 restarts the agent on its own host (local lane only)"
+  - "cannot mount a tmpfs over the minikube node's /sys/fs/bpf"
 
 
 masking:
@@ -250,7 +255,6 @@ masking:
   - "No pod found"
   - "STIX HTTP server not responding"
   - "TLS server not running"
-  - "agent did not reload with the SSRF fixture"
   - "agent failed to come back up"
   - "agent pid not resolvable"
   - "alerts endpoint returned"
@@ -288,11 +292,9 @@ masking:
   - "no alerts generated - cannot verify GeoIP enrichment"
   - "no alerts generated - traffic may not have matched a country-deny rule"
   - "no broker socket to probe"
-  - "no delivery recorded yet"
   - "no real HTTP load generator (vegeta/k6/wrk) on this host"
   - "hyenae-ng produced no observable flood on this build"
   - "no ids-alert-test alert available"
-  - "no mail recorded yet"
   - "no warden pid recorded - agent started without the broker"
   - "no zone-labelled metrics found"
   - "only"
@@ -321,3 +323,5 @@ masking:
   - "no xdp-pass object at $obj"
   - "no capabilities.json at $CATALOGUE"
   - "the host's openssl negotiates nothing below TLS 1.2"
+  - "iperf3 is not installed on the agent VM"
+  - "the deadline passed before the check"
