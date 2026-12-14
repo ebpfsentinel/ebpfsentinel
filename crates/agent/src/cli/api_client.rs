@@ -3347,6 +3347,16 @@ struct ApiErrorDetail {
     message: String,
 }
 
+/// The address a request is sent to. An IPv6 literal such as `::1` goes in
+/// brackets, or its colons would read as the port.
+fn base_url(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
 impl ApiClient {
     pub fn new(host: &str, port: u16, token: Option<String>) -> Self {
         let client = reqwest::Client::builder()
@@ -3365,7 +3375,7 @@ impl ApiClient {
         Self {
             client,
             stream_client,
-            base_url: format!("http://{host}:{port}"),
+            base_url: base_url(host, port),
             token,
         }
     }
@@ -3503,6 +3513,21 @@ impl ApiClient {
         resp.json::<ReadyResponse>()
             .await
             .context("failed to parse readyz response")
+    }
+
+    /// The status code `/readyz` (`ready`) or `/healthz` answers, for a
+    /// container probe that judges by it rather than by the body.
+    pub async fn probe_status(&self, ready: bool) -> anyhow::Result<u16> {
+        let req = if ready {
+            self.request(reqwest::Method::GET, "/readyz")
+        } else {
+            self.request(reqwest::Method::GET, "/healthz")
+        };
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        Ok(resp.status().as_u16())
     }
 
     // ── Agent Status ────────────────────────────────────────────────
@@ -5600,6 +5625,14 @@ async fn handle_delete(resp: reqwest::Response) -> anyhow::Result<()> {
 mod tests {
 
     use super::AlertResponse;
+
+    #[test]
+    fn an_ipv6_host_is_bracketed() {
+        assert_eq!(super::base_url("::1", 8080), "http://[::1]:8080");
+        assert_eq!(super::base_url("[::1]", 8080), "http://[::1]:8080");
+        assert_eq!(super::base_url("127.0.0.1", 8080), "http://127.0.0.1:8080");
+        assert_eq!(super::base_url("localhost", 8080), "http://localhost:8080");
+    }
 
     #[test]
     fn the_refusals_decode_with_and_without_a_reason() {

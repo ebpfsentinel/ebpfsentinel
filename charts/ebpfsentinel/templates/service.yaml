@@ -1,3 +1,5 @@
+{{- /* The Service exists only for an API exposed beyond the node's loopback. */ -}}
+{{- if include "ebpfsentinel.apiExposed" . }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -27,3 +29,4 @@ spec:
       port: {{ .Values.agent.metricsPort }}
       targetPort: metrics
       protocol: TCP
+{{- end }}

@@ -270,6 +270,7 @@ spec:
             {{- with .Values.daemonset.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if include "ebpfsentinel.apiExposed" . }}
           ports:
             - containerPort: {{ .Values.agent.httpPort }}
               name: http
@@ -284,6 +285,9 @@ spec:
             httpGet:
               path: /healthz
               port: http
+              {{- if .Values.agent.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 3
@@ -291,9 +295,30 @@ spec:
             httpGet:
               path: /readyz
               port: http
+              {{- if .Values.agent.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 3
+          {{- else }}
+          # The API listens on the node's loopback, which the kubelet's HTTP
+          # probe cannot reach: the command line asks it from inside the
+          # container, sharing the node's network namespace, and exits
+          # non-zero unless the route answers 200.
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/ebpfsentinel-agent", "health", "--probe", "live", "--host", {{ .Values.agent.bindAddress | quote }}, "--port", "{{ .Values.agent.httpPort }}"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/ebpfsentinel-agent", "health", "--probe", "ready", "--host", {{ .Values.agent.bindAddress | quote }}, "--port", "{{ .Values.agent.httpPort }}"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- end }}
           {{- if gt (int .Values.daemonset.preStopSleepSeconds) 0 }}
           lifecycle:
             # Kubernetes sends SIGTERM and removes the endpoint at the same

@@ -51,9 +51,12 @@ pub(super) async fn run_oss(mut cli: Cli) -> Result<Option<Cli>> {
             commands::cmd_identity(&client, output).await
         }
 
-        Some(Command::Health { conn }) => {
+        Some(Command::Health { conn, probe }) => {
             let client = ApiClient::new(&conn.host, conn.port, cli.token);
-            commands::cmd_health(&client, output).await
+            match probe {
+                Some(kind) => commands::cmd_health_probe(&client, kind).await,
+                None => commands::cmd_health(&client, output).await,
+            }
         }
 
         Some(Command::Metrics { conn }) => {

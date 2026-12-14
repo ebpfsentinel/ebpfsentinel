@@ -163,4 +163,64 @@ else
   status=1
 fi
 
+# The API stays on the node's loopback by default: exec probes, no port, no
+# Service. Exposing it needs TLS or an explicit plaintext opt-in, and the
+# ServiceMonitor needs both an exposed bind and TLS.
+must_refuse() {
+  local name="$1" needle="$2"
+  shift 2
+  if out="$(render "$@" 2>&1)"; then
+    echo "FAIL $name was expected to be refused" >&2
+    status=1
+  elif ! grep -qF -- "$needle" <<<"$out"; then
+    echo "FAIL $name refused for another reason:" >&2
+    echo "$out" >&2
+    status=1
+  else
+    echo "ok   $name refused"
+  fi
+}
+default_render="$(render)"
+default_agent="$(container agent <<<"$default_render")"
+expect "the agent binds the node's loopback by default" "$default_render" 'bind_address: "127.0.0.1"'
+expect "the agent's probes run the command line" "$default_agent" '"health", "--probe", "ready"'
+if grep -q "containerPort" <<<"$default_agent" || grep -q "^kind: Service$" <<<"$default_render"; then
+  echo "FAIL the loopback default still renders an agent port or a Service" >&2
+  status=1
+else
+  echo "ok   no agent port and no Service on the loopback default"
+fi
+must_refuse "an exposed plaintext API" "exposes the API on the node's addresses without TLS" --set agent.bindAddress=0.0.0.0
+must_refuse "TLS on loopback" "agent.tls.enabled on a loopback bindAddress" --set agent.tls.enabled=true
+must_refuse "a ServiceMonitor on loopback" "metrics.serviceMonitor.enabled scrapes over HTTPS" --set metrics.serviceMonitor.enabled=true
+EXPOSED=(--set agent.bindAddress=0.0.0.0 --set agent.tls.enabled=true --set metrics.serviceMonitor.enabled=true)
+if exposed_render="$(render "${EXPOSED[@]}" 2>&1)"; then
+  expect "an exposed API is probed over HTTPS" "$(container agent <<<"$exposed_render")" "scheme: HTTPS"
+  expect "an exposed API has its Service" "$exposed_render" "clusterIP: None"
+  expect "the ServiceMonitor scrapes over HTTPS" "$exposed_render" "scheme: https"
+else
+  echo "FAIL an exposed API over TLS was refused:" >&2
+  echo "$exposed_render" >&2
+  status=1
+fi
+expect "an explicit plaintext opt-in still renders" "$(render --set agent.bindAddress=0.0.0.0 --set agent.allowPlaintextApi=true 2>&1)" "port: http"
+
+# helm uninstall takes the node's link pins off through a pre-delete hook, on
+# the nodes the agent runs on, and only where the links are pinned on the node.
+hook_ds="$(awk '/^kind: DaemonSet$/ { n++ } n == 2' <<<"$default_render")"
+expect "the uninstall hook runs before the release is deleted" "$default_render" "helm.sh/hook: pre-delete"
+expect "the uninstall hook goes once it succeeded" "$default_render" "helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded"
+expect "the uninstall hook runs the uninstall command" "$hook_ds" 'args: ["uninstall"]'
+expect "the uninstall hook mounts the node's bpffs" "$hook_ds" "path: /sys/fs/bpf"
+expect "the uninstall hook tolerates what the agent tolerates" "$hook_ds" "- operator: Exists"
+expect "a Job waits for every node" "$default_render" "--timeout=240s"
+for off in "uninstall.hook.enabled=false" "daemonset.bpfToken.pinLinksOnNode=false"; do
+  if render --set "$off" | grep -q "helm.sh/hook: pre-delete"; then
+    echo "FAIL the uninstall hook is rendered with $off" >&2
+    status=1
+  else
+    echo "ok   no uninstall hook with $off"
+  fi
+done
+
 exit "$status"

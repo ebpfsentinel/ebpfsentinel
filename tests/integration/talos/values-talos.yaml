@@ -23,6 +23,10 @@ agent:
   # SKB/generic XDP never hard-detaches the driver path: safest on the node's
   # only NIC (which also carries the kube-apiserver / flannel traffic).
   xdpMode: generic
+  # The verify step curls the node address from the host, so this throwaway
+  # cluster exposes the API in plain HTTP, which the chart refuses by default.
+  bindAddress: "0.0.0.0"
+  allowPlaintextApi: true
   logLevel: info
   logFormat: json
 

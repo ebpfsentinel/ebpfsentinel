@@ -11,18 +11,64 @@ Check agent logs:
 
   kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/name={{ include "ebpfsentinel.name" . }} --tail=20
 
-Access the REST API (from within the cluster). /healthz and /readyz answer
-without a credential - that is what the kubelet probes use - and every other
-route needs one:
+{{- $exposed := include "ebpfsentinel.apiExposed" . }}
+{{- $scheme := ternary "https" "http" .Values.agent.tls.enabled }}
+{{- if $exposed }}
 
-  curl http://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.httpPort }}/healthz
+The API is EXPOSED on every address of each node ({{ .Values.agent.bindAddress }}:{{ .Values.agent.httpPort }}),
+{{- if .Values.agent.tls.enabled }} over TLS{{ else }} in PLAIN HTTP (agent.allowPlaintextApi=true: the API key and the
+configuration cross the network readable by anything on the path){{ end }}. /healthz and
+/readyz answer without a credential - that is what the kubelet probes use -
+and every other route needs one:
+
+  curl {{ if .Values.agent.tls.enabled }}--cacert ca.pem {{ end }}{{ $scheme }}://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.httpPort }}/healthz
+{{- if .Values.agent.tls.enabled }}
+  PQ mode: {{ .Values.agent.tls.pqMode }}
+  TLS 1.2: {{ if .Values.agent.tls.allowTls12 }}allowed{{ else }}disabled (TLS 1.3 only){{ end }}
+{{- end }}
+
+gRPC streaming (alerts):
+
+  {{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.grpcPort }}
+{{- if .Values.agent.grpcReflection }}
+  gRPC reflection is ENABLED (disable in production with agent.grpcReflection=false)
+{{- end }}
+
+Prometheus metrics:
+
+  {{ $scheme }}://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.metricsPort }}/metrics
+{{- if .Values.metrics.serviceMonitor.enabled }}
+
+  ServiceMonitor created - Prometheus will auto-discover metrics over HTTPS.
+{{- end }}
+{{- else }}
+
+The API stays on each node: the agent listens on the node's loopback
+({{ .Values.agent.bindAddress }}:{{ .Values.agent.httpPort }}), the chart renders no port and no Service, and
+the probes run `ebpfsentinel-agent health --probe` inside the container. Use
+the command line beside the agent:
+
+  kubectl -n {{ .Release.Namespace }} exec ds/{{ include "ebpfsentinel.fullname" . }} -c agent -- ebpfsentinel-agent status
+
+or forward a port from your workstation, which reaches the loopback of the
+node the pod runs on:
+
+  kubectl -n {{ .Release.Namespace }} port-forward pod/<agent-pod> {{ .Values.agent.httpPort }}
+  curl http://127.0.0.1:{{ .Values.agent.httpPort }}/healthz
+
+To expose it, set agent.bindAddress=0.0.0.0 with agent.tls (a certificate);
+the chart refuses an exposed API in plain HTTP unless agent.allowPlaintextApi
+is set.
+{{- end }}
 {{- if .Values.auth.enabled }}
 {{- if .Values.auth.existingSecret }}
 
 The API key comes from the Secret {{ .Values.auth.existingSecret }}:
 
   KEY=$(kubectl -n {{ .Release.Namespace }} get secret {{ .Values.auth.existingSecret }} -o jsonpath='{.data.{{ .Values.auth.secretKey }}}' | base64 -d)
-  curl -H "X-API-Key: $KEY" http://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.httpPort }}/api/v1/firewall/rules
+{{- if $exposed }}
+  curl -H "X-API-Key: $KEY" {{ $scheme }}://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.httpPort }}/api/v1/firewall/rules
+{{- end }}
 {{- else }}
 
 Authentication is ON and no Secret was named, so each agent drew a key for
@@ -40,7 +86,6 @@ API from elsewhere.
 To call the API from elsewhere, read the key on the node:
 
   kubectl debug node/<node> -it --profile=sysadmin --image=busybox -- cat /host{{ .Values.daemonset.state.hostPath | default (printf "/var/lib/ebpfsentinel/k8s/%s/%s" .Release.Namespace .Release.Name) }}/auth/api-key
-  curl -H "X-API-Key: <key>" http://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.httpPort }}/api/v1/firewall/rules
 {{- end }}
 
 Each node has its own key. Name one Secret in auth.existingSecret to give the
@@ -48,31 +93,32 @@ fleet a single credential.
 {{- end }}
 {{- else }}
 
-Authentication is OFF: every caller that reaches this Service can rewrite the
+Authentication is OFF: every caller that reaches the API can rewrite the
 firewall, arm the IPS and reload the configuration.
 {{- end }}
-{{- if .Values.agent.tls.enabled }}
 
-TLS is ENABLED:
+Uninstalling:
+{{- if and .Values.uninstall.hook.enabled .Values.daemonset.bpfToken.pinLinksOnNode }}
 
-  curl --cacert ca.pem https://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.httpPort }}/healthz
-  PQ mode: {{ .Values.agent.tls.pqMode }}
-  TLS 1.2: {{ if .Values.agent.tls.allowTls12 }}allowed{{ else }}disabled (TLS 1.3 only){{ end }}
-{{- end }}
+  helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
 
-gRPC streaming (alerts):
+  runs a pre-delete hook that removes the link pins under /sys/fs/bpf on
+  every node the agent runs on (up to {{ .Values.uninstall.hook.timeoutSeconds }}s; keep helm's own --timeout
+  above that). If it fails, the release stays: read the logs of the
+  {{ include "ebpfsentinel.fullname" . }}-uninstall pods, then remove the release with --no-hooks.
+  With --no-hooks the hook is skipped: run
+    kubectl -n {{ .Release.Namespace }} exec ds/{{ include "ebpfsentinel.fullname" . }} -c agent -- ebpfsentinel-agent uninstall
+  on each node first, or the last policy keeps enforcing until the node reboots.
+{{- else if .Values.daemonset.bpfToken.pinLinksOnNode }}
 
-  {{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.grpcPort }}
-{{- if .Values.agent.grpcReflection }}
-  gRPC reflection is ENABLED (disable in production with agent.grpcReflection=false)
-{{- end }}
+  The uninstall hook is OFF (uninstall.hook.enabled=false) and the links are
+  pinned on the node: before helm uninstall, run on each node
+    kubectl -n {{ .Release.Namespace }} exec ds/{{ include "ebpfsentinel.fullname" . }} -c agent -- ebpfsentinel-agent uninstall
+  or the last policy keeps enforcing until the node reboots.
+{{- else }}
 
-Prometheus metrics:
-
-  http://{{ include "ebpfsentinel.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.agent.metricsPort }}/metrics
-{{- if .Values.metrics.serviceMonitor.enabled }}
-
-  ServiceMonitor created - Prometheus will auto-discover metrics.
+  The links are not pinned on the node (daemonset.bpfToken.pinLinksOnNode=false):
+  they come off with each pod, and helm uninstall leaves nothing attached.
 {{- end }}
 
 Pod Security Admission: this release declares `{{ .Values.daemonset.podSecurityAdmission }}`

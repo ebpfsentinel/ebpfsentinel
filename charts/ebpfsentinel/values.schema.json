@@ -48,9 +48,9 @@
           "items": { "type": "string" },
           "description": "Node interfaces to attach eBPF programs to; the render fails while empty unless configOverride is set"
         },
-        "bindAddress": { "type": "string", "default": "0.0.0.0" },
+        "bindAddress": { "type": "string", "default": "127.0.0.1" },
         "allowUnauthenticatedApi": { "type": "boolean", "default": false },
-        "allowPlaintextApi": { "type": "boolean", "default": true },
+        "allowPlaintextApi": { "type": "boolean", "default": false },
         "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "grpcPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
@@ -278,7 +278,8 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "interval": { "type": "string", "pattern": "^[0-9]+[smh]$" },
-            "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+            "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+            "tlsConfig": { "type": "object" }
           }
         },
         "prometheusRule": {

@@ -1,4 +1,7 @@
 {{- if .Values.metrics.serviceMonitor.enabled }}
+{{- if not (and (include "ebpfsentinel.apiExposed" .) .Values.agent.tls.enabled) }}
+{{- fail "metrics.serviceMonitor.enabled scrapes over HTTPS through the Service: it needs agent.bindAddress beyond loopback (e.g. 0.0.0.0) and agent.tls.enabled" }}
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -21,6 +24,11 @@ spec:
     - port: metrics
       interval: {{ .Values.metrics.serviceMonitor.interval }}
       path: /metrics
+      scheme: https
+      {{- with .Values.metrics.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- if .Values.metrics.authRequired }}
       {{- if not .Values.auth.existingSecret }}
       {{- fail "metrics.authRequired needs auth.existingSecret: the key the agent draws for itself cannot be handed to Prometheus" }}

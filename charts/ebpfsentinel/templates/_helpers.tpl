@@ -73,6 +73,26 @@ Warden broker image (the privileged sidecar).
 {{- end }}
 
 {{/*
+"true" when the agent's API listens beyond the node's loopback, empty
+otherwise. Refuses the render when that exposure would carry the API key in
+plain text and nobody said so, and when TLS is asked for on loopback, where
+the probes run the command line, which speaks plain HTTP.
+*/}}
+{{- define "ebpfsentinel.apiExposed" -}}
+{{- $bind := .Values.agent.bindAddress -}}
+{{- if has $bind (list "127.0.0.1" "::1" "localhost") -}}
+{{- if .Values.agent.tls.enabled -}}
+{{- fail "agent.tls.enabled on a loopback bindAddress: the API stays on the node and the probes reach it in plain HTTP. Set agent.bindAddress=0.0.0.0 to expose it over TLS, or turn agent.tls off" -}}
+{{- end -}}
+{{- else -}}
+{{- if and (not .Values.agent.tls.enabled) (not .Values.agent.allowPlaintextApi) -}}
+{{- fail (printf "agent.bindAddress=%s exposes the API on the node's addresses without TLS: set agent.tls (certPath, keyPath), or agent.allowPlaintextApi=true where a mesh carries the encryption, or keep the default 127.0.0.1" $bind) -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
 ServiceAccount name.
 */}}
 {{- define "ebpfsentinel.serviceAccountName" -}}

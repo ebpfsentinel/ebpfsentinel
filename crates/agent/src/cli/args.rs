@@ -45,6 +45,15 @@ pub enum OutputFormat {
     Json,
 }
 
+/// Which probe `health --probe` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProbeKind {
+    /// The process answers: `/healthz`.
+    Live,
+    /// The datapath is loaded and nothing is stalled: `/readyz`.
+    Ready,
+}
+
 /// Connection parameters for reaching a running agent.
 #[derive(Args, Debug, Clone)]
 pub struct ConnectionArgs {
@@ -111,6 +120,13 @@ pub enum Command {
     Health {
         #[command(flatten)]
         conn: ConnectionArgs,
+
+        /// Answer as a container probe: print nothing and exit non-zero
+        /// unless the agent answers 200 on `/healthz` (live) or `/readyz`
+        /// (ready). What a Kubernetes `exec` probe runs against an agent
+        /// listening on loopback
+        #[arg(long, value_enum)]
+        probe: Option<ProbeKind>,
     },
 
     /// Display Prometheus metrics
@@ -1482,7 +1498,26 @@ mod tests {
     #[test]
     fn cli_health_subcommand() {
         let cli = Cli::try_parse_from(["ebpfsentinel-agent", "health"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Health { .. })));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Health { probe: None, .. })
+        ));
+    }
+
+    #[test]
+    fn cli_health_answers_as_a_probe() {
+        let cli =
+            Cli::try_parse_from(["ebpfsentinel-agent", "health", "--probe", "ready"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Health {
+                probe: Some(ProbeKind::Ready),
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["ebpfsentinel-agent", "health", "--probe", "started"]).is_err()
+        );
     }
 
     #[test]

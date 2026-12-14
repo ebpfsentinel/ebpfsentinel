@@ -9,7 +9,7 @@ use crate::cli::api_client::{
     StreamOpenError, SuricataKeywordCount, SuricataRefusalResponse, SuricataReportResponse,
     SuricataRulesetResponse, TraceBody, TraceResponse,
 };
-use crate::cli::args::{OutputFormat, SbomFormat};
+use crate::cli::args::{OutputFormat, ProbeKind, SbomFormat};
 use crate::cli::table::{Align, Table, cells};
 
 // ── Health ──────────────────────────────────────────────────────────────
@@ -33,6 +33,25 @@ pub async fn cmd_health(client: &ApiClient, output: OutputFormat) -> Result<()> 
     println!("Ready:       {}", ready.status);
     println!("eBPF loaded: {ebpf}");
     Ok(())
+}
+
+/// `health --probe`: silent, and an error unless the route answered 200, so
+/// the exit status is the probe's verdict. `/readyz` answers 503 with a body
+/// while the agent is degraded, which [`cmd_health`] prints and this refuses.
+pub async fn cmd_health_probe(client: &ApiClient, kind: ProbeKind) -> Result<()> {
+    let status = client.probe_status(kind == ProbeKind::Ready).await?;
+    probe_verdict(kind, status)
+}
+
+fn probe_verdict(kind: ProbeKind, status: u16) -> Result<()> {
+    if status == 200 {
+        return Ok(());
+    }
+    let route = match kind {
+        ProbeKind::Live => "/healthz",
+        ProbeKind::Ready => "/readyz",
+    };
+    bail!("{route} answered {status}")
 }
 
 // ── Metrics ─────────────────────────────────────────────────────────────
@@ -7901,6 +7920,15 @@ fn print_source_only(rules: &[crate::cli::api_client::WorkloadReachEntry]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_probe_passes_on_200_alone() {
+        assert!(probe_verdict(ProbeKind::Live, 200).is_ok());
+        assert!(probe_verdict(ProbeKind::Ready, 200).is_ok());
+        let degraded = probe_verdict(ProbeKind::Ready, 503).unwrap_err();
+        assert_eq!(degraded.to_string(), "/readyz answered 503");
+        assert!(probe_verdict(ProbeKind::Live, 401).is_err());
+    }
 
     fn lsm(active: bool) -> crate::cli::api_client::BpfLsmReport {
         crate::cli::api_client::BpfLsmReport {

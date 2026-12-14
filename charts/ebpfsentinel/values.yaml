@@ -39,21 +39,28 @@ agent:
   # default because no name fits every node; the render fails until it is set
   # (or `configOverride` carries the whole file).
   interfaces: []
-  # -- Listen address for HTTP/gRPC/metrics
-  bindAddress: "0.0.0.0"
+  # -- Listen address for HTTP/gRPC/metrics. The pod shares the node's
+  # network namespace, so the default `127.0.0.1` is the node's loopback: the
+  # API stays on the node, the probes run `ebpfsentinel-agent health --probe`
+  # inside the container, and the chart renders no container port, no Service
+  # and no ServiceMonitor. Reach it with `kubectl exec` or `kubectl
+  # port-forward`. Any other address exposes the API on every address of the
+  # node: the ports, the Service and HTTP probes are rendered, and the render
+  # is refused without `agent.tls` unless `allowPlaintextApi` is set.
+  bindAddress: "127.0.0.1"
   # -- Allow the control API on a non-loopback bind while auth is disabled.
-  # Off, because authentication is on by default (see `auth` below) and the
-  # pod binds 0.0.0.0 only so the kubelet can reach the probes. Turning
-  # `auth.enabled` off makes this mandatory, and it leaves the firewall, IPS
-  # and config-reload routes open to anything that can reach the pod.
+  # Off, because authentication is on by default (see `auth` below). Turning
+  # `auth.enabled` off on an exposed bind makes this mandatory, and it leaves
+  # the firewall, IPS and config-reload routes open to anything that can reach
+  # the node.
   allowUnauthenticatedApi: false
-  # -- Allow the control API on a non-loopback bind without TLS. On, because
-  # the pod binds 0.0.0.0 and the chart ships no certificate: the API key and
-  # the configuration travel the cluster network readable by anything on the
-  # path. Fix it properly with `agent.tls` below (a cert from cert-manager,
-  # mounted through extraVolumes) and set this to false; a service mesh
-  # carrying mTLS is the other way to earn it.
-  allowPlaintextApi: true
+  # -- Allow the control API on a non-loopback bind without TLS. Off: an
+  # exposed bind without `agent.tls` is refused at render time, because the
+  # API key and the configuration would travel the network readable by
+  # anything on the path. Set it only where something else carries the
+  # encryption (a service mesh with mTLS); the right fix is a certificate in
+  # `agent.tls` below (from cert-manager, mounted through extraVolumes).
+  allowPlaintextApi: false
   # -- REST API port
   httpPort: 8080
   # -- gRPC streaming port
@@ -543,8 +550,15 @@ metrics:
   # is one nothing outside the pod can present and every scrape answers 401.
   authRequired: false
   serviceMonitor:
-    # -- Create a Prometheus ServiceMonitor
+    # -- Create a Prometheus ServiceMonitor. It scrapes over HTTPS, so it
+    # needs an exposed bind (`agent.bindAddress` other than loopback) and
+    # `agent.tls.enabled`; the render is refused otherwise. On the default
+    # loopback bind, scrape from the node (a node exporter textfile, or an
+    # agent sidecar of your Prometheus) instead.
     enabled: false
+    # -- TLS settings Prometheus uses to verify the agent's certificate, as
+    # the ServiceMonitor `tlsConfig` field (e.g. `ca.secret`, `serverName`).
+    tlsConfig: {}
     # -- Scrape interval
     interval: 15s
     # -- Extra labels on the ServiceMonitor (e.g., release: kube-prometheus-stack)

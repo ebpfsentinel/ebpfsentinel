@@ -29,9 +29,9 @@ data:
   config.yaml: |
     agent:
       interfaces: ["eth0"]
-      bind_address: "0.0.0.0"
+      bind_address: "127.0.0.1"
       allow_unauthenticated_api: false
-      allow_plaintext_api: true
+      allow_plaintext_api: false
       http_port: 8080
       grpc_port: 50051
       metrics_port: 9090
@@ -88,38 +88,6 @@ data:
     auto_capture:
       enabled: false
 ---
-# Source: ebpfsentinel/templates/service.yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: ebpfsentinel
-  namespace: ebpfsentinel
-  labels:
-    helm.sh/chart: ebpfsentinel-0.1.0
-    app.kubernetes.io/name: ebpfsentinel
-    app.kubernetes.io/instance: ebpfsentinel
-    app.kubernetes.io/version: "0.0.0-dev"
-    app.kubernetes.io/managed-by: Helm
-spec:
-  type: ClusterIP
-  clusterIP: None  # headless - each node is its own endpoint
-  selector:
-    app.kubernetes.io/name: ebpfsentinel
-    app.kubernetes.io/instance: ebpfsentinel
-  ports:
-    - name: http
-      port: 8080
-      targetPort: http
-      protocol: TCP
-    - name: grpc
-      port: 50051
-      targetPort: grpc
-      protocol: TCP
-    - name: metrics
-      port: 9090
-      targetPort: metrics
-      protocol: TCP
----
 # Source: ebpfsentinel/templates/daemonset.yaml
 apiVersion: apps/v1
 kind: DaemonSet
@@ -149,7 +117,7 @@ spec:
         app.kubernetes.io/name: ebpfsentinel
         app.kubernetes.io/instance: ebpfsentinel
       annotations:
-        checksum/config: ecfd6311a27a46656b7a1ad2d818a94c2ca42cc66329106558b3b55796374e22
+        checksum/config: bb9b21e810f2fb6b215d4a2eec0ad0940e2a6518a07a068f86d5710b9c49d614
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"
     spec:
@@ -333,27 +301,19 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-          ports:
-            - containerPort: 8080
-              name: http
-              protocol: TCP
-            - containerPort: 50051
-              name: grpc
-              protocol: TCP
-            - containerPort: 9090
-              name: metrics
-              protocol: TCP
+          # The API listens on the node's loopback, which the kubelet's HTTP
+          # probe cannot reach: the command line asks it from inside the
+          # container, sharing the node's network namespace, and exits
+          # non-zero unless the route answers 200.
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
+            exec:
+              command: ["/usr/local/bin/ebpfsentinel-agent", "health", "--probe", "live", "--host", "127.0.0.1", "--port", "8080"]
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 3
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
+            exec:
+              command: ["/usr/local/bin/ebpfsentinel-agent", "health", "--probe", "ready", "--host", "127.0.0.1", "--port", "8080"]
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 3
