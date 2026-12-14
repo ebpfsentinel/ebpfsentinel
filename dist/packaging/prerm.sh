@@ -3,9 +3,11 @@
 #
 # dpkg calls this with `upgrade` when the files are about to be replaced; rpm
 # calls it with 1. In both cases the units are left alone, because postinst
-# restarts whatever was running once the new files are in place. A real
-# removal (`remove` on dpkg, 0 on rpm) stops them, which is also what detaches
-# the eBPF programs: the agent tears down its attachments on shutdown.
+# restarts whatever was running once the new files are in place, and the new
+# agent adopts the links the old one left pinned. A real removal (`remove` on
+# dpkg, 0 on rpm) stops them, then takes the links off: the agent leaves its
+# XDP, TC and cgroup links pinned under /sys/fs/bpf/ebpfsentinel-links when it
+# stops, so enforcement would otherwise outlive the package until reboot.
 set -eu
 
 case "${1:-}" in
@@ -39,4 +41,12 @@ stop_agent() {
 if command -v systemctl >/dev/null 2>&1; then
   stop_agent "package removal"
   systemctl disable ebpfsentinel.service ebpfsentinel-warden.service || true
+fi
+
+# The binary is still in place here, so it removes what it pinned: links, held
+# programs and maps. Run without the warden's socket, as root, so it unlinks
+# from the node's bpffs itself. postrm sweeps the same directories after, for a
+# binary that could not run.
+if [ -x /usr/bin/ebpfsentinel-agent ]; then
+  env -u EBPFSENTINEL_WARDEN_SOCK /usr/bin/ebpfsentinel-agent uninstall || true
 fi

@@ -25,12 +25,15 @@ case "${1:-}" in
     ;;
 esac
 
-# A pin surviving the agent keeps a program loaded with nothing managing it.
-# The agent unpins on shutdown, so this only catches a host where it was
-# killed; it is a directory the package owns the name of either way.
+# A pin surviving the agent keeps a program loaded, and a link pin keeps it
+# enforcing, with nothing managing it. prerm ran `ebpfsentinel-agent
+# uninstall`, which removes these; this sweep catches a host where that could
+# not run. The list is the agent's own (`PIN_DIRS` in
+# crates/agent/src/uninstall.rs), held to this line by a test.
+PIN_DIRS="/sys/fs/bpf/ebpfsentinel-links /sys/fs/bpf/ebpfsentinel-held /sys/fs/bpf/ebpfsentinel /sys/fs/bpf/ebpfsentinel-dlp"
 case "${1:-}" in
   remove|purge|0)
-    for pin in /sys/fs/bpf/ebpfsentinel /sys/fs/bpf/ebpfsentinel-dlp; do
+    for pin in $PIN_DIRS; do
       [ -e "$pin" ] || continue
       if mountpoint -q "$pin" 2>/dev/null; then
         umount "$pin" || true

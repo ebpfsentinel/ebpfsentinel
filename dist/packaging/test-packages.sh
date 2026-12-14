@@ -176,6 +176,26 @@ stand_in_agent_down() {
   mv /usr/bin/systemctl.real /usr/bin/systemctl
 }
 
+# What a stopped agent leaves on a node: its links pinned for the next agent
+# to adopt, the programs the warden held, its maps. The container's bpffs is a
+# tmpfs the run mounts, so these are files standing in for the pins; removing
+# one is what removes a real pin, and the names are the ones the agent uses.
+agent_left_pins() {
+  mkdir -p /sys/fs/bpf/ebpfsentinel-links /sys/fs/bpf/ebpfsentinel-held /sys/fs/bpf/ebpfsentinel
+  : >/sys/fs/bpf/ebpfsentinel-links/xdp_eth0
+  : >/sys/fs/bpf/ebpfsentinel-links/tc_ingress_eth0
+  : >/sys/fs/bpf/ebpfsentinel-held/process_exec
+  : >/sys/fs/bpf/ebpfsentinel/FIREWALL_RULES
+}
+
+no_pin_of_ours() {
+  [ -z "$(ls -d /sys/fs/bpf/ebpfsentinel* 2>/dev/null)" ]
+}
+
+links_still_pinned() {
+  [ -e /sys/fs/bpf/ebpfsentinel-links/xdp_eth0 ] && [ -e /sys/fs/bpf/ebpfsentinel-links/tc_ingress_eth0 ]
+}
+
 upgrade_stop_was_recorded() {
   check "the upgrade stopped the agent through its own command" [ -f /tmp/stop-request ]
   check "the stop is recorded under the reason \"package upgrade\"" \
@@ -241,6 +261,7 @@ inside_deb() {
 
   echo "# deb: upgrade over an operator's configuration, the agent running"
   operator_configures
+  agent_left_pins
   "${apt[@]}" install --no-install-recommends python3 >/dev/null
   local stand_in=no
   if stand_in_agent_up; then stand_in=yes; else echo "skip: the binaries are dynamically linked, the upgrade's stop is not exercised"; fi
@@ -255,6 +276,7 @@ inside_deb() {
   check "the stored key survives" [ -f /var/lib/ebpfsentinel/auth/api-key ]
   check "the units the operator enabled stay enabled" units_enabled
   check "an upgrade prints no first-install message" sh -c '! grep -q "Nothing is running yet" /tmp/upgrade.log'
+  check "an upgrade keeps the links pinned for the new agent to adopt" links_still_pinned
   installed_files_are_in_place
 
   echo "# deb: remove"
@@ -266,6 +288,7 @@ inside_deb() {
   check "the configuration is kept" kept_operator_config
   check "the state and the key are kept" [ -f /var/lib/ebpfsentinel/auth/api-key ]
   check "dpkg keeps it as config-files" [ "$(dpkg-query -W -f='${db:Status-Status}' ebpfsentinel)" = config-files ]
+  check "the removal took every link and pin of ours off the node" no_pin_of_ours
 
   echo "# deb: purge"
   "${apt[@]}" purge ebpfsentinel >/dev/null 2>&1 || fail "apt-get purge"
@@ -298,6 +321,7 @@ inside_rpm() {
 
   echo "# rpm: upgrade over an operator's configuration, the agent running"
   operator_configures
+  agent_left_pins
   "${dnf[@]}" install python3 >/dev/null
   local stand_in=no
   if stand_in_agent_up; then stand_in=yes; else echo "skip: the binaries are dynamically linked, the upgrade's stop is not exercised"; fi
@@ -311,6 +335,7 @@ inside_rpm() {
   check "the new reference is set beside it as .rpmnew" grep -q '^# reference changed in this release' /etc/ebpfsentinel/config.yaml.rpmnew
   check "the stored key survives" [ -f /var/lib/ebpfsentinel/auth/api-key ]
   check "the units the operator enabled stay enabled" units_enabled
+  check "an upgrade keeps the links pinned for the new agent to adopt" links_still_pinned
   installed_files_are_in_place
 
   echo "# rpm: erase"
@@ -321,6 +346,7 @@ inside_rpm() {
   check "the state and the key are kept" [ -f /var/lib/ebpfsentinel/auth/api-key ]
   check "the erase says the state is left in place" grep -q 'is left in place' /tmp/erase.log
   check "the operator's configuration is saved as .rpmsave" grep -q '^# operator rule kept across upgrades' /etc/ebpfsentinel/config.yaml.rpmsave
+  check "the erase took every link and pin of ours off the node" no_pin_of_ours
 }
 
 # The tarball has no package manager behind it, so install.sh and
@@ -352,6 +378,7 @@ SHIM
   check "the configuration is mode 0640" [ "$(mode_of /etc/ebpfsentinel/config.yaml)" = 640 ]
   check "auth/ is 0700" [ "$(mode_of /var/lib/ebpfsentinel/auth)" = 700 ]
   operator_configures
+  agent_left_pins
 
   echo "# tarball: uninstall --purge"
   /usr/local/share/ebpfsentinel/uninstall.sh --purge >/tmp/uninstall.log 2>&1 || { cat /tmp/uninstall.log; fail "uninstall.sh --purge"; }
@@ -360,6 +387,7 @@ SHIM
     /usr/local/share/ebpfsentinel /etc/ebpfsentinel /var/lib/ebpfsentinel \
     /etc/systemd/system/ebpfsentinel.service /etc/systemd/system/ebpfsentinel-warden.service 2>/dev/null || true)"
   check "nothing install.sh wrote is left${left:+ (left: ${left//$'\n'/ })}" [ -z "${left}" ]
+  check "the uninstall took every link and pin of ours off the node" no_pin_of_ours
   check "the units were disabled, no dangling link left" units_not_enabled
 }
 
@@ -444,7 +472,10 @@ for format in deb rpm tarball; do
   image="${DEB_IMAGE}"
   [[ "${format}" == rpm ]] && image="${RPM_IMAGE}"
   echo "== ${format} on ${image}"
+  # A tmpfs at /sys/fs/bpf stands in for the node's bpffs, which an
+  # unprivileged container cannot mount, so the removal's sweep is observed.
   if ! docker run --rm \
+      --tmpfs /sys/fs/bpf \
       -v "${WORK}/pkgs:/pkgs:ro" \
       -v "${PACKAGING_DIR}/test-packages.sh:/test-packages.sh:ro" \
       "${image}" bash /test-packages.sh --inside "${format}"; then

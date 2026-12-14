@@ -30,9 +30,11 @@ ETC=/etc/ebpfsentinel
 STATE=/var/lib/ebpfsentinel
 LEFT=()
 
-# The agent detaches its programs and unpins on shutdown, so stopping the
-# units is what takes eBPFsentinel out of the datapath. Everything below is
-# about the files.
+# Stopping the units does not take eBPFsentinel out of the datapath: the agent
+# leaves its XDP, TC and cgroup links pinned under
+# /sys/fs/bpf/ebpfsentinel-links so enforcement survives a restart. After the
+# stop, `ebpfsentinel-agent uninstall` removes them, while the binary is still
+# there; the sweep further down catches a host where it could not run.
 # The agent unit refuses `systemctl stop`; its own stop command is the way
 # down, recorded under "uninstall" and leaving the unit inactive (status 79), the
 # warden following through its binding. Should the command not be answered (an
@@ -62,6 +64,15 @@ if command -v systemctl >/dev/null 2>&1; then
   stop_agent "uninstall"
   systemctl disable ebpfsentinel.service ebpfsentinel-warden.service 2>/dev/null || true
 fi
+
+# Without the warden's socket and as root, the agent unlinks from the node's
+# bpffs itself: links, held programs, maps.
+for agent in /usr/local/bin/ebpfsentinel-agent /usr/bin/ebpfsentinel-agent; do
+  [[ -x "${agent}" ]] || continue
+  echo "Removing the agent's links and pins..."
+  env -u EBPFSENTINEL_WARDEN_SOCK "${agent}" uninstall || true
+  break
+done
 
 packaged=no
 if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${Status}' ebpfsentinel 2>/dev/null | grep -q 'install ok installed'; then
@@ -99,7 +110,10 @@ fi
 
 # Pins outlive a killed agent. They are removed in both cases, because a
 # pinned program with nothing managing it is still attached.
-for pin in /sys/fs/bpf/ebpfsentinel /sys/fs/bpf/ebpfsentinel-dlp; do
+# The agent's own list (`PIN_DIRS` in crates/agent/src/uninstall.rs), held to
+# this line by a test.
+PIN_DIRS="/sys/fs/bpf/ebpfsentinel-links /sys/fs/bpf/ebpfsentinel-held /sys/fs/bpf/ebpfsentinel /sys/fs/bpf/ebpfsentinel-dlp"
+for pin in ${PIN_DIRS}; do
   [[ -e "${pin}" ]] || continue
   echo "Removing ${pin}..."
   if mountpoint -q "${pin}" 2>/dev/null; then
