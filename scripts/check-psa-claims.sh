@@ -38,9 +38,14 @@ helm template "$RELEASE" "$CHART" "${INTERFACES[@]}" ${HELM_ARGS:-} > "$WORK/ren
 python3 - "$WORK/render.yaml" "$WORK/pod.yaml" "$NS_BASELINE" <<'PY'
 import sys, yaml
 render, out, namespace = sys.argv[1], sys.argv[2], sys.argv[3]
-sets = [d for d in yaml.safe_load_all(open(render)) if d and d.get("kind") == "DaemonSet"]
+# The agent's DaemonSet; the uninstall hook's runs only at `helm uninstall`.
+sets = [
+    d for d in yaml.safe_load_all(open(render))
+    if d and d.get("kind") == "DaemonSet"
+    and "helm.sh/hook" not in (d.get("metadata", {}).get("annotations") or {})
+]
 if len(sets) != 1:
-    raise SystemExit(f"expected one DaemonSet in the render, found {len(sets)}")
+    raise SystemExit(f"expected one agent DaemonSet in the render, found {len(sets)}")
 spec = sets[0]["spec"]["template"]["spec"]
 pod = {
     "apiVersion": "v1",
