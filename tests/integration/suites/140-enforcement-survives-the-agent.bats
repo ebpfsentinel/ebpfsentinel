@@ -16,9 +16,13 @@
 #     is not adopted.
 #   * `ebpfsentinel-agent uninstall` after a graceful stop removes the pins
 #     and leaves nothing attached, so the denied flow passes.
+#   * `dist/uninstall.sh`, the manual install's way off, does the same on a
+#     host where a killed agent left its links pinned.
 #
 # Runs on all three lanes: the local lane drives the flow from the test
 # namespace, the 2-VM and 3-VM lanes from the client VM toward the agent VM.
+# The uninstall script test is local lane only: it runs the script of this
+# checkout on the host it runs on, and puts back what the script removed.
 #
 # Requires: root, kernel >= 6.18, bpftool, ncat, jq.
 
@@ -233,6 +237,44 @@ _tc_programs() {
     stop_ebpf_agent
     _uninstall
     [ -z "$(_on_agent "ls ${PIN_DIR} 2>/dev/null")" ]
+    [ "$(_xdp_programs "$EBPF_VETH_HOST" | wc -l)" -eq 0 ]
+    _listen "$DENIED_PORT"
+    _reaches "$DENIED_PORT"
+}
+
+# What dist/uninstall.sh deletes from a manual install, put back after it ran
+# so the suites after this one find the host as they expect.
+UNINSTALL_SCRIPT_REMOVES="/usr/local/bin/ebpfsentinel-agent /usr/local/bin/warden \
+/usr/local/lib/ebpfsentinel /usr/local/share/ebpfsentinel \
+/etc/systemd/system/ebpfsentinel.service /etc/systemd/system/ebpfsentinel-warden.service \
+/etc/apparmor.d/ebpfsentinel-agent /etc/sysctl.d/60-ebpfsentinel-userns.conf \
+/usr/lib/sysusers.d/ebpfsentinel.conf"
+
+@test "the uninstall script takes off the links a killed agent left pinned" {
+    _vm_lane && env_skip "suite 140 runs this checkout's uninstall script on its own host (local lane only)"
+
+    _start
+    _kill_hard
+    _listen "$DENIED_PORT"
+    _refused "$DENIED_PORT"
+    [ -n "$(ls "$PIN_DIR" 2>/dev/null)" ]
+
+    local backup="${DATA_DIR}/manual-install.tar" present="" path
+    for path in $UNINSTALL_SCRIPT_REMOVES; do
+        [ -e "$path" ] && present="$present $path"
+    done
+    if [ -n "$present" ]; then
+        # shellcheck disable=SC2086
+        tar -cpf "$backup" $present 2>/dev/null
+    fi
+
+    local rc=0
+    bash "${PROJECT_ROOT}/dist/uninstall.sh" >"${DATA_DIR}/uninstall.log" 2>&1 || rc=$?
+    [ -f "$backup" ] && tar -xpf "$backup" -C / 2>/dev/null
+    cat "${DATA_DIR}/uninstall.log"
+    [ "$rc" -eq 0 ]
+
+    [ -z "$(ls -d /sys/fs/bpf/ebpfsentinel-links /sys/fs/bpf/ebpfsentinel-held 2>/dev/null)" ]
     [ "$(_xdp_programs "$EBPF_VETH_HOST" | wc -l)" -eq 0 ]
     _listen "$DENIED_PORT"
     _reaches "$DENIED_PORT"
