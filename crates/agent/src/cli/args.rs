@@ -1248,6 +1248,33 @@ pub enum ConfigCommand {
     },
     /// Reload the configuration from disk
     Reload,
+    /// What the control API wrote over the configuration file
+    Overlay {
+        #[command(subcommand)]
+        action: OverlayCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OverlayCommand {
+    /// List the entries the overlay lays over the file
+    List {
+        /// Only this section, by its dotted path (e.g. ratelimit.rules)
+        #[arg(long)]
+        section: Option<String>,
+    },
+    /// Drop entries, then reload: the agent runs what the file says for them
+    Drop {
+        /// The section, by its dotted path (e.g. ratelimit.rules)
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        section: Option<String>,
+        /// One entry of the section; the whole section when omitted
+        #[arg(long, requires = "section")]
+        id: Option<String>,
+        /// Drop every entry of every section
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 // ── DLP ─────────────────────────────────────────────────────────────────
@@ -3228,6 +3255,62 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn cli_config_overlay_drop_names_an_entry_a_section_or_all() {
+        let cli = Cli::try_parse_from([
+            "ebpfsentinel-agent",
+            "config",
+            "overlay",
+            "drop",
+            "--section",
+            "ratelimit.rules",
+            "--id",
+            "r1",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Config(args)) => match args.command {
+                ConfigCommand::Overlay {
+                    action: OverlayCommand::Drop { section, id, all },
+                } => {
+                    assert_eq!(section.as_deref(), Some("ratelimit.rules"));
+                    assert_eq!(id.as_deref(), Some("r1"));
+                    assert!(!all);
+                }
+                _ => panic!("expected overlay drop"),
+            },
+            _ => panic!("expected Config command"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["ebpfsentinel-agent", "config", "overlay", "drop", "--all"])
+                .is_ok()
+        );
+        for refused in [
+            &["ebpfsentinel-agent", "config", "overlay", "drop"][..],
+            &[
+                "ebpfsentinel-agent",
+                "config",
+                "overlay",
+                "drop",
+                "--id",
+                "r1",
+            ][..],
+            &[
+                "ebpfsentinel-agent",
+                "config",
+                "overlay",
+                "drop",
+                "--all",
+                "--section",
+                "qos.pipes",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+        assert!(Cli::try_parse_from(["ebpfsentinel-agent", "config", "overlay", "list"]).is_ok());
     }
 
     #[test]

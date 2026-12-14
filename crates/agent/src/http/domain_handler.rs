@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
+use domain::overlay::OverlaySection;
 use ports::secondary::domain_reputation_port::DomainReputationPort;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use super::error::{ApiError, ErrorBody};
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
 use super::validation::{MAX_PATTERN_LENGTH, validate_string_length};
 
@@ -170,8 +173,9 @@ pub async fn list_domain_reputations(
 )]
 pub async fn add_to_blocklist(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(body): Json<BlocklistAddRequest>,
-) -> Result<Json<BlocklistAddResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     validate_string_length("domain", &body.domain, MAX_PATTERN_LENGTH)?;
 
     let blocklist = state
@@ -180,6 +184,7 @@ pub async fn add_to_blocklist(
         .ok_or(ApiError::ServiceUnavailable {
             message: "DNS blocklist is not enabled".to_string(),
         })?;
+    refuse_if_file_only(&state, OverlaySection::DnsBlocklist).await?;
 
     blocklist
         .add_pattern(&body.domain)
@@ -187,11 +192,20 @@ pub async fn add_to_blocklist(
             code: "INVALID_PATTERN",
             message: e,
         })?;
+    let lifetime = keep_put(
+        OverlaySection::DnsBlocklist,
+        &body.domain,
+        &body.domain,
+        claims.as_ref(),
+    );
 
-    Ok(Json(BlocklistAddResponse {
-        domain: body.domain,
-        added: true,
-    }))
+    Ok(said(
+        lifetime,
+        Json(BlocklistAddResponse {
+            domain: body.domain,
+            added: true,
+        }),
+    ))
 }
 
 /// `DELETE /api/v1/domains/blocklist/{domain}` - remove a domain from the runtime blocklist.
@@ -213,14 +227,16 @@ pub async fn add_to_blocklist(
 )]
 pub async fn remove_from_blocklist(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(domain): Path<String>,
-) -> Result<Json<BlocklistRemoveResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let blocklist = state
         .dns_blocklist_service
         .as_ref()
         .ok_or(ApiError::ServiceUnavailable {
             message: "DNS blocklist is not enabled".to_string(),
         })?;
+    refuse_if_file_only(&state, OverlaySection::DnsBlocklist).await?;
 
     blocklist
         .remove_pattern(&domain)
@@ -228,11 +244,15 @@ pub async fn remove_from_blocklist(
             code: "PATTERN_NOT_FOUND",
             message: e,
         })?;
+    let lifetime = keep_remove(OverlaySection::DnsBlocklist, &domain, claims.as_ref());
 
-    Ok(Json(BlocklistRemoveResponse {
-        domain,
-        removed: true,
-    }))
+    Ok(said(
+        lifetime,
+        Json(BlocklistRemoveResponse {
+            domain,
+            removed: true,
+        }),
+    ))
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────

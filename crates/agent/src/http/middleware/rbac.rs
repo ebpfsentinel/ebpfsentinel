@@ -76,6 +76,7 @@ pub const WRITE_ROLES: &[(&str, &str, WriteRole)] = &[
     ("POST", "/api/v1/ddos/policies", WriteRole::Admin),
     ("DELETE", "/api/v1/ddos/policies/{id}", WriteRole::Admin),
     ("POST", "/api/v1/config/reload", WriteRole::Admin),
+    ("DELETE", "/api/v1/config/overlay", WriteRole::Admin),
     ("POST", "/api/v1/agent/stop", WriteRole::Admin),
     ("PUT", "/api/v1/config/{section}", WriteRole::Admin),
     // Writes nothing, and runs the whole start-up check on the caller's

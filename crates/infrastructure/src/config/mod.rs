@@ -99,7 +99,8 @@ pub use l7::{L7Config, L7RuleConfig};
 pub use learning::LearningConfig;
 pub use loadbalancer::{
     AnnounceConfig, LB_DEFAULT_FLOW_CAPACITY, LB_MAX_FLOW_CAPACITY, LB_MIN_BACKEND_CAPACITY,
-    LbBackendConfig, LbServiceConfig as LbServiceCfg, LoadBalancerConfig, VipConfig,
+    LbBackendConfig, LbHealthCheckConfig, LbServiceConfig as LbServiceCfg, LoadBalancerConfig,
+    VipConfig,
 };
 pub use management::ManagementConfig;
 pub use nat::{HairpinNatConfig, NatConfig, NatRuleConfig, NptV6RuleConfig};
@@ -2439,6 +2440,13 @@ pub struct AgentInfo {
     #[serde(default)]
     pub config_writes: ConfigWrites,
 
+    /// What a rule written through the control API outlives: `overlay` (the
+    /// default) keeps it beside this file so a reload and a restart apply it
+    /// again, `refuse` answers such writes with a conflict, for an agent
+    /// whose file alone decides what it runs.
+    #[serde(default)]
+    pub api_writes: ApiWrites,
+
     /// What the agent's XDP, TC and cgroup links do when the agent exits:
     /// `keep` (the default) leaves them pinned and enforcing the last rules
     /// written, `detach` removes them on a graceful exit. A crash or a kill
@@ -2479,6 +2487,34 @@ pub enum ConfigWrites {
     #[default]
     Refused,
     Allowed,
+}
+
+/// Where a rule written through the control API is kept.
+///
+/// `overlay` records the write beside the configuration file, in the state
+/// directory, and composes it over the file at every reload and start: the
+/// rule lasts until it is dropped. `refuse` turns those writes away, which
+/// is what an agent rendered by the Kubernetes operator or by a `GitOps`
+/// pipeline wants, since its file is the one source of truth.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiWrites {
+    #[default]
+    Overlay,
+    Refuse,
+}
+
+impl ApiWrites {
+    /// The value as the configuration file writes it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Overlay => "overlay",
+            Self::Refuse => "refuse",
+        }
+    }
 }
 
 /// Rate limits on the control-plane HTTP endpoints, per client IP, each a

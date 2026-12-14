@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::Response;
+use axum::{Extension, Json};
 use domain::firewall::entity::PortRange;
 use domain::nat::entity::{NatRule, NatType};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use infrastructure::config::group_mask_words;
+use domain::auth::entity::JwtClaims;
+use domain::overlay::OverlaySection;
+use infrastructure::config::{NptV6RuleConfig, group_mask_words};
 
 use super::error::{ApiError, ErrorBody};
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
 
 // ── Response DTOs ─────────────────────────────────────────────────
@@ -348,12 +352,14 @@ pub async fn list_nptv6_rules(
 )]
 pub async fn create_nptv6_rule(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateNptV6RuleRequest>,
-) -> Result<(StatusCode, Json<NptV6RuleResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let nat = state.nat_service.as_ref().ok_or(ApiError::NotFound {
         code: "SERVICE_NOT_AVAILABLE",
         message: "NAT not enabled".to_string(),
     })?;
+    refuse_if_file_only(&state, OverlaySection::NatNptv6Rules).await?;
 
     let internal_prefix: std::net::Ipv6Addr =
         req.internal_prefix
@@ -384,18 +390,36 @@ pub async fn create_nptv6_rule(
         code: "INVALID_RULE",
         message: e.to_string(),
     })?;
+    drop(svc);
 
-    Ok((
-        StatusCode::CREATED,
-        Json(NptV6RuleResponse {
-            id: req.id,
+    let lifetime = keep_put(
+        OverlaySection::NatNptv6Rules,
+        &req.id,
+        &NptV6RuleConfig {
+            id: req.id.clone(),
             enabled: req.enabled,
             internal_prefix: internal_prefix.to_string(),
             external_prefix: external_prefix.to_string(),
             prefix_len: req.prefix_len,
-            // A rule created here is floating: the request carries no group.
             interfaces: Vec::new(),
-        }),
+        },
+        claims.as_ref(),
+    );
+
+    Ok(said(
+        lifetime,
+        (
+            StatusCode::CREATED,
+            Json(NptV6RuleResponse {
+                id: req.id,
+                enabled: req.enabled,
+                internal_prefix: internal_prefix.to_string(),
+                external_prefix: external_prefix.to_string(),
+                prefix_len: req.prefix_len,
+                // A rule created here is floating: the request carries no group.
+                interfaces: Vec::new(),
+            }),
+        ),
     ))
 }
 
@@ -417,18 +441,22 @@ pub async fn create_nptv6_rule(
 )]
 pub async fn delete_nptv6_rule(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let nat = state.nat_service.as_ref().ok_or(ApiError::NotFound {
         code: "SERVICE_NOT_AVAILABLE",
         message: "NAT not enabled".to_string(),
     })?;
+    refuse_if_file_only(&state, OverlaySection::NatNptv6Rules).await?;
     let mut svc = nat.write().await;
     svc.remove_nptv6_rule(&id).map_err(|e| ApiError::NotFound {
         code: "RULE_NOT_FOUND",
         message: e.to_string(),
     })?;
-    Ok(StatusCode::NO_CONTENT)
+    drop(svc);
+    let lifetime = keep_remove(OverlaySection::NatNptv6Rules, &id, claims.as_ref());
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
 }
 
 #[cfg(test)]

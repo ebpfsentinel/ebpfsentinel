@@ -386,6 +386,11 @@ pub struct ServiceLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct OverlaySectionLabels {
+    pub section: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct ZoneLabels {
     pub zone: String,
 }
@@ -492,6 +497,8 @@ pub struct AgentMetrics {
     pub threatintel_reload_indicators: Gauge,
     pub zone_interfaces: Family<ZoneLabels, Gauge>,
     pub zone_policies: Family<ZoneLabels, Gauge>,
+    /// Entries the configuration overlay holds, per section.
+    pub config_overlay_entries: Family<OverlaySectionLabels, Gauge>,
     pub zone_packets_total: Family<ZonePacketLabels, Counter>,
     pub alert_sender_circuit_state: Family<DestinationLabels, Gauge>,
     /// Live SSE alert-stream subscriber count. Set by handler on
@@ -861,6 +868,13 @@ impl AgentMetrics {
             "zone_interfaces",
             "Interfaces bound to each security zone",
             zone_interfaces.clone(),
+        );
+
+        let config_overlay_entries = Family::<OverlaySectionLabels, Gauge>::default();
+        registry.register(
+            "config_overlay_entries",
+            "Writes the control API made that the configuration file does not carry, per section",
+            config_overlay_entries.clone(),
         );
 
         let zone_policies = Family::<ZoneLabels, Gauge>::default();
@@ -1581,6 +1595,7 @@ impl AgentMetrics {
             threatintel_reload_indicators,
             zone_interfaces,
             zone_policies,
+            config_overlay_entries,
             zone_packets_total,
             alert_sender_circuit_state,
             alerts_sse_subscribers,
@@ -2394,6 +2409,14 @@ impl ConfigMetrics for AgentMetrics {
                 result: result.to_string(),
             })
             .inc();
+    }
+
+    fn set_config_overlay_entries(&self, section: &str, count: u64) {
+        self.config_overlay_entries
+            .get_or_create(&OverlaySectionLabels {
+                section: section.to_string(),
+            })
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 }
 
@@ -3388,6 +3411,7 @@ mod tests {
         ("audit_failures", "counter"),
         ("auto_responses", "counter"),
         ("bpf_token_used", "gauge"),
+        ("config_overlay_entries", "gauge"),
         ("kernel_capability_active", "gauge"),
         ("tls_handshakes", "counter"),
         ("cgroup_shaping_achieved_bps", "gauge"),
@@ -3734,6 +3758,11 @@ mod tests {
         m.zone_policies
             .get_or_create(&ZoneLabels { zone: "wan".into() })
             .set(1);
+        m.config_overlay_entries
+            .get_or_create(&OverlaySectionLabels {
+                section: "qos.pipes".into(),
+            })
+            .set(1);
         m.alert_sender_circuit_state
             .get_or_create(&DestinationLabels {
                 destination: "webhook".into(),
@@ -3948,6 +3977,10 @@ mod tests {
         // rather than written through a method: the ledger's own tests are
         // what prove something writes it.
         const READ_AT_SCRAPE: &[&str] = &["tls_handshakes"];
+        // Families written by a destination a binary built on these crates
+        // registers through `AlertPipeline::with_extension_sender`: this
+        // tree delivers by log and OTLP only, so nothing here opens a circuit.
+        const WRITTEN_BY_AN_EXTENSION: &[&str] = &["alert_sender_circuit_state"];
 
         // A family nothing ever writes is silent on the wire, so a dashboard
         // panel or an alert rule naming it stays empty for ever and reads as
@@ -4035,7 +4068,10 @@ mod tests {
             .collect();
 
         let mut unreached: Vec<&str> = Vec::new();
-        for (name, field) in fields.iter().filter(|(n, _)| !READ_AT_SCRAPE.contains(n)) {
+        for (name, field) in fields
+            .iter()
+            .filter(|(n, _)| !READ_AT_SCRAPE.contains(n) && !WRITTEN_BY_AN_EXTENSION.contains(n))
+        {
             let methods = writers
                 .iter()
                 .find(|(f, _)| f == field)

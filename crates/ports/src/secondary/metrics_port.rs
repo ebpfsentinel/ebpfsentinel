@@ -432,6 +432,10 @@ pub trait SystemMetrics: Send + Sync {
 pub trait ConfigMetrics: Send + Sync {
     /// Record a configuration reload attempt (success or failure).
     fn record_config_reload(&self, _component: &str, _result: &str) {}
+
+    /// Set how many entries the configuration overlay holds for a section:
+    /// writes the API made that the file does not carry.
+    fn set_config_overlay_entries(&self, _section: &str, _count: u64) {}
 }
 
 // ── Event pipeline metrics ─────────────────────────────────────────

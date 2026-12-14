@@ -759,6 +759,9 @@ pub async fn run(
     // never overwrites the record of the one it found running.
     let (run_journal, previous_run) = crate::lifecycle::open_journal(&config.audit.storage_path);
     let _run_guard = crate::lifecycle::RunGuard(Arc::clone(&run_journal));
+    // What the control API wrote and the file does not carry, laid over the
+    // file once the state directory is ours, before anything reads a rule.
+    let config = crate::config_overlay::at_start(config);
 
     // ── 2c. Load what reads the kernel before any input ──────────────
     // Everything below may read input from the network or from the host, so
@@ -869,6 +872,9 @@ pub async fn run(
     // ── 4. Initialize metrics ─────────────────────────────────────
     let metrics = Arc::new(AgentMetrics::new());
     metrics.set_rules_loaded("ids", ids_engine.rule_count() as u64);
+    crate::config_overlay::install_metrics(
+        Arc::clone(&metrics) as Arc<dyn ports::secondary::metrics_port::ConfigMetrics>
+    );
 
     // ── 5. Build shared application state ─────────────────────────
     let ebpf_loaded = Arc::new(AtomicBool::new(false));

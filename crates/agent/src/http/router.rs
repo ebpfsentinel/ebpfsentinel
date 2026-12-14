@@ -66,6 +66,7 @@ use super::capture_handler::{list_captures, start_capture, stop_capture};
 use super::config_handler::{
     get_config_section_schema, put_config_section, validate_config_section,
 };
+use super::config_overlay_handler::{drop_config_overlay, list_config_overlay};
 use super::conntrack_handler::{
     conntrack_events, conntrack_status, flush_connections, list_connections,
 };
@@ -139,7 +140,7 @@ use super::response_handler::{
     create_response_action, list_response_actions, revoke_response_action,
 };
 use super::routing_handler::{
-    create_gateway, delete_gateway, list_gateways, list_routes, routing_status,
+    create_gateway, delete_gateway, list_gateways, list_route_policies, list_routes, routing_status,
 };
 use super::sbom::get_sbom;
 use super::service_graph_handler::service_graph;
@@ -320,6 +321,7 @@ pub fn build_router(
             .route("/api/v1/audit/logs", get(list_audit_logs))
             .route("/api/v1/audit/rules/{id}/history", get(rule_history))
             .route("/api/v1/config", get(get_config))
+            .route("/api/v1/config/overlay", get(list_config_overlay))
             .route(
                 "/api/v1/config/{section}/schema",
                 get(get_config_section_schema),
@@ -377,6 +379,7 @@ pub fn build_router(
             .route("/api/v1/routing/status", get(routing_status))
             .route("/api/v1/routing/gateways", get(list_gateways))
             .route("/api/v1/routing/routes", get(list_routes))
+            .route("/api/v1/routing/policies", get(list_route_policies))
             .route("/api/v1/lb/status", get(lb_status))
             .route("/api/v1/lb/services", get(list_lb_services))
             .route("/api/v1/lb/services/{id}", get(get_lb_service))
@@ -436,6 +439,7 @@ pub fn build_router(
             .route("/api/v1/ddos/policies", post(create_ddos_policy))
             .route("/api/v1/ddos/policies/{id}", delete(delete_ddos_policy))
             .route("/api/v1/config/reload", post(reload_config))
+            .route("/api/v1/config/overlay", delete(drop_config_overlay))
             .route("/api/v1/agent/stop", post(stop_agent))
             .route("/api/v1/config/{section}", put(put_config_section))
             .route(

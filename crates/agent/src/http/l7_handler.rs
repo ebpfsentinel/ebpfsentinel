@@ -10,12 +10,14 @@ use domain::firewall::entity::{FirewallAction, IpCidr, IpNetwork, PortRange};
 use domain::l7::domain_matcher::DomainMatcher;
 use domain::l7::edge::{EdgePlan, EnforcedAt};
 use domain::l7::entity::{L7Matcher, L7Rule};
+use domain::overlay::OverlaySection;
 use infrastructure::config::parse_cidr;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
 use super::middleware::auth::subject;
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
 use super::validation::{
     MAX_ID_LENGTH, MAX_PATTERN_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length,
@@ -350,9 +352,11 @@ pub async fn create_l7_rule(
     claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateL7RuleRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let file_entry = rule_file_entry(&req);
     let rule = req.into_domain_rule()?;
     let rule_id = rule.id.0.clone();
     let after_json = serde_json::to_string(&rule).ok();
+    refuse_if_file_only(&state, OverlaySection::L7Rules).await?;
     let response = {
         let _serial = state.swap_writes.lock().await;
         let mut svc = (**state.l7_service.load()).clone();
@@ -370,8 +374,55 @@ pub async fn create_l7_rule(
         None,
         after_json,
     );
+    let lifetime = keep_put(
+        OverlaySection::L7Rules,
+        &rule_id,
+        &file_entry,
+        claims.as_ref(),
+    );
 
-    Ok((StatusCode::CREATED, Json(response)))
+    Ok(said(lifetime, (StatusCode::CREATED, Json(response))))
+}
+
+/// A rule as the configuration file carries it: the request's keys are the
+/// file's, so every one of them is written down as it came.
+fn rule_file_entry(req: &CreateL7RuleRequest) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "id": req.id,
+        "priority": req.priority,
+        "action": req.action,
+        "protocol": req.protocol,
+        "enabled": req.enabled,
+    });
+    let optional = [
+        ("method", req.method.clone().map(serde_json::Value::from)),
+        ("path", req.path.clone().map(serde_json::Value::from)),
+        ("host", req.host.clone().map(serde_json::Value::from)),
+        (
+            "content_type",
+            req.content_type.clone().map(serde_json::Value::from),
+        ),
+        ("sni", req.sni.clone().map(serde_json::Value::from)),
+        ("service", req.service.clone().map(serde_json::Value::from)),
+        (
+            "grpc_method",
+            req.grpc_method.clone().map(serde_json::Value::from),
+        ),
+        ("command", req.command.clone().map(serde_json::Value::from)),
+        ("smb_command", req.smb_command.map(serde_json::Value::from)),
+        ("is_smb2", req.is_smb2.map(serde_json::Value::from)),
+        ("src_ip", req.src_ip.clone().map(serde_json::Value::from)),
+        ("dst_ip", req.dst_ip.clone().map(serde_json::Value::from)),
+        ("dst_port", req.dst_port.map(serde_json::Value::from)),
+    ];
+    if let Some(map) = entry.as_object_mut() {
+        for (key, value) in optional {
+            if let Some(value) = value {
+                map.insert(key.to_string(), value);
+            }
+        }
+    }
+    entry
 }
 
 /// `DELETE /api/v1/firewall/l7-rules/:id` - delete an L7 rule by ID.
@@ -395,6 +446,7 @@ pub async fn delete_l7_rule(
     claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    refuse_if_file_only(&state, OverlaySection::L7Rules).await?;
     // The before snapshot is read off the same clone the removal changes.
     let before_json = {
         let _serial = state.swap_writes.lock().await;
@@ -417,8 +469,9 @@ pub async fn delete_l7_rule(
         before_json,
         None,
     );
+    let lifetime = keep_remove(OverlaySection::L7Rules, &id, claims.as_ref());
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
 }
 
 #[cfg(test)]

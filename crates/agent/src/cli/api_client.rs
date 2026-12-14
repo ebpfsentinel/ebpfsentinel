@@ -3250,6 +3250,37 @@ pub struct ReloadResponse {
     pub message: String,
 }
 
+/// One entry the configuration overlay lays over the file.
+#[derive(Deserialize, Serialize)]
+pub struct OverlayEntry {
+    pub section: String,
+    pub id: String,
+    /// `put` or `remove`.
+    pub change: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<serde_json::Value>,
+    pub written_at_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+}
+
+/// What the configuration overlay holds.
+#[derive(Deserialize, Serialize)]
+pub struct OverlayList {
+    pub api_writes: String,
+    pub stored: bool,
+    pub entries: Vec<OverlayEntry>,
+}
+
+/// What dropping overlay entries took back.
+#[derive(Deserialize, Serialize)]
+pub struct OverlayDrop {
+    pub dropped: Vec<OverlayEntry>,
+    pub reload: String,
+}
+
 /// What the agent answered about a section it was asked to check: valid, or
 /// each reason it would refuse the write, where that can be placed.
 #[derive(Deserialize, Serialize)]
@@ -5249,6 +5280,44 @@ impl ApiClient {
     pub async fn reload_config(&self) -> anyhow::Result<ReloadResponse> {
         let resp = self
             .request(reqwest::Method::POST, "/api/v1/config/reload")
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_response(resp).await
+    }
+
+    /// What the configuration overlay lays over the file, one section or
+    /// all of them.
+    pub async fn list_config_overlay(&self, section: Option<&str>) -> anyhow::Result<OverlayList> {
+        let mut req = self.request(reqwest::Method::GET, "/api/v1/config/overlay");
+        if let Some(section) = section {
+            req = req.query(&[("section", section)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_response(resp).await
+    }
+
+    /// Drop overlay entries: one (`section` and `id`), a section, or all.
+    pub async fn drop_config_overlay(
+        &self,
+        section: Option<&str>,
+        id: Option<&str>,
+        all: bool,
+    ) -> anyhow::Result<OverlayDrop> {
+        let mut req = self.request(reqwest::Method::DELETE, "/api/v1/config/overlay");
+        if all {
+            req = req.query(&[("all", "true")]);
+        }
+        if let Some(section) = section {
+            req = req.query(&[("section", section)]);
+        }
+        if let Some(id) = id {
+            req = req.query(&[("id", id)]);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| connection_error(&self.base_url, &e))?;

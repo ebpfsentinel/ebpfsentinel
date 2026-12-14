@@ -8,9 +8,9 @@ use super::args::{
     CaptureCommand, Command, ConfigCommand, DdosCommand, DlpCommand, DnsCommand, DomainsCommand,
     EbpfCommand, ExposureCommand, FeedsAction, FingerprintsCommand, FirewallCommand, FlowsAction,
     GeoipCommand, HostRulesCommand, IdsCommand, IpsCommand, L7Command, LbCommand, LearningCommand,
-    MitreCommand, NatCommand, NetpolCommand, NptV6Command, ProcessesCommand, QosCommand,
-    RatelimitCommand, ResponsesCommand, RoutingCommand, SurfaceCommand, ThreatintelCommand,
-    TlsCommand, ZonesCommand,
+    MitreCommand, NatCommand, NetpolCommand, NptV6Command, OverlayCommand, ProcessesCommand,
+    QosCommand, RatelimitCommand, ResponsesCommand, RoutingCommand, SurfaceCommand,
+    ThreatintelCommand, TlsCommand, ZonesCommand,
 };
 use super::commands;
 use super::{Cli, ConntrackAction};
@@ -706,6 +706,21 @@ pub(super) async fn run_oss(mut cli: Cli) -> Result<Option<Cli>> {
                     commands::cmd_config_schema(&client, &section).await
                 }
                 ConfigCommand::Reload => commands::cmd_config_reload(&client, output).await,
+                ConfigCommand::Overlay { action } => match action {
+                    OverlayCommand::List { section } => {
+                        commands::cmd_config_overlay_list(&client, section.as_deref(), output).await
+                    }
+                    OverlayCommand::Drop { section, id, all } => {
+                        commands::cmd_config_overlay_drop(
+                            &client,
+                            section.as_deref(),
+                            id.as_deref(),
+                            all,
+                            output,
+                        )
+                        .await
+                    }
+                },
             }
         }
 

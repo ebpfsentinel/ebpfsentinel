@@ -29,6 +29,16 @@ agent:
   # so it is answered either way.
   config_writes: refused
 
+  # What the control API does with a rule it creates, replaces or removes in
+  # a section this file also carries (NAT prefix translation, QoS, load
+  # balancer, routing gateways, zones, DDoS, rate limits, L7, the DNS
+  # blocklist): overlay (default) keeps it in config_overlay.redb beside the
+  # audit store and lays it over this file at every reload and restart, until
+  # it is dropped (GET and DELETE /api/v1/config/overlay); refuse answers 409
+  # and leaves this file the one source of truth, for a file rendered by GitOps
+  # or by the operator.
+  api_writes: overlay
+
   # What a graceful exit does with the pinned XDP, TC and cgroup links: keep
   # (default) leaves them enforcing the last rules written, detach removes them.
   on_exit: keep

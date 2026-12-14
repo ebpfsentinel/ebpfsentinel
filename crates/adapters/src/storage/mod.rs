@@ -1,6 +1,7 @@
 pub mod fingerprint_store_redb;
 pub mod redb_alert_store;
 pub mod redb_audit_store;
+pub mod redb_config_overlay_store;
 pub mod redb_file_baseline_store;
 pub mod redb_learning_store;
 pub mod redb_mitigation_store;

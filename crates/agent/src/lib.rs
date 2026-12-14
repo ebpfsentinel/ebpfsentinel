@@ -3,6 +3,7 @@
 pub mod auth_bootstrap;
 pub mod brokered;
 pub mod cli;
+pub mod config_overlay;
 pub mod ddos_guards;
 pub mod dns_resolver;
 pub mod ebpf_lifecycle;

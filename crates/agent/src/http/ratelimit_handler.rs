@@ -6,13 +6,15 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use domain::auth::entity::JwtClaims;
 use domain::common::entity::RuleId;
+use domain::overlay::OverlaySection;
 use domain::ratelimit::entity::{RateLimitAction, RateLimitAlgorithm, RateLimitPolicy};
-use infrastructure::config::group_mask_words;
+use infrastructure::config::{RateLimitRuleConfig, group_mask_words};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
 use super::middleware::auth::subject;
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
 use super::validation::{
     MAX_ID_LENGTH, MAX_PATTERN_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length,
@@ -137,12 +139,19 @@ pub async fn create_ratelimit_rule(
     let policy = parse_request(req)?;
     let rule_id = policy.id.0.clone();
     let after_json = serde_json::to_string(&policy).ok();
+    refuse_if_file_only(&state, OverlaySection::RateLimitRules).await?;
 
     let mut svc = state.ratelimit_service.write().await;
     svc.add_policy(policy.clone())?;
     drop(svc);
 
     tracing::info!(rule_id = %rule_id, "ratelimit rule created via API");
+    let lifetime = keep_put(
+        OverlaySection::RateLimitRules,
+        &rule_id,
+        &as_file_entry(&policy),
+        claims.as_ref(),
+    );
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ratelimit,
@@ -153,10 +162,28 @@ pub async fn create_ratelimit_rule(
         after_json,
     );
 
-    Ok((
-        StatusCode::CREATED,
-        Json(RateLimitRuleResponse::from_policy(&policy)),
+    Ok(said(
+        lifetime,
+        (
+            StatusCode::CREATED,
+            Json(RateLimitRuleResponse::from_policy(&policy)),
+        ),
     ))
+}
+
+/// The rule as the configuration file carries it.
+fn as_file_entry(policy: &RateLimitPolicy) -> RateLimitRuleConfig {
+    RateLimitRuleConfig {
+        id: policy.id.0.clone(),
+        rate: policy.rate,
+        burst: policy.burst,
+        src_ip: format_cidr(policy.src_ip),
+        action: format_action(policy.action),
+        algorithm: format_algorithm(policy.algorithm),
+        enabled: policy.enabled,
+        interfaces: Vec::new(),
+        tenant_id: policy.tenant_id,
+    }
 }
 
 /// `DELETE /api/v1/ratelimit/rules/{id}` - delete a rate limit rule.
@@ -180,6 +207,7 @@ pub async fn delete_ratelimit_rule(
     claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    refuse_if_file_only(&state, OverlaySection::RateLimitRules).await?;
     // Capture before snapshot for audit trail
     let before_json = {
         let svc = state.ratelimit_service.read().await;
@@ -194,6 +222,7 @@ pub async fn delete_ratelimit_rule(
     drop(svc);
 
     tracing::info!(rule_id = %id, "ratelimit rule deleted via API");
+    let lifetime = keep_remove(OverlaySection::RateLimitRules, &id, claims.as_ref());
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ratelimit,
@@ -204,7 +233,7 @@ pub async fn delete_ratelimit_rule(
         None,
     );
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
 }
 
 // ── Request parsing ─────────────────────────────────────────────────

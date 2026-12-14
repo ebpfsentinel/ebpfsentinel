@@ -13,6 +13,7 @@ use super::attestation_handler;
 use super::audit_handler;
 use super::capture_handler;
 use super::config_handler;
+use super::config_overlay_handler;
 use super::conntrack_handler;
 use super::coverage_handler;
 use super::crypto_handler;
@@ -145,6 +146,8 @@ use super::zone_handler;
         threatintel_handler::refresh_feeds,
         // Ops
         ops_handler::reload_config,
+        config_overlay_handler::list_config_overlay,
+        config_overlay_handler::drop_config_overlay,
         config_handler::put_config_section,
         config_handler::validate_config_section,
         config_handler::get_config_section_schema,
@@ -389,6 +392,9 @@ use super::zone_handler;
         agent_handler::StopRequest,
         agent_handler::StopResponse,
         config_handler::ConfigSectionWrite,
+        config_overlay_handler::OverlayEntryResponse,
+        config_overlay_handler::OverlayListResponse,
+        config_overlay_handler::OverlayDropResponse,
         config_handler::ConfigValidity,
         ops_handler::AttachBlockEntry,
         ops_handler::EbpfStatusResponse,

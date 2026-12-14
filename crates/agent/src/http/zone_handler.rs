@@ -1,14 +1,20 @@
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Path, State};
+use axum::response::Response;
+use axum::{Extension, Json};
+use domain::auth::entity::JwtClaims;
+use domain::overlay::{OverlaySection, pair_id};
 use domain::zone::entity::{Zone, ZonePair, ZonePolicy};
 use domain::zone::error::ZoneError;
+use infrastructure::config::{ZoneEntryConfig, ZonePairConfig};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
+use super::write_lifetime::Lifetime;
 
 // ── Response DTOs ─────────────────────────────────────────────────
 
@@ -236,12 +242,14 @@ pub async fn list_zone_policies(
 )]
 pub async fn create_zone(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateZoneRequest>,
-) -> Result<(axum::http::StatusCode, Json<ZoneResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
         code: "SERVICE_NOT_AVAILABLE",
         message: "Zone service not enabled".to_string(),
     })?;
+    refuse_if_file_only(&state, OverlaySection::Zones).await?;
     let new_zone = Zone {
         id: req.name,
         interfaces: req.interfaces.unwrap_or_default(),
@@ -253,13 +261,34 @@ pub async fn create_zone(
     let mut svc = zone.write().await;
     svc.add_zone(new_zone.clone())
         .map_err(|e| map_zone_error(&e))?;
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(ZoneResponse {
-            id: new_zone.id,
-            interfaces: new_zone.interfaces,
-            default_policy: format_zone_policy(new_zone.default_policy).to_string(),
-        }),
+    drop(svc);
+    let default_policy = format_zone_policy(new_zone.default_policy).to_string();
+    // A zone with no interface is one the file refuses: it runs, and the
+    // answer says it lasts until the next reload.
+    let lifetime = if new_zone.interfaces.is_empty() {
+        Lifetime::UntilReload
+    } else {
+        keep_put(
+            OverlaySection::Zones,
+            &new_zone.id,
+            &ZoneEntryConfig {
+                id: new_zone.id.clone(),
+                interfaces: new_zone.interfaces.clone(),
+                default_policy: default_policy.clone(),
+            },
+            claims.as_ref(),
+        )
+    };
+    Ok(said(
+        lifetime,
+        (
+            axum::http::StatusCode::CREATED,
+            Json(ZoneResponse {
+                id: new_zone.id,
+                interfaces: new_zone.interfaces,
+                default_policy,
+            }),
+        ),
     ))
 }
 
@@ -280,15 +309,19 @@ pub async fn create_zone(
 )]
 pub async fn delete_zone(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
-) -> Result<axum::http::StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
         code: "SERVICE_NOT_AVAILABLE",
         message: "Zone service not enabled".to_string(),
     })?;
+    refuse_if_file_only(&state, OverlaySection::Zones).await?;
     let mut svc = zone.write().await;
     svc.remove_zone(&id).map_err(|e| map_zone_error(&e))?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    drop(svc);
+    let lifetime = keep_remove(OverlaySection::Zones, &id, claims.as_ref());
+    Ok(said(lifetime, axum::http::StatusCode::NO_CONTENT))
 }
 
 /// `POST /api/v1/zones/policies` - create an inter-zone policy.
@@ -309,12 +342,14 @@ pub async fn delete_zone(
 )]
 pub async fn create_zone_policy(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateZonePolicyRequest>,
-) -> Result<(axum::http::StatusCode, Json<ZonePolicyResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
         code: "SERVICE_NOT_AVAILABLE",
         message: "Zone service not enabled".to_string(),
     })?;
+    refuse_if_file_only(&state, OverlaySection::ZonePolicies).await?;
     let pair = ZonePair {
         from: req.source_zone,
         to: req.dest_zone,
@@ -323,9 +358,23 @@ pub async fn create_zone_policy(
     let mut svc = zone.write().await;
     svc.add_policy(pair.clone())
         .map_err(|e| map_zone_error(&e))?;
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(ZonePolicyResponse::from_pair(&pair)),
+    drop(svc);
+    let lifetime = keep_put(
+        OverlaySection::ZonePolicies,
+        &pair_id(&pair.from, &pair.to),
+        &ZonePairConfig {
+            from: pair.from.clone(),
+            to: pair.to.clone(),
+            policy: format_zone_policy(pair.policy).to_string(),
+        },
+        claims.as_ref(),
+    );
+    Ok(said(
+        lifetime,
+        (
+            axum::http::StatusCode::CREATED,
+            Json(ZonePolicyResponse::from_pair(&pair)),
+        ),
     ))
 }
 
@@ -347,8 +396,9 @@ pub async fn create_zone_policy(
 )]
 pub async fn delete_zone_policy(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<JwtClaims>>,
     Path(id): Path<String>,
-) -> Result<axum::http::StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
         code: "SERVICE_NOT_AVAILABLE",
         message: "Zone service not enabled".to_string(),
@@ -357,10 +407,17 @@ pub async fn delete_zone_policy(
         code: "INVALID_POLICY_ID",
         message: "policy id must be of the form '{from}__{to}'".to_string(),
     })?;
+    refuse_if_file_only(&state, OverlaySection::ZonePolicies).await?;
     let mut svc = zone.write().await;
     svc.remove_policy(from, to)
         .map_err(|e| map_zone_error(&e))?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    drop(svc);
+    let lifetime = keep_remove(
+        OverlaySection::ZonePolicies,
+        &pair_id(from, to),
+        claims.as_ref(),
+    );
+    Ok(said(lifetime, axum::http::StatusCode::NO_CONTENT))
 }
 
 #[cfg(test)]

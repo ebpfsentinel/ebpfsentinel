@@ -3,19 +3,22 @@ use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use domain::auth::entity::JwtClaims;
 use domain::loadbalancer::entity::{
     LbAlgorithm, LbBackend, LbForwardingMode, LbProtocol, LbService,
 };
 use domain::loadbalancer::vip::{AnnounceRole, Vip, VipAnnounceConfig};
+use domain::overlay::{OverlaySection, WHOLE_SECTION_ID};
 use domain::routing::entity::{HealthCheck, HealthCheckProto};
+use infrastructure::config::{LbBackendConfig, LbHealthCheckConfig, LbServiceCfg, VipConfig};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::error::{ApiError, ErrorBody};
 use super::middleware::auth::subject;
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
 use super::validation::{MAX_ID_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length};
 
@@ -389,6 +392,7 @@ pub async fn create_lb_service(
     claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateLbServiceRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let file_entry = service_file_entry(&req);
     let service = parse_create_request(req)?;
     let rule_id = service.id.0.clone();
     let after_json = serde_json::to_string(&service).ok();
@@ -400,11 +404,18 @@ pub async fn create_lb_service(
             code: "SERVICE_NOT_AVAILABLE",
             message: "Load balancer not enabled".to_string(),
         })?;
+    refuse_if_file_only(&state, OverlaySection::LbServices).await?;
     let mut svc = lb.write().await;
     svc.add_service(service.clone())?;
     drop(svc);
 
     tracing::info!(rule_id = %rule_id, "LB service created via API");
+    let lifetime = keep_put(
+        OverlaySection::LbServices,
+        &rule_id,
+        &file_entry,
+        claims.as_ref(),
+    );
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Loadbalancer,
@@ -415,9 +426,12 @@ pub async fn create_lb_service(
         after_json,
     );
 
-    Ok((
-        StatusCode::CREATED,
-        Json(LbServiceResponse::from_service(&service)),
+    Ok(said(
+        lifetime,
+        (
+            StatusCode::CREATED,
+            Json(LbServiceResponse::from_service(&service)),
+        ),
     ))
 }
 
@@ -450,6 +464,7 @@ pub async fn delete_lb_service(
             message: "Load balancer not enabled".to_string(),
         })?;
 
+    refuse_if_file_only(&state, OverlaySection::LbServices).await?;
     let before_json = {
         let svc = lb.read().await;
         svc.services()
@@ -463,6 +478,7 @@ pub async fn delete_lb_service(
     drop(svc);
 
     tracing::info!(rule_id = %id, "LB service deleted via API");
+    let lifetime = keep_remove(OverlaySection::LbServices, &id, claims.as_ref());
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Loadbalancer,
@@ -473,7 +489,7 @@ pub async fn delete_lb_service(
         None,
     );
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
 }
 
 // ── VIP announcer DTOs ────────────────────────────────────────────
@@ -670,10 +686,24 @@ pub async fn apply_lb_announce(
     State(state): State<Arc<AppState>>,
     claims: Option<Extension<JwtClaims>>,
     Json(req): Json<LbVipAnnounceRequest>,
-) -> Result<Json<LbVipStatusResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let cfg = parse_vip_announce_request(req)?;
     let after_role = cfg.role.as_str().to_string();
     let after_json = serde_json::to_string(&cfg).ok();
+    // The announce block as the file carries it, without the BGP block:
+    // that one stays as the file has it.
+    let file_entry = serde_json::json!({
+        "role": cfg.role.as_str(),
+        "interface": cfg.interface,
+        "vips": cfg
+            .vips
+            .iter()
+            .map(|v| VipConfig {
+                name: v.name.clone(),
+                addr: v.addr.to_string(),
+            })
+            .collect::<Vec<_>>(),
+    });
 
     let svc = state
         .vip_announcer_service
@@ -682,6 +712,7 @@ pub async fn apply_lb_announce(
             code: "SERVICE_NOT_AVAILABLE",
             message: "VIP announcer not enabled".to_string(),
         })?;
+    refuse_if_file_only(&state, OverlaySection::LbAnnounce).await?;
     let mut guard = svc.write().await;
     guard.configure(cfg).map_err(|e| ApiError::BadRequest {
         code: "VALIDATION_ERROR",
@@ -691,6 +722,12 @@ pub async fn apply_lb_announce(
     drop(guard);
 
     tracing::info!(role = %after_role, "VIP announce configuration applied via API");
+    let lifetime = keep_put(
+        OverlaySection::LbAnnounce,
+        WHOLE_SECTION_ID,
+        &file_entry,
+        claims.as_ref(),
+    );
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Loadbalancer,
@@ -701,7 +738,7 @@ pub async fn apply_lb_announce(
         after_json,
     );
 
-    Ok(Json(status))
+    Ok(said(lifetime, Json(status)))
 }
 
 /// `POST /api/v1/lb/vips/grant` - grant or release the speaker role of an
@@ -885,6 +922,39 @@ fn parse_mode(s: &str) -> Result<LbForwardingMode, ApiError> {
         _ => Err(ApiError::BadRequest {
             code: "VALIDATION_ERROR",
             message: format!("invalid mode '{s}': expected dnat or l2dsr"),
+        }),
+    }
+}
+
+/// A service as the configuration file carries it, health check included.
+fn service_file_entry(req: &CreateLbServiceRequest) -> LbServiceCfg {
+    LbServiceCfg {
+        id: req.id.clone(),
+        name: req.name.clone(),
+        protocol: req.protocol.clone(),
+        listen_addr: req.listen_addr.clone(),
+        listen_port: req.listen_port,
+        algorithm: req.algorithm.clone(),
+        mode: req.mode.clone(),
+        backends: req
+            .backends
+            .iter()
+            .map(|be| LbBackendConfig {
+                id: be.id.clone(),
+                addr: be.addr.clone(),
+                port: be.port,
+                weight: be.weight,
+                enabled: be.enabled,
+                same_segment: be.same_segment,
+            })
+            .collect(),
+        enabled: req.enabled,
+        health_check: req.health_check.as_ref().map(|hc| LbHealthCheckConfig {
+            protocol: hc.protocol.clone(),
+            interval_secs: u64::from(hc.interval_secs),
+            timeout_secs: u64::from(hc.timeout_secs),
+            unhealthy_threshold: hc.failure_threshold,
+            healthy_threshold: hc.recovery_threshold,
         }),
     }
 }

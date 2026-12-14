@@ -36,6 +36,8 @@ pub enum Lifetime {
     /// path. It ends when its time runs out.
     UntilExpiry,
     /// Written to the agent's own store: a reload and a restart both keep it.
+    /// A setting kept this way is in the configuration overlay, laid over
+    /// the configuration file until it is dropped.
     Stored,
     /// Written to the configuration file: a reload and a restart both apply
     /// it.
@@ -102,12 +104,8 @@ pub const WRITE_LIFETIMES: &[(&str, &str, Lifetime)] = &[
         "/api/v1/firewall/rules/{id}",
         Lifetime::UntilReload,
     ),
-    ("POST", "/api/v1/firewall/l7-rules", Lifetime::UntilReload),
-    (
-        "DELETE",
-        "/api/v1/firewall/l7-rules/{id}",
-        Lifetime::UntilReload,
-    ),
+    ("POST", "/api/v1/firewall/l7-rules", Lifetime::Stored),
+    ("DELETE", "/api/v1/firewall/l7-rules/{id}", Lifetime::Stored),
     ("POST", "/api/v1/learning/sessions", Lifetime::Stored),
     (
         "POST",
@@ -122,12 +120,12 @@ pub const WRITE_LIFETIMES: &[(&str, &str, Lifetime)] = &[
     // left; a removal is written there too.
     ("POST", "/api/v1/ips/blacklist", Lifetime::UntilExpiry),
     ("DELETE", "/api/v1/ips/blacklist/{ip}", Lifetime::Stored),
-    ("POST", "/api/v1/ratelimit/rules", Lifetime::UntilReload),
-    (
-        "DELETE",
-        "/api/v1/ratelimit/rules/{id}",
-        Lifetime::UntilReload,
-    ),
+    // The writes below are kept in the configuration overlay, laid over the
+    // file by every reload and every start. An agent with no storage path, or
+    // a write the file could not carry, answers `until-reload` itself; one
+    // set to `agent.api_writes: refuse` refuses them.
+    ("POST", "/api/v1/ratelimit/rules", Lifetime::Stored),
+    ("DELETE", "/api/v1/ratelimit/rules/{id}", Lifetime::Stored),
     (
         "POST",
         "/api/v1/alerts/{id}/false-positive",
@@ -136,64 +134,49 @@ pub const WRITE_LIFETIMES: &[(&str, &str, Lifetime)] = &[
     ("PATCH", "/api/v1/alerts/{id}/triage", Lifetime::Stored),
     ("POST", "/api/v1/alerts/triage", Lifetime::Stored),
     ("POST", "/api/v1/threatintel/feeds/refresh", Lifetime::None),
-    ("POST", "/api/v1/nat/nptv6", Lifetime::UntilReload),
-    ("DELETE", "/api/v1/nat/nptv6/{id}", Lifetime::UntilReload),
+    ("POST", "/api/v1/nat/nptv6", Lifetime::Stored),
+    ("DELETE", "/api/v1/nat/nptv6/{id}", Lifetime::Stored),
     // External content stays while the alias stays external.
     (
         "PUT",
         "/api/v1/aliases/{id}/content",
         Lifetime::UntilRestart,
     ),
-    ("POST", "/api/v1/ddos/policies", Lifetime::UntilReload),
-    (
-        "DELETE",
-        "/api/v1/ddos/policies/{id}",
-        Lifetime::UntilReload,
-    ),
+    ("POST", "/api/v1/ddos/policies", Lifetime::Stored),
+    ("DELETE", "/api/v1/ddos/policies/{id}", Lifetime::Stored),
     ("POST", "/api/v1/config/reload", Lifetime::None),
+    // Dropping an overlay entry is itself kept: the store no longer holds
+    // it, so a reload and a restart both run what the file says.
+    ("DELETE", "/api/v1/config/overlay", Lifetime::Stored),
     ("POST", "/api/v1/agent/stop", Lifetime::None),
     ("PUT", "/api/v1/config/{section}", Lifetime::ConfigFile),
     ("POST", "/api/v1/config/{section}/validate", Lifetime::None),
     ("POST", "/api/v1/conntrack/flush", Lifetime::None),
     ("DELETE", "/api/v1/dns/cache", Lifetime::None),
-    // A reload rereads only whether the DNS block is on, so the blocklist
-    // the API changed stays until a restart reads the file again.
-    ("POST", "/api/v1/domains/blocklist", Lifetime::UntilRestart),
+    ("POST", "/api/v1/domains/blocklist", Lifetime::Stored),
     (
         "DELETE",
         "/api/v1/domains/blocklist/{domain}",
-        Lifetime::UntilRestart,
+        Lifetime::Stored,
     ),
-    ("POST", "/api/v1/routing/gateways", Lifetime::UntilReload),
-    (
-        "DELETE",
-        "/api/v1/routing/gateways/{id}",
-        Lifetime::UntilReload,
-    ),
-    ("POST", "/api/v1/zones", Lifetime::UntilReload),
-    ("DELETE", "/api/v1/zones/{id}", Lifetime::UntilReload),
-    ("POST", "/api/v1/zones/policies", Lifetime::UntilReload),
-    (
-        "DELETE",
-        "/api/v1/zones/policies/{id}",
-        Lifetime::UntilReload,
-    ),
-    ("POST", "/api/v1/lb/services", Lifetime::UntilReload),
-    ("DELETE", "/api/v1/lb/services/{id}", Lifetime::UntilReload),
-    ("POST", "/api/v1/lb/vips", Lifetime::UntilReload),
+    ("POST", "/api/v1/routing/gateways", Lifetime::Stored),
+    ("DELETE", "/api/v1/routing/gateways/{id}", Lifetime::Stored),
+    ("POST", "/api/v1/zones", Lifetime::Stored),
+    ("DELETE", "/api/v1/zones/{id}", Lifetime::Stored),
+    ("POST", "/api/v1/zones/policies", Lifetime::Stored),
+    ("DELETE", "/api/v1/zones/policies/{id}", Lifetime::Stored),
+    ("POST", "/api/v1/lb/services", Lifetime::Stored),
+    ("DELETE", "/api/v1/lb/services/{id}", Lifetime::Stored),
+    ("POST", "/api/v1/lb/vips", Lifetime::Stored),
     // The grant also ends when its seconds run out, and a reload that
     // changes the elected role takes it back.
     ("POST", "/api/v1/lb/vips/grant", Lifetime::UntilRestart),
-    ("POST", "/api/v1/qos/pipes", Lifetime::UntilReload),
-    ("DELETE", "/api/v1/qos/pipes/{id}", Lifetime::UntilReload),
-    ("POST", "/api/v1/qos/queues", Lifetime::UntilReload),
-    ("DELETE", "/api/v1/qos/queues/{id}", Lifetime::UntilReload),
-    ("POST", "/api/v1/qos/classifiers", Lifetime::UntilReload),
-    (
-        "DELETE",
-        "/api/v1/qos/classifiers/{id}",
-        Lifetime::UntilReload,
-    ),
+    ("POST", "/api/v1/qos/pipes", Lifetime::Stored),
+    ("DELETE", "/api/v1/qos/pipes/{id}", Lifetime::Stored),
+    ("POST", "/api/v1/qos/queues", Lifetime::Stored),
+    ("DELETE", "/api/v1/qos/queues/{id}", Lifetime::Stored),
+    ("POST", "/api/v1/qos/classifiers", Lifetime::Stored),
+    ("DELETE", "/api/v1/qos/classifiers/{id}", Lifetime::Stored),
     ("POST", "/api/v1/responses/manual", Lifetime::UntilExpiry),
     ("DELETE", "/api/v1/responses/{id}", Lifetime::Stored),
     // A capture also ends at its duration.

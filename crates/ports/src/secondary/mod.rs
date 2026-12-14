@@ -8,6 +8,7 @@ pub mod auth_provider;
 pub mod bgp_daemon_port;
 pub mod bridge_network_port;
 pub mod clusterip_map_port;
+pub mod config_overlay_store;
 pub mod conntrack_kill_port;
 pub mod conntrack_map_port;
 pub mod conntrack_restore_port;

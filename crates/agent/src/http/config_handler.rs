@@ -268,6 +268,20 @@ pub async fn put_config_section(
         .map_err(Refusal::for_write)?;
 
     write_validated(&path, rendered).await?;
+    // The section was written from what the agent runs, the overlay laid
+    // over it, so the file now states those entries: an overlay entry kept
+    // would lay an older write over this one at the reload.
+    match crate::config_overlay::forget_under(&section) {
+        Ok(0) => {}
+        Ok(forgotten) => tracing::info!(
+            section = %section,
+            forgotten,
+            "configuration overlay entries now stated by the file, forgotten"
+        ),
+        Err(e) => {
+            tracing::warn!(section = %section, error = %e, "configuration overlay kept entries the file now states");
+        }
+    }
 
     tracing::info!(section = %section, "agent configuration section written");
     Ok(Json(trigger_and_confirm_reload(&state).await?))

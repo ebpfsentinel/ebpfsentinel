@@ -48,6 +48,15 @@ agent:
   # either way.
   # config_writes: refused
 
+  # What a rule created, replaced or removed through the control API in a
+  # section this file also carries becomes. `overlay` (default) keeps it in
+  # config_overlay.redb, beside the audit store, and lays it over this file at
+  # every reload and restart until it is dropped (GET and DELETE
+  # /api/v1/config/overlay, `ebpfsentinel-agent config overlay`). `refuse`
+  # answers such a write with 409, so this file stays the one source of truth:
+  # the setting for a file rendered by GitOps or by the Kubernetes operator.
+  # api_writes: overlay
+
   # What the XDP, TC and cgroup links do when the agent exits. `keep` leaves
   # them pinned on the host bpffs, enforcing the last rules written, and the
   # next start adopts them; `detach` removes them on a graceful exit. A crash

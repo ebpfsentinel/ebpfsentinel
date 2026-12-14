@@ -539,7 +539,7 @@ const REREAD: &[(&str, Reread)] = &[
         "auth",
         Reread::Only(&["jwt.public_key_path", "oidc.jwks_url"]),
     ),
-    ("agent", Reread::Only(&["config_writes"])),
+    ("agent", Reread::Only(&["config_writes", "api_writes"])),
 ];
 
 /// The parts of `now` that differ from `boot`, the configuration the agent
@@ -789,6 +789,17 @@ pub async fn apply_config_file_checked(
             return Err(format!("invalid configuration: {e}"));
         }
     };
+    // What the control API wrote is laid over the file before anything
+    // else reads it, so a rule created through the API survives the reload.
+    let overlay = match crate::config_overlay::compose_installed(&mut config) {
+        Ok(report) => report,
+        Err(e) => {
+            tracing::warn!(error = %e, "config reload rejected");
+            return Err(format!(
+                "{e}; GET /api/v1/config/overlay lists what the API wrote, DELETE drops it"
+            ));
+        }
+    };
     if let Err(e) = prepare(&mut config) {
         tracing::warn!(error = %e, "config reload rejected");
         return Err(e);
@@ -830,6 +841,13 @@ pub async fn apply_config_file_checked(
         ti_mode,
     } = match convert_config(&config) {
         Ok(converted) => converted,
+        Err(e) if overlay.differs_from_file() => {
+            tracing::warn!(error = %e, "config reload rejected");
+            return Err(format!(
+                "{e} (with the configuration overlay applied; GET /api/v1/config/overlay \
+                 lists what the API wrote, DELETE drops it)"
+            ));
+        }
         Err(e) => {
             tracing::warn!(error = %e, "config reload rejected");
             return Err(e);
@@ -1071,6 +1089,23 @@ pub async fn apply_config_file_checked(
         .await
     {
         tracing::warn!(error = %e, "routing config reload failed at application level");
+    }
+    match config.routing.domain_policies() {
+        Ok(policies) => {
+            let zones = config
+                .zones
+                .zones
+                .iter()
+                .map(|z| (z.id.clone(), z.interfaces.clone()))
+                .collect();
+            if let Err(e) = reload_service
+                .reload_routing_policies(policies, zones)
+                .await
+            {
+                tracing::warn!(error = %e, "routing policies reload failed at application level");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "routing policies not reloaded"),
     }
 
     // Phase 6f¼: Zone reload

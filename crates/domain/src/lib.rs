@@ -34,6 +34,7 @@ pub mod loadbalancer;
 pub mod nat;
 pub mod netpol;
 pub mod network_program;
+pub mod overlay;
 pub mod process;
 pub mod prog_measure;
 pub mod prog_signing;

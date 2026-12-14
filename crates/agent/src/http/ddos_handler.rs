@@ -9,11 +9,14 @@ use domain::common::entity::RuleId;
 use domain::ddos::entity::{
     DdosAttackType, DdosMitigationAction, DdosMitigationStatus, DdosPolicy,
 };
+use domain::overlay::OverlaySection;
+use infrastructure::config::DdosPolicyConfig;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use super::error::{ApiError, ErrorBody};
 use super::middleware::auth::subject;
+use super::overlay_write::{keep_put, keep_remove, refuse_if_file_only, said};
 use super::state::AppState;
 use super::validation::{MAX_ID_LENGTH, MAX_SHORT_STRING_LENGTH, validate_string_length};
 
@@ -285,6 +288,15 @@ pub async fn create_ddos_policy(
     claims: Option<Extension<JwtClaims>>,
     Json(req): Json<CreateDdosPolicyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let file_entry = DdosPolicyConfig {
+        id: req.id.clone(),
+        attack_type: req.attack_type.clone(),
+        detection_threshold_pps: req.detection_threshold_pps,
+        mitigation_action: req.mitigation_action.clone(),
+        auto_block_duration_secs: req.auto_block_duration_secs,
+        enabled: req.enabled,
+        country_thresholds: req.country_thresholds.clone(),
+    };
     let policy = parse_create_request(req)?;
     let rule_id = policy.id.0.clone();
     let after_json = serde_json::to_string(&policy).ok();
@@ -293,6 +305,7 @@ pub async fn create_ddos_policy(
         code: "SERVICE_NOT_AVAILABLE",
         message: "DDoS protection not enabled".to_string(),
     })?;
+    refuse_if_file_only(&state, OverlaySection::DdosPolicies).await?;
     {
         let _serial = state.swap_writes.lock().await;
         let mut svc = (**ddos.load()).clone();
@@ -301,6 +314,12 @@ pub async fn create_ddos_policy(
     }
 
     tracing::info!(rule_id = %rule_id, "DDoS policy created via API");
+    let lifetime = keep_put(
+        OverlaySection::DdosPolicies,
+        &rule_id,
+        &file_entry,
+        claims.as_ref(),
+    );
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ddos,
@@ -311,9 +330,12 @@ pub async fn create_ddos_policy(
         after_json,
     );
 
-    Ok((
-        StatusCode::CREATED,
-        Json(DdosPolicyResponse::from_policy(&policy)),
+    Ok(said(
+        lifetime,
+        (
+            StatusCode::CREATED,
+            Json(DdosPolicyResponse::from_policy(&policy)),
+        ),
     ))
 }
 
@@ -343,6 +365,7 @@ pub async fn delete_ddos_policy(
         message: "DDoS protection not enabled".to_string(),
     })?;
 
+    refuse_if_file_only(&state, OverlaySection::DdosPolicies).await?;
     // The before snapshot is read off the same clone the removal changes.
     let before_json = {
         let _serial = state.swap_writes.lock().await;
@@ -358,6 +381,7 @@ pub async fn delete_ddos_policy(
     };
 
     tracing::info!(rule_id = %id, "DDoS policy deleted via API");
+    let lifetime = keep_remove(OverlaySection::DdosPolicies, &id, claims.as_ref());
 
     state.audit_service.record_api_rule_change(
         domain::audit::entity::AuditComponent::Ddos,
@@ -368,7 +392,7 @@ pub async fn delete_ddos_policy(
         None,
     );
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(said(lifetime, StatusCode::NO_CONTENT))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────

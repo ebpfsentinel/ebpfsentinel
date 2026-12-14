@@ -6473,6 +6473,65 @@ pub async fn cmd_config_reload(client: &ApiClient, output: OutputFormat) -> Resu
     Ok(())
 }
 
+pub async fn cmd_config_overlay_list(
+    client: &ApiClient,
+    section: Option<&str>,
+    output: OutputFormat,
+) -> Result<()> {
+    let resp = client.list_config_overlay(section).await?;
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+
+    if !resp.stored {
+        println!("The agent has no overlay store: API writes last until the next reload.");
+    } else if resp.api_writes == "refuse" {
+        println!("api_writes is refuse: the API turns away the writes the overlay would keep.");
+    }
+    if resp.entries.is_empty() {
+        println!("The overlay holds nothing: the agent runs what the file says.");
+        return Ok(());
+    }
+    println!("{:<26} {:<32} {:<7} AUTHOR", "SECTION", "ID", "CHANGE");
+    for e in &resp.entries {
+        println!(
+            "{:<26} {:<32} {:<7} {}",
+            e.section,
+            e.id,
+            e.change,
+            e.author.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+pub async fn cmd_config_overlay_drop(
+    client: &ApiClient,
+    section: Option<&str>,
+    id: Option<&str>,
+    all: bool,
+    output: OutputFormat,
+) -> Result<()> {
+    let resp = client.drop_config_overlay(section, id, all).await?;
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+
+    for e in &resp.dropped {
+        println!("Dropped {} {} ({})", e.section, e.id, e.change);
+    }
+    println!(
+        "{} entries dropped; reload {}.",
+        resp.dropped.len(),
+        resp.reload
+    );
+    Ok(())
+}
+
 pub async fn cmd_stop(
     client: &ApiClient,
     reason: Option<&str>,
