@@ -379,13 +379,13 @@ today: one pktgen thread reached 84 kpps of 64-byte frames with the agent on
 agent. Every 64-byte cell of the grid is above anything this lane has carried
 so far. The ceiling with nothing loaded is measured with several pktgen
 threads at a paced rate before any comparison, and recorded beside the
-results; a cell above it is written "not reached" with the ceiling, never
-extrapolated.
+results; a cell above it is driven to the most the machine sends and records
+that rate beside the ceiling, never an extrapolation.
 
 The load balancer runs on the three-machine transit lane: client on the
 attacker VM (192.168.56.0/24), balancer on the agent VM, backends on the
-192.168.57.0/24 segment. That lane has one backend VM, so two backends are two
-addresses on it or a fourth guest; the result says which.
+192.168.57.0/24 segment. That lane has one backend VM, so the two backends are
+two addresses on it.
 
 ### What we expect, written before measuring
 
