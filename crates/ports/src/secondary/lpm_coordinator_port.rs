@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use domain::common::error::DomainError;
 use ebpf_common::firewall::{FirewallLpmEntryV4, FirewallLpmEntryV6};
 
@@ -38,6 +40,24 @@ pub trait LpmCoordinatorPort: Send + Sync {
         src_v4: &[FirewallLpmEntryV4],
         src_v6: &[FirewallLpmEntryV6],
     ) -> Result<(), DomainError>;
+
+    /// Add entries for `source` that the datapath stops honouring `ttl` from
+    /// now, whether or not the agent is still running to remove them.
+    ///
+    /// The caller still removes them when its own timer fires; the deadline
+    /// is what ends the block when nothing is left to fire it. Where another
+    /// source holds the same prefix for longer or for good, the longer hold
+    /// is what the datapath keeps. The default keeps them until removed, for
+    /// a coordinator whose datapath reads no clock.
+    fn insert_entries_until(
+        &self,
+        source: &str,
+        src_v4: &[FirewallLpmEntryV4],
+        src_v6: &[FirewallLpmEntryV6],
+        _ttl: Duration,
+    ) -> Result<(), DomainError> {
+        self.insert_entries(source, src_v4, src_v6)
+    }
 
     /// Remove specific entries previously inserted under `source`.
     fn remove_entries(

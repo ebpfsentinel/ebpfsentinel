@@ -230,7 +230,7 @@ impl IpsAppService {
         ttl: Duration,
     ) -> Result<(), IpsError> {
         self.engine.add_to_blacklist(ip, reason, false, ttl)?;
-        if let Err(e) = self.install_host_route(ip) {
+        if let Err(e) = self.install_host_route(ip, ttl) {
             if let Err(rollback) = self.engine.remove_from_blacklist(&ip) {
                 tracing::warn!(%ip, "IPS blacklist: refused entry could not be taken back: {rollback}");
             }
@@ -245,10 +245,13 @@ impl IpsAppService {
         Ok(())
     }
 
-    /// Install the host route that drops `ip`, when the IPS enforces and a
-    /// firewall is loaded. In alert mode, or before a firewall is attached,
-    /// there is nothing to install and nothing can be refused.
-    fn install_host_route(&self, ip: IpAddr) -> Result<(), DomainError> {
+    /// Install the host route that drops `ip` for `ttl`, when the IPS
+    /// enforces and a firewall is loaded. In alert mode, or before a firewall
+    /// is attached, there is nothing to install and nothing can be refused.
+    ///
+    /// The route carries its deadline into the kernel, so the block ends at
+    /// its time even while the agent is stopped.
+    fn install_host_route(&self, ip: IpAddr, ttl: Duration) -> Result<(), DomainError> {
         let Some(ref coordinator) = self.lpm_coordinator else {
             return Ok(());
         };
@@ -257,7 +260,7 @@ impl IpsAppService {
             return Ok(());
         }
         let (v4, v6) = Self::ip_to_lpm_entries(ip, host_prefix_len(ip), ACTION_DROP);
-        coordinator.insert_entries("ips", &v4, &v6)?;
+        coordinator.insert_entries_until("ips", &v4, &v6, ttl)?;
         tracing::info!(addr = %ip, "IPS blacklist: injected LPM entry");
         Ok(())
     }
@@ -290,7 +293,7 @@ impl IpsAppService {
         };
         let action = if answer { ACTION_REJECT } else { ACTION_DROP };
         let (v4, v6) = Self::ip_to_lpm_entries(ip, host_prefix_len(ip), action);
-        match coordinator.insert_entries("ips", &v4, &v6) {
+        match coordinator.insert_entries_until("ips", &v4, &v6, ttl) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(addr = %ip, "imported rule: failed to inject LPM entry: {e}");
@@ -455,10 +458,11 @@ impl IpsAppService {
                 continue;
             }
             match action {
-                EnforcementAction::BlacklistIp { ip, .. } => {
+                EnforcementAction::BlacklistIp { ip, ttl } => {
                     let (src_v4, src_v6) =
                         Self::ip_to_lpm_entries(*ip, host_prefix_len(*ip), ACTION_DROP);
-                    if let Err(e) = coordinator.insert_entries("ips", &src_v4, &src_v6) {
+                    if let Err(e) = coordinator.insert_entries_until("ips", &src_v4, &src_v6, *ttl)
+                    {
                         tracing::warn!(addr = %ip, "IPS blacklist: failed to inject LPM entry: {e}");
                     } else {
                         tracing::info!(addr = %ip, "IPS blacklist: injected LPM entry");
@@ -474,10 +478,13 @@ impl IpsAppService {
                     }
                 }
                 EnforcementAction::BlockSubnet {
-                    addr, prefix_len, ..
+                    addr,
+                    prefix_len,
+                    ttl,
                 } => {
                     let (src_v4, src_v6) = Self::ip_to_lpm_entries(*addr, *prefix_len, ACTION_DROP);
-                    if let Err(e) = coordinator.insert_entries("ips", &src_v4, &src_v6) {
+                    if let Err(e) = coordinator.insert_entries_until("ips", &src_v4, &src_v6, *ttl)
+                    {
                         tracing::warn!(
                             addr = %addr,
                             prefix_len,
@@ -986,6 +993,8 @@ mod tests {
         inserted: Mutex<Vec<(u32, [u8; 4])>>,
         actions: Mutex<Vec<u8>>,
         removed: Mutex<Vec<(u32, [u8; 4])>>,
+        /// The deadline each timed insert asked the datapath to keep.
+        ttls: Mutex<Vec<Duration>>,
     }
 
     impl LpmCoordinatorPort for RecordingCoordinator {
@@ -1011,6 +1020,17 @@ mod tests {
             let mut actions = self.actions.lock().expect("lock");
             actions.extend(src_v4.iter().map(|e| e.action));
             Ok(())
+        }
+
+        fn insert_entries_until(
+            &self,
+            source: &str,
+            src_v4: &[FirewallLpmEntryV4],
+            src_v6: &[FirewallLpmEntryV6],
+            ttl: Duration,
+        ) -> Result<(), DomainError> {
+            self.ttls.lock().expect("lock").push(ttl);
+            self.insert_entries(source, src_v4, src_v6)
         }
 
         fn remove_entries(
@@ -1127,6 +1147,41 @@ mod tests {
 
         let inserted = coordinator.inserted.lock().expect("lock");
         assert_eq!(*inserted, vec![(32, [203, 0, 113, 5])]);
+    }
+
+    #[test]
+    fn every_block_carries_its_deadline_into_the_datapath() {
+        let (svc, coordinator) = service_with_coordinator();
+        let manual = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21));
+        let imported = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 22));
+
+        svc.add_to_blacklist(manual, "manual".to_string(), Duration::from_secs(90))
+            .expect("blacklist accepted");
+        assert!(svc.stop_source(imported, "drop rule".to_string(), false));
+
+        let ttls = coordinator.ttls.lock().expect("lock");
+        assert_eq!(
+            *ttls,
+            vec![
+                Duration::from_secs(90),
+                svc.engine.policy().max_blacklist_duration
+            ]
+        );
+    }
+
+    #[test]
+    fn a_block_brought_back_keeps_only_what_was_left_of_it() {
+        let (mut svc, _) = service_with_coordinator();
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 23));
+        svc.add_to_blacklist(ip, "manual".to_string(), Duration::from_mins(5))
+            .expect("blacklist accepted");
+
+        let reloaded = Arc::new(RecordingCoordinator::default());
+        svc.set_lpm_coordinator(Arc::clone(&reloaded) as Arc<dyn LpmCoordinatorPort>);
+
+        let ttls = reloaded.ttls.lock().expect("lock");
+        assert_eq!(ttls.len(), 1);
+        assert!(ttls[0] <= Duration::from_mins(5) && ttls[0] > Duration::ZERO);
     }
 
     /// A datapath whose LPM tries refuse every insert, as a full map does.

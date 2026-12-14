@@ -438,17 +438,67 @@ pub struct FirewallRuleEntryV6 {
     pub tenant_id: u32,
 }
 
-/// Value stored in firewall LPM Trie maps (action only, 4 bytes).
+/// Value stored in firewall LPM Trie maps (12 bytes, 4-aligned).
 ///
 /// Used as the value type in `FW_LPM_SRC_V4`, `FW_LPM_DST_V4`,
 /// `FW_LPM_SRC_V6`, `FW_LPM_DST_V6` maps.
+///
+/// A timed block (an IPS blacklist entry, a manual response) carries its
+/// deadline, so the datapath stops honouring it at its time whether or not
+/// the agent is still running to take it out; the program deletes an entry
+/// it finds past its deadline. The prefix length is carried because a
+/// lookup answers with the value alone, and deleting needs the exact key.
+///
+/// The deadline is two 32-bit halves rather than one `u64`: a trie keyed on
+/// four bytes refuses a value aligned on eight.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LpmValue {
     /// Action: `ACTION_PASS`, `ACTION_DROP`, `ACTION_LOG`, or `ACTION_REJECT`.
     pub action: u8,
+    /// Prefix length of the key this value is stored under (0-128).
+    pub prefix_len: u8,
     /// Padding to 4 bytes.
-    pub _padding: [u8; 3],
+    pub _padding: [u8; 2],
+    /// Low half of the `bpf_ktime_get_boot_ns()` instant from which the entry
+    /// no longer applies; both halves zero ([`LPM_NO_DEADLINE`]) for an entry
+    /// that holds until removed.
+    pub expires_at_lo: u32,
+    /// High half of the same instant.
+    pub expires_at_hi: u32,
+}
+
+/// `LpmValue::expires_at_ns` of an entry that holds until it is removed.
+pub const LPM_NO_DEADLINE: u64 = 0;
+
+impl LpmValue {
+    /// A value for a key of `prefix_len` bits, honoured until
+    /// `expires_at_ns` ([`LPM_NO_DEADLINE`] for good).
+    #[inline(always)]
+    pub fn new(action: u8, prefix_len: u8, expires_at_ns: u64) -> Self {
+        Self {
+            action,
+            prefix_len,
+            _padding: [0; 2],
+            expires_at_lo: expires_at_ns as u32,
+            expires_at_hi: (expires_at_ns >> 32) as u32,
+        }
+    }
+
+    /// The boot-time instant from which the entry no longer applies, or
+    /// [`LPM_NO_DEADLINE`].
+    #[inline(always)]
+    pub fn expires_at_ns(&self) -> u64 {
+        (u64::from(self.expires_at_hi) << 32) | u64::from(self.expires_at_lo)
+    }
+
+    /// Whether the entry no longer applies at `now_ns` (boot-time
+    /// nanoseconds, the clock of `bpf_ktime_get_boot_ns()`).
+    #[inline(always)]
+    pub fn expired_at(&self, now_ns: u64) -> bool {
+        let deadline = self.expires_at_ns();
+        deadline != LPM_NO_DEADLINE && now_ns >= deadline
+    }
 }
 
 /// IPv4 CIDR rule for LPM Trie-based firewall lookup.
@@ -794,12 +844,46 @@ mod tests {
 
     #[test]
     fn test_lpm_value_size() {
-        assert_eq!(mem::size_of::<LpmValue>(), 4);
+        assert_eq!(mem::size_of::<LpmValue>(), 12);
     }
 
     #[test]
     fn test_lpm_value_alignment() {
-        assert_eq!(mem::align_of::<LpmValue>(), 1);
+        // A trie keyed on four bytes refuses a value aligned on more.
+        assert_eq!(mem::align_of::<LpmValue>(), 4);
+    }
+
+    #[test]
+    fn test_lpm_value_field_offsets() {
+        assert_eq!(mem::offset_of!(LpmValue, action), 0);
+        assert_eq!(mem::offset_of!(LpmValue, prefix_len), 1);
+        assert_eq!(mem::offset_of!(LpmValue, _padding), 2);
+        assert_eq!(mem::offset_of!(LpmValue, expires_at_lo), 4);
+        assert_eq!(mem::offset_of!(LpmValue, expires_at_hi), 8);
+    }
+
+    fn lpm_value_until(expires_at_ns: u64) -> LpmValue {
+        LpmValue::new(ACTION_DROP, 32, expires_at_ns)
+    }
+
+    #[test]
+    fn an_lpm_deadline_survives_its_two_halves() {
+        for deadline in [0, 1, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX] {
+            assert_eq!(lpm_value_until(deadline).expires_at_ns(), deadline);
+        }
+    }
+
+    #[test]
+    fn an_lpm_entry_without_a_deadline_never_expires() {
+        assert!(!lpm_value_until(LPM_NO_DEADLINE).expired_at(u64::MAX));
+    }
+
+    #[test]
+    fn an_lpm_entry_expires_at_its_deadline_and_not_before() {
+        let value = lpm_value_until(5_000);
+        assert!(!value.expired_at(4_999));
+        assert!(value.expired_at(5_000));
+        assert!(value.expired_at(5_001));
     }
 
     // ── Constants ───────────────────────────────────────────────────

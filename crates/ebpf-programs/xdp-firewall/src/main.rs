@@ -31,15 +31,16 @@ use ebpf_common::{
         FIREWALL_RULE_BANKS, FW_EMPTY_HASH_5TUPLE, FW_EMPTY_HASH_PORT, FW_EMPTY_IFACE_GROUPS,
         FW_EMPTY_LPM_V4, FW_EMPTY_LPM_V6, FW_EMPTY_SRC_LIMITS, FW_EMPTY_TENANTS, FW_EMPTY_ZONES,
         FirewallRuleEntry, FirewallRuleEntryV6, FwHashKey5Tuple, FwHashKeyPort, FwHashValue,
-        ICMP_WILDCARD, IpSetKeyV4, LpmValue, MATCH_CT_STATE, MATCH_DST_IP, MATCH_DST_PORT,
-        MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT, MATCH_SRC_SET, MATCH2_DSCP,
-        MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE, MATCH2_NEGATE_DST, MATCH2_NEGATE_SRC,
-        MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES, MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT,
-        MAX_IPSET_ENTRIES_V4, MAX_LPM_RULES, MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE,
-        PacketCtx, RULE_HIT_SLOTS, RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6,
-        SHADOW_STAT_SLOTS, SHADOW_VERDICT_ALLOW, SHADOW_VERDICT_DENY, ShadowFlowKey, ShadowMeta,
-        ShadowRuleStats, ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank,
-        generation_count, rule_state_slot,
+        ICMP_WILDCARD, IpSetKeyV4, LPM_NO_DEADLINE, LpmValue, MATCH_CT_STATE, MATCH_DST_IP,
+        MATCH_DST_PORT, MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT, MATCH_SRC_SET,
+        MATCH2_DSCP, MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE, MATCH2_NEGATE_DST,
+        MATCH2_NEGATE_SRC, MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES,
+        MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT, MAX_IPSET_ENTRIES_V4, MAX_LPM_RULES,
+        MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE, PacketCtx, RULE_HIT_SLOTS,
+        RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, SHADOW_STAT_SLOTS,
+        SHADOW_VERDICT_ALLOW, SHADOW_VERDICT_DENY, ShadowFlowKey, ShadowMeta, ShadowRuleStats,
+        ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank, generation_count,
+        rule_state_slot,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
     zone::{
@@ -1412,11 +1413,10 @@ fn process_firewall_v4(
     // Phase 1: LPM Trie lookup - O(log n) for CIDR-only rules.
     // Keys use network byte order for correct prefix matching.
     if !feature_empty(gates, FW_EMPTY_LPM_V4) {
-        let src_key = Key::new(32, src_ip.to_be_bytes());
-        if let Some(val) = FW_LPM_SRC_V4.get(&src_key) {
+        if let Some(action) = live_lpm_action(&FW_LPM_SRC_V4, src_ip.to_be_bytes()) {
             return apply_fast_path_action(
                 ctx_raw,
-                val.action,
+                action,
                 ct_state,
                 SrcCounterKey::from_v4(src_ip),
                 gates,
@@ -1424,11 +1424,10 @@ fn process_firewall_v4(
                 -1,
             );
         }
-        let dst_key = Key::new(32, dst_ip.to_be_bytes());
-        if let Some(val) = FW_LPM_DST_V4.get(&dst_key) {
+        if let Some(action) = live_lpm_action(&FW_LPM_DST_V4, dst_ip.to_be_bytes()) {
             return apply_fast_path_action(
                 ctx_raw,
-                val.action,
+                action,
                 ct_state,
                 SrcCounterKey::from_v4(src_ip),
                 gates,
@@ -2442,16 +2441,46 @@ const LPM_V6_DST_HIT: i32 = 0x100;
 #[inline(never)]
 fn lpm_lookup_v6(pkt_ctx: *const PacketCtx) -> i32 {
     let src_bytes = unsafe { (*pkt_ctx).src_bytes_v6 };
-    let src_key_v6 = Key::new(128, src_bytes);
-    if let Some(val) = FW_LPM_SRC_V6.get(&src_key_v6) {
-        return val.action as i32;
+    if let Some(action) = live_lpm_action(&FW_LPM_SRC_V6, src_bytes) {
+        return action as i32;
     }
     let dst_bytes = unsafe { (*pkt_ctx).dst_bytes_v6 };
-    let dst_key_v6 = Key::new(128, dst_bytes);
-    if let Some(val) = FW_LPM_DST_V6.get(&dst_key_v6) {
-        return val.action as i32 | LPM_V6_DST_HIT;
+    if let Some(action) = live_lpm_action(&FW_LPM_DST_V6, dst_bytes) {
+        return action as i32 | LPM_V6_DST_HIT;
     }
     -1
+}
+
+/// The action the longest prefix holding `addr` carries, an entry past its
+/// deadline left out.
+///
+/// A timed block (an IPS blacklist entry, a manual response) ends here at
+/// its time, whether or not the agent is running to take it out: the
+/// expired entry is deleted on the way, under the exact key it was stored
+/// at, and the trie is asked once more so a shorter prefix that still holds
+/// answers. A second expired entry is left for the next packet.
+#[inline(always)]
+fn live_lpm_action<A: Copy>(
+    map: &LpmTrie<A, LpmValue, { MAX_LPM_RULES as usize }>,
+    addr: A,
+) -> Option<u8> {
+    let full = (core::mem::size_of::<A>() * 8) as u32;
+    let key = Key::new(full, addr);
+    let val = map.get(&key)?;
+    if val.expires_at_ns() == LPM_NO_DEADLINE {
+        return Some(val.action);
+    }
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    if !val.expired_at(now) {
+        return Some(val.action);
+    }
+    let stored = Key::new(u32::from(val.prefix_len), addr);
+    let _ = map.remove(&stored);
+    let next = map.get(&key)?;
+    if next.expired_at(now) {
+        return None;
+    }
+    Some(next.action)
 }
 
 /// IPv6 firewall processing: linear scan of FIREWALL_RULES_V6 array.

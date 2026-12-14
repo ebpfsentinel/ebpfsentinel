@@ -76,6 +76,7 @@ helpers! {
     BPF_FUNC_clone_redirect => "bpf_clone_redirect",
     BPF_FUNC_skb_load_bytes => "bpf_skb_load_bytes",
     BPF_FUNC_skb_store_bytes => "bpf_skb_store_bytes",
+    BPF_FUNC_skb_change_tail => "bpf_skb_change_tail",
     BPF_FUNC_skb_cgroup_id => "bpf_skb_cgroup_id",
     BPF_FUNC_skb_ecn_set_ce => "bpf_skb_ecn_set_ce",
     BPF_FUNC_skb_set_tstamp => "bpf_skb_set_tstamp",
@@ -222,6 +223,7 @@ const HELPER_UNIVERSE: &[Helper] = &[
     BPF_FUNC_clone_redirect,
     BPF_FUNC_skb_load_bytes,
     BPF_FUNC_skb_store_bytes,
+    BPF_FUNC_skb_change_tail,
     BPF_FUNC_skb_cgroup_id,
     BPF_FUNC_skb_ecn_set_ce,
     BPF_FUNC_skb_set_tstamp,
@@ -318,13 +320,18 @@ pub const REQUIREMENTS: &[ObjectRequirements] = &[
         "tc-ids",
         &[
             BPF_FUNC_clone_redirect,
+            BPF_FUNC_csum_diff,
             BPF_FUNC_get_current_cgroup_id,
             BPF_FUNC_get_prandom_u32,
             BPF_FUNC_get_smp_processor_id,
             BPF_FUNC_get_socket_cookie,
             BPF_FUNC_ktime_get_boot_ns,
+            BPF_FUNC_l4_csum_replace,
+            BPF_FUNC_loop,
             BPF_FUNC_skb_cgroup_id,
+            BPF_FUNC_skb_change_tail,
             BPF_FUNC_skb_load_bytes,
+            BPF_FUNC_skb_store_bytes,
         ],
         true,
     ),
@@ -376,9 +383,11 @@ pub const REQUIREMENTS: &[ObjectRequirements] = &[
             BPF_FUNC_get_prandom_u32,
             BPF_FUNC_ktime_get_boot_ns,
             BPF_FUNC_ktime_get_ns,
+            BPF_FUNC_l3_csum_replace,
             BPF_FUNC_skb_cgroup_id,
             BPF_FUNC_skb_ecn_set_ce,
             BPF_FUNC_skb_set_tstamp,
+            BPF_FUNC_skb_store_bytes,
         ],
         false,
     ),
@@ -928,6 +937,11 @@ mod tests {
         // headers past the first buffer, which measures the frame first.
         if code.contains("frame_len(") || code.contains("pull_past_first_buffer(") {
             add(&["bpf_xdp_get_buff_len"]);
+        }
+        // `ebpf_helpers::reject`: the per-source refusal throttle reads the
+        // clock to refill its bucket.
+        if code.contains("reject_allowed(") {
+            add(&["bpf_ktime_get_boot_ns"]);
         }
 
         // `emit_packet_event!` has three arms: the bare one stamps time and
