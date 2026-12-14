@@ -120,6 +120,11 @@ jobs:
           fi
           (cd ../base && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             cargo bench -p ebpfsentinel-domain --bench "$BENCH" -- --save-baseline base)
+          # Cargo names a path crate's artifacts relative to its workspace, so
+          # the base's ebpf-common and domain sit where the head's would, built
+          # after the head was checked out: newer than its sources, they would
+          # be taken as fresh. Only these two are ours; the rest stays cached.
+          cargo clean --release -p ebpf-common -p ebpfsentinel-domain
           echo "compared=true" >> "$GITHUB_OUTPUT"
 
       - name: Measure the head
