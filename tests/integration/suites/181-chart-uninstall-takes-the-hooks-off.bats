@@ -27,6 +27,8 @@ seed_pins() {
     node touch "${LINKS}/xdp_eth9" "${LINKS}/tc_ingress_eth9" "${HELD}/process_exec"
 }
 
+# Waits for the agent to be ready: a warden still starting would make its
+# directories after the hook ran, which no uninstall of a running agent meets.
 install_release() {
     helm install "$RELEASE" "${PROJECT_ROOT}/charts/ebpfsentinel" \
         --namespace "$NAMESPACE" --create-namespace \
@@ -34,7 +36,8 @@ install_release() {
         --set "wardenImage.repository=${WARDEN_IMAGE%:*},wardenImage.tag=${WARDEN_IMAGE##*:}" \
         --set 'agent.interfaces={eth0}' \
         --set daemonset.bpfToken.pinLinksOnNode=true \
-        --set daemonset.state.ephemeral=true
+        --set daemonset.state.ephemeral=true \
+        --wait --timeout 5m
 }
 
 setup_file() {
