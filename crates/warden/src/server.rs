@@ -1069,6 +1069,7 @@ fn dispatch(cmd: &Command, host: &dyn HostOps, proc_root: &Path) -> Response {
         Command::ConntrackSettings { settings } => conntrack_settings(settings, host),
         Command::RouteAdd { route } => result_to_response(host.route_add(route)),
         Command::InstallFq { iface } => result_to_response(host.install_fq(iface)),
+        Command::PolicyRoutingApply { plan } => result_to_response(host.policy_routing_apply(plan)),
         Command::ArpAnnounce { iface, ip } => result_to_response(host.arp_announce(iface, ip)),
         Command::IcmpProbe {
             iface,
@@ -1177,8 +1178,8 @@ mod tests {
         WardenPolicy, handle_conn, handle_conn_with_timeouts, wait_for_frame,
     };
     use ebpfsentinel_warden_proto::{
-        Command, ConntrackRestore, ConntrackTuple, Family, PROTOCOL_VERSION, Response, RouteSpec,
-        read_frame, write_frame,
+        Command, ConntrackRestore, ConntrackTuple, Family, PROTOCOL_VERSION, PolicyRouting,
+        Response, RouteSpec, read_frame, write_frame,
     };
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
@@ -1213,6 +1214,9 @@ mod tests {
             Err("unused".into())
         }
         fn install_fq(&self, _iface: &str) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn policy_routing_apply(&self, _plan: &PolicyRouting) -> Result<(), String> {
             Err("unused".into())
         }
         fn arp_announce(&self, _iface: &str, _ip: &str) -> Result<(), String> {

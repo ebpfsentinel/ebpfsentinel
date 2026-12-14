@@ -339,6 +339,35 @@ pub struct RouteSpec {
     pub table: u32,
 }
 
+/// One routing rule a routing policy compiled into, as `ip rule` writes it:
+/// what it selects and the table it sends that traffic to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRuleSpec {
+    /// The rule's preference; lower is consulted first.
+    pub pref: u32,
+    /// Source prefix selected, `a.b.c.d/n`.
+    pub from: Option<String>,
+    /// Incoming interface selected.
+    pub iif: Option<String>,
+    /// Firewall mark selected.
+    pub fwmark: Option<u32>,
+    /// Type-of-service byte selected (the DSCP shifted left by two).
+    pub tos: Option<u8>,
+    /// Table the selected traffic is routed by.
+    pub table: u32,
+}
+
+/// What the routing policies make the kernel hold: their rules, and the
+/// default route of each gateway table a rule sends traffic to. As a policy
+/// file field, every rule and route the configuration can produce.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PolicyRouting {
+    pub rules: Vec<PolicyRuleSpec>,
+    pub routes: Vec<RouteSpec>,
+}
+
 /// What the warden answers a [`Command::FimRead`] on a connection that opened
 /// no watch, which is what a reconnect leaves the agent with.
 pub const FIM_NO_WATCH: &str = "no file watch is open on this connection";
@@ -1306,6 +1335,16 @@ pub enum Command {
         /// Interface whose root qdisc is replaced.
         iface: String,
     },
+    /// Make the kernel hold exactly `plan`: the rules the routing policies
+    /// wrote before are removed, then the plan's gateway routes, the rule
+    /// keeping the main table's specific routes first (while any rule is
+    /// written) and the plan's rules are written. Answered with
+    /// [`Response::Ok`]. The warden serves only rules and routes its policy
+    /// names, so an empty plan withdraws every policy.
+    PolicyRoutingApply {
+        /// What the kernel should hold.
+        plan: PolicyRouting,
+    },
 }
 
 /// Length of the nonce [`Command::TpmQuote`] carries.
@@ -1974,6 +2013,8 @@ pub enum Family {
     Tpm,
     /// `InstallFq`: the `QoS` shaper's departure-time qdisc.
     Shaping,
+    /// `PolicyRoutingApply`: the routing policies' rules and gateway tables.
+    PolicyRouting,
 }
 
 impl Family {
@@ -1996,6 +2037,7 @@ impl Family {
             Self::Extension => "extension",
             Self::Tpm => "tpm",
             Self::Shaping => "shaping",
+            Self::PolicyRouting => "policy-routing",
         }
     }
 }
@@ -2039,6 +2081,7 @@ impl Command {
             | Self::TpmEnrolment
             | Self::TpmActivateCredential { .. } => Some(Family::Tpm),
             Self::InstallFq { .. } => Some(Family::Shaping),
+            Self::PolicyRoutingApply { .. } => Some(Family::PolicyRouting),
             Self::Hello { .. }
             | Self::Delegate
             | Self::ConntrackDump
@@ -2126,6 +2169,7 @@ impl Command {
             Self::TpmEnrolment => "TpmEnrolment",
             Self::TpmActivateCredential { .. } => "TpmActivateCredential",
             Self::InstallFq { .. } => "InstallFq",
+            Self::PolicyRoutingApply { .. } => "PolicyRoutingApply",
         }
     }
 
@@ -2145,6 +2189,7 @@ impl Command {
             | Self::OpenerReadings { .. }
             | Self::ReadShareWriters { .. }
             | Self::UnpinLinks { .. }
+            | Self::PolicyRoutingApply { .. }
             | Self::Extension { .. } => MAX_FRAME_LEN,
             Self::Hello { .. }
             | Self::Delegate
@@ -2364,6 +2409,24 @@ impl Command {
             },
             Self::InstallFq {
                 iface: "eth0".into(),
+            },
+            Self::PolicyRoutingApply {
+                plan: PolicyRouting {
+                    rules: vec![PolicyRuleSpec {
+                        pref: 20_010,
+                        from: Some("10.99.0.0/24".into()),
+                        iif: None,
+                        fwmark: None,
+                        tos: None,
+                        table: 2_002,
+                    }],
+                    routes: vec![RouteSpec {
+                        dst_cidr: "0.0.0.0/0".into(),
+                        gateway: "192.0.2.1".into(),
+                        iface: "eth0".into(),
+                        table: 2_002,
+                    }],
+                },
             },
         ]
     }
@@ -2775,6 +2838,19 @@ mod tests {
             },
             Command::InstallFq {
                 iface: "enp0s2".into(),
+            },
+            Command::PolicyRoutingApply {
+                plan: super::PolicyRouting {
+                    rules: vec![super::PolicyRuleSpec {
+                        pref: 20_020,
+                        from: None,
+                        iif: Some("eth2".into()),
+                        fwmark: Some(42),
+                        tos: Some(0xb8),
+                        table: 100,
+                    }],
+                    routes: Vec::new(),
+                },
             },
         ]
     }

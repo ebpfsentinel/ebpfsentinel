@@ -1,7 +1,9 @@
 //! Routing policies written as kernel routing rules: one `ip rule` per
 //! compiled rule, in the preference range the agent owns, and a default route
-//! per gateway table.
+//! per gateway table. The rootless agent holds no `CAP_NET_ADMIN`, so the
+//! warden writes them, fenced to what the configuration compiles into.
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,6 +12,7 @@ use domain::common::error::DomainError;
 use domain::routing::policy::{
     KernelRoute, KernelRule, MAX_POLICY_PRIORITY, PolicyPlan, RULE_PREF_BASE, SPECIFIC_ROUTES_PREF,
 };
+use ebpfsentinel_warden_client::{PolicyRouting, PolicyRuleSpec, ReconnectingClient, RouteSpec};
 use ports::secondary::policy_route_port::PolicyRoutePort;
 
 /// Env var carrying the warden control-plane socket path.
@@ -46,18 +49,54 @@ fn publish(rules: usize, error: Option<String>) {
     PUBLISHED.store(true, Ordering::Release);
 }
 
-/// Writes routing policies with `ip rule` and `ip route`.
+/// The plan as the warden takes it: the rules and the gateway tables'
+/// default routes. The warden policy is derived through the same function, so
+/// a plan the agent sends and the fence it is checked against never disagree
+/// on how a rule is spelled.
+#[must_use]
+pub fn warden_plan(plan: &PolicyPlan) -> PolicyRouting {
+    PolicyRouting {
+        rules: plan
+            .rules
+            .iter()
+            .map(|r| PolicyRuleSpec {
+                pref: r.pref,
+                from: r.from.map(|p| p.to_string()),
+                iif: r.iif.clone(),
+                fwmark: r.fwmark,
+                tos: r.tos,
+                table: r.table,
+            })
+            .collect(),
+        routes: plan
+            .routes
+            .iter()
+            .map(|r| RouteSpec {
+                dst_cidr: "default".to_owned(),
+                gateway: r.gateway_ip.clone(),
+                iface: r.interface.clone(),
+                table: r.table,
+            })
+            .collect(),
+    }
+}
+
+/// Writes routing policies with `ip rule` and `ip route`, or through the
+/// warden when the agent runs rootless.
 pub struct IpPolicyRoutes {
-    /// The rootless agent holds no `CAP_NET_ADMIN` and the warden brokers no
-    /// rule, so the write is refused with the reason instead of attempted.
-    rootless: bool,
+    /// Warden control-plane client, present for the rootless agent. Held
+    /// behind a `Mutex` because the port method takes `&self`.
+    warden: Option<Mutex<ReconnectingClient>>,
 }
 
 impl IpPolicyRoutes {
     #[must_use]
     pub fn new() -> Self {
-        let rootless = std::env::var_os(WARDEN_SOCK_ENV).is_some_and(|p| !p.is_empty());
-        Self { rootless }
+        let warden = std::env::var_os(WARDEN_SOCK_ENV)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| Mutex::new(ReconnectingClient::new(p)));
+        Self { warden }
     }
 }
 
@@ -209,15 +248,19 @@ impl IpPolicyRoutes {
 
 impl PolicyRoutePort for IpPolicyRoutes {
     fn apply_policy_plan(&self, plan: &PolicyPlan) -> Result<(), DomainError> {
-        if self.rootless {
-            let reason = "routing policies are written as kernel routing rules, which the \
-                          warden does not broker: run the agent with CAP_NET_ADMIN, or leave \
-                          routing.policies empty"
-                .to_string();
-            publish(0, Some(reason.clone()));
-            return Err(DomainError::EngineError(reason));
-        }
-        match Self::write(plan) {
+        let written = match &self.warden {
+            Some(warden) => warden
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .policy_routing_apply(&warden_plan(plan))
+                .map_err(|e| {
+                    DomainError::EngineError(format!(
+                        "the warden did not write the routing policies: {e}"
+                    ))
+                }),
+            None => Self::write(plan),
+        };
+        match written {
             Ok(()) => {
                 publish(plan.rules.len(), None);
                 Ok(())
@@ -269,6 +312,48 @@ mod tests {
         assert_eq!(
             specific_routes_args().join(" "),
             "-4 rule add pref 19999 lookup main suppress_prefixlength 0"
+        );
+    }
+
+    #[test]
+    fn the_warden_is_sent_each_rule_and_gateway_route_as_compiled() {
+        let plan = PolicyPlan {
+            rules: vec![KernelRule {
+                pref: 20_005,
+                from: Some(Ipv4Prefix::parse("10.20.0.0/16").expect("prefix")),
+                iif: None,
+                fwmark: Some(16),
+                tos: None,
+                table: 2_001,
+                policy_id: "branch".into(),
+            }],
+            routes: vec![KernelRoute {
+                table: 2_001,
+                gateway_ip: "198.51.100.1".into(),
+                interface: "eth2".into(),
+            }],
+            withdrawn: Vec::new(),
+        };
+        let sent = warden_plan(&plan);
+        assert_eq!(
+            sent.rules,
+            vec![PolicyRuleSpec {
+                pref: 20_005,
+                from: Some("10.20.0.0/16".into()),
+                iif: None,
+                fwmark: Some(16),
+                tos: None,
+                table: 2_001,
+            }]
+        );
+        assert_eq!(
+            sent.routes,
+            vec![RouteSpec {
+                dst_cidr: "default".into(),
+                gateway: "198.51.100.1".into(),
+                iface: "eth2".into(),
+                table: 2_001,
+            }]
         );
     }
 

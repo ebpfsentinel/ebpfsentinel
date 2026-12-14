@@ -15,6 +15,7 @@ use domain::loadbalancer::vip::AnnounceRole;
 use ebpfsentinel_warden::policy::{
     AnnounceFence, ProbeFence, RouteFence, RuntimeFence, TpmFence, WardenPolicy,
 };
+use ebpfsentinel_warden_client::PolicyRouting;
 use infrastructure::config::AgentConfig;
 
 /// The policy `config` needs.
@@ -75,7 +76,49 @@ pub fn derive(config: &AgentConfig) -> WardenPolicy {
         } else {
             Vec::new()
         },
+        policy_routing: policy_routing(config),
     }
+}
+
+/// Every rule and gateway route the configured routing policies can compile
+/// into. Each policy and gateway is taken enabled and healthy: a gateway
+/// going down only withdraws rules, and a policy or gateway switched on
+/// through the API is still one the configuration names, so whatever the
+/// agent writes later is a subset. A policy added through the API names
+/// rules no fence holds, and is refused until the warden restarts.
+fn policy_routing(config: &AgentConfig) -> PolicyRouting {
+    use domain::routing::entity::GatewayState;
+    if !config.routing.enabled {
+        return PolicyRouting::default();
+    }
+    let Ok(mut policies) = config.routing.domain_policies() else {
+        return PolicyRouting::default();
+    };
+    for policy in &mut policies {
+        policy.enabled = true;
+    }
+    let states: Vec<GatewayState> = config
+        .routing
+        .gateways
+        .iter()
+        .map(|g| {
+            let mut gateway = g.to_domain();
+            gateway.enabled = true;
+            GatewayState::new(gateway)
+        })
+        .collect();
+    let gateways: Vec<&GatewayState> = states.iter().collect();
+    let zones = |id: &str| -> Vec<String> {
+        config
+            .zones
+            .zones
+            .iter()
+            .find(|z| z.id == id)
+            .map_or_else(Vec::new, |z| z.interfaces.clone())
+    };
+    adapters::net::warden_plan(&domain::routing::policy::compile(
+        &policies, &gateways, &zones,
+    ))
 }
 
 /// Every configured WAN gateway, enabled or not: a gateway switched on
@@ -218,6 +261,7 @@ mod tests {
             Family::Extension,
             Family::Tpm,
             Family::Shaping,
+            Family::PolicyRouting,
         ] {
             assert!(!policy.families().contains(&family), "{family}");
         }
@@ -361,6 +405,33 @@ mod tests {
         ));
         write(&policy, Some(&path)).expect("write");
         assert_eq!(WardenPolicy::load(&path).expect("load"), policy);
+    }
+
+    #[test]
+    fn routing_policies_fence_every_rule_and_gateway_table_they_compile_into() {
+        let yaml = "routing:\n  enabled: true\n  gateways:\n    - id: 1\n      name: a\n      interface: wan1\n      gateway_ip: 192.0.2.1\n      enabled: false\n  policies:\n    - id: branch\n      priority: 10\n      match:\n        source: 10.20.0.0/16\n      gateway: 1\n      enabled: false\n    - id: voice\n      priority: 20\n      match:\n        zone: lan\n        dscp: 46\n      table: 300\nzones:\n  enabled: true\n  zones:\n    - id: lan\n      interfaces: [eth2, eth3]\n";
+        let policy = derive(&config(yaml));
+        let fence = &policy.policy_routing;
+        // A disabled policy over a disabled gateway is still fenced: either
+        // may be switched on through the API.
+        assert_eq!(fence.rules.len(), 3, "{fence:?}");
+        assert_eq!(fence.rules[0].pref, 20_010);
+        assert_eq!(fence.rules[0].from.as_deref(), Some("10.20.0.0/16"));
+        assert_eq!(fence.rules[0].table, 2_001);
+        assert_eq!(fence.rules[1].iif.as_deref(), Some("eth2"));
+        assert_eq!(fence.rules[2].iif.as_deref(), Some("eth3"));
+        assert_eq!(fence.rules[2].tos, Some(46 << 2));
+        assert_eq!(fence.rules[2].table, 300);
+        assert_eq!(fence.routes.len(), 1);
+        assert_eq!(fence.routes[0].gateway, "192.0.2.1");
+        assert_eq!(fence.routes[0].table, 2_001);
+        assert!(policy.families().contains(&Family::PolicyRouting));
+        let off = derive(&config(&yaml.replacen(
+            "enabled: true",
+            "enabled: false",
+            1,
+        )));
+        assert!(off.policy_routing.rules.is_empty());
     }
 
     #[test]

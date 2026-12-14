@@ -15,10 +15,17 @@
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-use ebpfsentinel_warden_proto::{ConntrackRestore, ConntrackTuple, RouteSpec};
+use domain::routing::policy::{
+    GATEWAY_TABLE_BASE, Ipv4Prefix, MAX_POLICY_PRIORITY, RULE_PREF_BASE, SPECIFIC_ROUTES_PREF,
+};
+use ebpfsentinel_warden_proto::{
+    ConntrackRestore, ConntrackTuple, PolicyRouting, PolicyRuleSpec, RouteSpec,
+};
 
 use crate::ctnetlink;
-use crate::netlink::{self, Message, NLM_F_ACK, NLM_F_CREATE, NLM_F_REPLACE, NLM_F_REQUEST};
+use crate::netlink::{
+    self, Message, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+};
 
 // ── interface name / ifindex / MAC ────────────────────────────────────────
 
@@ -280,6 +287,235 @@ pub fn replace_default_route(route_spec: &RouteSpec) -> Result<(), String> {
     })
 }
 
+// ── routing policies ──────────────────────────────────────────────────────
+
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const RTM_GETRULE: u16 = 34;
+const FRA_SRC: u16 = 2;
+const FRA_IIFNAME: u16 = 3;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+const FRA_TABLE: u16 = 15;
+/// `FR_ACT_TO_TBL`: the selected traffic is routed by the rule's table.
+const FR_ACT_TO_TBL: u8 = 1;
+/// Size of `struct fib_rule_hdr`.
+const FIB_RULE_HDR_LEN: usize = 12;
+/// Tables the kernel reserves: unspec, default, main, local.
+const RESERVED_TABLES: [u32; 4] = [0, 253, RT_TABLE_MAIN, 255];
+
+/// The preferences the routing policies own: the rule keeping the main
+/// table's specific routes first, then one per policy priority. What sits
+/// there is removed before a plan is written, and nothing is written
+/// anywhere else.
+fn owned_pref(pref: u32) -> bool {
+    (SPECIFIC_ROUTES_PREF..=RULE_PREF_BASE + MAX_POLICY_PRIORITY).contains(&pref)
+}
+
+/// Hold a plan to what a routing policy compiles into, whatever the policy
+/// file says: rules at the policies' preferences routing by a table that is
+/// not the kernel's own, and default routes in the gateways' tables.
+///
+/// # Errors
+///
+/// Names the first rule or route outside that shape.
+pub fn admit_policy_routing(plan: &PolicyRouting) -> Result<(), String> {
+    for rule in &plan.rules {
+        if !owned_pref(rule.pref) || rule.pref == SPECIFIC_ROUTES_PREF {
+            return Err(format!(
+                "rule preference {} is outside the routing policies' {RULE_PREF_BASE}-{}",
+                rule.pref,
+                RULE_PREF_BASE + MAX_POLICY_PRIORITY
+            ));
+        }
+        if RESERVED_TABLES.contains(&rule.table) {
+            return Err(format!(
+                "rule table {} is reserved by the kernel",
+                rule.table
+            ));
+        }
+        if rule.from.is_none() && rule.iif.is_none() && rule.fwmark.is_none() && rule.tos.is_none()
+        {
+            return Err(format!(
+                "the rule at preference {} selects every packet",
+                rule.pref
+            ));
+        }
+    }
+    let gateway_tables = GATEWAY_TABLE_BASE..=GATEWAY_TABLE_BASE + u32::from(u8::MAX);
+    for route in &plan.routes {
+        let (_, prefix) = parse_route_dst(&route.dst_cidr)
+            .ok_or_else(|| format!("invalid route destination '{}'", route.dst_cidr))?;
+        if prefix != 0 {
+            return Err(format!(
+                "route destination '{}' is not a gateway table's default route",
+                route.dst_cidr
+            ));
+        }
+        if !gateway_tables.contains(&route.table) {
+            return Err(format!(
+                "route table {} is not a gateway's table",
+                route.table
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A `struct fib_rule_hdr` for IPv4: source prefix length, type of service,
+/// table (past 255 named by attribute only) and action.
+fn rule_header(src_len: u8, tos: u8, table: u32, action: u8) -> [u8; FIB_RULE_HDR_LEN] {
+    let family = u8::try_from(libc::AF_INET).unwrap_or(2);
+    let mut hdr = [0u8; FIB_RULE_HDR_LEN];
+    hdr[0] = family;
+    hdr[2] = src_len;
+    hdr[3] = tos;
+    hdr[4] = u8::try_from(table).unwrap_or(0);
+    hdr[7] = action;
+    hdr
+}
+
+/// The request adding `rule`.
+fn rule_message(rule: &PolicyRuleSpec) -> Result<Vec<u8>, String> {
+    let from = rule
+        .from
+        .as_deref()
+        .map(Ipv4Prefix::parse)
+        .transpose()
+        .map_err(|e| format!("rule source: {e}"))?;
+    let hdr = rule_header(
+        from.map_or(0, |p| p.len),
+        rule.tos.unwrap_or(0),
+        rule.table,
+        FR_ACT_TO_TBL,
+    );
+    let mut msg = Message::new(
+        RTM_NEWRULE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        &hdr,
+    );
+    msg.attr(FRA_PRIORITY, &rule.pref.to_ne_bytes());
+    if let Some(from) = from {
+        msg.attr(FRA_SRC, &from.addr.octets());
+    }
+    if let Some(iif) = &rule.iif {
+        name_to_cbuf(iif)?;
+        let mut name = iif.as_bytes().to_vec();
+        name.push(0);
+        msg.attr(FRA_IIFNAME, &name);
+    }
+    if let Some(mark) = rule.fwmark {
+        msg.attr(FRA_FWMARK, &mark.to_ne_bytes());
+    }
+    msg.attr(FRA_TABLE, &rule.table.to_ne_bytes());
+    Ok(msg.finish())
+}
+
+/// The request adding the rule that consults the main table with its
+/// default route ignored, ahead of every policy: a connected subnet or a
+/// more specific route still wins over a policy.
+fn specific_routes_message() -> Vec<u8> {
+    let hdr = rule_header(0, 0, RT_TABLE_MAIN, FR_ACT_TO_TBL);
+    let mut msg = Message::new(
+        RTM_NEWRULE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        &hdr,
+    );
+    msg.attr(FRA_PRIORITY, &SPECIFIC_ROUTES_PREF.to_ne_bytes())
+        .attr(FRA_SUPPRESS_PREFIXLEN, &0u32.to_ne_bytes())
+        .attr(FRA_TABLE, &RT_TABLE_MAIN.to_ne_bytes());
+    msg.finish()
+}
+
+/// The request removing one IPv4 rule at `pref`: the kernel matches only
+/// what the request names.
+fn rule_delete_message(pref: u32) -> Vec<u8> {
+    let mut msg = Message::new(
+        RTM_DELRULE,
+        NLM_F_REQUEST | NLM_F_ACK,
+        &rule_header(0, 0, 0, 0),
+    );
+    msg.attr(FRA_PRIORITY, &pref.to_ne_bytes());
+    msg.finish()
+}
+
+/// The preference of each dumped rule the routing policies own, once per
+/// rule.
+fn owned_prefs(dump: &[Vec<u8>]) -> Vec<u32> {
+    dump.iter()
+        .filter_map(|body| {
+            let attrs = body.get(FIB_RULE_HDR_LEN..)?;
+            let pref = netlink::attribute(attrs, FRA_PRIORITY)?;
+            Some(u32::from_ne_bytes(pref.get(..4)?.try_into().ok()?))
+        })
+        .filter(|p| owned_pref(*p))
+        .collect()
+}
+
+/// Make the kernel hold exactly `plan`, over rtnetlink, once
+/// [`admit_policy_routing`] holds: the rules at the policies' preferences
+/// are removed, then the gateway routes, the specific-routes rule (while
+/// any rule is written) and the rules are written.
+///
+/// # Errors
+///
+/// The plan is outside the shape a policy compiles into, an interface is
+/// unknown, or the kernel refused a request.
+pub fn apply_policy_routing(plan: &PolicyRouting) -> Result<(), String> {
+    admit_policy_routing(plan)?;
+    let mut routes = Vec::with_capacity(plan.routes.len());
+    for route in &plan.routes {
+        name_to_cbuf(&route.iface)?;
+        routes.push(route_message(route, resolve_ifindex(&route.iface)?)?);
+    }
+    let mut rules = Vec::with_capacity(plan.rules.len());
+    for rule in &plan.rules {
+        rules.push(rule_message(rule)?);
+    }
+    let sock = netlink::Socket::open(libc::NETLINK_ROUTE)
+        .map_err(|e| format!("open the route netlink socket: {e}"))?;
+    let dump = sock
+        .exchange(
+            &Message::new(
+                RTM_GETRULE,
+                NLM_F_REQUEST | NLM_F_DUMP,
+                &rule_header(0, 0, 0, 0),
+            )
+            .finish(),
+        )
+        .map_err(|e| format!("list the routing rules: {e}"))?;
+    for pref in owned_prefs(&dump) {
+        match sock.exchange(&rule_delete_message(pref)) {
+            Ok(_) => {}
+            // Removed since the dump, by whoever else manages rules.
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(format!("remove the rule at preference {pref}: {e}")),
+        }
+    }
+    for (request, route) in routes.iter().zip(&plan.routes) {
+        sock.exchange(request).map_err(|e| {
+            format!(
+                "replace the default route of table {} via {} dev {}: {e}",
+                route.table, route.gateway, route.iface
+            )
+        })?;
+    }
+    if !plan.rules.is_empty() {
+        sock.exchange(&specific_routes_message())
+            .map_err(|e| format!("add the rule keeping the main table's specific routes: {e}"))?;
+    }
+    for (request, rule) in rules.iter().zip(&plan.rules) {
+        sock.exchange(request).map_err(|e| {
+            format!(
+                "add the rule at preference {} to table {}: {e}",
+                rule.pref, rule.table
+            )
+        })?;
+    }
+    Ok(())
+}
+
 // ── QoS departure-time qdisc ──────────────────────────────────────────────
 
 const RTM_NEWQDISC: u16 = 36;
@@ -473,6 +709,157 @@ mod tests {
         fq_message, install_fq, name_to_cbuf, netlink, route_message,
     };
     use ebpfsentinel_warden_proto::RouteSpec;
+
+    fn policy_rule() -> super::PolicyRuleSpec {
+        super::PolicyRuleSpec {
+            pref: 20_010,
+            from: Some("10.99.0.0/24".into()),
+            iif: Some("eth2".into()),
+            fwmark: Some(42),
+            tos: Some(0xb8),
+            table: 2_002,
+        }
+    }
+
+    fn gateway_route(table: u32, dst: &str) -> RouteSpec {
+        RouteSpec {
+            dst_cidr: dst.into(),
+            gateway: "192.168.56.20".into(),
+            iface: "eth1".into(),
+            table,
+        }
+    }
+
+    #[test]
+    fn a_policy_rule_names_what_it_selects_and_its_table() {
+        let msg = super::rule_message(&policy_rule()).unwrap();
+        assert_eq!(
+            u16::from_ne_bytes(msg[4..6].try_into().unwrap()),
+            super::RTM_NEWRULE
+        );
+        let hdr = &msg[netlink::NLMSG_HDRLEN..netlink::NLMSG_HDRLEN + super::FIB_RULE_HDR_LEN];
+        assert_eq!(hdr[0], 2); // AF_INET
+        assert_eq!(hdr[2], 24); // source prefix length
+        assert_eq!(hdr[3], 0xb8); // type of service
+        assert_eq!(hdr[4], 0); // table past 255 named by attribute only
+        assert_eq!(hdr[7], super::FR_ACT_TO_TBL);
+        let attrs = &msg[netlink::NLMSG_HDRLEN + super::FIB_RULE_HDR_LEN..];
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_PRIORITY),
+            Some(&20_010u32.to_ne_bytes()[..])
+        );
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_SRC),
+            Some(&[10, 99, 0, 0][..])
+        );
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_IIFNAME),
+            Some(&b"eth2\0"[..])
+        );
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_FWMARK),
+            Some(&42u32.to_ne_bytes()[..])
+        );
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_TABLE),
+            Some(&2_002u32.to_ne_bytes()[..])
+        );
+    }
+
+    #[test]
+    fn the_specific_routes_rule_reads_main_without_its_default_route() {
+        let msg = super::specific_routes_message();
+        let attrs = &msg[netlink::NLMSG_HDRLEN + super::FIB_RULE_HDR_LEN..];
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_PRIORITY),
+            Some(&super::SPECIFIC_ROUTES_PREF.to_ne_bytes()[..])
+        );
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_SUPPRESS_PREFIXLEN),
+            Some(&0u32.to_ne_bytes()[..])
+        );
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_TABLE),
+            Some(&RT_TABLE_MAIN.to_ne_bytes()[..])
+        );
+    }
+
+    #[test]
+    fn only_the_policies_preferences_are_cleared() {
+        let dumped = |pref: u32| {
+            let mut body = vec![0u8; super::FIB_RULE_HDR_LEN];
+            body.extend_from_slice(&8u16.to_ne_bytes());
+            body.extend_from_slice(&super::FRA_PRIORITY.to_ne_bytes());
+            body.extend_from_slice(&pref.to_ne_bytes());
+            body
+        };
+        let dump = vec![
+            dumped(0),
+            dumped(19_999),
+            dumped(20_010),
+            dumped(20_010),
+            dumped(32_766),
+        ];
+        assert_eq!(super::owned_prefs(&dump), vec![19_999, 20_010, 20_010]);
+        let delete = super::rule_delete_message(20_010);
+        let attrs = &delete[netlink::NLMSG_HDRLEN + super::FIB_RULE_HDR_LEN..];
+        assert_eq!(
+            netlink::attribute(attrs, super::FRA_PRIORITY),
+            Some(&20_010u32.to_ne_bytes()[..])
+        );
+        assert_eq!(
+            attrs.len(),
+            8,
+            "the delete names the preference and nothing else"
+        );
+    }
+
+    #[test]
+    fn a_plan_outside_what_a_policy_compiles_into_is_refused() {
+        use super::{PolicyRouting, admit_policy_routing};
+        let good = PolicyRouting {
+            rules: vec![policy_rule()],
+            routes: vec![gateway_route(2_002, "0.0.0.0/0")],
+        };
+        assert_eq!(admit_policy_routing(&good), Ok(()));
+        for rule in [
+            super::PolicyRuleSpec {
+                pref: 100,
+                ..policy_rule()
+            },
+            super::PolicyRuleSpec {
+                pref: 19_999,
+                ..policy_rule()
+            },
+            super::PolicyRuleSpec {
+                table: 254,
+                ..policy_rule()
+            },
+            super::PolicyRuleSpec {
+                from: None,
+                iif: None,
+                fwmark: None,
+                tos: None,
+                ..policy_rule()
+            },
+        ] {
+            let plan = PolicyRouting {
+                rules: vec![rule],
+                routes: Vec::new(),
+            };
+            assert!(admit_policy_routing(&plan).is_err(), "{plan:?}");
+        }
+        for route in [
+            gateway_route(254, "0.0.0.0/0"),
+            gateway_route(2_002, "10.0.0.0/8"),
+        ] {
+            let plan = PolicyRouting {
+                rules: Vec::new(),
+                routes: vec![route],
+            };
+            assert!(admit_policy_routing(&plan).is_err(), "{plan:?}");
+        }
+    }
 
     #[test]
     fn the_fq_request_replaces_the_root_qdisc_and_names_only_fq() {

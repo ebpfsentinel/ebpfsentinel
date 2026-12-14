@@ -21,7 +21,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 pub use ebpfsentinel_warden_proto::Family;
-use ebpfsentinel_warden_proto::{Command, RootRuntime, RouteSpec, TPM_NONCE_LEN};
+use ebpfsentinel_warden_proto::{Command, PolicyRouting, RootRuntime, RouteSpec, TPM_NONCE_LEN};
 use serde::{Deserialize, Serialize};
 
 /// The default route a Multi-WAN agent may install: through `gateway` on
@@ -122,6 +122,10 @@ pub struct WardenPolicy {
     /// The interfaces the `QoS` shaper may put `fq` at the root of; none
     /// turns shaping's qdisc install off.
     pub fq_interfaces: Vec<String>,
+    /// Every rule and gateway route the routing policies the configuration
+    /// names can compile into; an agent writes a subset of them as gateways
+    /// fail and recover. No rule turns policy routing off.
+    pub policy_routing: PolicyRouting,
 }
 
 /// Why a command was not served.
@@ -188,6 +192,7 @@ impl WardenPolicy {
         push(!self.extensions.is_empty(), Family::Extension);
         push(self.tpm.is_some(), Family::Tpm);
         push(!self.fq_interfaces.is_empty(), Family::Shaping);
+        push(!self.policy_routing.rules.is_empty(), Family::PolicyRouting);
         on
     }
 
@@ -308,6 +313,7 @@ impl WardenPolicy {
             Command::TpmMeasure { .. }
             | Command::TpmEnrolment
             | Command::TpmActivateCredential { .. } => on(self.tpm.is_some(), family),
+            Command::PolicyRoutingApply { plan } => self.check_policy_routing(plan, family),
             Command::InstallFq { iface } => {
                 if self.fq_interfaces.is_empty() {
                     return Err(Refusal::off(family));
@@ -348,6 +354,33 @@ impl WardenPolicy {
                 ),
             ))
         }
+    }
+
+    fn check_policy_routing(&self, plan: &PolicyRouting, family: Family) -> Result<(), Refusal> {
+        let fence = &self.policy_routing;
+        if fence.rules.is_empty() {
+            return Err(Refusal::off(family));
+        }
+        if let Some(rule) = plan.rules.iter().find(|r| !fence.rules.contains(r)) {
+            return Err(Refusal::fence(
+                family,
+                format!(
+                    "the rule at preference {} to table {} is not one the configured routing \
+                     policies compile into",
+                    rule.pref, rule.table
+                ),
+            ));
+        }
+        if let Some(route) = plan.routes.iter().find(|r| !fence.routes.contains(r)) {
+            return Err(Refusal::fence(
+                family,
+                format!(
+                    "the route via {} on {} in table {} is not a configured policy gateway",
+                    route.gateway, route.iface, route.table
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn check_probe(&self, iface: &str, target: &str, family: Family) -> Result<(), Refusal> {
@@ -408,7 +441,7 @@ fn fenced(cond: bool, family: Family, reason: &str) -> Result<(), Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ebpfsentinel_warden_proto::{ConntrackRestore, ConntrackTuple};
+    use ebpfsentinel_warden_proto::{ConntrackRestore, ConntrackTuple, PolicyRuleSpec};
 
     fn route(iface: &str, gateway: &str) -> Command {
         Command::RouteAdd {
@@ -481,6 +514,30 @@ mod tests {
                 device: "/dev/tpmrm0".into(),
             }),
             fq_interfaces: vec!["eth0".into()],
+            policy_routing: PolicyRouting {
+                rules: vec![policy_rule(20_010)],
+                routes: vec![policy_route()],
+            },
+        }
+    }
+
+    fn policy_rule(pref: u32) -> PolicyRuleSpec {
+        PolicyRuleSpec {
+            pref,
+            from: Some("10.99.0.0/24".into()),
+            iif: None,
+            fwmark: None,
+            tos: None,
+            table: 2_002,
+        }
+    }
+
+    fn policy_route() -> RouteSpec {
+        RouteSpec {
+            dst_cidr: "0.0.0.0/0".into(),
+            gateway: "192.0.2.1".into(),
+            iface: "wan1".into(),
+            table: 2_002,
         }
     }
 
@@ -562,6 +619,12 @@ mod tests {
             },
             Command::InstallFq {
                 iface: "eth0".into(),
+            },
+            Command::PolicyRoutingApply {
+                plan: PolicyRouting {
+                    rules: vec![policy_rule(20_010)],
+                    routes: vec![policy_route()],
+                },
             },
         ]
     }
@@ -678,6 +741,27 @@ mod tests {
                 },
                 Family::Shaping,
             ),
+            (
+                Command::PolicyRoutingApply {
+                    plan: PolicyRouting {
+                        rules: vec![policy_rule(20_011)],
+                        routes: Vec::new(),
+                    },
+                },
+                Family::PolicyRouting,
+            ),
+            (
+                Command::PolicyRoutingApply {
+                    plan: PolicyRouting {
+                        rules: Vec::new(),
+                        routes: vec![RouteSpec {
+                            table: 254,
+                            ..policy_route()
+                        }],
+                    },
+                },
+                Family::PolicyRouting,
+            ),
         ];
         for (cmd, family) in outside {
             let refusal = policy.check(&cmd).expect_err("outside the fence");
@@ -787,7 +871,7 @@ mod tests {
 
     #[test]
     fn the_full_policy_names_every_family() {
-        assert_eq!(full().families().len(), 15);
+        assert_eq!(full().families().len(), 16);
         assert!(WardenPolicy::default().families().is_empty());
     }
 }

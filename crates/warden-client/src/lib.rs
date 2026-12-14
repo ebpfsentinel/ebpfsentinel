@@ -36,8 +36,9 @@ pub use ebpfsentinel_warden_proto::{
     GoExecutable, GoExecutableScan, HeldBpfObjects, HiddenProcessReading, ListedPort, MappedFile,
     MappingScan, NamespaceIdReading, NamespacePortReading, NetworkProgram, OPENER_READINGS_MAX,
     OpenIntent, OpenerReading, PacketSocket, PidObservation, PodmanRecord, PodmanStoreRead,
-    ProcessFactsReading, ProcessMappings, ProcessStamp, ROOTED_CHUNK_MAX, RootRuntime, RootedFile,
-    RootedRead, RouteSpec, TaskIdentity, hidden_processes_call_timeout,
+    PolicyRouting, PolicyRuleSpec, ProcessFactsReading, ProcessMappings, ProcessStamp,
+    ROOTED_CHUNK_MAX, RootRuntime, RootedFile, RootedRead, RouteSpec, TaskIdentity,
+    hidden_processes_call_timeout,
 };
 pub use ebpfsentinel_warden_proto::{
     EkTemplate, ImaPage, LoadOutcome, TPM_NONCE_LEN, TpmEnrolmentReply, TpmEvent, TpmQuoteReply,
@@ -690,6 +691,12 @@ impl WardenClient {
         self.expect_ok(&Command::RouteAdd { route }, "RouteAdd")
     }
 
+    /// Make the kernel hold the routing policies' `plan`, replacing the rules
+    /// and gateway routes written before.
+    pub fn policy_routing_apply(&mut self, plan: PolicyRouting) -> io::Result<()> {
+        self.expect_ok(&Command::PolicyRoutingApply { plan }, "PolicyRoutingApply")
+    }
+
     /// Replace the root qdisc of `iface` with `fq`, for the `QoS` shaper.
     pub fn install_fq(&mut self, iface: &str) -> io::Result<()> {
         self.expect_ok(
@@ -1256,6 +1263,12 @@ impl ReconnectingClient {
     /// Replace the main table's default route.
     pub fn route_add(&mut self, route: &RouteSpec) -> io::Result<()> {
         self.with_retry(|c| c.route_add(route.clone()))
+    }
+
+    /// Write the routing policies' `plan`. Writing it twice leaves the kernel
+    /// as one write would.
+    pub fn policy_routing_apply(&mut self, plan: &PolicyRouting) -> io::Result<()> {
+        self.with_retry(|c| c.policy_routing_apply(plan.clone()))
     }
 
     /// Put `fq` at the root of `iface`. Replacing it twice leaves the

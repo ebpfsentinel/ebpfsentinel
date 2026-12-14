@@ -17,7 +17,9 @@
 use std::fs;
 use std::io;
 
-use ebpfsentinel_warden_proto::{ConntrackRestore, ConntrackSysctl, ConntrackTuple, RouteSpec};
+use ebpfsentinel_warden_proto::{
+    ConntrackRestore, ConntrackSysctl, ConntrackTuple, PolicyRouting, RouteSpec,
+};
 
 use crate::net_ops;
 
@@ -44,6 +46,8 @@ pub trait HostOps: Send + Sync {
     /// Replace the root qdisc of `iface` with `fq`, which honours the
     /// departure time the `QoS` shaper sets.
     fn install_fq(&self, iface: &str) -> Result<(), String>;
+    /// Replace the routing policies' rules and gateway routes with `plan`.
+    fn policy_routing_apply(&self, plan: &PolicyRouting) -> Result<(), String>;
     /// Broadcast a gratuitous ARP for `ip` on `iface` (VIP takeover).
     fn arp_announce(&self, iface: &str, ip: &str) -> Result<(), String>;
     /// Send one ICMP echo to `target` out of `iface` and wait for its reply
@@ -104,6 +108,9 @@ impl HostOps for LocalHostOps {
     }
     fn install_fq(&self, iface: &str) -> Result<(), String> {
         net_ops::install_fq(iface)
+    }
+    fn policy_routing_apply(&self, plan: &PolicyRouting) -> Result<(), String> {
+        net_ops::apply_policy_routing(plan)
     }
     fn arp_announce(&self, iface: &str, ip: &str) -> Result<(), String> {
         net_ops::arp_announce(iface, ip)

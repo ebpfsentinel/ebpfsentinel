@@ -17,5 +17,5 @@ pub mod served_peer;
 pub use default_route::IpDefaultRoute;
 pub use gratuitous_arp::RawSocketGratuitousArp;
 pub use iface_mac::IoctlIfaceMacResolver;
-pub use policy_routes::IpPolicyRoutes;
+pub use policy_routes::{IpPolicyRoutes, warden_plan};
 pub use served_peer::{ProcServedPeer, ProcShareWriters};
