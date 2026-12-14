@@ -10,4 +10,6 @@ pub enum RoutingError {
     NoHealthyGateway,
     #[error("gateway table full (max {max} gateways)")]
     Full { max: usize },
+    #[error("routing policy '{id}': {reason}")]
+    InvalidPolicy { id: String, reason: String },
 }

@@ -1708,6 +1708,28 @@ pub struct RouteResponse {
     pub gateway_ip: String,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct RoutePolicyResponse {
+    pub id: String,
+    pub priority: u32,
+    pub source: Option<String>,
+    pub zone: Option<String>,
+    pub fwmark: Option<u32>,
+    pub dscp: Option<u8>,
+    pub gateway_id: Option<String>,
+    pub table: Option<u32>,
+    pub enabled: bool,
+    pub state: String,
+    pub rules: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct RoutePoliciesResponse {
+    pub policies: Vec<RoutePolicyResponse>,
+    pub written: bool,
+    pub error: Option<String>,
+}
+
 // ── IDS ──────────────────────────────────────
 
 #[derive(Deserialize, Serialize)]
@@ -4818,6 +4840,15 @@ impl ApiClient {
     pub async fn list_routes(&self) -> anyhow::Result<Vec<RouteResponse>> {
         let resp = self
             .request(reqwest::Method::GET, "/api/v1/routing/routes")
+            .send()
+            .await
+            .map_err(|e| connection_error(&self.base_url, &e))?;
+        handle_response(resp).await
+    }
+
+    pub async fn list_route_policies(&self) -> anyhow::Result<RoutePoliciesResponse> {
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/routing/policies")
             .send()
             .await
             .map_err(|e| connection_error(&self.base_url, &e))?;

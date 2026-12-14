@@ -219,6 +219,7 @@ use super::zone_handler;
         routing_handler::create_gateway,
         routing_handler::delete_gateway,
         routing_handler::list_routes,
+        routing_handler::list_route_policies,
         // Load Balancer
         lb_handler::lb_status,
         lb_handler::list_lb_services,
@@ -502,6 +503,8 @@ use super::zone_handler;
         routing_handler::GatewayResponse,
         routing_handler::CreateGatewayRequest,
         routing_handler::RouteResponse,
+        routing_handler::RoutePolicyResponse,
+        routing_handler::RoutePoliciesResponse,
         // Load Balancer
         lb_handler::LbStatusResponse,
         lb_handler::LbServiceResponse,

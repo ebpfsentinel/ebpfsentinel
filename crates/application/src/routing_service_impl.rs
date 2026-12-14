@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use domain::routing::entity::{Gateway, GatewayId, GatewayState, GatewayStatus};
 use domain::routing::error::RoutingError;
+use domain::routing::policy::{self, PolicyPlan, RoutePolicy};
 use ports::secondary::default_route_port::DefaultRoutePort;
 use ports::secondary::metrics_port::MetricsPort;
+use ports::secondary::policy_route_port::PolicyRoutePort;
 
 /// Application-level gateway monitoring and multi-WAN routing service.
 ///
@@ -21,6 +23,18 @@ pub struct RoutingAppService {
     /// costs nothing and a failed install is retried on the next probe.
     routed_via: Option<GatewayId>,
     enabled: bool,
+    /// Routing policies, applied on top of the elected default route.
+    policies: Vec<RoutePolicy>,
+    /// Writes the rules and gateway tables the policies compile into.
+    policy_port: Option<Arc<dyn PolicyRoutePort>>,
+    /// Interfaces of each zone, so a policy matching a zone becomes one rule
+    /// per incoming interface.
+    zone_interfaces: HashMap<String, Vec<String>>,
+    /// Plan the kernel was last made to hold, so an unchanged plan costs
+    /// nothing and a failed write is retried on the next probe.
+    applied_plan: Option<PolicyPlan>,
+    /// Why the last plan could not be written, until one is.
+    policy_error: Option<String>,
 }
 
 impl Default for RoutingAppService {
@@ -37,6 +51,11 @@ impl RoutingAppService {
             route: None,
             routed_via: None,
             enabled: false,
+            policies: Vec::new(),
+            policy_port: None,
+            zone_interfaces: HashMap::new(),
+            applied_plan: None,
+            policy_error: None,
         }
     }
 
@@ -50,7 +69,105 @@ impl RoutingAppService {
         self.route = Some(route);
         // A port arriving after the gateways were loaded still has to program
         // the current election, otherwise nothing moves until the first probe.
+        self.reconcile();
+    }
+
+    /// Bring the default route and the policy rules in line with the current
+    /// gateway health.
+    fn reconcile(&mut self) {
         self.apply_selected_route();
+        self.apply_policies();
+    }
+
+    /// Write the plan the policies compile into, when it changed.
+    ///
+    /// A disabled service and an empty policy list hold no rule: a plan that
+    /// was written before is replaced by the empty plan, which removes it.
+    fn apply_policies(&mut self) {
+        let Some(port) = self.policy_port.clone() else {
+            return;
+        };
+        let plan = if self.enabled {
+            self.policy_plan()
+        } else {
+            PolicyPlan::default()
+        };
+        if self.applied_plan.as_ref() == Some(&plan) {
+            return;
+        }
+        if self.applied_plan.is_none() && plan == PolicyPlan::default() {
+            // Nothing written yet and nothing to write.
+            return;
+        }
+        match port.apply_policy_plan(&plan) {
+            Ok(()) => {
+                tracing::info!(
+                    rules = plan.rules.len(),
+                    gateway_tables = plan.routes.len(),
+                    withdrawn = plan.withdrawn.len(),
+                    "routing policies written"
+                );
+                self.applied_plan = Some(plan);
+                self.policy_error = None;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not write the routing policies, retrying on the next probe");
+                self.policy_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Set the port that writes the policy rules and gateway tables.
+    pub fn set_policy_route_port(&mut self, port: Arc<dyn PolicyRoutePort>) {
+        self.policy_port = Some(port);
+        self.apply_policies();
+    }
+
+    /// Set the interfaces each zone holds.
+    pub fn set_zone_interfaces(&mut self, zones: HashMap<String, Vec<String>>) {
+        self.zone_interfaces = zones;
+        self.apply_policies();
+    }
+
+    /// Replace the routing policies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError::InvalidPolicy`] when a policy names a gateway
+    /// or zone that does not exist or selects nothing; the previous policies
+    /// stay in force.
+    pub fn reload_policies(&mut self, policies: Vec<RoutePolicy>) -> Result<(), RoutingError> {
+        let ids: Vec<GatewayId> = self.gateways.keys().copied().collect();
+        let zones = &self.zone_interfaces;
+        policy::validate_policies(&policies, &ids, &|zone| zones.contains_key(zone))?;
+        self.policies = policies;
+        tracing::info!(count = self.policies.len(), "routing policies reloaded");
+        self.apply_policies();
+        Ok(())
+    }
+
+    /// The routing policies, in configuration order.
+    pub fn list_policies(&self) -> &[RoutePolicy] {
+        &self.policies
+    }
+
+    /// What the policies compile into at the gateways' current health.
+    pub fn policy_plan(&self) -> PolicyPlan {
+        let gateways: Vec<&GatewayState> = self.gateways.values().collect();
+        let zones = &self.zone_interfaces;
+        policy::compile(&self.policies, &gateways, &|zone| {
+            zones.get(zone).cloned().unwrap_or_default()
+        })
+    }
+
+    /// Plan the kernel was last made to hold, if one was written.
+    pub fn applied_policy_plan(&self) -> Option<&PolicyPlan> {
+        self.applied_plan.as_ref()
+    }
+
+    /// Why the last policy write failed, until one succeeds.
+    pub fn policy_error(&self) -> Option<&str> {
+        self.policy_error.as_deref()
     }
 
     /// Install the currently elected gateway as the host default route.
@@ -97,7 +214,7 @@ impl RoutingAppService {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         tracing::info!(enabled, "routing service toggled");
-        self.apply_selected_route();
+        self.reconcile();
     }
 
     /// Reload gateways from configuration.
@@ -124,7 +241,7 @@ impl RoutingAppService {
             m.set_routing_gateways_total(count as u64);
         }
         tracing::info!(count, "routing gateways reloaded");
-        self.apply_selected_route();
+        self.reconcile();
         Ok(())
     }
 
@@ -142,7 +259,7 @@ impl RoutingAppService {
             m.set_routing_gateways_total(self.gateways.len() as u64);
         }
         tracing::info!(id, count = self.gateways.len(), "routing gateway added");
-        self.apply_selected_route();
+        self.reconcile();
         Ok(id)
     }
 
@@ -159,7 +276,7 @@ impl RoutingAppService {
             // The programmed next hop is gone: force a fresh install.
             self.routed_via = None;
         }
-        self.apply_selected_route();
+        self.reconcile();
         Ok(())
     }
 
@@ -183,7 +300,7 @@ impl RoutingAppService {
             tracing::info!(gateway = %state.gateway.name, "gateway recovered");
         }
         tracing::debug!(gateway = %state.gateway.name, status = ?state.status, "probe success");
-        self.apply_selected_route();
+        self.reconcile();
         Ok(())
     }
 
@@ -208,7 +325,7 @@ impl RoutingAppService {
             tracing::warn!(gateway = %state.gateway.name, "gateway went down, failover triggered");
         }
         tracing::debug!(gateway = %state.gateway.name, status = ?state.status, "probe failure");
-        self.apply_selected_route();
+        self.reconcile();
         Ok(())
     }
 
@@ -486,5 +603,88 @@ mod tests {
         svc.remove_gateway(id).unwrap();
         assert_eq!(svc.gateway_count(), 0);
         assert!(svc.remove_gateway(id).is_err());
+    }
+
+    /// Records every plan written.
+    #[derive(Default)]
+    struct RecordingPolicies {
+        plans: Mutex<Vec<PolicyPlan>>,
+    }
+
+    impl PolicyRoutePort for RecordingPolicies {
+        fn apply_policy_plan(&self, plan: &PolicyPlan) -> Result<(), DomainError> {
+            self.plans.lock().unwrap().push(plan.clone());
+            Ok(())
+        }
+    }
+
+    fn source_policy(id: &str, prefix: &str, gateway: u8) -> RoutePolicy {
+        use domain::routing::policy::{Ipv4Prefix, RouteAction, RouteMatch};
+        RoutePolicy {
+            id: id.into(),
+            priority: 10,
+            selector: RouteMatch {
+                source: Some(Ipv4Prefix::parse(prefix).unwrap()),
+                ..RouteMatch::default()
+            },
+            action: RouteAction::Gateway(gateway),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn a_policy_naming_an_unknown_gateway_is_refused_and_the_old_ones_stay() {
+        let mut svc = RoutingAppService::new();
+        svc.reload_gateways(vec![make_gateway(1, 10)]).unwrap();
+        svc.reload_policies(vec![source_policy("a", "10.1.0.0/16", 1)])
+            .unwrap();
+        assert!(
+            svc.reload_policies(vec![source_policy("b", "10.2.0.0/16", 7)])
+                .is_err()
+        );
+        assert_eq!(svc.list_policies()[0].id, "a");
+    }
+
+    #[test]
+    fn a_gateway_going_down_rewrites_the_plan_without_its_policies() {
+        let port = Arc::new(RecordingPolicies::default());
+        let mut svc = RoutingAppService::new();
+        svc.set_enabled(true);
+        let mut gw = make_gateway(2, 20);
+        gw.health_check = Some(domain::routing::entity::HealthCheck {
+            failure_threshold: 1,
+            ..domain::routing::entity::HealthCheck::default()
+        });
+        svc.reload_gateways(vec![make_gateway(1, 10), gw]).unwrap();
+        svc.set_policy_route_port(Arc::clone(&port) as Arc<dyn PolicyRoutePort>);
+        svc.reload_policies(vec![source_policy("branch", "10.2.0.0/16", 2)])
+            .unwrap();
+        assert_eq!(port.plans.lock().unwrap().last().unwrap().rules.len(), 1);
+
+        svc.record_probe_failure(2).unwrap();
+        let last = port.plans.lock().unwrap().last().unwrap().clone();
+        assert!(last.rules.is_empty());
+        assert_eq!(last.withdrawn, vec!["branch".to_string()]);
+
+        // A probe that changes nothing writes nothing.
+        let before = port.plans.lock().unwrap().len();
+        svc.record_probe_success(1).unwrap();
+        assert_eq!(port.plans.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn disabling_routing_removes_the_rules_it_wrote() {
+        let port = Arc::new(RecordingPolicies::default());
+        let mut svc = RoutingAppService::new();
+        svc.set_enabled(true);
+        svc.reload_gateways(vec![make_gateway(1, 10)]).unwrap();
+        svc.set_policy_route_port(Arc::clone(&port) as Arc<dyn PolicyRoutePort>);
+        svc.reload_policies(vec![source_policy("a", "10.1.0.0/16", 1)])
+            .unwrap();
+        svc.set_enabled(false);
+        assert_eq!(
+            port.plans.lock().unwrap().last().unwrap(),
+            &PolicyPlan::default()
+        );
     }
 }

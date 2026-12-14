@@ -513,6 +513,9 @@ first_alert_id() {
     cli "$AGENT_BIN" routing routes
     ok
     reads 'type == "array"'
+    cli "$AGENT_BIN" routing policies
+    ok
+    reads '(.policies | type == "array") and (.policies | length == 0)'
     cli "$AGENT_BIN" routing delete-gateway "$id"
     ok
     cli "$AGENT_BIN" routing gateways

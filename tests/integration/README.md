@@ -229,7 +229,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `tc-ids` | 12, 25, perf/04, 39, 66, 67, 172 | 2vm | 6.18 | datapath | Intrusion detection (TC); ringbuf overrun behaviour at >1 Mpps in perf/04; slow-attack signatures in 39; what the agent decided to drop against what the kernel confirmed it tore down in 66, driven from both sides of the tc hook so the confirmation is not read as a copy of the drop count; an L7 deny the first segment shows reset before the server reads it in 172, read from the server's own log, with a request split over two segments left to the agent and refused after it |
 | `tc-nat-egress` | 21, 50, perf/06, 67, 77 | 2vm | 6.18 | datapath | SNAT (TC egress); NPTv6 (RFC 6296) checksum-neutral prefix swap config + CLI/REST surface asserted in 50 (wire-level swap gated on IPv6 routability); SNAT/masquerade datapath throughput overhead measured in perf/06; with fou unloaded it loads with the FOU call switched off, translation still runs and the FOU rule is named on kernel-features in 77 |
 | `tc-nat-ingress` | 21, 50, perf/06, 67 | 2vm | 6.18 | datapath | DNAT (TC ingress); NPTv6 reverse-prefix translation surface asserted via REST + CLI in 50; DNAT datapath throughput overhead measured in perf/06 |
-| `tc-qos` | 28, 67, perf/09 | 2vm | 6.18 | datapath | Traffic shaping (TC egress); reports through QOS_METRICS counters only, asserted in 28 to move under a saturated pipe while firewall alerts still arrive; the departure time it writes per cgroup, served by sch_fq, measured in perf/09 against a BPF qdisc serving it and against a BPF qdisc shaping by itself |
+| `tc-qos` | 28, 67, 178, perf/09 | 2vm | 6.18 | datapath | Traffic shaping (TC egress); reports through QOS_METRICS counters only, asserted in 28 to move under a saturated pipe while firewall alerts still arrive; the departure time it writes per cgroup, served by sch_fq, measured in perf/09 against a BPF qdisc serving it and against a BPF qdisc shaping by itself; an egress pipe in shape mode paces a TCP transfer to within 5% of its rate through the fq the agent installs, retransmitting less than the same pipe policing, and the classifier's DSCP is read on the wire, in 178 |
 | `tc-scrub` | 23, 40, 46, 67 | 3vm | 6.18 | datapath | Packet normalization; TCP timestamp strip and IPv6 hop-limit floor counted on real traffic in 23; spoofed-source amplification drop in 40; byte-level pcap assertions (TTL floor, MSS clamp, DF clear, IP-ID rand) in 46; the bytes of the timestamp strip, hop-limit floor, ECN strip, TOS normalise and TCP flag scrub are asserted by BPF_PROG_TEST_RUN in crates/adapters/tests/ebpf_prog_test_run.rs |
 | `tc-threatintel` | 17, 33, 67 | 2vm | 6.18 | datapath | OSINT feed IOC matching (TC) |
 | `tracepoint-drop-reason` | 90 | none | 6.18 | datapath | Counts the packets the kernel frees undelivered, under the skb_drop_reason it gives; 90 sends datagrams to a closed port and reads them back as NO_SOCKET on the interface they arrived on |
@@ -336,21 +336,21 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `netpol` | 159, ebpfsentinel-operator/coexistence/04 | k8s | 6.18 | nightly | Kubernetes NetworkPolicy compiled for the pods of one node. 159 installs the OSS chart alone on a minikube node whose bridge CNI enforces no policy, with no operator and no custom resource: in enforce a policy admitting nothing into a pod refuses a connect and ingress_refused rises, lifted the path reopens, and in observe the same policy lets the connect through while ingress_would_refuse rises and ingress_refused stays. The operator's coexistence suite 04-networkpolicy-enforce.bats applies it beside Calico and Cilium on kind |
 | `network_program` | 88 | none | 6.18 | datapath | Programs other than the agent's on the node's network path; 88 attaches an XDP program from outside the agent and reads it back as foreign, detaches the agent's own link without the guard and reads the alert, and puts another program in its place and reads that it replaced the agent's |
 | `process` | 67, 70, 93 | none | 6.18 | datapath | The process table: a pid from exec to exit with its chain of ancestors; read through REST in 67, the chain decides workload rules in 70, the reverse shell, fileless and server-descendant detections and their process kill in 93 |
-| `qos` | 16, 28 | 2vm | 6.18 | pr | Traffic shaping policies |
+| `qos` | 16, 28, 178 | 2vm | 6.18 | pr | Traffic shaping policies; shape mode against police mode on one pipe, fq installed by the agent and a classifier's DSCP mark, in 178 |
 | `ransom` | 81, 82, 83, 84, 96, 101, 104, 108 | none | 6.18 | nightly | Mass encryption recognised by signals that agree: the shadow verdict in 81, the stop in 82, the write refusal with the BPF LSM in 83 and through fanotify in 84, and in 96 a partial encryption raised on the header while the sampled entropy stays flat, and one past the sampled window that nothing reads; a share encrypted by a client on another address in 101 and from a second machine in 108, the writer named by its address through smbd rather than smbd named as the run; and in 104 the encryption call counter, including a self-made rewrite reaching the verdict on a snapshot destroyed just before it |
 | `ratelimit` | 04, 14, 38 | 2vm | 6.18 | pr | Token bucket + variants; exhaustion under flood in 38 |
 | `raw_socket` | 88 | none | 6.18 | datapath | Packet sockets open on the node and the classic BPF filter behind them; 88 opens an AF_PACKET socket, with and without a classic filter, and reads its holder, its filter length and the alert |
 | `response` | 48 | 2vm | 6.18 | datapath | In-memory ResponseEngine create/list/revoke + TTL auto-expire asserted in 48; auto_response → IpsService → firewall-map mirroring exercised separately by the auto-response pipeline (not in 48) |
-| `routing` | 32, 53, 165 | 3vm | 6.18 | datapath | Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53. On the 3-VM lane, 165 takes the primary uplink down under a running ping: the primary is reported down, the failover counter moves, the default route and the ping's packets move to the backup link, and both come back when the link does |
+| `routing` | 32, 53, 165, 179 | 3vm | 6.18 | datapath | Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53. On the 3-VM lane, 165 takes the primary uplink down under a running ping: the primary is reported down, the failover counter moves, the default route and the ping's packets move to the backup link, and both come back when the link does. 179 splits traffic by policy between two real uplinks: by source and by zone, the policies API and the kernel's rules read back, the main table's specific routes kept first, and the policies withdrawn while their gateway fails its health check |
 | `share_writes` | 85 | none | 6.18 | datapath | A host writing to file shares it never wrote to, read off its own flows, including the sealed SMB 3 case |
 | `tcp_health` | 71 | none | 6.18 | datapath | TCP health per edge as named counters, fed by tracepoint-tcp-health; 71 reads the no_listener resets and both ends of a connection |
 | `telemetry` | 106 | none | n/a | datapath | Anonymous heartbeat of version and eBPF load state. The destination is a build-time constant, so the lane's build carries a loopback one and suite 106 receives the beat on a sink beside the agent: three fields and nothing else, the identifier kept across a restart, silence under EBPFSENTINEL_TELEMETRY_DISABLE |
-| `threatintel` | 16, 17, 33 | 2vm | 6.18 | pr | OSINT feeds + IOC + STIX |
+| `threatintel` | 16, 17, 33, 173 | 2vm | 6.18 | pr | OSINT feeds + IOC + STIX |
 | `trace` | 87 | none | 6.18 | datapath | One crafted packet run through the loaded programs, each stage's verdict; 87 traces a five-tuple a deny rule names and reads the stage that stopped it, and one it does not name |
 | `workload` | 67, 70, 92, 95, 149 | none | 6.18 | datapath | The workload block naming the process, cgroup and container behind a flow; 70 asserts rules decided on its ancestry, 92 on its executable, unit and cgroup, 95 the processes allowed to resolve and the resolvers every process may use, 149 the label a cgroup directory carries |
 | `zone` | 31 | 2vm | 6.18 | datapath | Zone-based policy |
 
-#### Capabilities above the floor (23)
+#### Capabilities above the floor (25)
 
 | Feature | Suites | Topology | Kernel | Profile | Notes |
 |---|---|---|---|---|---|
@@ -369,7 +369,9 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `network_executables` | 91, 132 | none | 6.18 | datapath | Needs the BPF LSM active at boot, which the agent VM's boot line sets; 132 has an enforcing list refuse to start where bpf is masked out of the module list, naming the lsm= parameter, an observing one start, and an enforcing one refuse to start with no BPF token rather than serve an API enforcing nothing |
 | `process_signal` | 82 | none | 6.18 | datapath | A run encrypting files stopped by the signal |
 | `process_tracing` | 70 | none | 6.18 | datapath | The process and its lineage behind a flow |
+| `qos_departure_time` | 178 | 2vm | 6.18 | nightly | 178 reads the capability active once the agent put fq at the root of the interface, then a paced transfer within 5% of the pipe's rate |
 | `quarantine` | ebpfsentinel-enterprise/26 | none | 6.18 | manual | Nothing in this agent arms a quarantine, which only the enterprise automated response calls, so the suite lives beside that response: ebpfsentinel-enterprise/tests/integration/suites/26-enterprise-quarantine.bats reads the workload's connections refused for the window, reaching the network again once it closes, and the release audited |
+| `routing_policies` | 179 | 3vm | 6.18 | nightly | 179 reads the capability active once the rules are written, then the rules in the kernel and the traffic they move between two uplinks |
 | `self_protection` | 88 | none | 6.18 | datapath | 88 reads the guard as protected and has a detach of the agent's XDP link refused where the BPF LSM runs, and reads it unprotected with the detach succeeding where bpf is masked out of the module list |
 | `tamper_protection` | ebpfsentinel-enterprise/62 | none | 6.18 | manual | A signal, a trace or an unpin aimed at the agent refused unless a signed stop opened the window. Armed only by the enterprise layer: 62 asserts the refusal and the signed stop. Needs the BPF LSM active at boot (lsm=bpf) |
 | `tcp_send_timestamps` | 152 | none | 6.18 | datapath | 152 reads the capability active, writes over connections to a listener in the test namespace and reads the time to scheduled, sent and acked back per edge, then turns send_latency off and reads the round trip still sampled with no write timed |
@@ -378,11 +380,12 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `write_refusal` | 83, 84, 100 | none | 6.18 | datapath | At the LSM hook in 83 and through the fanotify permission group in 84; in 100 the ordinary workloads writing under a counted directory at the shipped threshold, and a package upgrade by the expected writer under a held one, refuse nothing |
 | `xdp_pull_data` | 86, 153 | none | 6.18 | datapath | 153 reads it active, attaches the firewall in driver mode on a 9000-byte veth and has a jumbo datagram dropped on a refused port and delivered whole elsewhere; a veth keeps the headers in the first buffer, so the pull itself is not made to fire |
 
-#### API operations (158)
+#### API operations (161)
 
 | Operation | Suites |
 |---|---|
 | `DELETE /api/v1/captures/{id}` | 49 |
+| `DELETE /api/v1/config/overlay` | 177 |
 | `DELETE /api/v1/ddos/policies/{id}` | 15 |
 | `DELETE /api/v1/dns/cache` | 04, 19 |
 | `DELETE /api/v1/domains/blocklist/{domain}` | 04 |
@@ -411,6 +414,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/audit/rules/{id}/history` | 04, 164 |
 | `GET /api/v1/captures` | 142, 49 |
 | `GET /api/v1/config` | 16, 23, 25 |
+| `GET /api/v1/config/overlay` | 177 |
 | `GET /api/v1/config/{section}/schema` | 16 |
 | `GET /api/v1/conntrack/connections` | 107, 161, 18 |
 | `GET /api/v1/conntrack/events` | 18 |
@@ -434,7 +438,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/ebpf/guests` | 73, 74, 75 |
 | `GET /api/v1/ebpf/hidden-ports` | 79 |
 | `GET /api/v1/ebpf/hidden-processes` | 79 |
-| `GET /api/v1/ebpf/kernel-features` | 100, 149, 150, 152, 153, 154, 170, 27, 62, 77, 82, 83, 84, 86, 88, 95, 99 |
+| `GET /api/v1/ebpf/kernel-features` | 100, 149, 150, 152, 153, 154, 170, 178, 179, 27, 62, 77, 82, 83, 84, 86, 88, 95, 99 |
 | `GET /api/v1/ebpf/raw-sockets` | 88 |
 | `GET /api/v1/ebpf/status` | 06, 16, 162, 62, 68, 77 |
 | `GET /api/v1/ebpf/uprobes` | 27, 60 |
@@ -482,9 +486,10 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/qos/queues` | 28 |
 | `GET /api/v1/qos/shaping` | 103 |
 | `GET /api/v1/qos/status` | 28 |
-| `GET /api/v1/ratelimit/rules` | 04, 14, 48, 55 |
+| `GET /api/v1/ratelimit/rules` | 04, 14, 177, 48, 55 |
 | `GET /api/v1/responses` | 48 |
 | `GET /api/v1/routing/gateways` | 16, 165, 32, 53 |
+| `GET /api/v1/routing/policies` | 179 |
 | `GET /api/v1/routing/routes` | 32 |
 | `GET /api/v1/routing/status` | 16, 32, 53 |
 | `GET /api/v1/services/graph` | 90 |
@@ -505,7 +510,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `GET /api/v1/zones/status` | 31 |
 | `GET /healthz` | 01, 02, 07, 08, 11, 132, 43, 52, 55, 56, 58, 68, 99 |
 | `GET /metrics` | 02, 07, 10, 105, 19, 22, 38, 40, 52, 64, 66, 67 |
-| `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 170, 171, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
+| `GET /readyz` | 01, 02, 06, 07, 106, 13, 130, 132, 140, 141, 151, 152, 166, 170, 171, 177, 23, 37, 41, 56, 60, 61, 77, 78, 81, 83, 84, 86, 87, 88, 90, 91, 93 |
 | `PATCH /api/v1/alerts/{id}/triage` | 25 |
 | `PATCH /api/v1/ips/rules/{id}` | 13 |
 | `POST /api/v1/agent/stop` | 167 |
@@ -531,7 +536,7 @@ _Generated from `coverage-matrix.yaml`. Run `scripts/audit-coverage.sh --render`
 | `POST /api/v1/qos/classifiers` | 28 |
 | `POST /api/v1/qos/pipes` | 28 |
 | `POST /api/v1/qos/queues` | 28 |
-| `POST /api/v1/ratelimit/rules` | 04, 14 |
+| `POST /api/v1/ratelimit/rules` | 04, 14, 177 |
 | `POST /api/v1/responses/manual` | 164, 48, 55 |
 | `POST /api/v1/routing/gateways` | 32, 53 |
 | `POST /api/v1/threatintel/feeds/refresh` | 33 |

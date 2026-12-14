@@ -109,14 +109,17 @@ pub use package_inventory::PackageInventoryConfig;
 pub use process_table::{ProcessDetectionConfig, ProcessTableConfig};
 pub use profile::{AgentProfile, POD_REFUSED_SECTIONS, PodSelectorConfig};
 pub use qos::{
-    QosCgroupShapingConfig, QosClassifierConfig, QosPipeConfig, QosQueueConfig, QosSectionConfig,
+    QosCgroupShapingConfig, QosClassifierConfig, QosMatchConfig, QosPipeConfig, QosQueueConfig,
+    QosSectionConfig,
 };
 pub use ratelimit::{RateLimitRuleConfig, RateLimitSectionConfig};
 pub use response::{
     DEFAULT_MAX_RESPONSE_TTL_SECS, KillProcessConfig, MAX_KILL_WINDOW_MS,
     MAX_RESPONSE_TTL_CEILING_SECS, MAX_SIGNAL_NUMBER, ResponseConfig,
 };
-pub use routing::{GatewayConfig, HealthCheckConfig, RoutingConfig};
+pub use routing::{
+    GatewayConfig, HealthCheckConfig, RouteMatchConfig, RoutePolicyConfig, RoutingConfig,
+};
 pub use share_writes::ShareWritesConfig;
 pub use tcp_health::{ResetScanConfig, TcpHealthConfig};
 pub use telemetry::{DISABLE_ENV as TELEMETRY_DISABLE_ENV, TelemetryConfig};
@@ -754,8 +757,15 @@ impl AgentConfig {
             });
         }
 
-        // Validate multi-WAN gateways
+        // Validate multi-WAN gateways and the policies routed through them
         self.routing.validate()?;
+        check_limit(
+            "routing.policies",
+            self.routing.policies.len(),
+            domain::routing::policy::MAX_ROUTE_POLICIES,
+        )?;
+        let zone_ids: Vec<&str> = self.zones.zones.iter().map(|z| z.id.as_str()).collect();
+        self.routing.validate_policies(&zone_ids)?;
 
         // Validate the conntrack block, the per-source guard included
         self.conntrack_settings()

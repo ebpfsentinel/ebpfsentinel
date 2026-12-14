@@ -633,6 +633,7 @@ pub(super) async fn run_oss(mut cli: Cli) -> Result<Option<Cli>> {
                     commands::cmd_routing_delete_gateway(&client, &id).await
                 }
                 RoutingCommand::Routes => commands::cmd_routing_routes(&client, output).await,
+                RoutingCommand::Policies => commands::cmd_routing_policies(&client, output).await,
             }
         }
 

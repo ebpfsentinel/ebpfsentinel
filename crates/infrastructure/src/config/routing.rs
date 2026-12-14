@@ -13,6 +13,11 @@ pub struct RoutingConfig {
     pub enabled: bool,
     #[serde(default)]
     pub gateways: Vec<GatewayConfig>,
+    /// Routing policies: traffic selected by source, zone, mark or DSCP
+    /// leaves through a named gateway or a named table instead of the elected
+    /// default route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<RoutePolicyConfig>,
 }
 
 impl RoutingConfig {
@@ -106,6 +111,142 @@ impl RoutingConfig {
             }
         }
         Ok(())
+    }
+
+    /// Check the routing policies against the gateways and the zones they
+    /// name. A policy is refused at load rather than skipped at run time: a
+    /// missing rule moves traffic out of the wrong link without a word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Validation`] naming the policy.
+    pub fn validate_policies(&self, zone_ids: &[&str]) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let policies = self.domain_policies()?;
+        let ids: Vec<u8> = self.gateways.iter().map(|g| g.id).collect();
+        domain::routing::policy::validate_policies(&policies, &ids, &|zone| {
+            zone_ids.contains(&zone)
+        })
+        .map_err(|e| ConfigError::Validation {
+            field: "routing.policies".to_string(),
+            message: e.to_string(),
+        })
+    }
+
+    /// The policies as the routing service holds them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Validation`] for a source that is not an IPv4
+    /// prefix or a policy naming both or neither of a gateway and a table.
+    pub fn domain_policies(
+        &self,
+    ) -> Result<Vec<domain::routing::policy::RoutePolicy>, ConfigError> {
+        self.policies
+            .iter()
+            .enumerate()
+            .map(|(index, policy)| {
+                policy
+                    .to_domain()
+                    .map_err(|message| ConfigError::Validation {
+                        field: format!("routing.policies[{index}]"),
+                        message,
+                    })
+            })
+            .collect()
+    }
+}
+
+/// What a routing policy selects; every field set has to hold.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouteMatchConfig {
+    /// Source IPv4 prefix (`10.20.0.0/16`), or a bare address for one host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Zone the traffic arrives from (an id under `zones.zones`); written as
+    /// one rule per interface of the zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// Firewall mark the traffic carries, non-zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fwmark: Option<u32>,
+    /// DSCP code point (0-63), for instance 46 for expedited forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dscp: Option<u8>,
+}
+
+/// One routing policy: name exactly one of `gateway` and `table`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoutePolicyConfig {
+    /// Unique identifier, reported by the API and the logs.
+    pub id: String,
+    /// Lower is consulted first (0-9999).
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+    /// What the policy selects.
+    #[serde(rename = "match")]
+    pub selector: RouteMatchConfig,
+    /// Gateway id (under `routing.gateways`) the selected traffic leaves
+    /// through while its health check holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<u8>,
+    /// Routing table the selected traffic is looked up in, maintained by the
+    /// operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<u32>,
+    /// Administratively enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl RoutePolicyConfig {
+    /// Convert to the domain policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the source is not an IPv4 prefix or the action
+    /// is not exactly one of a gateway and a table.
+    pub fn to_domain(&self) -> Result<domain::routing::policy::RoutePolicy, String> {
+        use domain::routing::policy::{Ipv4Prefix, RouteAction, RouteMatch, RoutePolicy};
+        let action = match (self.gateway, self.table) {
+            (Some(id), None) => RouteAction::Gateway(id),
+            (None, Some(table)) => RouteAction::Table(table),
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "policy '{}' names both a gateway and a table: name one",
+                    self.id
+                ));
+            }
+            (None, None) => {
+                return Err(format!(
+                    "policy '{}' names neither a gateway nor a table",
+                    self.id
+                ));
+            }
+        };
+        let source = self
+            .selector
+            .source
+            .as_deref()
+            .map(Ipv4Prefix::parse)
+            .transpose()
+            .map_err(|e| format!("policy '{}' source: {e}", self.id))?;
+        Ok(RoutePolicy {
+            id: self.id.clone(),
+            priority: self.priority,
+            selector: RouteMatch {
+                source,
+                zone: self.selector.zone.clone(),
+                fwmark: self.selector.fwmark,
+                dscp: self.selector.dscp,
+            },
+            action,
+            enabled: self.enabled,
+        })
     }
 }
 
@@ -292,6 +433,7 @@ mod tests {
     fn validate_accepts_distinct_gateways() {
         let cfg = RoutingConfig {
             enabled: true,
+            policies: Vec::new(),
             gateways: vec![
                 gateway(1, "wan1", "203.0.113.1"),
                 gateway(2, "wan2", "198.51.100.1"),
@@ -304,6 +446,7 @@ mod tests {
     fn validate_rejects_a_duplicate_id() {
         let cfg = RoutingConfig {
             enabled: true,
+            policies: Vec::new(),
             gateways: vec![
                 gateway(1, "wan1", "203.0.113.1"),
                 gateway(1, "wan2", "198.51.100.1"),
@@ -316,6 +459,7 @@ mod tests {
     fn validate_rejects_a_duplicate_name() {
         let cfg = RoutingConfig {
             enabled: true,
+            policies: Vec::new(),
             gateways: vec![
                 gateway(1, "wan", "203.0.113.1"),
                 gateway(2, "wan", "198.51.100.1"),
@@ -328,6 +472,7 @@ mod tests {
     fn validate_rejects_a_next_hop_that_is_not_an_address() {
         let cfg = RoutingConfig {
             enabled: true,
+            policies: Vec::new(),
             gateways: vec![gateway(1, "wan1", "203.0.113.0/24")],
         };
         assert!(cfg.validate().is_err());
@@ -346,6 +491,7 @@ mod tests {
         });
         let cfg = RoutingConfig {
             enabled: true,
+            policies: Vec::new(),
             gateways: vec![gw],
         };
         assert!(cfg.validate().is_err());
@@ -355,6 +501,7 @@ mod tests {
     fn validate_skips_a_disabled_section() {
         let cfg = RoutingConfig {
             enabled: false,
+            policies: Vec::new(),
             gateways: vec![
                 gateway(1, "wan1", "not-an-ip"),
                 gateway(1, "wan1", "not-an-ip"),
@@ -389,5 +536,44 @@ gateways:
         assert_eq!(cfg.gateways[0].id, 1);
         assert_eq!(cfg.gateways[1].id, 2);
         assert!(cfg.gateways[1].health_check.is_some());
+    }
+
+    fn routed(policies_yaml: &str) -> RoutingConfig {
+        let yaml = format!(
+            "enabled: true\ngateways:\n  - id: 1\n    name: wan1\n    interface: eth1\n    gateway_ip: 203.0.113.1\npolicies:\n{policies_yaml}"
+        );
+        serde_norway::from_str(&yaml).expect("routing yaml")
+    }
+
+    #[test]
+    fn a_policy_through_a_known_gateway_from_a_known_zone_loads() {
+        let cfg = routed(
+            "  - id: branch\n    match:\n      source: 10.20.0.0/16\n      zone: lan\n    gateway: 1\n",
+        );
+        assert!(cfg.validate_policies(&["lan"]).is_ok());
+        let policy = &cfg.domain_policies().expect("policies")[0];
+        assert_eq!(
+            policy.action,
+            domain::routing::policy::RouteAction::Gateway(1)
+        );
+    }
+
+    #[test]
+    fn a_policy_naming_both_or_neither_action_is_refused() {
+        let both =
+            routed("  - id: p\n    match:\n      dscp: 46\n    gateway: 1\n    table: 100\n");
+        assert!(both.validate_policies(&[]).is_err());
+        let neither = routed("  - id: p\n    match:\n      dscp: 46\n");
+        assert!(neither.validate_policies(&[]).is_err());
+    }
+
+    #[test]
+    fn a_policy_naming_an_unknown_zone_or_gateway_is_refused() {
+        let zone = routed("  - id: p\n    match:\n      zone: dmz\n    table: 100\n");
+        assert!(zone.validate_policies(&["lan"]).is_err());
+        let gateway = routed("  - id: p\n    match:\n      fwmark: 16\n    gateway: 9\n");
+        assert!(gateway.validate_policies(&[]).is_err());
+        let source = routed("  - id: p\n    match:\n      source: fd00::/8\n    table: 100\n");
+        assert!(source.validate_policies(&[]).is_err());
     }
 }

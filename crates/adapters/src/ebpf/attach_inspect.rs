@@ -30,7 +30,7 @@ use aya::programs::links::LinkType;
 use aya::programs::loaded_links;
 use domain::common::error::DomainError;
 use domain::qos::cgroup_shaping::QdiscEntry;
-use ports::secondary::qos_cgroup_shaping_port::QdiscReaderPort;
+use ports::secondary::qos_cgroup_shaping_port::{QdiscInstallerPort, QdiscReaderPort};
 
 /// `IFLA_XDP` - the XDP nest inside an `RTM_GETLINK` reply.
 const IFLA_XDP: u16 = 43;
@@ -754,20 +754,179 @@ pub struct NetlinkQdiscReader;
 
 impl QdiscReaderPort for NetlinkQdiscReader {
     fn qdiscs(&self, interface: &str) -> Result<(u32, Vec<QdiscEntry>), DomainError> {
-        if interface.is_empty() || interface.contains('/') || interface.starts_with('.') {
-            return Err(DomainError::InvalidConfig(format!(
-                "'{interface}' is not an interface name"
-            )));
-        }
-        let raw = std::fs::read_to_string(format!("/sys/class/net/{interface}/ifindex"))
-            .map_err(|e| DomainError::EngineError(format!("interface {interface}: {e}")))?;
-        let ifindex = raw.trim().parse::<u32>().map_err(|e| {
-            DomainError::EngineError(format!("interface {interface}: ifindex unreadable: {e}"))
-        })?;
+        let ifindex = sysfs_ifindex(interface)?;
         qdiscs_of(ifindex)
             .map(|entries| (ifindex, entries))
             .map_err(|e| DomainError::EngineError(format!("qdisc dump on {interface} failed: {e}")))
     }
+}
+
+/// `NLM_F_ACK` / `NLM_F_REPLACE` / `NLM_F_CREATE` from `<linux/netlink.h>`.
+const NLM_F_ACK: u16 = 0x004;
+const NLM_F_REPLACE: u16 = 0x100;
+const NLM_F_CREATE: u16 = 0x400;
+/// `TC_H_ROOT`: the parent a root qdisc hangs from.
+const TC_H_ROOT: u32 = 0xFFFF_FFFF;
+
+/// The `RTM_NEWQDISC` request putting `fq`, with its defaults, at the root
+/// of the interface numbered `ifindex`, replacing whatever was there.
+fn fq_request(ifindex: u32) -> Vec<u8> {
+    let header = size_of::<NlMsgHdr>();
+    let attr_at = nla_align(header + size_of::<TcMsg>());
+    // TCA_KIND carries "fq" and its NUL: a 4-byte header and 3 bytes.
+    let kind: &[u8] = b"fq\0";
+    let attr_len = 4 + kind.len();
+    let total = attr_at + nla_align(attr_len);
+    let mut buf = vec![0u8; total];
+    let put_u16 =
+        |buf: &mut [u8], at: usize, v: u16| buf[at..at + 2].copy_from_slice(&v.to_ne_bytes());
+    let put_u32 =
+        |buf: &mut [u8], at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+    put_u32(&mut buf, 0, u32::try_from(total).unwrap_or(u32::MAX));
+    put_u16(&mut buf, 4, RTM_NEWQDISC);
+    put_u16(
+        &mut buf,
+        6,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+    );
+    put_u32(&mut buf, 8, 1);
+    // tcmsg: family 0, ifindex, handle 0 (the kernel picks one), parent root.
+    put_u32(&mut buf, header + 4, ifindex);
+    put_u32(&mut buf, header + 12, TC_H_ROOT);
+    put_u16(
+        &mut buf,
+        attr_at,
+        u16::try_from(attr_len).unwrap_or(u16::MAX),
+    );
+    put_u16(&mut buf, attr_at + 2, TCA_KIND);
+    buf[attr_at + 4..attr_at + 4 + kind.len()].copy_from_slice(kind);
+    buf
+}
+
+/// Put `fq` at the root of the interface numbered `ifindex` over rtnetlink.
+/// Needs `CAP_NET_ADMIN` over the interface's network namespace.
+///
+/// # Errors
+///
+/// A socket the kernel refused, or a change it acknowledged with an error.
+pub fn replace_root_fq(ifindex: u32) -> Result<(), io::Error> {
+    let req = fq_request(ifindex);
+    // SAFETY: a plain socket create; the fd is wrapped for RAII immediately.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sock = OwnedSocket(fd);
+    // SAFETY: `req` is a live allocation of the advertised length.
+    let sent = unsafe { libc::send(sock.0, req.as_ptr().cast::<libc::c_void>(), req.len(), 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is a live allocation of the advertised length.
+    let got = unsafe {
+        libc::recv(
+            sock.0,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+            0,
+        )
+    };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reply = buf
+        .get(..usize::try_from(got).unwrap_or(0))
+        .unwrap_or_default();
+    ack_errno(reply)
+}
+
+/// Read the acknowledgement of a netlink request: `NLMSG_ERROR` carrying 0
+/// is success, any other errno is the refusal.
+fn ack_errno(reply: &[u8]) -> Result<(), io::Error> {
+    let header = size_of::<NlMsgHdr>();
+    let kind = reply
+        .get(4..6)
+        .and_then(|b| b.try_into().ok())
+        .map(u16::from_ne_bytes);
+    if kind != Some(NLMSG_ERROR) {
+        return Err(io::Error::other("RTM_NEWQDISC was not acknowledged"));
+    }
+    let errno = reply
+        .get(header..header + 4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, i32::from_ne_bytes);
+    if errno == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(-errno))
+    }
+}
+
+/// Puts `fq` at the root of an interface: through the warden when the agent
+/// runs rootless (selected by `EBPFSENTINEL_WARDEN_SOCK`), over rtnetlink
+/// itself otherwise.
+pub struct NetlinkFqInstaller {
+    warden: Option<Mutex<ebpfsentinel_warden_client::ReconnectingClient>>,
+}
+
+impl NetlinkFqInstaller {
+    /// Build the installer, proxying through the warden when one is
+    /// configured.
+    #[must_use]
+    pub fn new() -> Self {
+        let warden = std::env::var_os("EBPFSENTINEL_WARDEN_SOCK")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| Mutex::new(ebpfsentinel_warden_client::ReconnectingClient::new(p)));
+        Self { warden }
+    }
+}
+
+impl Default for NetlinkFqInstaller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QdiscInstallerPort for NetlinkFqInstaller {
+    fn install_fq(&self, interface: &str) -> Result<(), DomainError> {
+        if let Some(warden) = &self.warden {
+            return warden
+                .lock()
+                .map_err(|_| DomainError::EngineError("warden client lock poisoned".into()))?
+                .install_fq(interface)
+                .map_err(|e| {
+                    DomainError::EngineError(format!("warden refused fq on {interface}: {e}"))
+                });
+        }
+        let ifindex = sysfs_ifindex(interface)?;
+        replace_root_fq(ifindex).map_err(|e| {
+            DomainError::EngineError(format!("fq on {interface}: {e} (CAP_NET_ADMIN?)"))
+        })?;
+        tracing::info!(interface, "fq installed at the root for the QoS shaper");
+        Ok(())
+    }
+}
+
+/// The index of the interface named `interface`, read from sysfs.
+fn sysfs_ifindex(interface: &str) -> Result<u32, DomainError> {
+    if interface.is_empty() || interface.contains('/') || interface.starts_with('.') {
+        return Err(DomainError::InvalidConfig(format!(
+            "'{interface}' is not an interface name"
+        )));
+    }
+    let raw = std::fs::read_to_string(format!("/sys/class/net/{interface}/ifindex"))
+        .map_err(|e| DomainError::EngineError(format!("interface {interface}: {e}")))?;
+    raw.trim().parse::<u32>().map_err(|e| {
+        DomainError::EngineError(format!("interface {interface}: ifindex unreadable: {e}"))
+    })
 }
 
 /// Netlink attributes are padded to a 4-byte boundary.
@@ -815,6 +974,48 @@ mod tests {
         out.extend_from_slice(payload);
         out.resize(nla_align(len), 0);
         out
+    }
+
+    #[test]
+    fn the_fq_request_replaces_the_root_qdisc_of_one_interface() {
+        let req = fq_request(9);
+        assert_eq!(req.len(), 44);
+        assert_eq!(u32::from_ne_bytes(req[0..4].try_into().unwrap()), 44);
+        assert_eq!(
+            u16::from_ne_bytes(req[4..6].try_into().unwrap()),
+            RTM_NEWQDISC
+        );
+        assert_eq!(
+            u16::from_ne_bytes(req[6..8].try_into().unwrap()),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        );
+        assert_eq!(u32::from_ne_bytes(req[20..24].try_into().unwrap()), 9);
+        assert_eq!(u32::from_ne_bytes(req[24..28].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_ne_bytes(req[28..32].try_into().unwrap()),
+            TC_H_ROOT
+        );
+        assert_eq!(u16::from_ne_bytes(req[36..38].try_into().unwrap()), 7);
+        assert_eq!(
+            u16::from_ne_bytes(req[38..40].try_into().unwrap()),
+            TCA_KIND
+        );
+        assert_eq!(&req[40..43], b"fq\0");
+    }
+
+    #[test]
+    fn an_acknowledged_change_is_success_and_an_errno_is_the_refusal() {
+        assert!(ack_errno(&control(NLMSG_ERROR, 0)).is_ok());
+        let refused = ack_errno(&control(NLMSG_ERROR, -libc::EPERM)).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+        assert!(ack_errno(&[]).is_err());
+    }
+
+    #[test]
+    fn the_installer_refuses_a_path_for_an_interface_name() {
+        let installer = NetlinkFqInstaller { warden: None };
+        assert!(installer.install_fq("../eth0").is_err());
+        assert!(installer.install_fq("").is_err());
     }
 
     #[test]

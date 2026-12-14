@@ -1239,6 +1239,7 @@ pub async fn run(
         if let Err(e) = routing_svc.reload_gateways(gateways) {
             warn!("routing gateways reload failed (non-fatal): {e}");
         }
+        apply_routing_policies(&mut routing_svc, &config);
     }
     let routing_svc = Arc::new(RwLock::new(routing_svc));
     info!(
@@ -4943,6 +4944,31 @@ async fn lb_backend_echo(
         tokio::time::timeout(timeout + Duration::from_secs(1), probe.status()).await,
         Ok(Ok(status)) if status.success()
     )
+}
+
+/// Hand the routing service the zones' interfaces and the routing policies,
+/// then the port that writes them. The port comes last so the first write is
+/// the whole plan rather than the plan of a partial load.
+pub fn apply_routing_policies(routing_svc: &mut RoutingAppService, config: &AgentConfig) {
+    let zones: std::collections::HashMap<String, Vec<String>> = config
+        .zones
+        .zones
+        .iter()
+        .map(|z| (z.id.clone(), z.interfaces.clone()))
+        .collect();
+    routing_svc.set_zone_interfaces(zones);
+    match config.routing.domain_policies() {
+        Ok(policies) => {
+            if let Err(e) = routing_svc.reload_policies(policies) {
+                warn!("routing policies not applied: {e}");
+            }
+        }
+        Err(e) => warn!("routing policies not applied: {e}"),
+    }
+    // Installed even without a policy, so one added by a reload is written;
+    // an empty plan never reaches the kernel.
+    routing_svc.set_policy_route_port(Arc::new(adapters::net::IpPolicyRoutes::new())
+        as Arc<dyn ports::secondary::policy_route_port::PolicyRoutePort>);
 }
 
 /// Start the probes that keep the health the routing and load-balancer

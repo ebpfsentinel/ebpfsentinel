@@ -394,11 +394,11 @@ coverage:
 
   - kind: ebpf_program
     feature: tc-qos
-    suites: ["28", "67", "perf/09"]
+    suites: ["28", "67", "178", "perf/09"]
     topology: 2vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Traffic shaping (TC egress); reports through QOS_METRICS counters only, asserted in 28 to move under a saturated pipe while firewall alerts still arrive; the departure time it writes per cgroup, served by sch_fq, measured in perf/09 against a BPF qdisc serving it and against a BPF qdisc shaping by itself"
+    notes: "Traffic shaping (TC egress); reports through QOS_METRICS counters only, asserted in 28 to move under a saturated pipe while firewall alerts still arrive; the departure time it writes per cgroup, served by sch_fq, measured in perf/09 against a BPF qdisc serving it and against a BPF qdisc shaping by itself; an egress pipe in shape mode paces a TCP transfer to within 5% of its rate through the fq the agent installs, retransmitting less than the same pipe policing, and the classifier's DSCP is read on the wire, in 178"
 
   - kind: ebpf_program
     feature: tc-scrub
@@ -1095,11 +1095,11 @@ coverage:
 
   - kind: domain_module
     feature: qos
-    suites: ["16", "28"]
+    suites: ["16", "28", "178"]
     topology: 2vm
     kernel_min: "6.18"
     profile: pr
-    notes: "Traffic shaping policies"
+    notes: "Traffic shaping policies; shape mode against police mode on one pipe, fq installed by the agent and a classifier's DSCP mark, in 178"
 
   - kind: domain_module
     feature: ratelimit
@@ -1119,11 +1119,11 @@ coverage:
 
   - kind: domain_module
     feature: routing
-    suites: ["32", "53", "165"]
+    suites: ["32", "53", "165", "179"]
     topology: 3vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53. On the 3-VM lane, 165 takes the primary uplink down under a running ping: the primary is reported down, the failover counter moves, the default route and the ping's packets move to the backup link, and both come back when the link does"
+    notes: "Multi-WAN routing; failover ordering + REST + metrics surface asserted in 53 (priority-ordered list, gateways_total gauge, failovers_total counter, SIGHUP-driven priority swap). The in-process probe loop marking gateways down, the WAN_ALL_DOWN alert and an API-added gateway being probed are asserted in 53. On the 3-VM lane, 165 takes the primary uplink down under a running ping: the primary is reported down, the failover counter moves, the default route and the ping's packets move to the backup link, and both come back when the link does. 179 splits traffic by policy between two real uplinks: by source and by zone, the policies API and the kernel's rules read back, the main table's specific routes kept first, and the policies withdrawn while their gateway fails its health check"
 
   - kind: domain_module
     feature: telemetry
@@ -1519,6 +1519,22 @@ coverage:
     kernel_min: "6.18"
     profile: datapath
     notes: "154 reads the capability active where the BPF LSM and IMA run, then the process table's digest of a started binary against sha256sum, a second exec answered from the kept entry and an append dropping it; skipped where either LSM is missing at boot"
+
+  - kind: capability
+    feature: qos_departure_time
+    suites: ["178"]
+    topology: 2vm
+    kernel_min: "6.18"
+    profile: nightly
+    notes: "178 reads the capability active once the agent put fq at the root of the interface, then a paced transfer within 5% of the pipe's rate"
+
+  - kind: capability
+    feature: routing_policies
+    suites: ["179"]
+    topology: 3vm
+    kernel_min: "6.18"
+    profile: nightly
+    notes: "179 reads the capability active once the rules are written, then the rules in the kernel and the traffic they move between two uplinks"
 
 # ── Attack suites (per-suite tagging) ────────────────────────────────
 # Rows above map features → suites. The block below tags each

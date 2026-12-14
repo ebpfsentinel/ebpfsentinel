@@ -190,6 +190,24 @@
       "unlocks": "the time each write waits to be queued, handed to the driver and acknowledged, timed by the kernel per edge"
     },
     {
+      "condition": "fq as the root qdisc of the interface the traffic leaves on, or mq with fq under every queue, put there by qos.install_fq or by hand",
+      "fallback": "the pipe polices: packets above the rate are dropped by a token bucket, and TCP backs off on the losses",
+      "id": "qos_departure_time",
+      "needs_lsm": false,
+      "probe": "attach_status",
+      "since": "6.18",
+      "unlocks": "an egress pipe or workload held to its rate by a departure time the fq qdisc honours, so traffic above the rate waits instead of being dropped"
+    },
+    {
+      "condition": "routing turned on in the configuration and CAP_NET_ADMIN held in the host network namespace, which the rootless split does not give the agent",
+      "fallback": "every packet follows the main table's default route, which the gateway failover elects",
+      "id": "routing_policies",
+      "needs_lsm": false,
+      "probe": "attach_status",
+      "since": "6.18",
+      "unlocks": "traffic selected by source, zone, mark or DSCP leaving through a named gateway or table, by kernel routing rules the agent writes and withdraws while the gateway's health check fails"
+    },
+    {
       "condition": "attestation.tpm turned on and a TPM the warden reaches through its resource manager",
       "fallback": "programs load unmeasured, said once in the log, and every load runs as it does without attestation",
       "id": "tpm_quote",

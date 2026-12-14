@@ -1115,6 +1115,8 @@ pub enum RoutingCommand {
     },
     /// List active routes and the gateway each resolves to
     Routes,
+    /// List routing policies and whether the kernel holds their rules
+    Policies,
 }
 
 // ── IDS ─────────────────────────────────────────────────────────────────
@@ -2862,6 +2864,18 @@ mod tests {
             cli.command,
             Some(Command::Routing(DomainArgs {
                 command: RoutingCommand::Routes,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn cli_routing_policies() {
+        let cli = Cli::try_parse_from(["ebpfsentinel-agent", "routing", "policies"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Routing(DomainArgs {
+                command: RoutingCommand::Policies,
                 ..
             }))
         ));

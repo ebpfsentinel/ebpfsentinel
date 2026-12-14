@@ -585,6 +585,30 @@ impl ConfigReloadService {
         Ok(())
     }
 
+    /// Reload the routing policies and the zones' interfaces they match on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a policy names a gateway or zone that does not
+    /// exist; the previous policies stay in force.
+    pub async fn reload_routing_policies(
+        &self,
+        policies: Vec<domain::routing::policy::RoutePolicy>,
+        zone_interfaces: std::collections::HashMap<String, Vec<String>>,
+    ) -> Result<(), anyhow::Error> {
+        let Some(ref routing_svc) = self.routing_service else {
+            return Ok(());
+        };
+        let _guard = self.reload_locks.routing.lock().await;
+        let mut svc = routing_svc.write().await;
+        svc.set_zone_interfaces(zone_interfaces);
+        svc.reload_policies(policies)
+            .map_err(|e| anyhow::anyhow!("routing policies reload failed: {e}"))?;
+        self.metrics
+            .record_config_reload("routing_policies", "success");
+        Ok(())
+    }
+
     /// Publish the group bit each monitored interface carries, ahead of a
     /// firewall reload whose rules may be scoped to those interfaces.
     pub async fn set_firewall_interface_scope(

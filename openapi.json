@@ -1941,6 +1941,212 @@
         ]
       }
     },
+    "/api/v1/config/overlay": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "`GET /api/v1/config/overlay` - what the API wrote over the file.",
+        "operationId": "list_config_overlay",
+        "parameters": [
+          {
+            "name": "section",
+            "in": "query",
+            "description": "Only this section, by its dotted path (e.g. `ratelimit.rules`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "Only the writes made for this tenant.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The entries the overlay lays over the configuration file, oldest write first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverlayListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown section",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "`DELETE /api/v1/config/overlay` - drop entries and reload.",
+        "operationId": "drop_config_overlay",
+        "parameters": [
+          {
+            "name": "section",
+            "in": "query",
+            "description": "The section, by its dotted path (e.g. `ratelimit.rules`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "The entry's id within the section.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "all",
+            "in": "query",
+            "description": "Drop every entry of every section.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Entries dropped and the configuration reloaded: the agent runs what the file says for them",
+            "headers": {
+              "ebpfsentinel-lifetime": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverlayDropResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Neither an entry, a section nor `all=true` named (`OVERLAY_TARGET_REQUIRED`), an unknown section (`UNKNOWN_SECTION`), or the reload refused the result (`RELOAD_REFUSED`) and the entries were put back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The agent has no overlay store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/v1/config/reload": {
       "post": {
         "tags": [
@@ -2865,8 +3071,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -2954,8 +3160,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -3625,8 +3831,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
-                "example": "until-restart"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -3714,8 +3920,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-restart`, a configuration reload keeps it; a restart drops it and starts from the configuration file.",
-                "example": "until-restart"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -4567,8 +4773,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -4656,8 +4862,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -6443,8 +6649,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -6600,8 +6806,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -6787,8 +6993,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -7669,8 +7875,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -7758,8 +7964,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -8254,8 +8460,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -8343,8 +8549,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -8464,8 +8670,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -8553,8 +8759,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -8674,8 +8880,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -8763,8 +8969,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -8992,8 +9198,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -9081,8 +9287,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -9448,8 +9654,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -9547,8 +9753,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -9594,6 +9800,65 @@
           },
           "500": {
             "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/policies": {
+      "get": {
+        "tags": [
+          "Routing"
+        ],
+        "summary": "`GET /api/v1/routing/policies` - routing policies and their state.",
+        "operationId": "list_route_policies",
+        "responses": {
+          "200": {
+            "description": "Routing policies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutePoliciesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Feature not enabled on this agent",
             "content": {
               "application/json": {
                 "schema": {
@@ -10775,8 +11040,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -10933,8 +11198,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             },
             "content": {
@@ -11022,8 +11287,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -11163,8 +11428,8 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "How long what this write changed lasts: `until-reload`, the next configuration reload puts back what the configuration file says, and so does a restart.",
-                "example": "until-reload"
+                "description": "How long what this write changed lasts: `stored`, written to the agent's store: a reload and a restart both keep it.",
+                "example": "stored"
               }
             }
           },
@@ -13251,6 +13516,15 @@
           },
           "queue_id": {
             "type": "string"
+          },
+          "set_dscp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "DSCP code point, 0 to 63, written into every matched packet.",
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -13325,6 +13599,12 @@
             "type": "string",
             "description": "Which hook the pipe shapes: `ingress`, `egress` or `both`."
           },
+          "horizon_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How far ahead a shaped packet may be scheduled, 1 to 60000 ms.",
+            "minimum": 0
+          },
           "id": {
             "type": "string"
           },
@@ -13332,6 +13612,10 @@
             "type": "number",
             "format": "float",
             "description": "Random packet loss, 0.0 to 100.0."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`shape` (the default) holds traffic above the rate back, `police`\ndrops it."
           },
           "rate_bps": {
             "type": "integer",
@@ -18824,6 +19108,100 @@
           }
         }
       },
+      "OverlayDropResponse": {
+        "type": "object",
+        "description": "What a drop took back.",
+        "required": [
+          "dropped",
+          "reload"
+        ],
+        "properties": {
+          "dropped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverlayEntryResponse"
+            },
+            "description": "The entries dropped; the agent now runs what the file says for them."
+          },
+          "reload": {
+            "type": "string",
+            "description": "The reload that followed: `ok`, or `pending` when it had not finished\nwithin the bound the route waits."
+          }
+        }
+      },
+      "OverlayEntryResponse": {
+        "type": "object",
+        "description": "One entry of the overlay.",
+        "required": [
+          "section",
+          "id",
+          "change",
+          "written_at_ns"
+        ],
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who made the write, as the API knew the caller."
+          },
+          "change": {
+            "type": "string",
+            "description": "`put` when the API wrote the entry, `remove` when it removed it."
+          },
+          "entry": {
+            "description": "The entry as the configuration file would carry it, for a `put`: an\nobject for a rule, a string for a value list such as\n`dns.blocklist.domains`."
+          },
+          "id": {
+            "type": "string",
+            "description": "The entry's id within the section."
+          },
+          "section": {
+            "type": "string",
+            "description": "The section, by its dotted path in the configuration file\n(e.g. `ratelimit.rules`)."
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tenant the write was made for, where the caller had one."
+          },
+          "written_at_ns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the write was made, in nanoseconds since the Unix epoch.",
+            "minimum": 0
+          }
+        }
+      },
+      "OverlayListResponse": {
+        "type": "object",
+        "description": "What the overlay holds.",
+        "required": [
+          "api_writes",
+          "stored",
+          "entries"
+        ],
+        "properties": {
+          "api_writes": {
+            "type": "string",
+            "description": "`overlay` when API writes are kept, `refuse` when the file is the one\nsource of truth and the API refuses the writes the overlay would keep."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverlayEntryResponse"
+            },
+            "description": "The entries, oldest write first."
+          },
+          "stored": {
+            "type": "boolean",
+            "description": "Whether the agent has a store to keep the writes in. Without one, a\nwrite lasts until the next reload."
+          }
+        }
+      },
       "OwnerBody": {
         "type": "object",
         "description": "The package a database says owns a mapped file.",
@@ -19972,6 +20350,15 @@
           },
           "queue_id": {
             "type": "string"
+          },
+          "set_dscp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "DSCP code point written into every matched packet, absent when the\npacket keeps its own.",
+            "minimum": 0
           }
         }
       },
@@ -20036,7 +20423,9 @@
           "direction",
           "delay_ms",
           "loss_pct",
-          "enabled"
+          "enabled",
+          "mode",
+          "horizon_ms"
         ],
         "properties": {
           "burst_bytes": {
@@ -20056,6 +20445,12 @@
           "enabled": {
             "type": "boolean"
           },
+          "horizon_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How far ahead a shaped packet may be scheduled before it is dropped.",
+            "minimum": 0
+          },
           "id": {
             "type": "string"
           },
@@ -20069,6 +20464,10 @@
           "loss_pct": {
             "type": "number",
             "format": "float"
+          },
+          "mode": {
+            "type": "string",
+            "description": "`shape` holds traffic above the rate back with a departure time where\nthe interface's qdisc honours one, `police` drops it."
           },
           "rate_bps": {
             "type": "integer",
@@ -20745,6 +21144,115 @@
             "format": "int64",
             "description": "Sum of every sample, in microseconds.",
             "minimum": 0
+          }
+        }
+      },
+      "RoutePoliciesResponse": {
+        "type": "object",
+        "description": "The routing policies and whether the kernel holds what they compile into.",
+        "required": [
+          "policies",
+          "written"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last write failed, until one succeeds."
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutePolicyResponse"
+            }
+          },
+          "written": {
+            "type": "boolean",
+            "description": "Whether the rules the kernel holds are the ones listed here."
+          }
+        }
+      },
+      "RoutePolicyResponse": {
+        "type": "object",
+        "description": "One routing policy and what it holds in the kernel right now.",
+        "required": [
+          "id",
+          "priority",
+          "enabled",
+          "state",
+          "rules"
+        ],
+        "properties": {
+          "dscp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "DSCP code point selected, if any.",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fwmark": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Firewall mark selected, if any.",
+            "minimum": 0
+          },
+          "gateway_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Gateway the traffic leaves through, when the action is a gateway."
+          },
+          "id": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Lower is consulted first.",
+            "minimum": 0
+          },
+          "rules": {
+            "type": "integer",
+            "description": "Kernel rules the policy compiles into.",
+            "minimum": 0
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Source IPv4 prefix selected, if any."
+          },
+          "state": {
+            "type": "string",
+            "description": "`in_force`, `withdrawn` (its gateway is down, or its zone holds no\ninterface: the traffic follows the default route) or `disabled`."
+          },
+          "table": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Table the traffic is looked up in, when the action is a table.",
+            "minimum": 0
+          },
+          "zone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Zone the selected traffic arrives from, if any."
           }
         }
       },

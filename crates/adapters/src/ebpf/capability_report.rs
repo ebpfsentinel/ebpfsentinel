@@ -392,6 +392,53 @@ pub fn attach_evidence(active: bool, reason: Option<String>) -> Evidence {
     }
 }
 
+/// The shaper's departure-time interfaces, restated as evidence: active on
+/// one interface at least whose root qdisc is `fq`.
+#[must_use]
+pub fn departure_time_evidence(interfaces: Option<usize>) -> Evidence {
+    match interfaces {
+        Some(n) if n > 0 => attach_evidence(true, None),
+        Some(_) => attach_evidence(
+            false,
+            Some(
+                "no interface the shaper is attached to has fq at its root, or nothing is \
+                 shaped: set qos.install_fq or run `tc qdisc replace dev <iface> root fq`"
+                    .to_string(),
+            ),
+        ),
+        None => attach_evidence(
+            false,
+            Some("tc-qos is not loaded: QoS is off in the configuration".to_string()),
+        ),
+    }
+}
+
+/// The routing policies, restated as evidence: active once the agent wrote
+/// at least one rule, inactive with the reason when the write was refused,
+/// not probed while no policy was ever applied.
+#[must_use]
+pub fn routing_policy_evidence(written: Option<(usize, Option<String>)>) -> Evidence {
+    match written {
+        Some((n, None)) if n > 0 => attach_evidence(true, None),
+        Some((_, Some(reason))) => attach_evidence(false, Some(reason)),
+        Some((_, None)) => attach_evidence(
+            false,
+            Some(
+                "no policy is in force: every one is disabled or routed through a gateway \
+                 that is down"
+                    .to_string(),
+            ),
+        ),
+        None => attach_evidence(
+            false,
+            Some(
+                "routing policies are off in the configuration: routing.policies is empty"
+                    .to_string(),
+            ),
+        ),
+    }
+}
+
 /// The program that signals at once, restated as evidence. Nothing was
 /// offered to the kernel while stopping a process is off.
 #[must_use]
@@ -571,6 +618,12 @@ fn host_evidence(id: &str) -> Option<Evidence> {
                 Some(attach_evidence(s.attached, s.reason))
             }
         }
+        "qos_departure_time" => Some(departure_time_evidence(
+            super::qos_cgroup_shaping::departure_time_interfaces(),
+        )),
+        "routing_policies" => Some(routing_policy_evidence(
+            crate::net::policy_routes::policy_rules_written(),
+        )),
         "host_refuse" | "host_refuse_host_hooks" => Some(host_refuse_evidence(id)),
         "tpm_quote" | "ima_executables" => Some(warden_tpm_evidence(
             id,
@@ -952,6 +1005,42 @@ mod tests {
         let never = attach_evidence(false, None);
         assert_eq!(
             classify(signal, true, &never).expect("inactive").code(),
+            "not_probed"
+        );
+    }
+
+    #[test]
+    fn departure_time_is_active_only_where_fq_sits_under_the_shaper() {
+        let edt = find("qos_departure_time").expect("entry");
+        assert_eq!(classify(edt, true, &departure_time_evidence(Some(1))), None);
+        let without_fq = classify(edt, true, &departure_time_evidence(Some(0))).expect("inactive");
+        assert_ne!(without_fq.code(), "not_probed");
+        assert_eq!(
+            classify(edt, true, &departure_time_evidence(None))
+                .expect("inactive")
+                .code(),
+            "not_probed"
+        );
+    }
+
+    #[test]
+    fn routing_policies_are_active_only_once_a_rule_is_written() {
+        let entry = find("routing_policies").expect("entry");
+        assert_eq!(
+            classify(entry, true, &routing_policy_evidence(Some((2, None)))),
+            None
+        );
+        let refused = classify(
+            entry,
+            true,
+            &routing_policy_evidence(Some((0, Some("CAP_NET_ADMIN".into())))),
+        )
+        .expect("inactive");
+        assert_ne!(refused.code(), "not_probed");
+        assert_eq!(
+            classify(entry, true, &routing_policy_evidence(None))
+                .expect("inactive")
+                .code(),
             "not_probed"
         );
     }

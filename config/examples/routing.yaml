@@ -26,6 +26,24 @@
 #   failure_threshold  - Failures before marking down (default: 3)
 #   recovery_threshold - Successes before marking healthy (default: 2)
 #
+# Fields (RoutePolicyConfig), under routing.policies:
+#   id        - Unique policy identifier
+#   priority  - Lower is consulted first, 0-9999 (default: 100)
+#   match     - What the policy selects, at least one of:
+#     source    - Source IPv4 prefix ("10.20.0.0/16") or a bare address
+#     zone      - Zone the traffic arrives from (an id under zones.zones)
+#     fwmark    - Firewall mark the traffic carries, non-zero
+#     dscp      - DSCP code point, 0-63
+#   gateway   - Gateway id the selected traffic leaves through while its
+#               health check holds
+#   table     - Kernel routing table the selected traffic is looked up in;
+#               name exactly one of gateway and table
+#   enabled   - Administrative enable flag (default: true)
+#
+# Policies compile to kernel `ip rule`s, IPv4 only, and need the agent to
+# hold CAP_NET_ADMIN in the host network namespace: a rootless agent refuses
+# them at start.
+#
 # Usage:
 #   sudo ebpfsentinel-agent --config config/examples/routing.yaml
 #
@@ -93,6 +111,42 @@ routing:
       gateway_ip: "10.255.0.1"
       priority: 50
       enabled: false
+
+  # Policy routing: what leaves through which gateway, before the default
+  # route is consulted.
+  policies:
+    # The backup subnet always leaves through the cable link
+    - id: backups-via-cable
+      priority: 10
+      match:
+        source: "10.20.0.0/16"
+      gateway: 2
+      enabled: true
+
+    # Voice (DSCP EF) from the LAN zone is looked up in table 200
+    - id: voice-table
+      priority: 20
+      match:
+        zone: lan
+        dscp: 46
+      table: 200
+
+    # Traffic marked 0x10 by another tool uses table 201
+    - id: marked-table
+      priority: 30
+      match:
+        fwmark: 16
+      table: 201
+      enabled: false
+
+# ── Zones (named by the policies above) ──────────────────────────
+
+zones:
+  enabled: true
+  zones:
+    - id: lan
+      interfaces: [eth0]
+      default_policy: allow
 
 # ── Firewall (companion rules) ───────────────────────────────────
 

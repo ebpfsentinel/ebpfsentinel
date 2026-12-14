@@ -4536,6 +4536,65 @@ pub async fn cmd_routing_routes(client: &ApiClient, output: OutputFormat) -> Res
     Ok(())
 }
 
+pub async fn cmd_routing_policies(client: &ApiClient, output: OutputFormat) -> Result<()> {
+    let answer = client.list_route_policies().await?;
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+        return Ok(());
+    }
+
+    if answer.policies.is_empty() {
+        println!("No routing policy configured.");
+        return Ok(());
+    }
+
+    let mut table = Table::new(&[
+        ("ID", Align::Left),
+        ("PRIORITY", Align::Right),
+        ("MATCH", Align::Left),
+        ("ACTION", Align::Left),
+        ("STATE", Align::Left),
+        ("RULES", Align::Right),
+    ]);
+    for p in &answer.policies {
+        let mut selectors = Vec::new();
+        if let Some(source) = &p.source {
+            selectors.push(format!("from {source}"));
+        }
+        if let Some(zone) = &p.zone {
+            selectors.push(format!("zone {zone}"));
+        }
+        if let Some(mark) = p.fwmark {
+            selectors.push(format!("fwmark {mark:#x}"));
+        }
+        if let Some(dscp) = p.dscp {
+            selectors.push(format!("dscp {dscp}"));
+        }
+        let action = match (&p.gateway_id, p.table) {
+            (Some(gateway), _) => format!("gateway {gateway}"),
+            (None, Some(table)) => format!("table {table}"),
+            (None, None) => "-".to_string(),
+        };
+        table.row(cells![
+            p.id,
+            p.priority,
+            selectors.join(", "),
+            action,
+            p.state,
+            p.rules
+        ]);
+    }
+    table.print();
+
+    if let Some(error) = &answer.error {
+        println!("\nThe rules could not be written: {error}");
+    } else if !answer.written {
+        println!("\nThe kernel does not hold these rules yet.");
+    }
+    Ok(())
+}
+
 // ── IDS ─────────────────────────────────────────────────────────────────
 
 pub async fn cmd_ids_status(client: &ApiClient, output: OutputFormat) -> Result<()> {

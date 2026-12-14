@@ -56,6 +56,7 @@ pub mod network_program_port;
 pub mod package_inventory_port;
 pub mod packet_observer_port;
 pub mod pod_coverage_port;
+pub mod policy_route_port;
 pub mod process_details_port;
 pub mod process_executable_port;
 pub mod process_facts_port;

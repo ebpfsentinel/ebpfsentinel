@@ -306,6 +306,27 @@ pub const CATALOGUE: &[Capability] = &[
                    and no write is timed",
     },
     Capability {
+        id: "qos_departure_time",
+        unlocks: "an egress pipe or workload held to its rate by a departure time the fq \
+                  qdisc honours, so traffic above the rate waits instead of being dropped",
+        probe: ProbeKind::AttachStatus,
+        since: KernelVersion::FLOOR,
+        needs_lsm: false,
+        fallback: "the pipe polices: packets above the rate are dropped by a token bucket, \
+                   and TCP backs off on the losses",
+    },
+    Capability {
+        id: "routing_policies",
+        unlocks: "traffic selected by source, zone, mark or DSCP leaving through a named \
+                  gateway or table, by kernel routing rules the agent writes and withdraws \
+                  while the gateway's health check fails",
+        probe: ProbeKind::AttachStatus,
+        since: KernelVersion::FLOOR,
+        needs_lsm: false,
+        fallback: "every packet follows the main table's default route, which the gateway \
+                   failover elects",
+    },
+    Capability {
         id: "tpm_quote",
         unlocks: "every program the agent loads measured into a PCR of the node's TPM by the \
                   warden, before the kernel is asked and with the kernel's answer after",
@@ -338,6 +359,16 @@ impl Capability {
                 .to_owned();
         }
         match self.probe {
+            ProbeKind::AttachStatus if self.id == "qos_departure_time" => {
+                "fq as the root qdisc of the interface the traffic leaves on, or mq with fq under \
+                 every queue, put there by qos.install_fq or by hand"
+                    .to_owned()
+            }
+            ProbeKind::AttachStatus if self.id == "routing_policies" => {
+                "routing turned on in the configuration and CAP_NET_ADMIN held in the host \
+                 network namespace, which the rootless split does not give the agent"
+                    .to_owned()
+            }
             ProbeKind::AttachStatus => {
                 "turned on in the configuration and attached on the node".to_owned()
             }
@@ -420,6 +451,8 @@ mod tests {
         "self_protection",
         "tamper_protection",
         "tcp_send_timestamps",
+        "qos_departure_time",
+        "routing_policies",
         "tpm_quote",
         "ima_executables",
     ];
