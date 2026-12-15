@@ -19,6 +19,8 @@ use aya_ebpf::{
     helpers::bpf_ktime_get_boot_ns,
 };
 
+use crate::atomic::{NEST_SLOTS, nested};
+
 /// Flows tracked per CPU.
 pub const EVENT_GATE_ENTRIES: usize = 4096;
 
@@ -57,6 +59,13 @@ pub type EventGate = LruPerCpuHashMap<EventGateKey, u64, EVENT_GATE_ENTRIES>;
 /// The per-CPU scratch slot the caller fills before asking the gate.
 pub type EventGateScratch = PerCpuArray<EventGateSlot, 1>;
 
+/// The scratch slots of a program that can be preempted, one per run a CPU
+/// may hold at once (see [`crate::atomic::nested`]).
+pub type NestedEventGateScratch = PerCpuArray<EventGateSlot, { NEST_SLOTS as usize }>;
+
+/// How many runs on this CPU hold a slot of a [`NestedEventGateScratch`].
+pub type EventGateDepth = PerCpuArray<u64, 1>;
+
 /// Whether the event the slot describes is due; records it when it is.
 #[inline(always)]
 pub fn event_due(gate: &EventGate, slot: &EventGateSlot) -> bool {
@@ -81,6 +90,9 @@ pub fn event_due(gate: &EventGate, slot: &EventGateSlot) -> bool {
 /// Whether an event for this flow, verdict and detail is due, the key
 /// written into the program's scratch slot rather than built on the stack.
 /// Without a slot (never, for a one-entry array) the event goes out.
+///
+/// For an XDP or tc program, which no other run interrupts on its CPU. A
+/// program that can be preempted calls [`nested_flow_event_due`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn flow_event_due(
@@ -99,6 +111,67 @@ pub fn flow_event_due(
     };
     // SAFETY: the pointer is this CPU's entry of a per-CPU array, which
     // nothing else writes while this program runs on it.
+    unsafe {
+        slot_due(
+            gate, slot, src_addr, dst_addr, src_port, dst_port, protocol, action, detail,
+        )
+    }
+}
+
+/// [`flow_event_due`] for a program that can be preempted by another task
+/// entering the same hook on the same CPU: each run fills a slot of its own.
+/// A run past the last slot sends its event.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn nested_flow_event_due(
+    gate: &EventGate,
+    scratch: &NestedEventGateScratch,
+    depth: &EventGateDepth,
+    src_addr: &[u32; 4],
+    dst_addr: &[u32; 4],
+    src_port: u16,
+    dst_port: u16,
+    protocol: u8,
+    action: u8,
+    detail: u32,
+) -> bool {
+    let Some(depth) = depth.get_ptr_mut(0) else {
+        return true;
+    };
+    let due = |level: u32| {
+        let Some(slot) = scratch.get_ptr_mut(level) else {
+            return true;
+        };
+        // SAFETY: the slot this run holds on this CPU, which no other run
+        // writes until the level is given back.
+        unsafe {
+            slot_due(
+                gate, slot, src_addr, dst_addr, src_port, dst_port, protocol, action, detail,
+            )
+        }
+    };
+    // SAFETY: `depth` is this CPU's depth word, written by `nested` alone.
+    unsafe { nested(depth, true, due) }
+}
+
+/// Fill `slot` with the flow and the time, then ask the gate.
+///
+/// # Safety
+/// `slot` is a scratch slot no other run writes until this returns.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn slot_due(
+    gate: &EventGate,
+    slot: *mut EventGateSlot,
+    src_addr: &[u32; 4],
+    dst_addr: &[u32; 4],
+    src_port: u16,
+    dst_port: u16,
+    protocol: u8,
+    action: u8,
+    detail: u32,
+) -> bool {
+    // SAFETY: the caller hands a slot this run alone writes.
     unsafe {
         (*slot).key = EventGateKey {
             src_addr: *src_addr,

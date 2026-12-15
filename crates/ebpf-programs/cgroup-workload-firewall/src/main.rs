@@ -110,7 +110,10 @@ use ebpf_common::workload_policy::{
     WorkloadDenialEvent, WorkloadDnsEvent, WorkloadExeKey, WorkloadFqdnKey, WorkloadLineageBits,
     WorkloadLineageConfig, WorkloadPeerKey, WorkloadRuleEntry,
 };
-use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
+use ebpf_helpers::atomic::{NEST_SLOTS, nested};
+use ebpf_helpers::gate::{
+    EventGate, EventGateDepth, NestedEventGateScratch, nested_flow_event_due,
+};
 use ebpf_helpers::kfuncs::{BpfDynptr, bpf_cgroup_read_xattr, cgroup};
 use ebpf_helpers::raw_skb;
 use ebpf_helpers::{increment_metric, opaque_usize};
@@ -205,9 +208,16 @@ static WORKLOAD_LABEL_CONFIG: Array<u64, 1> = Array::new();
 static LABEL_XATTR: [u8; WORKLOAD_LABEL_XATTR.len()] = WORKLOAD_LABEL_XATTR;
 
 /// Where the label is read to. `bpf_dynptr_from_mem` takes a map value and
-/// nothing else, a stack buffer included, so the key is built here.
+/// nothing else, a stack buffer included, so the key is built here: one slot
+/// per run a CPU may hold at once, since a hook here can be preempted by
+/// another task entering it on the same CPU.
 #[btf_map]
-static WORKLOAD_LABEL_SCRATCH: PerCpuArray<[u8; WORKLOAD_LABEL_KEY_LEN], 1> = PerCpuArray::new();
+static WORKLOAD_LABEL_SCRATCH: PerCpuArray<[u8; WORKLOAD_LABEL_KEY_LEN], { NEST_SLOTS as usize }> =
+    PerCpuArray::new();
+
+/// How many runs on this CPU hold a slot of [`WORKLOAD_LABEL_SCRATCH`].
+#[btf_map]
+static WORKLOAD_LABEL_DEPTH: PerCpuArray<u64, 1> = PerCpuArray::new();
 
 /// What the policy did, per CPU.
 #[btf_map]
@@ -880,7 +890,11 @@ static WORKLOAD_EVENT_GATE: EventGate = EventGate::new();
 
 /// The key the gate is asked about, off the stack.
 #[btf_map]
-static WORKLOAD_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
+static WORKLOAD_EVENT_GATE_SLOT: NestedEventGateScratch = NestedEventGateScratch::new();
+
+/// How many runs on this CPU hold a slot of [`WORKLOAD_EVENT_GATE_SLOT`].
+#[btf_map]
+static WORKLOAD_EVENT_GATE_DEPTH: EventGateDepth = EventGateDepth::new();
 
 /// Write down one refusal, or count the record that did not fit.
 ///
@@ -890,9 +904,10 @@ static WORKLOAD_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
 fn report(index: usize, op: &Operation<'_>, enforced: bool, task: &Task) {
     // A datagram socket is decided at every send: one record a second per
     // task, destination and rule, the per-rule counters exact.
-    if !flow_event_due(
+    if !nested_flow_event_due(
         &WORKLOAD_EVENT_GATE,
         &WORKLOAD_EVENT_GATE_SLOT,
+        &WORKLOAD_EVENT_GATE_DEPTH,
         &[
             op.cgroup as u32,
             (op.cgroup >> 32) as u32,
@@ -1026,12 +1041,23 @@ fn labelled() -> u64 {
     if cgrp.is_null() {
         return 0;
     }
-    let Some(key) = WORKLOAD_LABEL_SCRATCH.get_ptr_mut(0) else {
+    let Some(depth) = WORKLOAD_LABEL_DEPTH.get_ptr_mut(0) else {
         return 0;
     };
-    // SAFETY: `key` is this CPU's slot of the scratch map, written by nobody
-    // else while the program runs; zeroed so a shorter label than the last
-    // one leaves no tail behind it.
+    // SAFETY: `depth` is this CPU's depth word, written by `nested` alone.
+    unsafe { nested(depth, 0, |level| label_selectors(cgrp, named, level)) }
+}
+
+/// The selectors the label on `cgrp` names, read through the scratch slot
+/// `level` this run holds.
+#[inline(always)]
+fn label_selectors(cgrp: *mut cgroup, named: u64, level: u32) -> u64 {
+    let Some(key) = WORKLOAD_LABEL_SCRATCH.get_ptr_mut(level) else {
+        return 0;
+    };
+    // SAFETY: `key` is the slot this run holds on this CPU, written by no
+    // other run until it gives the level back; zeroed so a shorter label
+    // than the last one leaves no tail behind it.
     let key = unsafe { &mut *key };
     *key = [0u8; WORKLOAD_LABEL_KEY_LEN];
     let mut value = BpfDynptr::uninit();

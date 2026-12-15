@@ -34,7 +34,10 @@ use ebpf_common::host_refuse::{
     HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue,
     fs_type_key,
 };
-use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
+use ebpf_helpers::atomic::{NEST_SLOTS, add, fetch_add};
+use ebpf_helpers::gate::{
+    EventGate, EventGateDepth, NestedEventGateScratch, nested_flow_event_due,
+};
 use ebpf_helpers::increment_metric;
 
 ebpf_helpers::pidns_view!();
@@ -81,7 +84,13 @@ pub struct AlgScratch {
 }
 
 #[btf_map]
-static HOST_REFUSE_SCRATCH: PerCpuArray<AlgScratch, 1> = PerCpuArray::new();
+static HOST_REFUSE_SCRATCH: PerCpuArray<AlgScratch, { NEST_SLOTS as usize }> = PerCpuArray::new();
+
+/// How many runs on this CPU hold a slot of [`HOST_REFUSE_SCRATCH`]. A hook
+/// here can be preempted by another task entering it on the same CPU, so
+/// each run reads the algorithm into a slot of its own.
+#[btf_map]
+static HOST_REFUSE_DEPTH: PerCpuArray<u64, 1> = PerCpuArray::new();
 
 /// Per-CPU counters. Index: 0=checked, 1=refused, 2=would_refuse,
 /// 3=matched, 4=event_lost, 5=unreadable.
@@ -116,7 +125,7 @@ pub fn host_refuse_bprm_check(ctx: LsmContext) -> i32 {
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name: Name::None,
         subject: None,
         detail: 0,
@@ -160,16 +169,39 @@ pub fn host_refuse_socket_sendmsg(ctx: LsmContext) -> i32 {
     let protocol = read_ptr(sock, config.socket_sk)
         .and_then(|sk| read_value::<u16>(sk, config.sock_protocol))
         .map_or(0, |p| p as u8);
-    match address_act(
+    let judge = |level| match address_act(
         address,
         HOST_REFUSE_HOOK_CONNECT,
         protocol,
         HOST_REFUSE_SOURCE_LSM,
         false,
+        level,
     ) {
         Some(act) => decide(config, &act),
         None => 0,
-    }
+    };
+    with_scratch(judge)
+}
+
+/// Run `body` with the scratch slot this run holds. Past the last slot of
+/// this CPU the act is still decided with the level `NEST_SLOTS`, which
+/// names no slot: only an algorithm bind, which needs one, goes undecided.
+#[inline(always)]
+fn with_scratch<R>(body: impl FnOnce(u32) -> R) -> R {
+    let Some(depth) = HOST_REFUSE_DEPTH.get_ptr_mut(0) else {
+        return body(NEST_SLOTS);
+    };
+    // SAFETY: `depth` is this CPU's depth word, a live aligned `u64` of a
+    // per-CPU map value only this function writes.
+    let level = unsafe { fetch_add(depth, 1) };
+    let out = body(if level < u64::from(NEST_SLOTS) {
+        level as u32
+    } else {
+        NEST_SLOTS
+    });
+    // SAFETY: as above; adding the two's complement of one gives it back.
+    unsafe { add(depth, u64::MAX) };
+    out
 }
 
 /// `LSM_HOOK(int, 0, path_chroot, const struct path *path)`
@@ -199,7 +231,7 @@ pub fn host_refuse_path_chroot(ctx: LsmContext) -> i32 {
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name,
         subject: None,
         detail: 0,
@@ -233,7 +265,7 @@ pub fn host_refuse_task_fix_setuid(ctx: LsmContext) -> i32 {
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name: Name::None,
         subject: None,
         detail: HOST_REFUSE_ROOT_BY_CALL,
@@ -278,7 +310,7 @@ pub fn host_refuse_bprm_creds_from_file(ctx: LsmContext) -> i32 {
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name: file_name(config, file),
         subject: Some(subject),
         detail: HOST_REFUSE_ROOT_BY_EXEC,
@@ -329,7 +361,7 @@ pub fn host_refuse_kernel_read_file(ctx: LsmContext) -> i32 {
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name: file_name(config, file),
         subject: None,
         detail: HOST_REFUSE_MODULE_FROM_FILE,
@@ -360,7 +392,7 @@ pub fn host_refuse_kernel_load_data(ctx: LsmContext) -> i32 {
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name: Name::None,
         subject: None,
         detail: HOST_REFUSE_MODULE_FROM_MEMORY,
@@ -401,7 +433,7 @@ pub fn host_refuse_ptrace_access_check(ctx: LsmContext) -> i32 {
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name: Name::None,
         subject: None,
         detail: tgid,
@@ -485,7 +517,7 @@ fn mount_act(config: &HostRefuseConfig, object: u64, name: Name, detail: u32) ->
         protocol: 0,
         family: 0,
         source: HOST_REFUSE_SOURCE_LSM,
-        alg: false,
+        alg: None,
         name,
         subject: None,
         detail,
@@ -598,7 +630,7 @@ pub fn host_refuse_sys_enter(ctx: RawTracePointContext) -> i32 {
             protocol: 0,
             family: 0,
             source: HOST_REFUSE_SOURCE_TRACEPOINT,
-            alg: false,
+            alg: None,
             name: Name::User(arg0 as *const u8),
             subject: None,
             detail: 0,
@@ -617,15 +649,18 @@ pub fn host_refuse_sys_enter(ctx: RawTracePointContext) -> i32 {
     };
     // The descriptor is an `int`: the low word of the register.
     let protocol = descriptor_protocol(config, arg0 as u32);
-    if let Some(act) = address_act(
-        address as *const u8,
-        hook,
-        protocol,
-        HOST_REFUSE_SOURCE_TRACEPOINT,
-        true,
-    ) {
-        decide(config, &act);
-    }
+    with_scratch(|level| {
+        if let Some(act) = address_act(
+            address as *const u8,
+            hook,
+            protocol,
+            HOST_REFUSE_SOURCE_TRACEPOINT,
+            true,
+            level,
+        ) {
+            decide(config, &act);
+        }
+    });
     0
 }
 
@@ -702,16 +737,32 @@ fn socket_hook(ctx: &LsmContext, hook: u8) -> i32 {
     let protocol = read_ptr(sock, config.socket_sk)
         .and_then(|sk| read_value::<u16>(sk, config.sock_protocol))
         .map_or(0, |p| p as u8);
-    match address_act(address, hook, protocol, HOST_REFUSE_SOURCE_LSM, false) {
-        Some(act) => decide(config, &act),
-        None => 0,
-    }
+    with_scratch(|level| {
+        match address_act(
+            address,
+            hook,
+            protocol,
+            HOST_REFUSE_SOURCE_LSM,
+            false,
+            level,
+        ) {
+            Some(act) => decide(config, &act),
+            None => 0,
+        }
+    })
 }
 
 /// The act a socket address describes, `None` for a family no rule names.
 /// `user` says whether the address is still in the caller's memory.
 #[inline(always)]
-fn address_act(address: *const u8, hook: u8, protocol: u8, source: u8, user: bool) -> Option<Act> {
+fn address_act(
+    address: *const u8,
+    hook: u8,
+    protocol: u8,
+    source: u8,
+    user: bool,
+    level: u32,
+) -> Option<Act> {
     let family: u16 = read_any(address, 0, user)?;
     if family == HOST_REFUSE_AF_INET || family == HOST_REFUSE_AF_INET6 {
         let port_be: u16 = read_any(address, 2, user)?;
@@ -722,14 +773,14 @@ fn address_act(address: *const u8, hook: u8, protocol: u8, source: u8, user: boo
             protocol,
             family,
             source,
-            alg: false,
+            alg: None,
             name: Name::None,
             subject: None,
             detail: 0,
         });
     }
     if family == HOST_REFUSE_AF_ALG && hook == HOST_REFUSE_HOOK_BIND {
-        let scratch = HOST_REFUSE_SCRATCH.get_ptr_mut(0)?;
+        let scratch = HOST_REFUSE_SCRATCH.get_ptr_mut(level)?;
         // sockaddr_alg: salg_type at 2, salg_name at 24.
         let (kind, name) = unsafe {
             (
@@ -747,7 +798,7 @@ fn address_act(address: *const u8, hook: u8, protocol: u8, source: u8, user: boo
             protocol: 0,
             family,
             source,
-            alg: true,
+            alg: Some(level),
             name: Name::None,
             subject: None,
             detail: 0,
@@ -792,8 +843,9 @@ struct Act {
     protocol: u8,
     family: u16,
     source: u8,
-    /// The bind names an algorithm, read into `HOST_REFUSE_SCRATCH`.
-    alg: bool,
+    /// The bind names an algorithm, read into this slot of
+    /// `HOST_REFUSE_SCRATCH`.
+    alg: Option<u32>,
     name: Name,
     /// The executable the act is about, where it is not the caller's: the
     /// set-user-id file an exec gains root through.
@@ -941,10 +993,10 @@ fn holds(value: &HostRefuseValue, act: &Act, uid: u32, cgroup_id: u64) -> bool {
         }
     }
     if value.alg_check != 0 {
-        if !act.alg {
+        let Some(level) = act.alg else {
             return false;
-        }
-        let Some(scratch) = HOST_REFUSE_SCRATCH.get_ptr_mut(0) else {
+        };
+        let Some(scratch) = HOST_REFUSE_SCRATCH.get_ptr_mut(level) else {
             return false;
         };
         let found = unsafe {
@@ -1080,7 +1132,11 @@ static HOST_REFUSE_EVENT_GATE: EventGate = EventGate::new();
 
 /// The key the gate is asked about, off the stack.
 #[btf_map]
-static HOST_REFUSE_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
+static HOST_REFUSE_EVENT_GATE_SLOT: NestedEventGateScratch = NestedEventGateScratch::new();
+
+/// How many runs on this CPU hold a slot of [`HOST_REFUSE_EVENT_GATE_SLOT`].
+#[btf_map]
+static HOST_REFUSE_EVENT_GATE_DEPTH: EventGateDepth = EventGateDepth::new();
 
 /// Write one record, counting the loss when the ring is full. The decision
 /// is taken whatever happens here.
@@ -1088,9 +1144,10 @@ static HOST_REFUSE_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
 fn report(r: &Report<'_>) {
     // A refused act retried in a loop is one record a second per task,
     // object and rule; the counters stay exact.
-    if !flow_event_due(
+    if !nested_flow_event_due(
         &HOST_REFUSE_EVENT_GATE,
         &HOST_REFUSE_EVENT_GATE_SLOT,
+        &HOST_REFUSE_EVENT_GATE_DEPTH,
         &[
             r.act.object as u32,
             (r.act.object >> 32) as u32,
@@ -1139,8 +1196,8 @@ fn report(r: &Report<'_>) {
         (*event)._pad2 = 0;
     }
     let name = unsafe { core::ptr::addr_of_mut!((*event).name) } as *mut core::ffi::c_void;
-    if r.act.alg {
-        if let Some(scratch) = HOST_REFUSE_SCRATCH.get_ptr(0) {
+    if let Some(level) = r.act.alg {
+        if let Some(scratch) = HOST_REFUSE_SCRATCH.get_ptr(level) {
             unsafe {
                 bpf_probe_read_kernel(
                     core::ptr::addr_of_mut!((*event).alg_type) as *mut core::ffi::c_void,

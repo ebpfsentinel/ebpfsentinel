@@ -175,9 +175,41 @@ pub unsafe fn and(at: *mut u64, mask: u64) {
     }
 }
 
+/// How many runs of one program a CPU holds at once, each with its own
+/// scratch slot: a run preempted by another task entering the same hook,
+/// and that one preempted in turn.
+pub const NEST_SLOTS: u32 = 4;
+
+/// Run `body` with the level of this run among the runs of the same program
+/// on this CPU, or answer `overflow` past [`NEST_SLOTS`].
+///
+/// A program that is not an XDP or tc one runs with migration disabled but
+/// preemption allowed, so a per-CPU scratch value it fills and reads back
+/// can be overwritten in between by another task entering the same hook on
+/// the same CPU. The level, taken from the per-CPU word at `depth` by one
+/// atomic instruction and given back the same way, picks a slot no other
+/// live run holds.
+///
+/// # Safety
+/// `depth` points at a live, aligned `u64` of a per-CPU map value that
+/// nothing but this function writes.
+#[inline(always)]
+pub unsafe fn nested<R>(depth: *mut u64, overflow: R, body: impl FnOnce(u32) -> R) -> R {
+    // SAFETY: the caller hands the live aligned depth word.
+    let level = unsafe { fetch_add(depth, 1) };
+    let out = if level < u64::from(NEST_SLOTS) {
+        body(level as u32)
+    } else {
+        overflow
+    };
+    // SAFETY: as above; adding the two's complement of one gives it back.
+    unsafe { add(depth, u64::MAX) };
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compare_exchange;
+    use super::{NEST_SLOTS, compare_exchange, nested};
 
     #[test]
     fn compare_exchange_moves_only_from_the_expected_value() {
@@ -188,5 +220,28 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { compare_exchange(&raw mut word, 0, 2) }, 1);
         assert_eq!(word, 1);
+    }
+
+    #[test]
+    fn a_nested_run_takes_the_next_slot_and_gives_it_back() {
+        let mut depth = 0_u64;
+        let d = &raw mut depth;
+        // SAFETY: a live local word, written by `nested` alone.
+        let levels = unsafe {
+            nested(d, None, |outer| {
+                nested(d, None, |inner| Some((outer, inner)))
+            })
+        };
+        assert_eq!(levels, Some((0, 1)));
+        assert_eq!(depth, 0);
+    }
+
+    #[test]
+    fn a_run_past_the_last_slot_answers_the_overflow() {
+        let mut depth = u64::from(NEST_SLOTS);
+        // SAFETY: a live local word.
+        let level = unsafe { nested(&raw mut depth, u32::MAX, |level| level) };
+        assert_eq!(level, u32::MAX);
+        assert_eq!(depth, u64::from(NEST_SLOTS));
     }
 }
