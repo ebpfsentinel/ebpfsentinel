@@ -22,8 +22,8 @@ use domain::tamper::{TamperKind, TamperRefusal};
 use ebpf_common::bpf_guard::BpfGuardTask;
 use ebpf_common::tamper_guard::{
     TAMPER_GUARD_CONFIG_SLOT, TAMPER_GUARD_INODE_CGROUP, TAMPER_GUARD_INODE_DIRECTORY,
-    TAMPER_GUARD_INODE_FILE, TAMPER_GUARD_MAX_INODES, TamperGuardConfig, TamperGuardEvent,
-    TamperGuardInode,
+    TAMPER_GUARD_INODE_ENCLOSING, TAMPER_GUARD_INODE_FILE, TAMPER_GUARD_INODE_MOUNT,
+    TAMPER_GUARD_MAX_INODES, TamperGuardConfig, TamperGuardEvent, TamperGuardInode,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
@@ -47,12 +47,15 @@ pub const NAME_COMPARISON: &str = "bpf_strcmp";
 
 /// Each program, the hook function the kernel's BTF names for it, and the
 /// parameters the program reads that hook with.
-pub const TAMPER_GUARD_PROGRAMS: [(&str, &str, u32); 5] = [
+pub const TAMPER_GUARD_PROGRAMS: [(&str, &str, u32); 8] = [
     ("tamper_guard_task_kill", "bpf_lsm_task_kill", 4),
     ("tamper_guard_ptrace", "bpf_lsm_ptrace_access_check", 2),
     ("tamper_guard_unlink", "bpf_lsm_inode_unlink", 2),
     ("tamper_guard_rename", "bpf_lsm_inode_rename", 4),
     ("tamper_guard_file_open", "bpf_lsm_file_open", 1),
+    ("tamper_guard_umount", "bpf_lsm_sb_umount", 2),
+    ("tamper_guard_mount", "bpf_lsm_sb_mount", 5),
+    ("tamper_guard_move_mount", "bpf_lsm_move_mount", 2),
 ];
 
 /// What the agent can say about the tamper guard, for the start-up log and
@@ -134,6 +137,12 @@ pub fn resolve_layout() -> Result<TamperGuardConfig, String> {
         pid_namespace_inum,
     ] = resolve_walk_offsets()?;
     let files = resolve_offsets()?;
+    let vfsmount_root = kfunc::vmlinux_struct_member_offsets("vfsmount", &["mnt_root"])
+        .map_err(|e| format!("the kernel BTF does not describe `vfsmount`: {e}"))?
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| "the kernel BTF has no `vfsmount.mnt_root`".to_string())?;
     let task_start_boottime = match super::bpf_guard::start_walk_offsets() {
         Ok([_, start]) => start,
         Err(reason) => {
@@ -161,6 +170,8 @@ pub fn resolve_layout() -> Result<TamperGuardConfig, String> {
         inode_sb: files.inode_sb,
         sb_dev: files.sb_dev,
         task_start_boottime,
+        path_dentry: files.path_dentry,
+        vfsmount_root,
         ..TamperGuardConfig::default()
     })
 }
@@ -206,6 +217,45 @@ pub fn cgroup_directories(cgroup_file: &str, cgroup_root: &Path) -> Vec<PathBuf>
     out
 }
 
+/// Decode the octal escapes `mountinfo` writes a space, a tab, a newline
+/// and a backslash with.
+fn unescape_mount_point(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(code) = field
+                .get(i + 1..i + 4)
+                .and_then(|o| u8::from_str_radix(o, 8).ok())
+        {
+            out.push(code);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The mount points `path` is reached through, from the one holding it out
+/// to the one below the root, read off a `mountinfo` text. The root itself
+/// is never one: nothing unmounts it while the host runs, and services mount
+/// over it in their own namespaces.
+#[must_use]
+pub fn mount_points_of(path: &Path, mountinfo: &str) -> Vec<PathBuf> {
+    let mut points: Vec<PathBuf> = mountinfo
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(|field| PathBuf::from(unescape_mount_point(field)))
+        .filter(|point| point.as_os_str() != "/" && path.starts_with(point))
+        .collect();
+    points.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    points.dedup();
+    points
+}
+
 /// What the guard is told to protect.
 #[derive(Debug, Clone, Default)]
 pub struct TamperGuardTargets {
@@ -225,6 +275,9 @@ impl TamperGuardTargets {
     pub fn resolve(&self) -> (Vec<ProtectedInode>, Vec<String>) {
         let mut found = Vec::new();
         let mut missing = Vec::new();
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| missing.push(format!("/proc/self/mountinfo: {e}")))
+            .ok();
         let mut take = |path: &Path, kind: u8| match inode_of(path, kind) {
             Ok(inode) => found.push(inode),
             Err(e) => missing.push(format!("{}: {e}", path.display())),
@@ -234,6 +287,23 @@ impl TamperGuardTargets {
         }
         for file in &self.files {
             take(file, TAMPER_GUARD_INODE_FILE);
+        }
+        if let Some(mountinfo) = &mountinfo {
+            for target in self.directories.iter().chain(&self.files) {
+                // The canonical path: a configuration map's file is a link
+                // into the volume it is mounted with.
+                let Ok(real) = std::fs::canonicalize(target) else {
+                    continue;
+                };
+                for (depth, point) in mount_points_of(&real, mountinfo).iter().enumerate() {
+                    let kind = if depth == 0 {
+                        TAMPER_GUARD_INODE_MOUNT
+                    } else {
+                        TAMPER_GUARD_INODE_ENCLOSING
+                    };
+                    take(point, kind);
+                }
+            }
         }
         if let Some(root) = &self.cgroup_root {
             match std::fs::read_to_string("/proc/self/cgroup") {
@@ -245,8 +315,29 @@ impl TamperGuardTargets {
                 Err(e) => missing.push(format!("/proc/self/cgroup: {e}")),
             }
         }
-        (found, missing)
+        (strongest_per_inode(found), missing)
     }
+}
+
+/// One entry per inode, the kind protecting the most kept: a pin directory
+/// that is also a mount root stays a pin directory, which the unmount hook
+/// refuses as well, and the mount holding two protected paths is listed
+/// once.
+fn strongest_per_inode(found: Vec<ProtectedInode>) -> Vec<ProtectedInode> {
+    let rank = |kind: u8| match kind {
+        TAMPER_GUARD_INODE_MOUNT => 1,
+        TAMPER_GUARD_INODE_ENCLOSING => 0,
+        _ => 2,
+    };
+    let mut out: Vec<ProtectedInode> = Vec::with_capacity(found.len());
+    for inode in found {
+        match out.iter_mut().find(|held| held.key == inode.key) {
+            Some(held) if rank(inode.kind) > rank(held.kind) => *held = inode,
+            Some(_) => {}
+            None => out.push(inode),
+        }
+    }
+    out
 }
 
 /// The paths a refusal's inode is reported under.
@@ -410,7 +501,7 @@ impl TamperGuardMaps {
     }
 }
 
-/// Holds the five LSM links. Dropping it detaches them.
+/// Holds the eight LSM links. Dropping it detaches them.
 #[derive(Default)]
 pub struct TamperGuardAttacher {
     links: Vec<OwnedFd>,
@@ -441,7 +532,8 @@ impl TamperGuardAttacher {
         }
         self.links = links;
         info!(
-            "tamper guard attached on task_kill, ptrace_access_check, inode_unlink, inode_rename and file_open"
+            "tamper guard attached on task_kill, ptrace_access_check, inode_unlink, inode_rename, \
+             file_open, sb_umount, sb_mount and move_mount"
         );
         Ok(())
     }
@@ -644,6 +736,89 @@ mod tests {
         );
         assert!(cgroup_directories("0::/\n", Path::new("/sys/fs/cgroup")).is_empty());
         assert!(cgroup_directories("1:name=x:/\n", Path::new("/sys/fs/cgroup")).is_empty());
+    }
+
+    const MOUNTINFO: &str = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+23 22 0:21 / /sys rw,nosuid shared:7 - sysfs sysfs rw
+40 23 0:33 / /sys/fs/bpf rw,nosuid shared:15 - bpf bpf rw,mode=700
+41 23 0:34 / /sys/fs/bpfish rw shared:16 - tmpfs tmpfs rw
+52 22 0:40 / /etc/ebpfsentinel\\040conf rw shared:20 - tmpfs tmpfs rw
+53 22 8:2 /srv/agent.yaml /etc/agent.yaml ro shared:1 - ext4 /dev/sda2 rw
+";
+
+    #[test]
+    fn the_mounts_a_path_is_reached_through_run_from_the_holder_out() {
+        assert_eq!(
+            mount_points_of(Path::new("/sys/fs/bpf/ebpfsentinel-links"), MOUNTINFO),
+            vec![PathBuf::from("/sys/fs/bpf"), PathBuf::from("/sys")]
+        );
+        // Component prefixes only: `/sys/fs/bpfish` does not hold the pins.
+        assert!(
+            !mount_points_of(Path::new("/sys/fs/bpf/x"), MOUNTINFO)
+                .contains(&PathBuf::from("/sys/fs/bpfish"))
+        );
+    }
+
+    #[test]
+    fn the_root_is_never_a_protected_mount() {
+        assert!(mount_points_of(Path::new("/etc/ebpfsentinel.yaml"), MOUNTINFO).is_empty());
+        assert!(mount_points_of(Path::new("/"), MOUNTINFO).is_empty());
+    }
+
+    #[test]
+    fn a_file_bound_on_its_own_is_its_own_mount() {
+        assert_eq!(
+            mount_points_of(Path::new("/etc/agent.yaml"), MOUNTINFO),
+            vec![PathBuf::from("/etc/agent.yaml")]
+        );
+    }
+
+    #[test]
+    fn an_escaped_mount_point_is_read_as_the_kernel_wrote_it() {
+        assert_eq!(
+            mount_points_of(Path::new("/etc/ebpfsentinel conf/a.yaml"), MOUNTINFO),
+            vec![PathBuf::from("/etc/ebpfsentinel conf")]
+        );
+        assert_eq!(unescape_mount_point("a\\134b\\011c"), "a\\b\tc");
+        assert_eq!(unescape_mount_point("trailing\\04"), "trailing\\04");
+    }
+
+    #[test]
+    fn an_inode_listed_twice_keeps_what_protects_it_most() {
+        let at = |ino: u64, kind: u8| ProtectedInode {
+            key: TamperGuardInode {
+                ino,
+                dev: 1,
+                _pad: 0,
+            },
+            kind,
+            path: format!("/{ino}"),
+        };
+        let kept = strongest_per_inode(vec![
+            at(1, TAMPER_GUARD_INODE_ENCLOSING),
+            at(1, TAMPER_GUARD_INODE_MOUNT),
+            at(2, TAMPER_GUARD_INODE_DIRECTORY),
+            at(2, TAMPER_GUARD_INODE_MOUNT),
+            at(3, TAMPER_GUARD_INODE_MOUNT),
+            at(3, TAMPER_GUARD_INODE_ENCLOSING),
+        ]);
+        let kinds: Vec<(u64, u8)> = kept.iter().map(|i| (i.key.ino, i.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (1, TAMPER_GUARD_INODE_MOUNT),
+                (2, TAMPER_GUARD_INODE_DIRECTORY),
+                (3, TAMPER_GUARD_INODE_MOUNT),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mount_and_an_unmount_record_are_read() {
+        for kind in [6, 7] {
+            assert!(parse(&event(kind), None).is_some());
+        }
     }
 
     #[test]

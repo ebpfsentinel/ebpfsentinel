@@ -29,6 +29,11 @@ pub enum TamperKind {
     Rename,
     /// Kill or freeze the agent's cgroup.
     Cgroup,
+    /// Mount over a pinned link, a configuration file or the mount holding
+    /// one, or move a protected mount away.
+    Mount,
+    /// Unmount the filesystem holding the pins or a configuration file.
+    Unmount,
 }
 
 impl TamperKind {
@@ -41,6 +46,8 @@ impl TamperKind {
             3 => Some(Self::Unlink),
             4 => Some(Self::Rename),
             5 => Some(Self::Cgroup),
+            6 => Some(Self::Mount),
+            7 => Some(Self::Unmount),
             _ => None,
         }
     }
@@ -55,6 +62,8 @@ impl TamperKind {
                 Self::Unlink => "tamper-unlink-refused",
                 Self::Rename => "tamper-rename-refused",
                 Self::Cgroup => "tamper-cgroup-refused",
+                Self::Mount => "tamper-mount-refused",
+                Self::Unmount => "tamper-unmount-refused",
             }
             .to_string(),
         )
@@ -73,10 +82,11 @@ pub struct TamperRefusal {
     pub caller_comm: String,
     /// The protected thread group, for a signal or a trace.
     pub target_tgid: Option<u32>,
-    /// The signal number, for a signal; the ptrace mode, for a trace.
+    /// The signal number, for a signal; the ptrace mode, for a trace; the
+    /// `mount(2)` or `umount(2)` flags, for a mount or an unmount.
     pub detail: u32,
     /// The file refused, by `stat(2)` device and inode, for an unlink, a
-    /// rename or a cgroup file.
+    /// rename, a cgroup file or a mount.
     pub file: Option<(u64, u64)>,
     /// The name of the entry refused, as the kernel read it.
     pub name: String,
@@ -127,6 +137,14 @@ impl TamperRefusal {
                 "the kernel refused {caller} a write to `{}` in the agent's cgroup{where_}",
                 self.name
             ),
+            TamperKind::Mount => format!(
+                "the kernel refused {caller} a mount over or a move of `{}`{where_}",
+                self.name
+            ),
+            TamperKind::Unmount => format!(
+                "the kernel refused {caller} the unmount of `{}`{where_}",
+                self.name
+            ),
         }
     }
 }
@@ -173,11 +191,13 @@ mod tests {
             (3, TamperKind::Unlink),
             (4, TamperKind::Rename),
             (5, TamperKind::Cgroup),
+            (6, TamperKind::Mount),
+            (7, TamperKind::Unmount),
         ] {
             assert_eq!(TamperKind::from_kernel(raw), Some(kind));
         }
         assert_eq!(TamperKind::from_kernel(0), None);
-        assert_eq!(TamperKind::from_kernel(6), None);
+        assert_eq!(TamperKind::from_kernel(8), None);
     }
 
     #[test]
@@ -201,10 +221,12 @@ mod tests {
             TamperKind::Unlink,
             TamperKind::Rename,
             TamperKind::Cgroup,
+            TamperKind::Mount,
+            TamperKind::Unmount,
         ]
         .into_iter()
         .map(|k| k.rule_id().0)
         .collect();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 7);
     }
 }
