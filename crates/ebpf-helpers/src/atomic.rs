@@ -92,6 +92,41 @@ pub unsafe fn exchange(at: *mut u64, value: u64) -> u64 {
     }
 }
 
+/// Write `new` to the word at `at` only if it holds `expected`, and return
+/// what it held: `expected` back means this call made the change, so of
+/// several CPUs moving the same word out of one value exactly one wins.
+///
+/// # Safety
+/// `at` points at a live, aligned `u64` of a map value.
+#[inline(always)]
+pub unsafe fn compare_exchange(at: *mut u64, expected: u64, new: u64) -> u64 {
+    #[cfg(target_arch = "bpf")]
+    {
+        let mut was = expected;
+        // SAFETY: the caller hands a live aligned word; the instruction
+        // reads and writes only that word, comparing against r0.
+        unsafe {
+            core::arch::asm!(
+                "r0 = cmpxchg_64({at} + 0, r0, {new})",
+                at = in(reg) at,
+                new = in(reg) new,
+                inout("r0") was,
+                options(nostack),
+            );
+        }
+        was
+    }
+    #[cfg(not(target_arch = "bpf"))]
+    // SAFETY: the caller hands a live aligned word.
+    unsafe {
+        let was = *at;
+        if was == expected {
+            *at = new;
+        }
+        was
+    }
+}
+
 /// Set the bits of `mask` in the word at `at`.
 ///
 /// # Safety
@@ -137,5 +172,21 @@ pub unsafe fn and(at: *mut u64, mask: u64) {
     // SAFETY: the caller hands a live aligned word.
     unsafe {
         *at &= mask;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_exchange;
+
+    #[test]
+    fn compare_exchange_moves_only_from_the_expected_value() {
+        let mut word = 0_u64;
+        // SAFETY: a live local word.
+        assert_eq!(unsafe { compare_exchange(&raw mut word, 0, 1) }, 0);
+        assert_eq!(word, 1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { compare_exchange(&raw mut word, 0, 2) }, 1);
+        assert_eq!(word, 1);
     }
 }
