@@ -29,6 +29,7 @@ use ebpf_common::{
         MaglevLookup, lb_fnv1a_u32, lb_service_index,
     },
 };
+use ebpf_helpers::frag::{self, FRAG_FIRST, FRAG_LATER, FragPorts};
 use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due};
 use ebpf_helpers::kfuncs::{xdp_rx_hash, xdp_rx_timestamp};
 use ebpf_helpers::net::{
@@ -39,7 +40,7 @@ use ebpf_helpers::parse_vlan_tags;
 use ebpf_helpers::ringbuf::{avail_data, submit_flags};
 use ebpf_helpers::trace::{self, NO_RULE, reason, stage};
 use ebpf_helpers::xdp::{
-    frame_len, ptr_at, ptr_at_mut, pull_past_first_buffer, skip_ipv6_ext_headers,
+    L4_OFFSET_MASK, frame_len, ipv6_chain_unpack, ptr_at, ptr_at_mut, pull_past_first_buffer,
 };
 use ebpf_helpers::{
     add_metric, copy_16b_asm, copy_mac_asm, opaque_usize, ringbuf_has_backpressure,
@@ -51,6 +52,10 @@ use network_types::{
 
 // ── Constants ───────────────────────────────────────────────────────
 // Network constants and header structs imported from ebpf_helpers.
+
+/// The smallest IPv4 header: a smaller IHL puts the transport header inside
+/// the addresses.
+const IPV4_MIN_HDR_LEN: usize = 20;
 
 /// Address family for the FIB lookup.
 const FIB_AF_INET: u8 = 2;
@@ -146,6 +151,19 @@ static LB_BACKEND_CONNS: HashMap<u32, i64, { MAX_LB_BACKENDS_TOTAL as usize }> =
 #[btf_map]
 static LB_METRICS: PerCpuArray<u64, { LB_METRIC_COUNT as usize }> = PerCpuArray::new();
 
+/// The ports and protocol of the first fragment of each datagram in flight,
+/// so its later fragments, which carry no transport header, follow it to the
+/// same backend.
+#[btf_map]
+static LB_FRAG_PORTS: FragPorts = FragPorts::new();
+
+/// Per-CPU slot the transport fields are laundered through: read back, they
+/// are a value the verifier no longer follows path by path, so what comes
+/// after them is walked once rather than once per fragment kind, protocol
+/// and chain of IPv6 extension headers.
+#[btf_map]
+static LB_L4_SCRATCH: PerCpuArray<u64, 1> = PerCpuArray::new();
+
 /// DevMap for high-performance XDP redirect to backend interfaces.
 /// Userspace populates this with backend ifindex values. A DNAT packet
 /// whose next hop leaves by another interface is redirected through the
@@ -221,6 +239,32 @@ pub fn xdp_loadbalancer(ctx: XdpContext) -> u32 {
 
 /// Whether this invocation is a trace, read from the raw context the entry
 /// captured.
+/// Write the transport fields to `LB_L4_SCRATCH` and read them back. Packed
+/// from the low bits up: source port, destination port, the later-fragment
+/// mark, the protocol, then the transport offset.
+#[inline(always)]
+fn launder_l4(packed: u64) -> u64 {
+    let Some(slot) = LB_L4_SCRATCH.get_ptr_mut(0) else {
+        return packed;
+    };
+    unsafe {
+        *slot = packed;
+    }
+    LB_L4_SCRATCH.get(0).copied().unwrap_or(packed)
+}
+
+/// Pack the transport fields for `launder_l4`.
+#[inline(always)]
+fn pack_l4(src_port: u16, dst_port: u16, later: bool, protocol: u8, l4_offset: usize) -> u64 {
+    u64::from(src_port)
+        | (u64::from(dst_port) << 16)
+        | (u64::from(later) << 32)
+        | (u64::from(protocol) << 40)
+        | ((l4_offset as u64 & 0xFFFF) << 48)
+}
+
+ebpf_helpers::ipv6_walk_fn!(lb_walk_v6);
+
 #[inline(always)]
 fn is_traced(ctx_raw: *mut core::ffi::c_void) -> bool {
     trace::xdp(&XdpContext::new(ctx_raw.cast()))
@@ -263,18 +307,49 @@ fn process_v4(
     let proto = unsafe { (*ipv4hdr).proto() }.unwrap_or(IpProto::Reserved);
     let protocol = proto as u8;
     let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
+    if ihl < IPV4_MIN_HDR_LEN {
+        return Ok(xdp_action::XDP_PASS);
+    }
     let l4_offset = l3_offset + ihl;
 
     if proto != IpProto::Tcp && proto != IpProto::Udp {
         return Ok(xdp_action::XDP_PASS);
     }
 
-    let l4hdr: *const TcpUdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-    let dst_port = u16::from_be(unsafe { (*l4hdr).dst_port });
-    let src_port = u16::from_be(unsafe { (*l4hdr).src_port });
-
     let src_addr_raw = unsafe { (*ipv4hdr).src_addr };
     let dst_addr_raw = unsafe { (*ipv4hdr).dst_addr };
+
+    // Only the first fragment of a datagram carries its transport header;
+    // the ones after it are steered on the ports it carried, and a later
+    // fragment whose first was not seen is left to the host.
+    let frag_kind = frag::ipv4_fragment(u16::from_be_bytes(unsafe { (*ipv4hdr).frags }));
+    let later = frag_kind == FRAG_LATER;
+    let frag_key = frag::key(
+        [u32::from_ne_bytes(src_addr_raw), 0, 0, 0],
+        [u32::from_ne_bytes(dst_addr_raw), 0, 0, 0],
+        u32::from(u16::from_be_bytes(unsafe { (*ipv4hdr).id })),
+        protocol,
+    );
+    let (src_port, dst_port) = if later {
+        match frag::recall(&LB_FRAG_PORTS, &frag_key) {
+            Some(first) => (first.src_port, first.dst_port),
+            None => return Ok(xdp_action::XDP_PASS),
+        }
+    } else {
+        let l4hdr: *const TcpUdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
+        let ports = (
+            u16::from_be(unsafe { (*l4hdr).src_port }),
+            u16::from_be(unsafe { (*l4hdr).dst_port }),
+        );
+        if frag_kind == FRAG_FIRST && !traced {
+            frag::remember(&LB_FRAG_PORTS, &frag_key, ports.0, ports.1, protocol);
+        }
+        ports
+    };
+    let l4 = launder_l4(pack_l4(src_port, dst_port, later, protocol, l4_offset));
+    let (src_port, dst_port) = (l4 as u16, (l4 >> 16) as u16);
+    let (later, protocol) = ((l4 >> 32) as u8 & 1 != 0, (l4 >> 40) as u8);
+    let l4_offset = (l4 >> 48) as usize & L4_OFFSET_MASK;
 
     // The service bound to this destination address first, then the one
     // bound to every address on this port.
@@ -295,7 +370,7 @@ fn process_v4(
             family: LB_FAMILY_V4,
             _pad: [0; 2],
         };
-        return reverse_v4(ctx, l3_offset, l4_offset, &reply);
+        return reverse_v4(ctx, l3_offset, l4_offset, later, &reply);
     };
     let src_ip = u32::from_be_bytes(src_addr_raw);
     let pkt_len = frame_len(ctx) as u64;
@@ -312,7 +387,11 @@ fn process_v4(
         family: LB_FAMILY_V4,
         _pad: [0; 2],
     };
-    let tcp_flags = tcp_flags(ctx, l4_offset, protocol);
+    let tcp_flags = if later {
+        0
+    } else {
+        tcp_flags(ctx, l4_offset, protocol)
+    };
     let svc_idx = service_key_index(&key);
     let (backend_id, backend) =
         match flow_backend(ctx_raw, svc_config, &flow, tcp_flags, src_ip, svc_idx) {
@@ -356,12 +435,9 @@ fn process_v4(
         backend.port,
     );
     let ipv4hdr_mut: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, l3_offset)? };
-    let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
 
     let old_dst_ip = u32::from_be_bytes(unsafe { (*ipv4hdr_mut).dst_addr });
     let new_dst_ip = backend.addr_v4;
-    let old_dst_port = unsafe { (*l4hdr_mut).dst_port };
-    let new_dst_port = backend.port.to_be();
 
     // Update IP header
     unsafe {
@@ -371,21 +447,25 @@ fn process_v4(
     // Incremental IP checksum update
     update_ip_checksum(ipv4hdr_mut, old_dst_ip, new_dst_ip);
 
-    // Update L4 port
-    unsafe {
-        (*l4hdr_mut).dst_port = new_dst_port;
+    // The port and the transport checksum, which covers the whole datagram,
+    // sit in the first fragment alone.
+    if !later {
+        let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
+        let old_dst_port = unsafe { (*l4hdr_mut).dst_port };
+        let new_dst_port = backend.port.to_be();
+        unsafe {
+            (*l4hdr_mut).dst_port = new_dst_port;
+        }
+        update_l4_checksum_v4(
+            ctx,
+            l4_offset,
+            protocol,
+            old_dst_ip,
+            new_dst_ip,
+            old_dst_port,
+            new_dst_port,
+        );
     }
-
-    // Incremental L4 checksum update
-    update_l4_checksum_v4(
-        ctx,
-        l4_offset,
-        protocol,
-        old_dst_ip,
-        new_dst_ip,
-        old_dst_port,
-        new_dst_port,
-    );
 
     // Metrics + event
     increment_metric(traced, LB_METRIC_PACKETS_FORWARDED);
@@ -433,20 +513,48 @@ fn process_v6(
     let ipv6hdr: *const Ipv6Hdr = unsafe { ptr_at(ctx, l3_offset)? };
     let raw_next_hdr = unsafe { (*ipv6hdr).next_hdr };
 
-    // Skip IPv6 extension headers to find the actual L4 protocol.
-    let (next_hdr, l4_offset) =
-        skip_ipv6_ext_headers(ctx, l3_offset + IPV6_HDR_LEN, raw_next_hdr).ok_or(())?;
-
-    if next_hdr != PROTO_TCP && next_hdr != PROTO_UDP {
-        return Ok(xdp_action::XDP_PASS);
-    }
-
-    let l4hdr: *const TcpUdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-    let dst_port = u16::from_be(unsafe { (*l4hdr).dst_port });
-    let src_port = u16::from_be(unsafe { (*l4hdr).src_port });
+    // Skip IPv6 extension headers to find the actual L4 protocol. A later
+    // fragment stops on its Fragment header: its ports and protocol are the
+    // ones its first fragment carried, and one whose first was not seen is
+    // left to the host.
+    let walked = lb_walk_v6(
+        ctx.ctx,
+        (l3_offset + IPV6_HDR_LEN) as u32,
+        u32::from(raw_next_hdr),
+    );
+    let chain = ipv6_chain_unpack(walked).ok_or(())?;
+    let later = chain.frag == FRAG_LATER;
+    let l4_offset = chain.l4_off;
 
     let src_addr = ipv6_addr_to_u32x4(unsafe { &(*ipv6hdr).src_addr });
     let dst_addr = ipv6_addr_to_u32x4(unsafe { &(*ipv6hdr).dst_addr });
+    let frag_key = frag::key(src_addr, dst_addr, chain.frag_id, 0);
+
+    let (next_hdr, src_port, dst_port) = if later {
+        match frag::recall(&LB_FRAG_PORTS, &frag_key) {
+            Some(first) => (first.protocol, first.src_port, first.dst_port),
+            None => return Ok(xdp_action::XDP_PASS),
+        }
+    } else {
+        let next_hdr = chain.proto;
+        if next_hdr != PROTO_TCP && next_hdr != PROTO_UDP {
+            return Ok(xdp_action::XDP_PASS);
+        }
+        let l4hdr: *const TcpUdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
+        let src_port = u16::from_be(unsafe { (*l4hdr).src_port });
+        let dst_port = u16::from_be(unsafe { (*l4hdr).dst_port });
+        if chain.frag == FRAG_FIRST && !traced {
+            frag::remember(&LB_FRAG_PORTS, &frag_key, src_port, dst_port, next_hdr);
+        }
+        (next_hdr, src_port, dst_port)
+    };
+    if next_hdr != PROTO_TCP && next_hdr != PROTO_UDP {
+        return Ok(xdp_action::XDP_PASS);
+    }
+    let l4 = launder_l4(pack_l4(src_port, dst_port, later, next_hdr, l4_offset));
+    let (src_port, dst_port) = (l4 as u16, (l4 >> 16) as u16);
+    let (later, next_hdr) = ((l4 >> 32) as u8 & 1 != 0, (l4 >> 40) as u8);
+    let l4_offset = (l4 >> 48) as usize & L4_OFFSET_MASK;
 
     let key = LbServiceKey {
         protocol: next_hdr,
@@ -465,7 +573,7 @@ fn process_v6(
             family: LB_FAMILY_V6,
             _pad: [0; 2],
         };
-        return reverse_v6(ctx, l3_offset, l4_offset, &reply);
+        return reverse_v6(ctx, l3_offset, l4_offset, later, &reply);
     };
 
     // For IP hash, XOR-fold IPv6 src to u32
@@ -481,7 +589,11 @@ fn process_v6(
         family: LB_FAMILY_V6,
         _pad: [0; 2],
     };
-    let tcp_flags = tcp_flags(ctx, l4_offset, next_hdr);
+    let tcp_flags = if later {
+        0
+    } else {
+        tcp_flags(ctx, l4_offset, next_hdr)
+    };
     let svc_idx = service_key_index(&key);
     let (backend_id, backend) = match flow_backend(
         ctx_raw,
@@ -531,17 +643,27 @@ fn process_v6(
     };
     remember_reply(traced, &flow, reply_from, backend.port);
     let ipv6hdr_mut: *mut Ipv6Hdr = unsafe { ptr_at_mut(ctx, l3_offset)? };
-    let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
 
     let mut old_dst_addr = [0u8; 16];
     unsafe {
         let src = (ipv6hdr_mut as *const u8).add(24);
         copy_16b_asm!(old_dst_addr.as_mut_ptr(), src);
     }
-    let old_dst_port = unsafe { (*l4hdr_mut).dst_port };
-    let new_dst_port = backend.port.to_be();
 
-    if backend.is_ipv6 == 1 {
+    if later {
+        // A later fragment carries no port and no transport checksum: the
+        // address is all there is to rewrite.
+        if backend.is_ipv6 == 1 {
+            let new_addr = u32x4_to_ipv6_bytes(&backend.addr_v6);
+            unsafe {
+                let dst = (ipv6hdr_mut as *mut u8).add(24);
+                copy_16b_asm!(dst, new_addr.as_ptr());
+            }
+        }
+    } else if backend.is_ipv6 == 1 {
+        let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
+        let old_dst_port = unsafe { (*l4hdr_mut).dst_port };
+        let new_dst_port = backend.port.to_be();
         // Rewrite 128-bit destination address via inline asm to avoid memcpy.
         let new_addr = u32x4_to_ipv6_bytes(&backend.addr_v6);
         unsafe {
@@ -566,6 +688,9 @@ fn process_v6(
         );
     } else {
         // IPv4 backend with IPv6 packet: only port changes
+        let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
+        let old_dst_port = unsafe { (*l4hdr_mut).dst_port };
+        let new_dst_port = backend.port.to_be();
         unsafe {
             (*l4hdr_mut).dst_port = new_dst_port;
         }
@@ -662,33 +787,38 @@ fn reverse_v4(
     ctx: &XdpContext,
     l3_offset: usize,
     l4_offset: usize,
+    later: bool,
     reply: &LbFlowKey,
 ) -> Result<u32, ()> {
     let Some(original) = (unsafe { LB_REVERSE.get(reply) }) else {
         return Ok(xdp_action::XDP_PASS);
     };
     let ipv4hdr_mut: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, l3_offset)? };
-    let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
 
     let old_src_ip = u32::from_be_bytes(unsafe { (*ipv4hdr_mut).src_addr });
     let new_src_ip = u32::from_be_bytes(original.addr[0].to_ne_bytes());
-    let old_src_port = unsafe { (*l4hdr_mut).src_port };
-    let new_src_port = original.port.to_be();
 
     unsafe {
         (*ipv4hdr_mut).src_addr = new_src_ip.to_be_bytes();
-        (*l4hdr_mut).src_port = new_src_port;
     }
     update_ip_checksum(ipv4hdr_mut, old_src_ip, new_src_ip);
-    update_l4_checksum_v4(
-        ctx,
-        l4_offset,
-        reply.protocol,
-        old_src_ip,
-        new_src_ip,
-        old_src_port,
-        new_src_port,
-    );
+    if !later {
+        let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
+        let old_src_port = unsafe { (*l4hdr_mut).src_port };
+        let new_src_port = original.port.to_be();
+        unsafe {
+            (*l4hdr_mut).src_port = new_src_port;
+        }
+        update_l4_checksum_v4(
+            ctx,
+            l4_offset,
+            reply.protocol,
+            old_src_ip,
+            new_src_ip,
+            old_src_port,
+            new_src_port,
+        );
+    }
     forward_to_backend(
         ctx,
         NO_DEVMAP_SLOT,
@@ -706,13 +836,13 @@ fn reverse_v6(
     ctx: &XdpContext,
     l3_offset: usize,
     l4_offset: usize,
+    later: bool,
     reply: &LbFlowKey,
 ) -> Result<u32, ()> {
     let Some(original) = (unsafe { LB_REVERSE.get(reply) }) else {
         return Ok(xdp_action::XDP_PASS);
     };
     let ipv6hdr_mut: *mut Ipv6Hdr = unsafe { ptr_at_mut(ctx, l3_offset)? };
-    let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
 
     let mut old_src = [0u8; 16];
     unsafe {
@@ -720,22 +850,27 @@ fn reverse_v6(
         copy_16b_asm!(old_src.as_mut_ptr(), base.add(8));
     }
     let new_src = u32x4_to_ipv6_bytes(&original.addr);
-    let old_src_port = unsafe { (*l4hdr_mut).src_port };
-    let new_src_port = original.port.to_be();
     unsafe {
         let base = ipv6hdr_mut as *mut u8;
         copy_16b_asm!(base.add(8), new_src.as_ptr());
-        (*l4hdr_mut).src_port = new_src_port;
     }
-    update_l4_checksum_v6_dnat(
-        ctx,
-        l4_offset,
-        reply.protocol,
-        &old_src,
-        &new_src,
-        old_src_port,
-        new_src_port,
-    );
+    if !later {
+        let l4hdr_mut: *mut TcpUdpHdr = unsafe { ptr_at_mut(ctx, l4_offset)? };
+        let old_src_port = unsafe { (*l4hdr_mut).src_port };
+        let new_src_port = original.port.to_be();
+        unsafe {
+            (*l4hdr_mut).src_port = new_src_port;
+        }
+        update_l4_checksum_v6_dnat(
+            ctx,
+            l4_offset,
+            reply.protocol,
+            &old_src,
+            &new_src,
+            old_src_port,
+            new_src_port,
+        );
+    }
     forward_to_backend(
         ctx,
         NO_DEVMAP_SLOT,
@@ -1471,7 +1606,7 @@ fn update_l4_checksum_v6_dnat(
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
-// ptr_at, ptr_at_mut, skip_ipv6_ext_headers imported from ebpf_helpers::xdp
+// ptr_at, ptr_at_mut, ipv6_chain imported from ebpf_helpers::xdp
 // ipv6_addr_to_u32x4, u32x4_to_ipv6_bytes imported from ebpf_helpers::net
 
 #[inline(always)]
