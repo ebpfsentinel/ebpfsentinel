@@ -772,7 +772,7 @@ fn record_xdp_block(
     let Some(idx) = ifindex else {
         // The interface could not even be resolved, so there is nothing to
         // interrogate; the original error already says so.
-        return anyhow::anyhow!("{err}");
+        return super::load_failure::Coded::attach_refused(err.to_string()).into();
     };
     let attach_inspect::XdpDiagnosis { reason, nested_xdp } =
         attach_inspect::diagnose_xdp(errno, interface, idx, own_prog_id);
@@ -790,7 +790,7 @@ fn record_xdp_block(
         reason: reason.clone(),
         nested_xdp,
     });
-    anyhow::anyhow!("{reason}")
+    super::load_failure::Coded::attach_refused(reason).into()
 }
 
 /// The errno inside a `BPF_LINK_CREATE` failure, or 0 for the failures that

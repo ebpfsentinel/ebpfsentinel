@@ -349,6 +349,18 @@ pub const CATALOGUE: &[Capability] = &[
 ];
 
 impl Capability {
+    /// The code a host missing this capability most often reports: the
+    /// BPF LSM for an entry resting on it, a kernel built without it
+    /// otherwise. The report on a host gives the cause it actually found.
+    #[must_use]
+    pub const fn refusal(&self) -> domain::error_code::ErrorCode {
+        if self.needs_lsm {
+            domain::error_code::KRN_BPF_LSM_INACTIVE
+        } else {
+            domain::error_code::KRN_CAPABILITY_NOT_BUILT
+        }
+    }
+
     /// What a host needs for this entry to be active, in one sentence. The
     /// same words travel to every page that states the capability, so a claim
     /// never reaches a reader without its condition.
@@ -406,6 +418,7 @@ pub fn published() -> serde_json::Value {
                 "probe": c.probe.as_str(),
                 "since": c.since.to_string(),
                 "needs_lsm": c.needs_lsm,
+                "refusal": c.refusal().as_str(),
             })
         })
         .collect();

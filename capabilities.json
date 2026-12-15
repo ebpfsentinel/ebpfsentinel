@@ -6,6 +6,7 @@
       "id": "bpf_lsm",
       "needs_lsm": true,
       "probe": "active_security_modules",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "programs attached at security module hooks, which is where the kernel decides a call before it happens"
     },
@@ -15,6 +16,7 @@
       "id": "bpf_prog_signing",
       "needs_lsm": false,
       "probe": "signed_load",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "a BPF program load checked by the kernel against a signature and a named keyring, and refused when the signature does not verify"
     },
@@ -24,6 +26,7 @@
       "id": "file_kfuncs",
       "needs_lsm": true,
       "probe": "sleepable_lsm",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "a task's executable, a rendered path and a file's extended attribute read in the kernel"
     },
@@ -33,6 +36,7 @@
       "id": "copy_from_user_str",
       "needs_lsm": true,
       "probe": "sleepable_lsm",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "the real argument vector of a process, read at exec"
     },
@@ -42,6 +46,7 @@
       "id": "xdp_pull_data",
       "needs_lsm": false,
       "probe": "loaded",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "frames larger than one buffer, such as jumbo frames and hardware GRO aggregates, parsed by the XDP firewall and load balancer when their headers fall past the first buffer"
     },
@@ -51,6 +56,7 @@
       "id": "attribution",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "the workload that opened a socket, named on every flow"
     },
@@ -60,6 +66,7 @@
       "id": "process_tracing",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "the process behind a flow or an alert, with its command line and lineage"
     },
@@ -69,6 +76,7 @@
       "id": "workload_firewall",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "rules on what a named workload may connect to, send to or bind, decided in the syscall"
     },
@@ -78,6 +86,7 @@
       "id": "cgroup_labels",
       "needs_lsm": false,
       "probe": "loaded",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "a workload label set on a cgroup directory read by the kernel at the call, for a cgroup the agent has not resolved yet"
     },
@@ -87,6 +96,7 @@
       "id": "quarantine",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "a workload cut off from the network in the kernel for a bounded time"
     },
@@ -96,6 +106,7 @@
       "id": "process_signal",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "a process stopped by a signal sent from the kernel"
     },
@@ -105,6 +116,7 @@
       "id": "immediate_signal",
       "needs_lsm": false,
       "probe": "loaded",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "a signal that reaches its target at once, even a process making no syscall"
     },
@@ -114,6 +126,7 @@
       "id": "dlp_whole_record",
       "needs_lsm": false,
       "probe": "loaded",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "a DLP event carrying a whole TLS record, up to dlp.record_bytes of plaintext, read straight into the ring buffer"
     },
@@ -123,6 +136,7 @@
       "id": "network_executables",
       "needs_lsm": true,
       "probe": "attach_status",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "the list of executables allowed to reach the network, decided before the socket exists"
     },
@@ -132,6 +146,7 @@
       "id": "executable_digest",
       "needs_lsm": true,
       "probe": "attach_status",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "each executable's SHA-256 taken from IMA's hash at the exec, on hosts where IMA is also active, and kept on the file until it is written"
     },
@@ -141,6 +156,7 @@
       "id": "write_refusal",
       "needs_lsm": true,
       "probe": "attach_status",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "a write-open refused past a count, before a byte is written"
     },
@@ -150,6 +166,7 @@
       "id": "host_refuse",
       "needs_lsm": true,
       "probe": "attach_status",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "a host rule refusing an exec, a connect, a bind, a chroot or an AF_ALG bind with EPERM, before the act"
     },
@@ -159,6 +176,7 @@
       "id": "host_refuse_host_hooks",
       "needs_lsm": true,
       "probe": "attach_status",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "a host rule hearing or refusing a gain of root, a kernel module load, a ptrace attach or a mount, before the act"
     },
@@ -168,6 +186,7 @@
       "id": "self_protection",
       "needs_lsm": true,
       "probe": "attach_status",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "the agent's own maps and links refused to every other task"
     },
@@ -177,6 +196,7 @@
       "id": "tamper_protection",
       "needs_lsm": true,
       "probe": "attach_status",
+      "refusal": "KRN-004",
       "since": "6.18",
       "unlocks": "a signal, a trace or an unpin aimed at the agent refused unless a signed stop opened the window"
     },
@@ -186,6 +206,7 @@
       "id": "tcp_send_timestamps",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "the time each write waits to be queued, handed to the driver and acknowledged, timed by the kernel per edge"
     },
@@ -195,6 +216,7 @@
       "id": "qos_departure_time",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "an egress pipe or workload held to its rate by a departure time the fq qdisc honours, so traffic above the rate waits instead of being dropped"
     },
@@ -204,6 +226,7 @@
       "id": "routing_policies",
       "needs_lsm": false,
       "probe": "attach_status",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "traffic selected by source, zone, mark or DSCP leaving through a named gateway or table, by kernel routing rules the agent writes and withdraws while the gateway's health check fails"
     },
@@ -213,6 +236,7 @@
       "id": "tpm_quote",
       "needs_lsm": false,
       "probe": "warden_report",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "every program the agent loads measured into a PCR of the node's TPM by the warden, before the kernel is asked and with the kernel's answer after"
     },
@@ -222,6 +246,7 @@
       "id": "ima_executables",
       "needs_lsm": false,
       "probe": "warden_report",
+      "refusal": "KRN-005",
       "since": "6.18",
       "unlocks": "IMA's measurement list holding the warden's own executable with a SHA-256 digest, read as evidence that IMA attests the executables this host runs"
     }

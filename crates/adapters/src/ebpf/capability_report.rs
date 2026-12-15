@@ -69,6 +69,21 @@ impl Inactive {
         }
     }
 
+    /// The error code whose page explains this cause and its fix.
+    #[must_use]
+    pub const fn error_code(&self) -> domain::error_code::ErrorCode {
+        use domain::error_code::{
+            KRN_BPF_LSM_INACTIVE, KRN_CAPABILITY_NOT_BUILT, KRN_CAPABILITY_NOT_PROBED,
+            KRN_CAPABILITY_REFUSED,
+        };
+        match self {
+            Self::NotDeclared => KRN_CAPABILITY_NOT_BUILT,
+            Self::LsmInactive => KRN_BPF_LSM_INACTIVE,
+            Self::NotProbed(_) => KRN_CAPABILITY_NOT_PROBED,
+            Self::Refused(_) => KRN_CAPABILITY_REFUSED,
+        }
+    }
+
     /// The reason in one sentence.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -695,11 +710,14 @@ pub fn log(report: &CapabilityReport) {
         let capability = entry.capability.id;
         let reason = inactive.describe();
         let fallback = entry.capability.fallback;
+        let code = inactive.error_code();
         if let Some(hint) = entry.hint.as_deref() {
             tracing::info!(
                 capability,
                 cause = inactive.code(),
-                reason = %reason,
+                error.code = %code,
+                error.doc = %code.doc_url(),
+                error.message = %reason,
                 fallback,
                 hint,
                 "capability inactive"
@@ -708,7 +726,9 @@ pub fn log(report: &CapabilityReport) {
             tracing::info!(
                 capability,
                 cause = inactive.code(),
-                reason = %reason,
+                error.code = %code,
+                error.doc = %code.doc_url(),
+                error.message = %reason,
                 fallback,
                 "capability inactive"
             );

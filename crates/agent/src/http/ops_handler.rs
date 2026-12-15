@@ -32,11 +32,44 @@ pub struct ReloadResponse {
 pub struct ProgramStatus {
     pub name: String,
     pub loaded: bool,
+    /// Code of the last failure of a program that is not loaded, absent for
+    /// one that is or that nobody asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// The page that code names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// The failure as the loader worded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The last failure of one program, with its code and the page that fixes it.
+#[derive(Serialize, ToSchema)]
+pub struct LoadFailureEntry {
+    pub program: String,
+    pub error_code: String,
+    pub doc: String,
+    pub error: String,
+}
+
+impl From<adapters::ebpf::load_failure::LoadFailure> for LoadFailureEntry {
+    fn from(f: adapters::ebpf::load_failure::LoadFailure) -> Self {
+        Self {
+            program: f.program,
+            error_code: f.code.as_str().to_string(),
+            doc: f.code.doc_url(),
+            error: f.message,
+        }
+    }
 }
 
 /// One attach the kernel refused, and what is standing in the way.
 #[derive(Serialize, ToSchema)]
 pub struct AttachBlockEntry {
+    /// Always `EBPF-005`, with the page that explains a refused attach.
+    pub error_code: String,
+    pub doc: String,
     pub program: String,
     pub interface: String,
     /// Operator-readable sentence: what the kernel said, translated against
@@ -228,6 +261,9 @@ pub struct KernelFeaturesResponse {
     /// The configured rules those programs cannot apply in full, each
     /// naming the rule and saying to restart after loading the module.
     pub weakened_rules: Vec<WeakenedRuleEntry>,
+    /// The last load failure of each program that failed, with its code and
+    /// the page that fixes it. Empty where every program asked for loaded.
+    pub load_failures: Vec<LoadFailureEntry>,
 }
 
 /// One capability above the kernel floor, as this host answers it.
@@ -244,6 +280,10 @@ pub struct CapabilityEntry {
     pub cause: Option<String>,
     /// Why not, in one sentence. Absent when active.
     pub reason: Option<String>,
+    /// The error code of the cause, such as `KRN-004`. Absent when active.
+    pub error_code: Option<String>,
+    /// The page that explains the cause and its fix. Absent when active.
+    pub doc: Option<String>,
     /// The kernel that introduced what it rests on, or the floor. Never used
     /// to decide `active`.
     pub since: String,
@@ -269,6 +309,8 @@ impl CapabilityEntry {
                     .inactive
                     .as_ref()
                     .map(adapters::ebpf::capability_report::Inactive::describe),
+                error_code: entry.inactive.as_ref().map(|i| i.error_code().to_string()),
+                doc: entry.inactive.as_ref().map(|i| i.error_code().doc_url()),
                 since: entry.capability.since.to_string(),
                 fallback: entry.capability.fallback.to_string(),
                 hint: entry.hint.clone(),
@@ -724,7 +766,7 @@ const RELOAD_CONFIRM_TIMEOUT: Duration = Duration::from_secs(8);
     responses(
         (status = 200, description = "The agent runs the file, or the reload is still in progress (`pending`); `pending_restart` names what waits for a restart", body = ReloadResponse),
         (status = 500, description = "Failed to trigger reload", body = ErrorBody),
-        (status = 400, description = "The file is refused, by the checks start-up runs (`INVALID_CONFIG`) or by the reload itself (`RELOAD_REFUSED`); the running configuration stays", body = ErrorBody),
+        (status = 400, description = "The file is refused, by the checks start-up runs (its `CFG` code) or by the reload itself (`RELOAD_REFUSED`); the running configuration stays", body = ErrorBody),
         (status = 401, description = "Authentication required", body = ErrorBody),
         (status = 403, description = "Insufficient permissions", body = ErrorBody),
     ),
@@ -752,7 +794,7 @@ pub async fn reload_config(
             })?;
         if let Err(e) = validated {
             return Err(ApiError::BadRequest {
-                code: "INVALID_CONFIG",
+                code: e.code(),
                 message: format!("config reload rejected: {e}"),
             });
         }
@@ -770,6 +812,17 @@ pub(crate) enum DocumentRefusal {
     /// It loads, and a conversion start-up runs on the loaded configuration
     /// refuses it.
     Startup(String),
+}
+
+impl DocumentRefusal {
+    /// The code of the refusal: the loader's own, or a value refused when
+    /// a conversion start-up runs does not take it.
+    pub(crate) fn code(&self) -> domain::error_code::ErrorCode {
+        match self {
+            Self::Load(e) => e.code(),
+            Self::Startup(_) => domain::error_code::CFG_VALUE_REFUSED,
+        }
+    }
 }
 
 impl std::fmt::Display for DocumentRefusal {
@@ -844,7 +897,7 @@ pub(crate) async fn trigger_and_confirm_reload(
                 Ok(Ok(verdict)) => match verdict.refused.clone() {
                     Some(reason) => {
                         return Err(ApiError::BadRequest {
-                            code: "RELOAD_REFUSED",
+                            code: domain::error_code::CFG_RELOAD_REFUSED,
                             message: format!(
                                 "the agent refused the file and keeps running the previous \
                                  configuration: {reason}"
@@ -938,16 +991,27 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<serde_json::
 )]
 pub async fn get_ebpf_status(State(state): State<Arc<AppState>>) -> Json<EbpfStatusResponse> {
     let status_map = state.ebpf_program_status.read().await;
+    let failures = adapters::ebpf::load_failure::load_failures();
     let programs: Vec<ProgramStatus> = status_map
         .iter()
-        .map(|(name, loaded)| ProgramStatus {
-            name: name.clone(),
-            loaded: *loaded,
+        .map(|(name, loaded)| {
+            let failure = (!*loaded)
+                .then(|| failures.iter().find(|f| &f.program == name))
+                .flatten();
+            ProgramStatus {
+                name: name.clone(),
+                loaded: *loaded,
+                error_code: failure.map(|f| f.code.as_str().to_string()),
+                doc: failure.map(|f| f.code.doc_url()),
+                error: failure.map(|f| f.message.clone()),
+            }
         })
         .collect();
     let attach_blocked = adapters::ebpf::blocked_attaches()
         .into_iter()
         .map(|b| AttachBlockEntry {
+            error_code: domain::error_code::EBPF_ATTACH_REFUSED.as_str().to_string(),
+            doc: domain::error_code::EBPF_ATTACH_REFUSED.doc_url(),
             program: b.program,
             interface: b.interface,
             reason: b.reason,
@@ -1062,69 +1126,64 @@ fn kernel_features_body(report: Option<&adapters::ebpf::HelperReport>) -> Kernel
         &adapters::ebpf::degraded_kfuncs::weakened(),
     );
 
-    let Some(report) = report else {
-        return KernelFeaturesResponse {
-            probed: false,
-            reason: Some("startup has not run the kernel helper probe".to_string()),
-            load_mode: adapters::ebpf::helper_probe::LOAD_MODE.to_string(),
-            program_types: Vec::new(),
-            helpers: Vec::new(),
-            missing_required: Vec::new(),
-            attribution,
-            process_tracing,
-            workload_firewall,
-            process_signal,
-            quarantine,
-            bpf_lsm,
-            bpf_prog_signing,
-            network_executables,
-            write_refusal,
-            self_protection,
-            preload,
-            file_kfuncs,
-            kfunc_features,
-            capabilities,
-            degraded_programs,
-            weakened_rules,
-        };
-    };
+    let load_failures = adapters::ebpf::load_failure::load_failures()
+        .into_iter()
+        .map(LoadFailureEntry::from)
+        .collect();
 
-    let reason = match &report.status {
-        ProbeStatus::Probed => None,
-        ProbeStatus::NotProbed { reason } => Some(reason.clone()),
+    let (probed, reason, load_mode, program_types, helpers, missing_required) = match report {
+        None => (
+            false,
+            Some("startup has not run the kernel helper probe".to_string()),
+            adapters::ebpf::helper_probe::LOAD_MODE.to_string(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(report) => (
+            report.status.probed(),
+            match &report.status {
+                ProbeStatus::Probed => None,
+                ProbeStatus::NotProbed { reason } => Some(reason.clone()),
+            },
+            report.load_mode.to_string(),
+            report
+                .program_types
+                .iter()
+                .map(|(program_type, supported)| ProgramTypeSupport {
+                    program_type: (*program_type).to_string(),
+                    supported: *supported,
+                })
+                .collect(),
+            report
+                .helpers
+                .iter()
+                .map(|h| HelperSupportEntry {
+                    program_type: h.program_type.to_string(),
+                    helper: h.helper.to_string(),
+                    supported: h.supported,
+                })
+                .collect(),
+            report
+                .missing_required
+                .iter()
+                .map(|m| MissingHelperEntry {
+                    object: m.object.to_string(),
+                    program_type: m.program_type.to_string(),
+                    helper: m.helper.to_string(),
+                    detail: m.to_string(),
+                })
+                .collect(),
+        ),
     };
 
     KernelFeaturesResponse {
-        probed: report.status.probed(),
+        probed,
         reason,
-        load_mode: report.load_mode.to_string(),
-        program_types: report
-            .program_types
-            .iter()
-            .map(|(program_type, supported)| ProgramTypeSupport {
-                program_type: (*program_type).to_string(),
-                supported: *supported,
-            })
-            .collect(),
-        helpers: report
-            .helpers
-            .iter()
-            .map(|h| HelperSupportEntry {
-                program_type: h.program_type.to_string(),
-                helper: h.helper.to_string(),
-                supported: h.supported,
-            })
-            .collect(),
-        missing_required: report
-            .missing_required
-            .iter()
-            .map(|m| MissingHelperEntry {
-                object: m.object.to_string(),
-                program_type: m.program_type.to_string(),
-                helper: m.helper.to_string(),
-                detail: m.to_string(),
-            })
-            .collect(),
+        load_mode,
+        program_types,
+        helpers,
+        missing_required,
         attribution,
         process_tracing,
         workload_firewall,
@@ -1141,6 +1200,7 @@ fn kernel_features_body(report: Option<&adapters::ebpf::HelperReport>) -> Kernel
         capabilities,
         degraded_programs,
         weakened_rules,
+        load_failures,
     }
 }
 
@@ -1379,7 +1439,7 @@ mod tests {
         let result = reload_config(State(Arc::new(state))).await;
         match result {
             Err(ApiError::BadRequest { code, message }) => {
-                assert_eq!(code, "RELOAD_REFUSED");
+                assert_eq!(code, domain::error_code::CFG_RELOAD_REFUSED);
                 assert!(message.contains("eth9"), "{message}");
             }
             Err(other) => panic!("expected RELOAD_REFUSED, got {other:?}"),

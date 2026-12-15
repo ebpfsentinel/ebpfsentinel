@@ -1109,7 +1109,11 @@ impl EbpfProgramManager {
             match startup::try_load_xdp_vip_announcer(&self.ebpf_dir) {
                 Ok(loaded) => loaded,
                 Err(e) => {
-                    warn!("xdp-vip-announcer load failed (VIP announce disabled): {e}");
+                    adapters::ebpf::load_failure::report(
+                        "xdp-vip-announcer",
+                        "VIP announce disabled",
+                        &e,
+                    );
                     return;
                 }
             };
@@ -1225,7 +1229,11 @@ impl EbpfProgramManager {
                         self.set_status("xdp_firewall_reject", true).await;
                     }
                     Err(e) => {
-                        warn!("xdp-firewall-reject load failed (REJECT falls back to DROP): {e}");
+                        adapters::ebpf::load_failure::report(
+                            "xdp-firewall-reject",
+                            "REJECT falls back to DROP",
+                            &e,
+                        );
                         self.set_status("xdp_firewall_reject", false).await;
                     }
                 }
@@ -1311,8 +1319,10 @@ impl EbpfProgramManager {
                         self.set_status("xdp_ratelimit_syncookie", true).await;
                     }
                     Err(e) => {
-                        warn!(
-                            "xdp-ratelimit-syncookie load failed (syncookie falls back to DROP): {e}"
+                        adapters::ebpf::load_failure::report(
+                            "xdp-ratelimit-syncookie",
+                            "syncookie falls back to DROP",
+                            &e,
                         );
                         self.set_status("xdp_ratelimit_syncookie", false).await;
                     }

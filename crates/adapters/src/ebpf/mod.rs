@@ -45,6 +45,7 @@ pub mod lb_map_manager;
 pub mod link_handover;
 pub mod link_pin;
 pub mod link_watcher;
+pub mod load_failure;
 pub mod load_measure;
 pub mod loader;
 pub mod lpm_coordinator;
