@@ -13,6 +13,11 @@
 #     refuser rather than another check on the way.
 #   * The refused signal is alerted under component tamper_protection with
 #     rule id tamper-signal-refused.
+#   * Binding a file over the agent's configuration fails with EPERM through
+#     both mount(2) and the move_mount(2) util-linux uses, alerted as
+#     tamper-mount-refused.
+#   * A lazy unmount of the BPF filesystem holding the pins fails with EPERM,
+#     alerted as tamper-unmount-refused, and the pins are still there.
 #
 # The community agent never arms the guard: arming belongs
 # to a build that also brings the signed stop that ends a guarded agent.
@@ -81,16 +86,26 @@ _guard_armed() {
 }
 
 # _errno_of <action> <pid> - the errno the attempt failed with, 0 when it
-# went through. Actions: signal-<n>, open-mem.
+# went through. Actions: signal-<n>, open-mem, bind-over (the argument is
+# the path), lazy-umount (the argument is the mount point).
 _errno_of() {
     python3 - "$1" "$2" <<'PY'
-import os, sys
-action, pid = sys.argv[1], int(sys.argv[2])
+import ctypes, os, sys
+action, arg = sys.argv[1], sys.argv[2]
+libc = ctypes.CDLL(None, use_errno=True)
+MS_BIND, MNT_DETACH = 0x1000, 0x2
 try:
     if action.startswith("signal-"):
-        os.kill(pid, int(action.split("-", 1)[1]))
+        os.kill(int(arg), int(action.split("-", 1)[1]))
     elif action == "open-mem":
-        os.close(os.open(f"/proc/{pid}/mem", os.O_RDONLY))
+        os.close(os.open(f"/proc/{int(arg)}/mem", os.O_RDONLY))
+    elif action == "bind-over":
+        if libc.mount(b"/dev/null", arg.encode(), None, MS_BIND, None) != 0:
+            raise OSError(ctypes.get_errno(), "mount")
+        libc.umount2(arg.encode(), MNT_DETACH)
+    elif action == "lazy-umount":
+        if libc.umount2(arg.encode(), MNT_DETACH) != 0:
+            raise OSError(ctypes.get_errno(), "umount2")
     print(0)
 except OSError as e:
     print(e.errno)
@@ -143,5 +158,32 @@ _require_armed() {
     _require_armed
     local alert
     alert="$(wait_for_alert '[.[] | select(.component == "tamper_protection" and .rule_id == "tamper-signal-refused")] | first // empty' 30)"
+    [ -n "$alert" ]
+}
+
+@test "binding a file over the configuration is refused with EPERM through either mount call" {
+    _require_armed
+    [ "$(_errno_of bind-over "$PREPARED_CONFIG")" = "1" ]
+    # util-linux mounts through open_tree and move_mount where it can.
+    run mount --bind /dev/null "$PREPARED_CONFIG"
+    [ "$status" -ne 0 ]
+    ! findmnt -n --mountpoint "$PREPARED_CONFIG" >/dev/null
+    local alert
+    alert="$(wait_for_alert '[.[] | select(.component == "tamper_protection" and .rule_id == "tamper-mount-refused")] | first // empty' 30)"
+    [ -n "$alert" ]
+}
+
+@test "a lazy unmount of the filesystem holding the pins is refused with EPERM" {
+    _require_armed
+    local pins="${EBPFSENTINEL_PIN_DIR:-/sys/fs/bpf/ebpfsentinel-links}"
+    [ -d "$pins" ] || env_skip "the agent under test pins nothing under $pins"
+    local holder
+    holder="$(findmnt -n -o TARGET --target "$pins")"
+    [ -n "$holder" ] && [ "$holder" != "/" ]
+    [ "$(_errno_of lazy-umount "$holder")" = "1" ]
+    [ -d "$pins" ]
+    [ "$(findmnt -n -o FSTYPE --target "$pins")" = "bpf" ]
+    local alert
+    alert="$(wait_for_alert '[.[] | select(.component == "tamper_protection" and .rule_id == "tamper-unmount-refused")] | first // empty' 30)"
     [ -n "$alert" ]
 }
