@@ -426,7 +426,7 @@ mod tests {
                 QuarantineEntry {
                     expires_at_ns: NOW_NS + window_ns,
                     mode,
-                    _pad: 0,
+                    flags: 0,
                 },
             );
             Ok(())
@@ -846,7 +846,7 @@ mod tests {
                 QuarantineEntry {
                     expires_at_ns: NOW_NS - 1,
                     mode: QUARANTINE_MODE_ENFORCE,
-                    _pad: 0,
+                    flags: 0,
                 },
             )]
             .into_iter()
@@ -882,7 +882,7 @@ mod tests {
                 QuarantineEntry {
                     expires_at_ns: NOW_NS + 1_000_000_000,
                     mode: 99,
-                    _pad: 0,
+                    flags: 0,
                 },
             )]
             .into_iter()

@@ -67,7 +67,8 @@ use aya_ebpf::{
     helpers::{
         bpf_dynptr_from_mem, bpf_get_current_ancestor_cgroup_id, bpf_get_current_cgroup_id,
         bpf_get_current_task, bpf_get_current_task_btf, bpf_get_current_uid_gid,
-        bpf_ktime_get_boot_ns, bpf_probe_read_kernel, bpf_skb_cgroup_id, bpf_skb_load_bytes,
+        bpf_ktime_get_boot_ns, bpf_probe_read_kernel, bpf_skb_ancestor_cgroup_id,
+        bpf_skb_cgroup_id, bpf_skb_load_bytes,
     },
     macros::{btf_map, cgroup_skb, cgroup_sock_addr},
     programs::{SkBuffContext, SockAddrContext},
@@ -86,10 +87,11 @@ use ebpf_common::netpol::{
     NetpolReplyKey, netpol_key_data, netpol_key_word, netpol_prefix_len,
 };
 use ebpf_common::quarantine::{
-    QUARANTINE_EVENTS_RINGBUF_BYTES, QUARANTINE_MAX_CGROUPS, QUARANTINE_METRIC_COUNT,
-    QUARANTINE_METRIC_EVENT_LOST, QUARANTINE_METRIC_EXPIRED, QUARANTINE_METRIC_OBSERVED,
-    QUARANTINE_METRIC_REFUSED, QUARANTINE_MODE_REPORT, QUARANTINE_OUTCOME_EXPIRED,
-    QUARANTINE_OUTCOME_OBSERVED, QUARANTINE_OUTCOME_REFUSED, QuarantineEntry, QuarantineEvent,
+    QUARANTINE_EVENTS_RINGBUF_BYTES, QUARANTINE_FLAG_HOLD_FLOWS, QUARANTINE_MAX_CGROUPS,
+    QUARANTINE_METRIC_COUNT, QUARANTINE_METRIC_DROPPED, QUARANTINE_METRIC_EVENT_LOST,
+    QUARANTINE_METRIC_EXPIRED, QUARANTINE_METRIC_OBSERVED, QUARANTINE_METRIC_REFUSED,
+    QUARANTINE_MODE_REPORT, QUARANTINE_OUTCOME_EXPIRED, QUARANTINE_OUTCOME_OBSERVED,
+    QUARANTINE_OUTCOME_REFUSED, QuarantineEntry, QuarantineEvent,
 };
 use ebpf_common::workload_policy::{
     WORKLOAD_ACTION_DENY, WORKLOAD_CSS_SET_DFL_CGRP_SENTINEL, WORKLOAD_DNS_MAX_PAYLOAD,
@@ -244,6 +246,14 @@ static QUARANTINE_CGROUPS: HashMap<
     { QUARANTINE_MAX_CGROUPS as usize },
     ON_INSERT,
 > = HashMap::new();
+
+/// Non-zero while `QUARANTINE_CGROUPS` holds an entry, written by userspace.
+///
+/// The packet hooks read it before anything else, so a node where nothing is
+/// quarantined pays one array read per packet rather than a walk of the
+/// cgroup's ancestors.
+#[btf_map]
+static QUARANTINE_ARMED: Array<u32, 1> = Array::new();
 
 /// What the quarantine did, per CPU.
 #[btf_map]
@@ -479,6 +489,9 @@ pub fn workload_bind6_labelled(ctx: SockAddrContext) -> i32 {
 /// and where a UDP exchange of an ingress-isolated pod opens its way back.
 #[cgroup_skb(egress)]
 pub fn workload_skb_egress(ctx: SkBuffContext) -> i32 {
+    if packet_quarantined(&ctx) {
+        return SKB_DROP;
+    }
     capture(&ctx, WORKLOAD_DNS_QUERY);
     remember_reply(&ctx);
     SKB_PASS
@@ -489,6 +502,9 @@ pub fn workload_skb_egress(ctx: SkBuffContext) -> i32 {
 /// and so with the cgroup of the pod it is for.
 #[cgroup_skb(ingress)]
 pub fn workload_skb_ingress(ctx: SkBuffContext) -> i32 {
+    if packet_quarantined(&ctx) {
+        return SKB_DROP;
+    }
     capture(&ctx, WORKLOAD_DNS_RESPONSE);
     let verdict = admit(&ctx);
     if verdict == SKB_DROP {
@@ -662,8 +678,81 @@ fn answer<const V6: bool, const LABELS: bool>(ctx: &SockAddrContext, hook: u8) -
 /// policy decides from there. The expiry is compared here rather than swept by
 /// userspace, so an entry outliving the agent that wrote it stops refusing at
 /// the instant it was given and not at the instant somebody notices.
+///
+/// The task's own cgroup is asked, then each cgroup above it: a quarantine
+/// names a workload, and a process that moves itself into a cgroup of its own
+/// below it is still that workload.
 fn quarantined(hook: u8) -> Option<i32> {
-    let cgroup = unsafe { bpf_get_current_cgroup_id() };
+    if !any_quarantine() {
+        return None;
+    }
+    let leaf = unsafe { bpf_get_current_cgroup_id() };
+    if let Some(verdict) = quarantine_of(leaf, hook) {
+        return Some(verdict);
+    }
+    let mut level = 1;
+    while level < ANCESTOR_LEVELS {
+        let ancestor = unsafe { bpf_get_current_ancestor_cgroup_id(level) };
+        if ancestor == 0 || ancestor == leaf {
+            break;
+        }
+        if let Some(verdict) = quarantine_of(ancestor, hook) {
+            return Some(verdict);
+        }
+        level += 1;
+    }
+    None
+}
+
+/// Whether any cgroup is quarantined at all.
+#[inline(always)]
+fn any_quarantine() -> bool {
+    matches!(QUARANTINE_ARMED.get(0), Some(armed) if *armed != 0)
+}
+
+/// Whether a packet belongs to a socket of a cut-off workload. A refusal at
+/// `connect()` leaves the connections the workload already held, and a
+/// server's accepted ones were never connected at all; dropping their
+/// packets is what cuts them too. Nothing goes on the ring: a packet is not
+/// an attempt worth a record, and the counter says how many were dropped.
+#[inline(always)]
+fn packet_quarantined(ctx: &SkBuffContext) -> bool {
+    if !any_quarantine() {
+        return false;
+    }
+    let skb = raw_skb(ctx);
+    let leaf = unsafe { bpf_skb_cgroup_id(skb) };
+    let mut cut = enforced(leaf);
+    let mut level = 1;
+    while !cut && level < ANCESTOR_LEVELS {
+        let ancestor = unsafe { bpf_skb_ancestor_cgroup_id(skb, level) };
+        if ancestor == 0 || ancestor == leaf {
+            break;
+        }
+        cut = enforced(ancestor);
+        level += 1;
+    }
+    if cut {
+        increment_metric!(QUARANTINE_METRICS, QUARANTINE_METRIC_DROPPED);
+    }
+    cut
+}
+
+/// Whether `cgroup` carries a live, enforcing quarantine.
+#[inline(always)]
+fn enforced(cgroup: u64) -> bool {
+    match unsafe { QUARANTINE_CGROUPS.get(&cgroup) } {
+        Some(entry) => {
+            entry.mode != QUARANTINE_MODE_REPORT
+                && entry.flags & QUARANTINE_FLAG_HOLD_FLOWS == 0
+                && unsafe { bpf_ktime_get_boot_ns() } < entry.expires_at_ns
+        }
+        None => false,
+    }
+}
+
+/// The verdict of the quarantine `cgroup` carries, if any, for this hook.
+fn quarantine_of(cgroup: u64, hook: u8) -> Option<i32> {
     let entry = *unsafe { QUARANTINE_CGROUPS.get(&cgroup) }?;
     let now = unsafe { bpf_ktime_get_boot_ns() };
     if now >= entry.expires_at_ns {

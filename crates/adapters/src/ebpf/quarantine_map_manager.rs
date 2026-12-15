@@ -15,9 +15,9 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use aya::maps::{HashMap as AyaHashMap, MapData, RingBuf};
+use aya::maps::{Array, HashMap as AyaHashMap, MapData, RingBuf};
 use domain::common::error::DomainError;
-use ebpf_common::quarantine::{QuarantineEntry, QuarantineEvent};
+use ebpf_common::quarantine::{QUARANTINE_FLAG_HOLD_FLOWS, QuarantineEntry, QuarantineEvent};
 use ports::secondary::quarantine_map_port::QuarantineMapPort;
 use tracing::{info, warn};
 
@@ -76,7 +76,9 @@ pub fn status() -> QuarantineStatus {
 /// Holds the two maps the quarantine service writes and reads.
 pub struct QuarantineMapManager {
     cgroups: AyaHashMap<MapData, u64, QuarantineEntry>,
+    armed: Array<MapData, u32>,
     events: RingBuf<MapData>,
+    entry_flags: u32,
 }
 
 impl QuarantineMapManager {
@@ -95,12 +97,44 @@ impl QuarantineMapManager {
             ebpf.take_map("QUARANTINE_CGROUPS")
                 .ok_or_else(|| anyhow::anyhow!("map 'QUARANTINE_CGROUPS' not found"))?,
         )?;
+        let armed = Array::try_from(
+            ebpf.take_map("QUARANTINE_ARMED")
+                .ok_or_else(|| anyhow::anyhow!("map 'QUARANTINE_ARMED' not found"))?,
+        )?;
         let events = RingBuf::try_from(
             ebpf.take_map("QUARANTINE_EVENTS")
                 .ok_or_else(|| anyhow::anyhow!("map 'QUARANTINE_EVENTS' not found"))?,
         )?;
         info!("quarantine maps acquired");
-        Ok(Self { cgroups, events })
+        let mut manager = Self {
+            cgroups,
+            armed,
+            events,
+            entry_flags: 0,
+        };
+        manager.mark_armed();
+        Ok(manager)
+    }
+
+    /// Keep the connections a workload held before its quarantine: the
+    /// entries written from now on refuse what it opens next and let its
+    /// existing flows carry on. Off by default, every packet is dropped.
+    pub fn hold_existing_flows(&mut self, hold: bool) {
+        self.entry_flags = if hold { QUARANTINE_FLAG_HOLD_FLOWS } else { 0 };
+    }
+
+    /// Tell the packet hooks whether any entry is left to look for. Set
+    /// before an entry is written and cleared only once the map is empty, so
+    /// a packet hook never skips a quarantine that is in the map.
+    fn mark_armed(&mut self) {
+        let any = u32::from(self.cgroups.keys().next().is_some());
+        self.set_armed(any);
+    }
+
+    fn set_armed(&mut self, value: u32) {
+        if let Err(e) = self.armed.set(0, &value, 0) {
+            warn!("QUARANTINE_ARMED not written: {e}");
+        }
     }
 }
 
@@ -109,11 +143,16 @@ impl QuarantineMapPort for QuarantineMapManager {
         let entry = QuarantineEntry {
             expires_at_ns: boottime_now_ns().saturating_add(window_ns),
             mode,
-            _pad: 0,
+            flags: self.entry_flags,
         };
-        self.cgroups
-            .insert(&cgroup_id, &entry, 0)
-            .map_err(|e| DomainError::EngineError(format!("QUARANTINE_CGROUPS insert failed: {e}")))
+        self.set_armed(1);
+        let inserted = self.cgroups.insert(&cgroup_id, &entry, 0).map_err(|e| {
+            DomainError::EngineError(format!("QUARANTINE_CGROUPS insert failed: {e}"))
+        });
+        if inserted.is_err() {
+            self.mark_armed();
+        }
+        inserted
     }
 
     fn release(&mut self, cgroup_id: u64) -> Result<bool, DomainError> {
@@ -128,6 +167,7 @@ impl QuarantineMapPort for QuarantineMapManager {
         self.cgroups.remove(&cgroup_id).map_err(|e| {
             DomainError::EngineError(format!("QUARANTINE_CGROUPS remove failed: {e}"))
         })?;
+        self.mark_armed();
         Ok(true)
     }
 
@@ -160,6 +200,9 @@ impl QuarantineMapPort for QuarantineMapManager {
             if let Err(e) = self.cgroups.remove(key) {
                 warn!(cgroup = key, "expired quarantine entry not removed: {e}");
             }
+        }
+        if !expired.is_empty() {
+            self.mark_armed();
         }
         Ok(expired)
     }

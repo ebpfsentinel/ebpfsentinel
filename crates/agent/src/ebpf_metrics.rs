@@ -241,6 +241,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (1, "expired"),
             (2, "observed"),
             (3, "event_lost"),
+            (4, "dropped"),
         ],
         // `NetworkPolicy` on the packet hooks, per direction: consulted,
         // refused, and what enforcement would have refused while observing.

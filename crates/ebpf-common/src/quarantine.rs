@@ -9,7 +9,9 @@
 //! It is keyed on the cgroup rather than on an address or a thread group, which
 //! is what makes it both exact and durable. Exact, because a cgroup is the one
 //! identifier a container keeps across every process it forks, so a quarantined
-//! workload cannot escape by spawning a child. Durable, because the kernel's own
+//! workload cannot escape by spawning a child, and the hooks ask every cgroup
+//! above the task's own too, so it cannot escape by moving into a cgroup of
+//! its own below the one quarantined. Durable, because the kernel's own
 //! socket hooks ask the question - the cgroup of the task opening the socket is
 //! `bpf_get_current_cgroup_id`, read in the hook itself, so there is no table to
 //! keep in step and no race between arming and the next `connect()`.
@@ -23,9 +25,11 @@
 //! - The check runs before the workload rule array, so a node carrying no
 //!   workload policy at all still quarantines. The rules are a policy document;
 //!   this is a response.
-//! - A quarantine refuses the new socket and says nothing about the old ones.
-//!   Tearing existing flows down is userspace's job, through conntrack, because
-//!   an established connection has no `connect()` left to refuse.
+//! - A quarantine refuses the new socket, and the packet hooks of the same
+//!   cgroups drop every packet of the old ones, a server's accepted
+//!   connections included, which never called `connect()` at all. Userspace
+//!   also deletes the workload's conntrack rows, so a connection crossing the
+//!   host's own netfilter state ends there as well.
 
 /// Outcome written to the ring: the socket operation was refused because the
 /// task's cgroup is quarantined.
@@ -45,8 +49,11 @@ pub const QUARANTINE_METRIC_EXPIRED: u32 = 1;
 pub const QUARANTINE_METRIC_OBSERVED: u32 = 2;
 /// Metric index: outcome records the ring buffer had no room for.
 pub const QUARANTINE_METRIC_EVENT_LOST: u32 = 3;
+/// Metric index: packets of a quarantined workload's sockets dropped on their
+/// way in or out.
+pub const QUARANTINE_METRIC_DROPPED: u32 = 4;
 /// Total number of quarantine metric slots (one past the last index).
-pub const QUARANTINE_METRIC_COUNT: u32 = 4;
+pub const QUARANTINE_METRIC_COUNT: u32 = 5;
 
 /// How many cgroups may be quarantined at once.
 ///
@@ -82,8 +89,16 @@ pub struct QuarantineEntry {
     pub expires_at_ns: u64,
     /// `QUARANTINE_MODE_*`.
     pub mode: u32,
-    pub _pad: u32,
+    /// `QUARANTINE_FLAG_*`. Zero drops every packet of the workload's
+    /// sockets, the ones it held before the quarantine included.
+    pub flags: u32,
 }
+
+/// The connections the workload held before the quarantine keep flowing:
+/// only what it opens next is refused. Set when the node is configured not to
+/// tear flows down, so a database keeps its replicas while it is cut off from
+/// anything new.
+pub const QUARANTINE_FLAG_HOLD_FLOWS: u32 = 1;
 
 /// What came of one socket operation against a quarantined cgroup.
 #[repr(C)]
@@ -120,6 +135,15 @@ mod tests {
         assert_eq!(mem::align_of::<QuarantineEntry>(), 8);
         assert_eq!(mem::offset_of!(QuarantineEntry, expires_at_ns), 0);
         assert_eq!(mem::offset_of!(QuarantineEntry, mode), 8);
+        assert_eq!(mem::offset_of!(QuarantineEntry, flags), 12);
+    }
+
+    #[test]
+    fn a_zeroed_entry_drops_packets_rather_than_holding_flows() {
+        assert_eq!(
+            QuarantineEntry::default().flags & QUARANTINE_FLAG_HOLD_FLOWS,
+            0
+        );
     }
 
     #[test]
@@ -151,7 +175,7 @@ mod tests {
 
     #[test]
     fn the_metric_count_is_one_past_the_last_slot() {
-        assert_eq!(QUARANTINE_METRIC_COUNT, QUARANTINE_METRIC_EVENT_LOST + 1);
+        assert_eq!(QUARANTINE_METRIC_COUNT, QUARANTINE_METRIC_DROPPED + 1);
     }
 
     #[test]

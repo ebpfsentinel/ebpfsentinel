@@ -6490,7 +6490,12 @@ pub fn arm_quarantine(
         return (None, None);
     }
     let maps = match adapters::ebpf::QuarantineMapManager::new(loader.ebpf_mut()) {
-        Ok(maps) => maps,
+        Ok(mut maps) => {
+            // Not tearing flows down is a promise the packet hooks keep as
+            // well: they would otherwise drop what conntrack was told to spare.
+            maps.hold_existing_flows(!config.response.quarantine.tear_down_flows);
+            maps
+        }
         Err(e) => {
             // The rules still work: the object attached, and only the maps
             // this capability needs are absent. A rule asking for a
