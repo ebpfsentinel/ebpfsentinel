@@ -23,6 +23,7 @@ use ebpf_common::{
         ThreatIntelValue,
     },
 };
+use ebpf_helpers::frag;
 use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
 use ebpf_helpers::net::{
     IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
@@ -332,7 +333,12 @@ fn process_threatintel_v4(
     let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_offset)? };
     let src_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).src_addr });
     let dst_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).dst_addr });
-    let protocol = unsafe { (*ipv4hdr).proto() }.unwrap_or(IpProto::Reserved);
+    // A fragment after the first carries no transport header.
+    let protocol = if frag::ipv4_is_later(unsafe { (*ipv4hdr).frags }) {
+        IpProto::Reserved
+    } else {
+        unsafe { (*ipv4hdr).proto() }.unwrap_or(IpProto::Reserved)
+    };
 
     // ihl() returns the header length in bytes (already multiplied by 4)
     let ihl = unsafe { (*ipv4hdr).ihl() } as usize;

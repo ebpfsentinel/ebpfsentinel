@@ -21,6 +21,7 @@ use ebpf_common::{
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
+use ebpf_helpers::frag;
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::kfuncs::{
     BpfFouEncap, BpfXfrmInfo, FouEncapType, skb_set_fou_encap, skb_set_xfrm_info,
@@ -494,7 +495,12 @@ fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
     let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_offset)? };
     let src_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).src_addr });
     let dst_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).dst_addr });
-    let protocol = unsafe { (*ipv4hdr).proto } as u8;
+    // A fragment after the first carries no transport header.
+    let protocol = if frag::ipv4_is_later(unsafe { (*ipv4hdr).frags }) {
+        frag::LATER_FRAGMENT_PROTO
+    } else {
+        (unsafe { (*ipv4hdr).proto }) as u8
+    };
 
     let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
     let l4_offset = l3_offset + ihl;

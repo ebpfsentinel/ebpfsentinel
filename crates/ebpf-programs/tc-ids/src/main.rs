@@ -48,6 +48,7 @@ use ebpf_common::{
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
+use ebpf_helpers::frag;
 use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
 use ebpf_helpers::kfuncs::{BpfCtOpts, CtTuple, kill_flow_via_skb_ct, skb_packet_size};
 use ebpf_helpers::net::{
@@ -675,7 +676,12 @@ fn process_ids_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
     let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_offset)? };
     let src_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).src_addr });
     let dst_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).dst_addr });
-    let protocol = unsafe { (*ipv4hdr).proto() }.unwrap_or(IpProto::Reserved);
+    // A fragment after the first carries no transport header.
+    let protocol = if frag::ipv4_is_later(unsafe { (*ipv4hdr).frags }) {
+        IpProto::Reserved
+    } else {
+        unsafe { (*ipv4hdr).proto() }.unwrap_or(IpProto::Reserved)
+    };
     // The number as carried, which the enum loses for a protocol it does not
     // name.
     let protocol_number = unsafe { *ipv4hdr.cast::<u8>().add(9) };
