@@ -185,15 +185,12 @@ fn process_dns_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
 
     let src_addr = [src_ip, 0, 0, 0];
     let dst_addr = [dst_ip, 0, 0, 0];
-    let answer = track_exchange(
-        ctx,
-        direction,
-        &src_addr,
-        &dst_addr,
-        [src_port, dst_port],
-        tcp_flag,
+    let wire = Wire {
+        ports: [src_port, dst_port],
+        transport: tcp_flag,
         dns_offset,
-    );
+    };
+    let answer = track_exchange(ctx, direction, &src_addr, &dst_addr, &wire);
 
     emit_dns_event(
         ctx,
@@ -249,15 +246,12 @@ fn process_dns_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
     };
 
     increment_metric(DNS_METRIC_PACKETS_INSPECTED);
-    let answer = track_exchange(
-        ctx,
-        direction,
-        &src_addr,
-        &dst_addr,
-        [src_port, dst_port],
-        tcp_flag,
+    let wire = Wire {
+        ports: [src_port, dst_port],
+        transport: tcp_flag,
         dns_offset,
-    );
+    };
+    let answer = track_exchange(ctx, direction, &src_addr, &dst_addr, &wire);
 
     emit_dns_event(
         ctx,
@@ -283,6 +277,19 @@ fn increment_metric(index: u32) {
     increment_metric!(DNS_METRICS, index);
 }
 
+/// What the exchange carries besides its addresses: the ports, source first,
+/// `FLAG_TCP` or 0, and where the DNS header starts.
+///
+/// Gathered so `track_exchange` takes five arguments: a call between eBPF
+/// functions passes five in registers and the kernel refuses a sixth, which
+/// the compiler would otherwise pass on the stack.
+#[derive(Clone, Copy)]
+struct Wire {
+    ports: [u16; 2],
+    transport: u8,
+    dns_offset: usize,
+}
+
 /// Record a query on its two sides, or say whether a response answers one:
 /// the flag to add to the event, `DNS_FLAG_ANSWERS_SEEN_QUERY` or 0.
 ///
@@ -296,10 +303,13 @@ fn track_exchange(
     direction: u8,
     src_addr: &[u32; 4],
     dst_addr: &[u32; 4],
-    ports: [u16; 2],
-    transport: u8,
-    dns_offset: usize,
+    wire: &Wire,
 ) -> u8 {
+    let Wire {
+        ports,
+        transport,
+        dns_offset,
+    } = *wire;
     let mut id = [0u8; 2];
     // SAFETY: `raw_skb` is the live context of this invocation and `id` is a
     // two-byte buffer on this frame, the length asked for.
