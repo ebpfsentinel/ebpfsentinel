@@ -301,6 +301,8 @@ masking:
   - "only"
   - "pcap empty (transit may not have reached backend)"
   - "pcap empty - transit path did not deliver the control packet"
+  - "pcap empty - transit path did not deliver"
+  - "the control datagram did not arrive"
   - "stop_capture failed on agent VM"
   - "tcpdump unavailable on backend VM"
   - "inventory neighbour container could not start"
