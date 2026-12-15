@@ -7,6 +7,8 @@
 # Layout:
 #   - TCP dst_port 8081  → action: reject    (RST)
 #   - UDP dst_port 9999  → action: reject    (ICMP type 3 code 3)
+#   - ICMP from 10.78.0.0/16 → action: reject (unreachable to an echo,
+#     nothing to an ICMP error)
 #   - Whitelist allow rule for __WHITELIST_SUBNET__ at higher priority,
 #     so traffic from that source bypasses the reject path.
 #
@@ -56,6 +58,16 @@ firewall:
       action: reject
       protocol: udp
       dst_port: 9999
+      scope: global
+      enabled: true
+
+    # Priority 40: ICMP from a forged range is refused, so an echo request
+    # draws an unreachable and an ICMP error draws nothing.
+    - id: fw-reject-icmp-probe
+      priority: 40
+      action: reject
+      protocol: icmp
+      src_ip: "10.78.0.0/16"
       scope: global
       enabled: true
 

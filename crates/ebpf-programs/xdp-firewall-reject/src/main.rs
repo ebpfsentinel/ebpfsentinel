@@ -22,13 +22,18 @@ use aya_ebpf::{
 use ebpf_common::event::{FLAG_FRAGMENT, FLAG_IPV6};
 use ebpf_common::firewall::{
     ACTION_DROP, FIREWALL_METRIC_COUNT, FIREWALL_METRIC_REJECT_GLOBAL_THROTTLED,
-    FIREWALL_METRIC_REJECT_THROTTLED, FIREWALL_METRIC_REJECTED, PacketCtx,
+    FIREWALL_METRIC_REJECT_THROTTLED, FIREWALL_METRIC_REJECT_UNANSWERABLE,
+    FIREWALL_METRIC_REJECTED, PacketCtx,
+};
+use ebpf_common::reject::{
+    icmpv4_is_error, icmpv6_is_error, ipv4_may_answer, ipv6_may_answer, link_may_answer,
+    tcp_may_answer,
 };
 use ebpf_helpers::checksum::{
     compute_icmp_csum, compute_icmpv6_csum, compute_ipv4_csum, compute_tcp_csum_v4,
     compute_tcp_csum_v6,
 };
-use ebpf_helpers::net::{Ipv6Hdr, PROTO_ICMPV6, PROTO_TCP};
+use ebpf_helpers::net::{Ipv6Hdr, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP};
 use ebpf_helpers::reject::{
     REJECT_RATELIMIT_ENTRIES, RejectBucket, RejectGlobal, reject_allowed, reject_global_allowed,
     reject_key,
@@ -119,6 +124,25 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(xdp_action::XDP_DROP);
     }
 
+    // Read original offsets for READING from the incoming packet.
+    let l3_off = (unsafe { (*pkt).l3_offset } as usize) & 0x3F;
+    let l4_off = (unsafe { (*pkt).l4_offset } as usize) & 0x7F;
+
+    // A packet that is itself an answer, or that does not come from one host
+    // to this one, is refused without a reply. Checked before the budgets so
+    // it spends none of them.
+    if !may_answer(ctx, l3_off, l4_off, protocol, is_ipv6) {
+        increment_metric(traced, FIREWALL_METRIC_REJECT_UNANSWERABLE);
+        trace::xdp_record(
+            ctx,
+            stage::FIREWALL,
+            ACTION_DROP,
+            reason::MALFORMED,
+            NO_RULE,
+        );
+        return Ok(xdp_action::XDP_DROP);
+    }
+
     // Rate-limit forged replies per source to bound reflection abuse. The
     // parent firewall already populated `src_addr` ([v4, 0, 0, 0] for IPv4,
     // the full address as u32x4 for IPv6); fold it to a single key so both
@@ -136,10 +160,6 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
         trace::xdp_record(ctx, stage::FIREWALL, ACTION_DROP, reason::RATE, NO_RULE);
         return Ok(xdp_action::XDP_DROP);
     }
-
-    // Read original offsets for READING from the incoming packet.
-    let l3_off = (unsafe { (*pkt).l3_offset } as usize) & 0x3F;
-    let l4_off = (unsafe { (*pkt).l4_offset } as usize) & 0x7F;
 
     // The reject functions read headers at original offsets, then rebuild
     // the packet at FIXED offsets (14 for L3, 14+20/40 for L4) to avoid
@@ -160,6 +180,79 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
         increment_metric(traced, FIREWALL_METRIC_REJECTED);
     }
     result
+}
+
+// ── Who may be answered ─────────────────────────────────────────────
+
+/// Whether the refused packet may draw a forged reply: sent by one station
+/// to this one at the link layer, between two single hosts at the IP layer,
+/// and not itself a RST or an ICMP error. Anything that cannot be read is
+/// not answered.
+///
+/// `#[inline(never)]` keeps its reads out of the entry frame.
+#[inline(never)]
+fn may_answer(ctx: &XdpContext, l3_off: usize, l4_off: usize, protocol: u8, is_ipv6: bool) -> bool {
+    // SAFETY: `ptr_at` bounds-checks the header against `data_end` and
+    // returns an error past it.
+    let Ok(eth) = (unsafe { ptr_at::<EthHdr>(ctx, 0) }) else {
+        return false;
+    };
+    // SAFETY: `ptr_at` checked the whole Ethernet header lies in the packet.
+    let (dst_first, src_first) = unsafe {
+        let p = eth as *const u8;
+        (*p, *p.add(6))
+    };
+    if !link_may_answer(dst_first, src_first) {
+        return false;
+    }
+
+    if is_ipv6 {
+        // SAFETY: as above, bounds-checked against `data_end`.
+        let Ok(ip) = (unsafe { ptr_at::<Ipv6Hdr>(ctx, l3_off) }) else {
+            return false;
+        };
+        // SAFETY: `ptr_at` checked the whole IPv6 header lies in the packet.
+        let (src, dst) = unsafe { ((*ip).src_addr, (*ip).dst_addr) };
+        if !ipv6_may_answer(&src, &dst) {
+            return false;
+        }
+    } else {
+        // SAFETY: as above, bounds-checked against `data_end`.
+        let Ok(ip) = (unsafe { ptr_at::<Ipv4Hdr>(ctx, l3_off) }) else {
+            return false;
+        };
+        // SAFETY: `ptr_at` checked the whole IPv4 header lies in the packet.
+        let (src, dst) = unsafe { ((*ip).src_addr, (*ip).dst_addr) };
+        if !ipv4_may_answer(src, dst) {
+            return false;
+        }
+    }
+
+    if protocol == PROTO_TCP {
+        // SAFETY: as above, bounds-checked against `data_end`.
+        let Ok(tcp) = (unsafe { ptr_at::<TcpHdr>(ctx, l4_off) }) else {
+            return false;
+        };
+        // SAFETY: `ptr_at` checked the whole TCP header lies in the packet;
+        // byte 13 holds the flags.
+        return tcp_may_answer(unsafe { *(tcp as *const u8).add(13) });
+    }
+    let icmp_v4 = !is_ipv6 && protocol == PROTO_ICMP;
+    let icmp_v6 = is_ipv6 && protocol == PROTO_ICMPV6;
+    if icmp_v4 || icmp_v6 {
+        // SAFETY: as above, bounds-checked against `data_end`.
+        let Ok(icmp) = (unsafe { ptr_at::<u8>(ctx, l4_off) }) else {
+            return false;
+        };
+        // SAFETY: `ptr_at` checked the type byte lies in the packet.
+        let icmp_type = unsafe { *icmp };
+        return if icmp_v6 {
+            !icmpv6_is_error(icmp_type)
+        } else {
+            !icmpv4_is_error(icmp_type)
+        };
+    }
+    true
 }
 
 // ── Metric helper ───────────────────────────────────────────────────

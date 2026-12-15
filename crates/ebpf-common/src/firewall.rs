@@ -132,8 +132,12 @@ pub const FIREWALL_METRIC_FRAGS_PULLED: u32 = 8;
 /// budget was spent, whatever the source: a flood from many forged sources
 /// is answered up to the budget and dropped silently past it.
 pub const FIREWALL_METRIC_REJECT_GLOBAL_THROTTLED: u32 = 9;
+/// Metric index: rejected packets dropped without a reply because none is
+/// owed to them: an ICMP error, a RST, a frame to or from a group address,
+/// or a packet whose IP source or destination is not a single host.
+pub const FIREWALL_METRIC_REJECT_UNANSWERABLE: u32 = 10;
 /// Total number of firewall metric slots.
-pub const FIREWALL_METRIC_COUNT: u32 = 10;
+pub const FIREWALL_METRIC_COUNT: u32 = 11;
 
 // ── Per-packet context (shared between xdp-firewall and xdp-firewall-reject) ──
 
@@ -936,7 +940,8 @@ mod tests {
         assert_eq!(FIREWALL_METRIC_REJECT_THROTTLED, 7);
         assert_eq!(FIREWALL_METRIC_FRAGS_PULLED, 8);
         assert_eq!(FIREWALL_METRIC_REJECT_GLOBAL_THROTTLED, 9);
-        assert_eq!(FIREWALL_METRIC_COUNT, 10);
+        assert_eq!(FIREWALL_METRIC_REJECT_UNANSWERABLE, 10);
+        assert_eq!(FIREWALL_METRIC_COUNT, 11);
     }
 
     #[test]

@@ -17,7 +17,10 @@
 #      on the attacker side with valid checksums.
 #   3. A SYN sourced from the whitelisted subnet (scapy-spoofed) does
 #      NOT produce a RST.
-#   4. A SYN flood from thousands of forged sources is answered up to the
+#   4. No reply goes to a RST, to an ICMP error, or to a frame sent to the
+#      link-layer broadcast address; each is counted in reject_unanswerable,
+#      and an echo request from the same refused range is still answered.
+#   5. A SYN flood from thousands of forged sources is answered up to the
 #      host-wide reply budget, and the rest is counted in
 #      reject_global_throttled.
 
@@ -93,6 +96,37 @@ _attacker_iface() {
     else
         echo "eth1"
     fi
+}
+
+# _forge_and_capture <bpf-filter> <python body>
+# Capture what the agent sends back while the scapy body runs, and echo
+# the pcap path.
+_forge_and_capture() {
+    local bpf="$1" body="$2"
+    local pcap
+    pcap="$(reject_start_capture "$bpf")" || return 1
+    sudo -n "$EBPF_SCAPY_PY" - <<<"$body" >/dev/null 2>&1 || true
+    sleep 2
+    reject_stop_capture "$pcap"
+}
+
+_unanswerable() {
+    _metric_or_zero ebpfsentinel_packets_total \
+        '{interface="FIREWALL_METRICS",action="reject_unanswerable"}'
+}
+
+# _wait_unanswerable_above <value>: the counter is polled on a 10s tick.
+_wait_unanswerable_above() {
+    local before="$1" after i
+    for ((i = 0; i < 18; i++)); do
+        after="$(_unanswerable)"
+        if [ "$(echo "$after > $before" | bc -l)" = "1" ]; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "reject_unanswerable did not grow: before=${before} after=${after}" >&2
+    return 1
 }
 
 # ── Tests ─────────────────────────────────────────────────────────────
@@ -236,6 +270,101 @@ PY
         tshark -r "$local_pcap" 2>/dev/null | head -5 >&2 || true
         return 1
     }
+}
+
+@test "a RST to a reject port draws no RST back" {
+    "$EBPF_SCAPY_PY" -c "import scapy.all" >/dev/null 2>&1 || {
+        echo "scapy not available - cannot forge the RST" >&2
+        return 1
+    }
+    export REJECT_CAPTURE_IFACE
+    REJECT_CAPTURE_IFACE="$(_attacker_iface)"
+    local before
+    before="$(_unanswerable)"
+
+    local pcap
+    pcap="$(_forge_and_capture \
+        "tcp and src host ${AGENT_VM_IP} and src port ${REJECT_TCP_PORT} and dst port 33441" \
+        "from scapy.all import IP, TCP, send
+send(IP(dst='${AGENT_VM_IP}') / TCP(sport=33441, dport=${REJECT_TCP_PORT}, flags='R', seq=7),
+     count=3, inter=0.1, verbose=False)")" || soft_skip "could not start tcpdump on attacker VM"
+
+    local rst_count
+    rst_count="$(reject_count_rst "$pcap" "${AGENT_VM_IP}")"
+    [ "${rst_count:-0}" -eq 0 ] || {
+        echo "a RST must not be answered, got ${rst_count} RST back" >&2
+        return 1
+    }
+    _wait_unanswerable_above "$before"
+}
+
+@test "an ICMP error is not answered, an echo request from the same range is" {
+    "$EBPF_SCAPY_PY" -c "import scapy.all" >/dev/null 2>&1 || {
+        echo "scapy not available - cannot forge the ICMP probes" >&2
+        return 1
+    }
+    export REJECT_CAPTURE_IFACE
+    REJECT_CAPTURE_IFACE="$(_attacker_iface)"
+
+    # Control: an echo request from the refused range draws an unreachable,
+    # so the silence below is the error check and not a missing route.
+    local pcap count
+    pcap="$(_forge_and_capture \
+        "icmp and src host ${AGENT_VM_IP} and dst host 10.78.0.6" \
+        "from scapy.all import IP, ICMP, send
+send(IP(src='10.78.0.6', dst='${AGENT_VM_IP}') / ICMP(type=8, id=1, seq=1),
+     count=3, inter=0.1, verbose=False)")" || soft_skip "could not start tcpdump on attacker VM"
+    count="$(reject_count_icmp_unreach "$pcap" "${AGENT_VM_IP}")"
+    [ "${count:-0}" -ge 1 ] || {
+        echo "an echo request from 10.78.0.6 should draw an unreachable, got ${count}" >&2
+        return 1
+    }
+
+    local before
+    before="$(_unanswerable)"
+    pcap="$(_forge_and_capture \
+        "icmp and src host ${AGENT_VM_IP} and dst host 10.78.0.5" \
+        "from scapy.all import IP, ICMP, UDP, send
+quoted = IP(src='10.78.0.5', dst='192.0.2.1') / UDP(sport=5353, dport=53)
+send(IP(src='10.78.0.5', dst='${AGENT_VM_IP}') / ICMP(type=3, code=3) / quoted,
+     count=3, inter=0.1, verbose=False)")" || soft_skip "could not start tcpdump on attacker VM"
+    count="$(tshark -r "$pcap" 2>/dev/null | wc -l)"
+    [ "${count:-0}" -eq 0 ] || {
+        echo "an ICMP error must not be answered, got ${count} frames back" >&2
+        tshark -r "$pcap" 2>/dev/null | head -3 >&2 || true
+        return 1
+    }
+    _wait_unanswerable_above "$before"
+}
+
+@test "a datagram sent to the link-layer broadcast address draws no unreachable" {
+    "$EBPF_SCAPY_PY" -c "import scapy.all" >/dev/null 2>&1 || {
+        echo "scapy not available - cannot forge the broadcast frame" >&2
+        return 1
+    }
+    local iface
+    iface="$(_attacker_iface)"
+    export REJECT_CAPTURE_IFACE="$iface"
+    local before
+    before="$(_unanswerable)"
+
+    # Addressed to the agent at the IP layer but to every station at the
+    # link layer: every host on the segment received it, and none of them
+    # owes a reply.
+    local pcap count
+    pcap="$(_forge_and_capture \
+        "icmp and src host ${AGENT_VM_IP}" \
+        "from scapy.all import Ether, IP, UDP, Raw, sendp
+sendp(Ether(dst='ff:ff:ff:ff:ff:ff') / IP(dst='${AGENT_VM_IP}')
+      / UDP(sport=33442, dport=${REJECT_UDP_PORT}) / Raw(b'BCAST'),
+      iface='${iface}', count=3, inter=0.1, verbose=False)")" \
+        || soft_skip "could not start tcpdump on attacker VM"
+    count="$(reject_count_icmp_unreach "$pcap" "${AGENT_VM_IP}")"
+    [ "${count:-0}" -eq 0 ] || {
+        echo "a link-layer broadcast must not be answered, got ${count} unreachable" >&2
+        return 1
+    }
+    _wait_unanswerable_above "$before"
 }
 
 @test "a flood from many forged sources is answered up to the host-wide budget" {

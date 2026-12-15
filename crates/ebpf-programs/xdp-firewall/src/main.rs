@@ -211,7 +211,8 @@ static FW_HASH_PORT: HashMap<FwHashKeyPort, FwHashValue, { MAX_FW_HASH_PORT as u
 
 /// Per-CPU packet counters. Index: 0=passed, 1=dropped, 2=errors,
 /// 3=events_dropped, 4=total_seen, 5=rejected, 6=mtu_exceeded,
-/// 7=reject_throttled, 8=frags_pulled, 9=reject_global_throttled. Sized from
+/// 7=reject_throttled, 8=frags_pulled, 9=reject_global_throttled,
+/// 10=reject_unanswerable. Sized from
 /// the shared constant: xdp-firewall-reject declares the same map and reuses
 /// this one through its pin, which needs both declarations to agree.
 #[btf_map]

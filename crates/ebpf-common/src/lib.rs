@@ -31,6 +31,7 @@ pub mod qos;
 pub mod quarantine;
 pub mod ratelimit;
 pub mod redirect;
+pub mod reject;
 pub mod scrub;
 pub mod signal;
 pub mod tamper_guard;
