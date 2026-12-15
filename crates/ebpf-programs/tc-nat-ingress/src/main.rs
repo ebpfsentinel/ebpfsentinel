@@ -60,6 +60,30 @@ const BPF_F_RECOMPUTE_CSUM: u64 = 1;
 /// the checksum completed by the NIC) keeps its stale pseudo-header sum in
 /// the field and leaves the host with a bad checksum.
 const BPF_F_PSEUDO_HDR: u64 = 0x10;
+/// `bpf_l4_csum_replace` flag for UDP: a checksum of zero means "none" and
+/// stays zero, and an update that computes zero writes 0xFFFF, the same
+/// value on the wire. Without it an IPv4 datagram sent without a checksum
+/// leaves with a wrong one and is dropped, and an update landing on zero
+/// tells the receiver there is no checksum, which IPv6 refuses.
+const BPF_F_MARK_MANGLED_0: u64 = 0x20;
+
+/// The extra `bpf_l4_csum_replace` flags a protocol's checksum needs.
+#[inline(always)]
+fn l4_csum_flags(protocol: u8) -> u64 {
+    if protocol == PROTO_UDP {
+        BPF_F_MARK_MANGLED_0
+    } else {
+        0
+    }
+}
+
+/// Where a packet's L4 checksum sits (zero: no L4 checksum to update) and
+/// the extra flags its protocol needs.
+#[derive(Clone, Copy)]
+struct L4Csum {
+    off: u32,
+    flags: u64,
+}
 
 // ── Maps ────────────────────────────────────────────────────────────
 
@@ -853,10 +877,13 @@ fn process_dnat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
 
     // Pre-compute offsets for V6 rewriting (5-arg BPF limit).
     let ipv6_dst_off = (l3_offset + IPV6_DST_OFFSET) as u32;
-    let l4_csum_off = match protocol {
-        PROTO_TCP => (l4_offset + 16) as u32,
-        PROTO_UDP => (l4_offset + 6) as u32,
-        _ => 0u32,
+    let l4_csum = L4Csum {
+        off: match protocol {
+            PROTO_TCP => (l4_offset + 16) as u32,
+            PROTO_UDP => (l4_offset + 6) as u32,
+            _ => 0u32,
+        },
+        flags: l4_csum_flags(protocol),
     };
 
     // Reply of an SNAT flow, as on IPv4.
@@ -871,7 +898,7 @@ fn process_dnat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         };
         if let Some(orig) = unsafe { NAT_SNAT_REVERSE_V6.get(&reply) } {
             let (orig_addr, orig_port) = (orig.addr, orig.port);
-            rewrite_dst_ip_v6(ctx, ipv6_dst_off, l4_csum_off, &dst_addr, &orig_addr)?;
+            rewrite_dst_ip_v6(ctx, ipv6_dst_off, l4_csum, &dst_addr, &orig_addr)?;
             rewrite_dst_port(ctx, l4_offset, protocol, dst_port, orig_port)?;
             increment_metric(ctx, NAT_METRIC_REVERSE_APPLIED);
             trace::tc_record(
@@ -931,7 +958,7 @@ fn process_dnat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         let new_dst_addr = scan_ctx.new_dst_addr;
         let new_dst_port = scan_ctx.new_dst_port;
 
-        rewrite_dst_ip_v6(ctx, ipv6_dst_off, l4_csum_off, &dst_addr, &new_dst_addr)?;
+        rewrite_dst_ip_v6(ctx, ipv6_dst_off, l4_csum, &dst_addr, &new_dst_addr)?;
         if new_dst_port != dst_port {
             rewrite_dst_port(ctx, l4_offset, protocol, dst_port, new_dst_port)?;
         }
@@ -1037,6 +1064,7 @@ fn rewrite_dst_ip(
         PROTO_UDP => l4_offset + 6,  // UDP checksum at offset 6
         _ => return Ok(()),
     } as u32;
+    let l4_flags = l4_csum_flags(protocol);
 
     let ret = unsafe {
         bpf_l4_csum_replace(
@@ -1044,7 +1072,7 @@ fn rewrite_dst_ip(
             l4_csum_off,
             u32::from_ne_bytes(old_be) as u64,
             u32::from_ne_bytes(new_be) as u64,
-            4 | BPF_F_PSEUDO_HDR,
+            4 | BPF_F_PSEUDO_HDR | l4_flags,
         )
     };
     if ret != 0 {
@@ -1115,6 +1143,7 @@ fn rewrite_src_ip(
         PROTO_UDP => l4_offset + 6,  // UDP checksum at offset 6
         _ => return Ok(()),
     } as u32;
+    let l4_flags = l4_csum_flags(protocol);
 
     let ret = unsafe {
         bpf_l4_csum_replace(
@@ -1122,7 +1151,7 @@ fn rewrite_src_ip(
             l4_csum_off,
             u32::from_ne_bytes(old_be) as u64,
             u32::from_ne_bytes(new_be) as u64,
-            4 | BPF_F_PSEUDO_HDR,
+            4 | BPF_F_PSEUDO_HDR | l4_flags,
         )
     };
     if ret != 0 {
@@ -1136,12 +1165,12 @@ fn rewrite_src_ip(
 /// IPv6 has no header checksum, so only L4 checksum needs updating.
 ///
 /// `dst_off` = absolute offset of IPv6 dst addr in packet.
-/// `l4_csum_off` = absolute offset of L4 checksum field (0 = skip L4 update).
+/// `l4_csum` = where the L4 checksum sits (offset 0 = skip L4 update).
 #[inline(always)]
 fn rewrite_dst_ip_v6(
     ctx: &TcContext,
     dst_off: u32,
-    l4_csum_off: u32,
+    l4_csum: L4Csum,
     old_addr: &[u32; 4],
     new_addr: &[u32; 4],
 ) -> Result<(), RewriteFailed> {
@@ -1167,7 +1196,7 @@ fn rewrite_dst_ip_v6(
         return Err(RewriteFailed);
     }
 
-    if l4_csum_off == 0 {
+    if l4_csum.off == 0 {
         return Ok(());
     }
 
@@ -1179,10 +1208,10 @@ fn rewrite_dst_ip_v6(
             let ret = unsafe {
                 bpf_l4_csum_replace(
                     raw_skb(ctx) as *mut _,
-                    l4_csum_off,
+                    l4_csum.off,
                     old_w as u64,
                     new_w as u64,
-                    4 | BPF_F_PSEUDO_HDR,
+                    4 | BPF_F_PSEUDO_HDR | l4_csum.flags,
                 )
             };
             if ret != 0 {
@@ -1234,6 +1263,7 @@ fn rewrite_dst_port(
         PROTO_UDP => l4_offset + 6,
         _ => return Ok(()),
     } as u32;
+    let l4_flags = l4_csum_flags(protocol);
 
     let ret = unsafe {
         bpf_l4_csum_replace(
@@ -1241,7 +1271,7 @@ fn rewrite_dst_port(
             l4_csum_off,
             old_port.to_be() as u64,
             new_port.to_be() as u64,
-            2,
+            2 | l4_flags,
         )
     };
     if ret != 0 {

@@ -353,6 +353,46 @@ for _ in range(3):
     [ "${dropped_after:-0}" = "${dropped_before:-0}" ]
 }
 
+@test "redirect rule keeps a UDP datagram sent without a checksum deliverable" {
+    require_root
+    _require_local_client
+    require_tool python3
+
+    # SO_NO_CHECK makes the client send its IPv4 datagram with a zero
+    # checksum, which means "none". A translation that adjusts that zero
+    # incrementally writes a checksum the payload does not match, and the
+    # host drops the datagram before the listener reads it.
+    local out="${DATA_DIR}/redirect-udp-nocsum.out"
+    local marker="redirect-udp-nocsum-$$"
+    local before
+    before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_DNAT_APPLIED_LABELS")" || true
+    _nat_echo_listener udp 18094 "$out"
+    sleep 1
+
+    ip netns exec "$EBPF_TEST_NS" python3 -c '
+import socket, sys
+marker, host = sys.argv[1], sys.argv[2]
+SO_NO_CHECK = 11
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, SO_NO_CHECK, 1)
+for _ in range(3):
+    s.sendto(marker.encode(), (host, 18093))
+' "$marker" "$EBPF_HOST_IP"
+
+    wait "$NAT_LISTENER_PID" || true
+    if [ ! -f "$out" ]; then
+        echo "a datagram without checksum did not survive the translation" >&2
+        dump_ebpf_counters NAT_METRICS >&2
+        nstat -az UdpInCsumErrors UdpNoPorts UdpInErrors >&2 || true
+        return 1
+    fi
+    [ "$(cat "$out")" = "$marker" ]
+
+    local after
+    after="$(wait_for_metric ebpfsentinel_packets_total "$(( ${before:-0} + 1 ))" 30 "$NAT_DNAT_APPLIED_LABELS")"
+    [ -n "$after" ]
+}
+
 @test "redirect rule carries a TCP connection to the translated port both ways" {
     require_root
     _require_local_client
