@@ -73,10 +73,10 @@ teardown_file() {
 
 # _start_stub_resolver ANSWER_COUNT FIRST_IP - bind the stub responder inside
 # the test namespace, so queries leave the host and answers come back in on the
-# veth where tc-dns sits. The program attaches on ingress only, which is the
-# real deployment direction: the resolver is remote and its answers arrive.
-# Only responses carry answer records and only responses are parsed into the
-# cache, so no payload assertion is possible without one.
+# veth where tc-dns sits. The program sees the query leave on egress and the
+# answer arrive on ingress, which is the real deployment direction: the
+# resolver is remote. Only a response answering a query seen leaving is parsed
+# into the cache, so no payload assertion is possible without one.
 _start_stub_resolver() {
     local answers="$1" first_ip="$2"
     _stop_stub_resolver
@@ -627,6 +627,46 @@ _reputation_of() {
     wait_for_metric ebpfsentinel_dns_cache_evictions_total 1 10 >/dev/null || {
         echo "no eviction counted" >&2
         scrape_metrics | grep '^ebpfsentinel_dns_cache' >&2 || true
+        return 1
+    }
+}
+
+@test "a response answering no query that left is counted and kept out of the cache" {
+    require_root
+    require_tool python3
+
+    _stop_stub_resolver
+    local before
+    before="$(get_metrics_value ebpfsentinel_packets_total '{interface="dns",action="unsolicited"}')"
+    before="${before:-0}"
+
+    # A forged answer from the resolver's address and port 53, to a host port
+    # no query left from: the transaction id matches nothing the kernel saw.
+    ip netns exec "${EBPF_TEST_NS}" python3 - "${EBPF_NS_IP}" "${EBPF_HOST_IP}" <<'PY'
+import socket, struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+name = b"".join(bytes([len(l)]) + l.encode() for l in "forged.example.test".split(".")) + b"\0"
+answer = struct.pack(">HHHHHH", 0x5A5A, 0x8180, 1, 1, 0, 0) + name + struct.pack(">HH", 1, 1)
+answer += struct.pack(">HHHIH", 0xC00C, 1, 1, 300, 4) + bytes([203, 0, 113, 66])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((src, 53))
+for _ in range(3):
+    s.sendto(answer, (dst, 40999))
+PY
+
+    local i after=""
+    for i in $(seq 1 20); do
+        after="$(get_metrics_value ebpfsentinel_packets_total '{interface="dns",action="unsolicited"}')"
+        [ -n "${after}" ] && [ "${after%.*}" -gt "${before%.*}" ] && break
+        sleep 0.5
+    done
+    [ -n "${after}" ] && [ "${after%.*}" -gt "${before%.*}" ] || {
+        echo "no unsolicited response counted (before ${before}, after ${after:-none})" >&2
+        scrape_metrics | grep 'interface="dns"' >&2 || true
+        return 1
+    }
+    [ -z "$(_cached_ips forged.example.test)" ] || {
+        echo "a forged answer reached the cache: $(api_get "/api/v1/dns/cache?domain=forged.example.test")" >&2
         return 1
     }
 }
