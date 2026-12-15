@@ -12,6 +12,12 @@
 //! ahead of or between the agent's programs refuses the attach with a message
 //! that names it, rather than leaving the agent attached where it cannot see.
 //!
+//! One exception sits at the other end: a program that ends the chain on
+//! the packets it acts on (the load balancer's forwarding after GRO) is
+//! attached at the tail, behind everything, so the agent's other
+//! classifiers see those packets first. A foreign program ahead of it is no
+//! fault, and the agent's later attaches still go ahead of it.
+//!
 //! The order among the agent's own programs does not matter: each one parses
 //! the packet afresh when the handoff it expects from the one before is
 //! missing.
@@ -152,6 +158,30 @@ pub fn judge<S: std::hash::BuildHasher>(
 fn registry() -> &'static Mutex<HashSet<u32>> {
     static OURS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
     OURS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The agent's programs attached at the tail of a chain: ours, but placed
+/// behind whatever else is there on purpose, so a foreign program ahead of
+/// them is no fault and a later attach never anchors on them.
+fn tails() -> &'static Mutex<HashSet<u32>> {
+    static TAILS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    TAILS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Record the program a tail link carries: it is left out of the agent's
+/// programs every later attach is judged against, and out of the anchors,
+/// so the agent's other classifiers keep going ahead of it.
+pub fn register_tail(prog_fd: RawFd, link_fd: RawFd) {
+    let loaded = attach_inspect::program_id(prog_fd);
+    let mut tails = tails().lock().unwrap_or_else(PoisonError::into_inner);
+    tails.extend(link_program_id(link_fd));
+    tails.extend(loaded);
+}
+
+/// The agent's programs a chain is judged against: all of them but the ones
+/// placed at a tail, which may sit behind a foreign program.
+fn judged_against(ours: &HashSet<u32>, tails: &HashSet<u32>) -> HashSet<u32> {
+    ours.difference(tails).copied().collect()
 }
 
 fn warned() -> &'static Mutex<HashSet<(String, bool)>> {
@@ -313,7 +343,8 @@ pub fn verify(program: &str, hook: Hook<'_>, prog_fd: RawFd, link_fd: RawFd) -> 
         let mut ours = registry().lock().unwrap_or_else(PoisonError::into_inner);
         ours.insert(this);
         ours.extend(loaded);
-        ours.clone()
+        let tails = tails().lock().unwrap_or_else(PoisonError::into_inner);
+        judged_against(&ours, &tails)
     };
     record_placed(hook, this);
     let chain = match read_chain(hook.interface, hook.egress) {
@@ -344,6 +375,20 @@ mod tests {
 
     fn ours(ids: &[u32]) -> HashSet<u32> {
         ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_tail_program_does_not_make_a_foreign_one_ahead_of_it_a_fault() {
+        // Ours at the head (1, 2), a CNI (9), our tail (5) behind it.
+        let chain = [1, 2, 9, 5];
+        let judged = judged_against(&ours(&[1, 2, 5]), &ours(&[5]));
+        assert_eq!(judged, ours(&[1, 2]));
+        assert_eq!(judge(&chain, &judged, 2), Ok(()));
+        // Counted as ours, the tail would have refused the attach.
+        assert_eq!(
+            judge(&chain, &ours(&[1, 2, 5]), 2),
+            Err(OrderFault::ForeignAhead { ids: vec![9] })
+        );
     }
 
     #[test]

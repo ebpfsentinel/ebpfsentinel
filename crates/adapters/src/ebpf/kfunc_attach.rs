@@ -283,6 +283,25 @@ pub fn attach_tcx(
     Ok(fd)
 }
 
+/// Attach a raw TC program fd at the tail of `iface`'s TCX ingress chain,
+/// behind everything already there. For a program that ends the chain on
+/// the packets it acts on, so that the agent's other classifiers, which
+/// [`attach_tcx`] keeps ahead of it, have seen them first.
+pub fn attach_tcx_tail(
+    program: &str,
+    prog_fd: RawFd,
+    iface: &str,
+) -> Result<OwnedFd, KfuncAttachError> {
+    let ifindex = iface_to_ifindex(iface)?;
+    // BPF_F_AFTER naming no program: the end of the chain.
+    let fd = link_create(program, prog_fd, ifindex, BPF_TCX_INGRESS, BPF_F_AFTER)?;
+    info!(
+        program,
+        iface, "TC kfunc program attached at the chain's tail (raw TCX link)"
+    );
+    Ok(fd)
+}
+
 /// Set slot `index` of a `PROG_ARRAY` (identified by `array_fd`) to `prog_fd`.
 /// Works regardless of whether `prog_fd` came from aya or the raw loader.
 pub fn prog_array_set(array_fd: RawFd, index: u32, prog_fd: RawFd) -> Result<(), KfuncAttachError> {

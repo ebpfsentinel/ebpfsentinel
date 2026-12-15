@@ -446,6 +446,55 @@ impl EbpfLoader {
         ))
     }
 
+    /// Attach a TC classifier at the tail of the interface's TCX ingress
+    /// chain, behind the agent's other classifiers and anything else there.
+    ///
+    /// For a program that ends the chain on the packets it acts on: placed
+    /// last, every other program has seen those packets first. The chain is
+    /// not judged for it, since a program ahead of it is where it means to
+    /// be; the agent's later attaches still go ahead of it.
+    pub fn attach_tc_tail(
+        &mut self,
+        program_name: &str,
+        interface: &str,
+    ) -> Result<(), anyhow::Error> {
+        let Some(prog_fd) = self.kfunc_progs.get(program_name) else {
+            return Err(anyhow::anyhow!(
+                "TC program '{program_name}' was not loaded through the BPF token"
+            ));
+        };
+        let raw = prog_fd.as_raw_fd();
+        if let Some(link) =
+            link_handover::take_over(program_name, interface, LinkHook::TcxIngress, raw)
+        {
+            tcx_order::register_tail(raw, link.raw_fd());
+            self.links.push(link);
+            attach_inspect::clear_block(program_name, interface);
+            return Ok(());
+        }
+        let link = match kfunc_attach::attach_tcx_tail(program_name, raw, interface) {
+            Ok(link) => link,
+            Err(e) => {
+                return Err(record_link_block(
+                    program_name,
+                    interface,
+                    "TCX ingress",
+                    errno_of(&e),
+                    &e,
+                ));
+            }
+        };
+        tcx_order::register_tail(raw, link.as_raw_fd());
+        self.links.push(AttachedLink::new(
+            program_name,
+            interface,
+            LinkHook::TcxIngress,
+            link,
+        ));
+        attach_inspect::clear_block(program_name, interface);
+        Ok(())
+    }
+
     /// Attach an already-loaded TC classifier to the EGRESS hook of
     /// `interface` (the same program may also be attached on ingress). On
     /// egress the kernel has bound the originating socket to the skb, so

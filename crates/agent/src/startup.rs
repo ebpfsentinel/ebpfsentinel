@@ -10244,6 +10244,21 @@ pub fn try_load_xdp_loadbalancer(
         }
     }
 
+    // A connection the XDP program rewrote towards a backend behind another
+    // interface goes up to the host, where GRO merges it; the classifier at
+    // the tail of the TCX ingress chain forwards it from there, past the
+    // host's forwarding rules. Without it those packets are still delivered,
+    // by the host's own routing, when forwarding is enabled.
+    for iface in &config.agent.interfaces {
+        if let Err(e) = loader.attach_tc_tail("tc_lb_forward", iface) {
+            warn!(
+                iface, error = %e,
+                "load balancer forwarding after GRO not attached; a backend behind another \
+                 interface is reached through the host's routing"
+            );
+        }
+    }
+
     let lb_mgr = adapters::ebpf::LbMapManager::new(loader.ebpf_mut())?;
 
     // MetricsReader for LB per-CPU metrics
