@@ -190,7 +190,7 @@ pub async fn drop_config_overlay(
         && let Target::Entry(section, id) = &target
     {
         return Err(ApiError::NotFound {
-            code: "OVERLAY_ENTRY_NOT_FOUND",
+            code: domain::error_code::OVERLAY_ENTRY_NOT_FOUND,
             message: format!("the overlay holds no entry {id} in {section}"),
         });
     }
@@ -238,7 +238,7 @@ impl Target {
             }
             (false, Some(section), None) => Ok(Self::Section(section)),
             _ => Err(ApiError::BadRequest {
-                code: "OVERLAY_TARGET_REQUIRED",
+                code: domain::error_code::OVERLAY_TARGET_REQUIRED,
                 message: "name one entry (section and id), one section, or all=true".to_string(),
             }),
         }
@@ -305,7 +305,7 @@ async fn reconcile_dns_blocklist(state: &AppState, dropped: &[OverlayEntry]) {
 
 fn section_named(key: &str) -> Result<OverlaySection, ApiError> {
     OverlaySection::from_key(key).ok_or_else(|| ApiError::BadRequest {
-        code: "UNKNOWN_SECTION",
+        code: domain::error_code::CFG_SECTION_UNKNOWN,
         message: format!(
             "{key} is not a section the overlay covers; one of {}",
             OverlaySection::ALL
@@ -376,7 +376,7 @@ mod tests {
             assert!(matches!(
                 Target::from_query(&q),
                 Err(ApiError::BadRequest {
-                    code: "OVERLAY_TARGET_REQUIRED",
+                    code: domain::error_code::OVERLAY_TARGET_REQUIRED,
                     ..
                 })
             ));
@@ -388,7 +388,7 @@ mod tests {
         let Err(ApiError::BadRequest { code, message }) = section_named("firewall.rules") else {
             panic!("firewall.rules is not an overlay section");
         };
-        assert_eq!(code, "UNKNOWN_SECTION");
+        assert_eq!(code, domain::error_code::CFG_SECTION_UNKNOWN);
         assert!(message.contains("ratelimit.rules"));
     }
 

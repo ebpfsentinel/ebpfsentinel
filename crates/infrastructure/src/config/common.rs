@@ -59,6 +59,56 @@ pub enum ConfigError {
         value: String,
         expected: String,
     },
+
+    #[error(
+        "{label} {path} is readable by anyone (mode {mode:04o}); chmod 640 or stricter, \
+         since it may hold credentials"
+    )]
+    Exposed {
+        label: String,
+        path: String,
+        mode: u32,
+    },
+}
+
+/// The code of a refusal a serde reader wrote, YAML or JSON, told apart by
+/// the words serde puts in it: an unknown field, a wrong type, an unknown
+/// variant or refused value, a missing field; anything else is text that
+/// did not parse. The enterprise loader classifies its own refusals here.
+#[must_use]
+pub fn refusal_code(message: &str) -> domain::error_code::ErrorCode {
+    use domain::error_code::{
+        CFG_KEY_MISSING, CFG_TYPE_MISMATCH, CFG_UNKNOWN_KEY, CFG_VALUE_REFUSED, CFG_YAML_INVALID,
+    };
+    if message.contains("unknown field") {
+        CFG_UNKNOWN_KEY
+    } else if message.contains("invalid type") {
+        CFG_TYPE_MISMATCH
+    } else if message.contains("unknown variant") || message.contains("invalid value") {
+        CFG_VALUE_REFUSED
+    } else if message.contains("missing field") {
+        CFG_KEY_MISSING
+    } else {
+        CFG_YAML_INVALID
+    }
+}
+
+impl ConfigError {
+    /// The code whose page explains this refusal and its fix; a YAML error
+    /// through [`refusal_code`].
+    #[must_use]
+    pub fn code(&self) -> domain::error_code::ErrorCode {
+        use domain::error_code::{CFG_FILE_EXPOSED, CFG_FILE_UNREADABLE, CFG_VALUE_REFUSED};
+        match self {
+            Self::Io(_) => CFG_FILE_UNREADABLE,
+            Self::Exposed { .. } => CFG_FILE_EXPOSED,
+            Self::Yaml(message) => refusal_code(message),
+            Self::Validation { .. }
+            | Self::InvalidCidr { .. }
+            | Self::InvalidPortRange { .. }
+            | Self::InvalidValue { .. } => CFG_VALUE_REFUSED,
+        }
+    }
 }
 
 impl From<serde_norway::Error> for ConfigError {
@@ -174,12 +224,10 @@ pub(super) fn reject_if_world_readable(path: &Path, label: &str) -> Result<(), C
     if let Ok(metadata) = std::fs::metadata(path) {
         let mode = metadata.permissions().mode();
         if mode & 0o004 != 0 {
-            return Err(ConfigError::Validation {
-                field: label.to_string(),
-                message: format!(
-                    "{} is world-readable (mode {mode:04o}) - chmod 640 or stricter",
-                    path.display()
-                ),
+            return Err(ConfigError::Exposed {
+                label: label.to_string(),
+                path: path.display().to_string(),
+                mode: mode & 0o7777,
             });
         }
     }
@@ -338,6 +386,41 @@ pub(super) fn parse_severity(s: &str) -> Result<Severity, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Error codes ───────────────────────────────────────────────
+
+    fn code_of(yaml: &str) -> &'static str {
+        super::super::AgentConfig::from_yaml(yaml)
+            .expect_err("the document is refused")
+            .code()
+            .as_str()
+    }
+
+    #[test]
+    fn each_kind_of_refused_document_carries_its_code() {
+        assert_eq!(code_of("agent: {\n  interfaces: [eth0"), "CFG-003");
+        assert_eq!(code_of("agent:\n  no_such_key: 1\n"), "CFG-004");
+        assert_eq!(code_of("agent:\n  interfaces: 7\n"), "CFG-005");
+        assert_eq!(code_of("agent:\n  log_level: loudest\n"), "CFG-006");
+    }
+
+    #[test]
+    fn a_validation_and_an_exposed_file_carry_their_codes() {
+        let invalid = ConfigError::Validation {
+            field: "firewall.rules".to_owned(),
+            message: "too many".to_owned(),
+        };
+        assert_eq!(invalid.code().as_str(), "CFG-006");
+        let exposed = ConfigError::Exposed {
+            label: "config file".to_owned(),
+            path: "/etc/ebpfsentinel/config.yaml".to_owned(),
+            mode: 0o644,
+        };
+        assert_eq!(exposed.code().as_str(), "CFG-002");
+        assert!(exposed.to_string().contains("mode 0644"));
+        let unreadable = ConfigError::Io(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(unreadable.code().as_str(), "CFG-001");
+    }
 
     // ── CIDR parsing ──────────────────────────────────────────────
 

@@ -65,7 +65,7 @@ pub use auth::{ApiKeyConfig, AuthConfig, JwtAlgorithm, JwtConfig, JwtKeySource, 
 pub use capture::{
     CaptureConfig, DEFAULT_MAX_CAPTURE_DURATION_SECS, MAX_CAPTURE_DURATION_CEILING_SECS,
 };
-pub use common::{ConfigError, parse_cidr, parse_domain_mode};
+pub use common::{ConfigError, parse_cidr, parse_domain_mode, refusal_code};
 pub use conntrack::{ConnTrackConfig, DdosConnTrackConfig};
 pub use container::{
     ContainerConfig, NetworkPolicyConfig, NetworkPolicyMode,

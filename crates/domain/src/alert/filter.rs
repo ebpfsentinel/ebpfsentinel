@@ -23,9 +23,9 @@ pub enum FilterError {
 impl FilterError {
     /// Stable error code used by HTTP / API responses.
     #[must_use]
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> crate::error_code::ErrorCode {
         match self {
-            Self::InvalidSeverity { .. } => "INVALID_SEVERITY",
+            Self::InvalidSeverity { .. } => crate::error_code::INVALID_SEVERITY,
         }
     }
 }
@@ -213,7 +213,7 @@ mod tests {
                 value: "urgent".to_string()
             }
         );
-        assert_eq!(err.code(), "INVALID_SEVERITY");
+        assert_eq!(err.code().as_str(), "API-019");
     }
 
     #[test]

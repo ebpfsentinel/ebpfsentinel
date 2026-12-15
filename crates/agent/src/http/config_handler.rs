@@ -223,7 +223,7 @@ fn staging_path(target: &FsPath) -> PathBuf {
     request_body = ConfigSectionWrite,
     responses(
         (status = 200, description = "Section written; `ok` once the agent runs it, `pending` while the reload is still in progress; `pending_restart` names what waits for a restart", body = ReloadResponse),
-        (status = 400, description = "Malformed section, malformed YAML, a mask with no value behind it (`UNRESOLVED_MASK`), a configuration start-up would refuse (`INVALID_CONFIG`), or one the reload refused (`RELOAD_REFUSED`)", body = ErrorBody),
+        (status = 400, description = "Malformed section, malformed YAML, a mask with no value behind it (`CFG-011`), a configuration start-up would refuse (its `CFG` code), or one the reload refused (`RELOAD_REFUSED`)", body = ErrorBody),
         (status = 401, description = "Authentication required", body = ErrorBody),
         (status = 403, description = "Configuration writes are not enabled on this agent", body = ErrorBody),
         (status = 500, description = "The file could not be read or replaced", body = ErrorBody),
@@ -240,13 +240,13 @@ pub async fn put_config_section(
 ) -> Result<Json<ReloadResponse>, ApiError> {
     if !valid_section(&section) {
         return Err(ApiError::BadRequest {
-            code: "INVALID_SECTION",
+            code: domain::error_code::CFG_SECTION_UNKNOWN,
             message: "malformed section name".to_string(),
         });
     }
     if state.config.read().await.agent.config_writes != ConfigWrites::Allowed {
         return Err(ApiError::Forbidden {
-            code: "CONFIG_WRITE_DISABLED",
+            code: domain::error_code::CFG_WRITES_DISABLED,
             message: "configuration writes are refused on this agent \
                       (agent.config_writes)"
                 .to_string(),
@@ -254,7 +254,7 @@ pub async fn put_config_section(
     }
     let Some(path) = state.config_path.as_deref() else {
         return Err(ApiError::Forbidden {
-            code: "CONFIG_WRITE_DISABLED",
+            code: domain::error_code::CFG_WRITES_DISABLED,
             message: "this agent was not started from a configuration file".to_string(),
         });
     };
@@ -300,7 +300,7 @@ impl Refusal {
     fn for_write(self) -> ApiError {
         match self {
             Self::Invalid(issue) => ApiError::BadRequest {
-                code: issue.code,
+                code: domain::error_code::ErrorCode::new(issue.code),
                 message: issue.message,
             },
             Self::Failed(error) => error,
@@ -319,7 +319,7 @@ impl Refusal {
 /// A check's refusal of a document, for one reason.
 fn refused(issue: ConfigIssue) -> ApiError {
     ApiError::Unprocessable {
-        code: issue.code,
+        code: domain::error_code::ErrorCode::new(issue.code),
         message: issue.message.clone(),
         errors: vec![issue],
     }
@@ -334,14 +334,17 @@ async fn merge_section(path: &FsPath, section: &str, yaml: &str) -> Result<Strin
         Refusal::Invalid(ConfigIssue {
             line: place.as_ref().map(serde_norway::Location::line),
             column: place.as_ref().map(serde_norway::Location::column),
-            ..ConfigIssue::new("INVALID_YAML", format!("section is not valid YAML: {e}"))
+            ..ConfigIssue::new(
+                domain::error_code::CFG_YAML_INVALID,
+                format!("section is not valid YAML: {e}"),
+            )
         })
     })?;
     let Some(incoming) = at(&submitted, section) else {
         return Err(Refusal::Invalid(ConfigIssue {
             path: Some(section.to_string()),
             ..ConfigIssue::new(
-                "SECTION_MISSING",
+                domain::error_code::CFG_SECTION_MISSING,
                 format!("the document does not carry `{section}`"),
             )
         }));
@@ -356,10 +359,19 @@ async fn merge_section(path: &FsPath, section: &str, yaml: &str) -> Result<Strin
             message: format!("configuration file is not valid YAML: {e}"),
         })
     })?;
-    let merged = keep_masked(incoming.clone(), at(&document, section), section)
-        .map_err(|message| Refusal::Invalid(ConfigIssue::new("UNRESOLVED_MASK", message)))?;
-    put_at(&mut document, section, merged)
-        .map_err(|message| Refusal::Invalid(ConfigIssue::new("INVALID_SECTION", message)))?;
+    let merged =
+        keep_masked(incoming.clone(), at(&document, section), section).map_err(|message| {
+            Refusal::Invalid(ConfigIssue::new(
+                domain::error_code::CFG_MASK_UNRESOLVED,
+                message,
+            ))
+        })?;
+    put_at(&mut document, section, merged).map_err(|message| {
+        Refusal::Invalid(ConfigIssue::new(
+            domain::error_code::CFG_SECTION_UNKNOWN,
+            message,
+        ))
+    })?;
     serde_norway::to_string(&document).map_err(|e| {
         Refusal::Failed(ApiError::Internal {
             message: format!("merged configuration could not be written: {e}"),
@@ -387,7 +399,7 @@ async fn merge_section(path: &FsPath, section: &str, yaml: &str) -> Result<Strin
         (status = 403, description = "The caller may not write the configuration", body = ErrorBody),
         (status = 404, description = "No section of the configuration has this name (`UNKNOWN_SECTION`)", body = ErrorBody),
         (status = 409, description = "This agent was not started from a configuration file (`NO_CONFIG_FILE`)", body = ErrorBody),
-        (status = 422, description = "The section is refused; `error.errors` lists each reason (`INVALID_YAML`, `SECTION_MISSING`, `UNRESOLVED_MASK`, `INVALID_SECTION`, `INVALID_CONFIG`) with its `path`, `line` and `column` where known", body = ErrorBody),
+        (status = 422, description = "The section is refused; `errors` lists each reason with its `CFG` code and `type` page (`CFG-003` YAML, `CFG-004` unknown key, `CFG-005` wrong type, `CFG-006` refused value, `CFG-007` missing key, `CFG-009` section, `CFG-010` section missing, `CFG-011` mask) with its `path`, `line` and `column` where known", body = ErrorBody),
         (status = 500, description = "The file could not be read", body = ErrorBody),
     ),
     security(
@@ -402,7 +414,7 @@ pub async fn validate_config_section(
 ) -> Result<Json<ConfigValidity>, ApiError> {
     if !valid_section(&section) {
         return Err(ApiError::BadRequest {
-            code: "INVALID_SECTION",
+            code: domain::error_code::CFG_SECTION_UNKNOWN,
             message: "malformed section name".to_string(),
         });
     }
@@ -411,7 +423,7 @@ pub async fn validate_config_section(
     }
     let Some(path) = state.config_path.as_deref() else {
         return Err(ApiError::Conflict {
-            code: "NO_CONFIG_FILE",
+            code: domain::error_code::NO_CONFIG_FILE,
             message: "this agent was not started from a configuration file, so there is no \
                       document to check a section in"
                 .to_string(),
@@ -438,7 +450,7 @@ pub async fn validate_config_section(
         ("section" = String, Path, description = "Configuration key, dotted for a nested one"),
     ),
     responses(
-        (status = 200, description = "JSON Schema (draft 2020-12) of the section, with the definitions it refers to under `$defs`; a section whose content the agent does not read is the schema that accepts anything", body = Object),
+        (status = 200, description = "JSON Schema (draft 2020-12) of the section, with the definitions it refers to under `$defs` and, under `x-error-codes`, the configuration code and page a refusal by each keyword carries; a section whose content the agent does not read is the schema that accepts anything", body = Object),
         (status = 400, description = "Malformed section name", body = ErrorBody),
         (status = 401, description = "Authentication required", body = ErrorBody),
         (status = 404, description = "No section of the configuration has this name (`UNKNOWN_SECTION`)", body = ErrorBody),
@@ -453,7 +465,7 @@ pub async fn get_config_section_schema(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !valid_section(&section) {
         return Err(ApiError::BadRequest {
-            code: "INVALID_SECTION",
+            code: domain::error_code::CFG_SECTION_UNKNOWN,
             message: "malformed section name".to_string(),
         });
     }
@@ -465,7 +477,7 @@ pub async fn get_config_section_schema(
 /// A section name that is well formed and names nothing.
 fn unknown_section(section: &str) -> ApiError {
     ApiError::NotFound {
-        code: "UNKNOWN_SECTION",
+        code: domain::error_code::CFG_SECTION_UNKNOWN,
         message: format!("`{section}` is not a section of the configuration"),
     }
 }
@@ -503,7 +515,27 @@ pub fn section_schema(root: &serde_json::Value, section: &str) -> Option<serde_j
     if let Some(defs) = root.get("$defs") {
         out.insert("$defs".to_string(), defs.clone());
     }
+    out.insert("x-error-codes".to_string(), error_codes_by_keyword());
     Some(serde_json::Value::Object(out))
+}
+
+/// Which configuration code a refusal by each schema keyword carries, so an
+/// editor validating against the schema can name the page a check would:
+/// a key the schema does not list, a value of the wrong type, a value
+/// outside what the key accepts, a required key absent.
+fn error_codes_by_keyword() -> serde_json::Value {
+    use domain::error_code::{
+        CFG_KEY_MISSING, CFG_TYPE_MISMATCH, CFG_UNKNOWN_KEY, CFG_VALUE_REFUSED,
+    };
+    let entry = |code: domain::error_code::ErrorCode| serde_json::json!({ "code": code.as_str(), "doc": code.doc_url() });
+    serde_json::json!({
+        "additionalProperties": entry(CFG_UNKNOWN_KEY),
+        "type": entry(CFG_TYPE_MISMATCH),
+        "enum": entry(CFG_VALUE_REFUSED),
+        "minimum": entry(CFG_VALUE_REFUSED),
+        "maximum": entry(CFG_VALUE_REFUSED),
+        "required": entry(CFG_KEY_MISSING),
+    })
 }
 
 /// The keywords that give a schema node a shape of its own; a node with none
@@ -610,7 +642,7 @@ fn check_document(rendered: &str, section: &str, submitted: &str) -> Result<(), 
         ),
         _ => (format!("configuration rejected: {refusal}"), None),
     };
-    let mut issue = ConfigIssue::new("INVALID_CONFIG", message);
+    let mut issue = ConfigIssue::new(refusal.code(), message);
     if let Some(path) = path.filter(|p| is_config_path(p)) {
         // The sender's text carries the section and nothing else, so a key
         // outside it has no line there.
@@ -799,7 +831,7 @@ async fn write_validated(path: &FsPath, rendered: String) -> Result<(), ApiError
     if let Err(e) = validated {
         let _ = tokio::fs::remove_file(&staging).await;
         return Err(ApiError::BadRequest {
-            code: "INVALID_CONFIG",
+            code: e.code(),
             message: format!("configuration rejected: {e}"),
         });
     }
@@ -1098,6 +1130,14 @@ mod tests {
             "its definitions come with it"
         );
         assert_eq!(fw["$schema"], root["$schema"]);
+        assert_eq!(
+            fw["x-error-codes"]["additionalProperties"]["code"],
+            "CFG-004"
+        );
+        assert_eq!(
+            fw["x-error-codes"]["type"]["doc"],
+            "https://docs.ebpfsentinel.io/errors/CFG-005"
+        );
         assert!(section_schema(&root, "fw.rules").is_some());
         assert!(section_schema(&root, "opt.rules").is_some());
         assert!(section_schema(&root, "named.any_name.rules").is_some());
@@ -1138,7 +1178,7 @@ mod tests {
             "firewall:\n  rules:\n    - id: r1\n      priority: high\n      action: deny\n";
         let rendered = format!("agent:\n  interfaces: [eth0]\n{submitted}");
         let issue = check_document(&rendered, "firewall", submitted).expect_err("refused");
-        assert_eq!(issue.code, "INVALID_CONFIG");
+        assert_eq!(issue.code, "CFG-005");
         assert_eq!(issue.path.as_deref(), Some("firewall.rules[0].priority"));
         assert_eq!((issue.line, issue.column), (Some(4), Some(17)));
     }
@@ -1202,7 +1242,7 @@ mod tests {
         let refusal = write_validated(&path, "agent:\n  interfaces: []\n".to_string())
             .await
             .expect_err("an agent with no interface is not a configuration");
-        assert!(matches!(refusal, ApiError::BadRequest { code, .. } if code == "INVALID_CONFIG"));
+        assert!(matches!(refusal, ApiError::BadRequest { code, .. } if code.as_str() == "CFG-006"));
         assert_eq!(
             std::fs::read_to_string(&path).expect("the file is readable"),
             original,
@@ -1233,7 +1273,7 @@ mod tests {
         .expect_err("start-up refuses this rule");
         assert!(
             matches!(&refusal, ApiError::BadRequest { code, message }
-                if *code == "INVALID_CONFIG" && message.contains("eth9")),
+                if code.as_str() == "CFG-006" && message.contains("eth9")),
             "{refusal:?}"
         );
         assert_eq!(

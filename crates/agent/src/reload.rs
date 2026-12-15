@@ -316,6 +316,18 @@ where
     })
 }
 
+/// One line for a reload refused past the parse: the code every such
+/// refusal shares, its page, and the reason.
+fn log_refused(reason: &dyn std::fmt::Display) {
+    let code = domain::error_code::CFG_RELOAD_REFUSED;
+    tracing::warn!(
+        error.code = %code,
+        error.doc = %code.doc_url(),
+        error.message = %reason,
+        "config reload rejected, the running configuration is kept"
+    );
+}
+
 /// Perform a single standalone reload: the rules, the kernel maps, the
 /// program set, then the configuration the ops endpoints read.
 ///
@@ -785,8 +797,14 @@ pub async fn apply_config_file_checked(
     let (mut config, digest) = match AgentConfig::load_with_digest(Path::new(config_path)) {
         Ok(loaded) => loaded,
         Err(e) => {
-            tracing::warn!(error = %e, "config reload rejected: invalid YAML");
-            return Err(format!("invalid configuration: {e}"));
+            let code = e.code();
+            tracing::warn!(
+                error.code = %code,
+                error.doc = %code.doc_url(),
+                error.message = %e,
+                "config reload rejected, the running configuration is kept"
+            );
+            return Err(format!("invalid configuration: {e}{}", code.see()));
         }
     };
     // What the control API wrote is laid over the file before anything
@@ -794,14 +812,14 @@ pub async fn apply_config_file_checked(
     let overlay = match crate::config_overlay::compose_installed(&mut config) {
         Ok(report) => report,
         Err(e) => {
-            tracing::warn!(error = %e, "config reload rejected");
+            log_refused(&e);
             return Err(format!(
                 "{e}; GET /api/v1/config/overlay lists what the API wrote, DELETE drops it"
             ));
         }
     };
     if let Err(e) = prepare(&mut config) {
-        tracing::warn!(error = %e, "config reload rejected");
+        log_refused(&e);
         return Err(e);
     }
 
@@ -842,14 +860,14 @@ pub async fn apply_config_file_checked(
     } = match convert_config(&config) {
         Ok(converted) => converted,
         Err(e) if overlay.differs_from_file() => {
-            tracing::warn!(error = %e, "config reload rejected");
+            log_refused(&e);
             return Err(format!(
                 "{e} (with the configuration overlay applied; GET /api/v1/config/overlay \
                  lists what the API wrote, DELETE drops it)"
             ));
         }
         Err(e) => {
-            tracing::warn!(error = %e, "config reload rejected");
+            log_refused(&e);
             return Err(e);
         }
     };
@@ -869,7 +887,7 @@ pub async fn apply_config_file_checked(
         if workload_policy.enforces() {
             let refusal =
                 adapters::ebpf::workload_firewall_attach::enforcement_unavailable(&reason);
-            tracing::warn!("config reload rejected: {refusal}");
+            log_refused(&refusal);
             return Err(refusal);
         }
         tracing::warn!(

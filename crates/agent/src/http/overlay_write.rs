@@ -20,21 +20,18 @@ use super::middleware::auth::subject;
 use super::state::AppState;
 use super::write_lifetime::{HEADER, Lifetime};
 
-/// The code a write refused by `agent.api_writes: refuse` answers with.
-pub const REFUSED_CODE: &str = "API_WRITES_REFUSED";
-
 /// Refuse the write when the configuration file is the one source of truth.
 ///
 /// # Errors
 ///
-/// `409 API_WRITES_REFUSED`, naming the setting and the file.
+/// `409` with `API_WRITES_REFUSED`, naming the setting and the file.
 pub async fn refuse_if_file_only(
     state: &AppState,
     section: OverlaySection,
 ) -> Result<(), ApiError> {
     if state.config.read().await.agent.api_writes == ApiWrites::Refuse {
         return Err(ApiError::Conflict {
-            code: REFUSED_CODE,
+            code: domain::error_code::API_WRITES_REFUSED,
             message: format!(
                 "agent.api_writes is refuse: the configuration file is the source of truth for \
                  {section}; change the file and reload"
