@@ -14,15 +14,15 @@ use core::ffi::c_void;
 use ebpf_common::dlp::{
     DLP_DIRECTION_READ, DLP_DIRECTION_WRITE, DLP_FLOW_FAMILY_IPV4, DLP_FLOW_FAMILY_IPV6,
     DLP_FLOW_PROTOCOL_TCP, DLP_FLOW_SOURCE_CORRELATED, DLP_FLOW_SOURCE_KERNEL_SOCKET,
-    DLP_JOINED_SOCKET_WINDOW_NS, DLP_KTLS_SUPPRESS_WINDOW_NS, DLP_MAX_EXCERPT, DLP_METRIC_COUNT,
-    DLP_METRIC_ERRORS, DLP_METRIC_EVENTS_DROPPED, DLP_METRIC_KTLS_EVENTS,
-    DLP_METRIC_KTLS_SUPPRESSED, DLP_METRIC_KTLS_UNREADABLE, DLP_METRIC_OUT_OF_SCOPE,
-    DLP_METRIC_OVER_BUDGET, DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN, DLP_METRIC_WRITE_EVENTS,
+    DLP_KTLS_SUPPRESS_WINDOW_NS, DLP_MAX_EXCERPT, DLP_METRIC_COUNT, DLP_METRIC_ERRORS,
+    DLP_METRIC_EVENTS_DROPPED, DLP_METRIC_KTLS_EVENTS, DLP_METRIC_KTLS_SUPPRESSED,
+    DLP_METRIC_KTLS_UNREADABLE, DLP_METRIC_OUT_OF_SCOPE, DLP_METRIC_OVER_BUDGET,
+    DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN, DLP_METRIC_WRITE_EVENTS,
     DLP_PROCESS_BUDGET_MAX_TASKS, DLP_RECORD_MAX, DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS,
-    DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT, DLP_TASK_SOCKET_MAX_TASKS,
-    DLP_TASK_SOCKET_WINDOW_NS, DlpEvent, DlpEventSmall, DlpProcessBudget, DlpRecordHeader,
-    DlpSocket, DlpTaskSocket, KtlsIterOffsets, SockOffsets, SslExArgs, SslReadArgs,
-    dlp_budget_admit, dlp_ex_buf_len, dlp_ex_len,
+    DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT, DLP_TASK_SOCKET_MAX_TASKS, DlpEvent,
+    DlpEventSmall, DlpProcessBudget, DlpRecordHeader, DlpSocket, DlpTaskSocket, KtlsIterOffsets,
+    SockOffsets, SslExArgs, SslReadArgs, dlp_budget_admit, dlp_ex_buf_len, dlp_ex_len,
+    dlp_task_socket_at,
 };
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::kfuncs::BpfDynptr;
@@ -841,6 +841,8 @@ fn record_task_socket(socket: &DlpSocket) {
     let entry = DlpTaskSocket {
         socket,
         at_ns: unsafe { bpf_ktime_get_boot_ns() },
+        connections: 0,
+        _padding: 0,
     };
     let pid_tgid = current_pid_tgid();
     if pid_tgid != 0 {
@@ -856,14 +858,12 @@ fn record_task_socket(socket: &DlpSocket) {
 /// destination of the *previous* write by the same thread: a thread
 /// alternating two connections inside the window would be given the other
 /// one, so it comes back `DLP_FLOW_SOURCE_CORRELATED` and the alert claims no
-/// more than that. The socket-attribution hook records the socket the kernel
-/// established for this thread, read off the socket itself, and comes back
-/// `DLP_FLOW_SOURCE_KERNEL_SOCKET`.
-///
-/// Each is aged on its own clock, because they are claims of different
-/// lifetimes: a correlation is about one call frame, a joined socket is about
-/// a connection. The stamp decides which window applies, so neither writer can
-/// be given the other's patience.
+/// more than that. The socket-attribution hook records the last socket the
+/// kernel established for this thread, read off the socket itself, and comes
+/// back `DLP_FLOW_SOURCE_KERNEL_SOCKET` only while the thread is known to hold
+/// that one connection: an event loop or a pool writes on any of several, and
+/// the last one opened is then only a correlation. `dlp_task_socket_at` holds
+/// both rules and each writer's window.
 #[inline(always)]
 fn task_socket() -> DlpSocket {
     let pid_tgid = current_pid_tgid();
@@ -873,17 +873,11 @@ fn task_socket() -> DlpSocket {
     let Some(entry_ptr) = DLP_TASK_SOCKET.get_ptr(&pid_tgid) else {
         return DlpSocket::default();
     };
+    // SAFETY: the pointer comes from a successful map lookup and the value is
+    // plain old data copied out at once.
     let entry = unsafe { *entry_ptr };
-    let window = if entry.socket.source == DLP_FLOW_SOURCE_KERNEL_SOCKET {
-        DLP_JOINED_SOCKET_WINDOW_NS
-    } else {
-        DLP_TASK_SOCKET_WINDOW_NS
-    };
     let now = unsafe { bpf_ktime_get_boot_ns() };
-    if now < entry.at_ns || now - entry.at_ns >= window {
-        return DlpSocket::default();
-    }
-    entry.socket
+    dlp_task_socket_at(&entry, now)
 }
 
 /// Resolve the user-space plaintext run a `struct msghdr`'s iterator points at.

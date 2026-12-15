@@ -51,6 +51,7 @@ use ebpf_common::attribution::{
 use ebpf_common::dlp::{
     DLP_FLOW_FAMILY_IPV4, DLP_FLOW_FAMILY_IPV6, DLP_FLOW_PROTOCOL_TCP,
     DLP_FLOW_SOURCE_KERNEL_SOCKET, DLP_TASK_SOCKET_MAX_TASKS, DlpSocket, DlpTaskSocket,
+    dlp_joined_connections,
 };
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::raw_skb;
@@ -434,13 +435,27 @@ fn join_socket(ctx: &SockOpsContext) {
     let Some(socket) = tuple_of(ctx, identity.family) else {
         return;
     };
-    let entry = DlpTaskSocket { socket, at_ns: now };
     // A task the agent's pid namespace cannot see has no number there, and
     // the key every such task would share is a key for none of them.
     if identity.tgid == 0 {
         return;
     }
     let pid_tgid = (u64::from(identity.tgid) << 32) | u64::from(identity.pid);
+    // One socket per thread is kept, the last established. Counting the
+    // connections the thread holds is what lets the DLP probe tell a thread
+    // that has one (named exactly) from an event loop that has many (named
+    // only as a correlation, since the write may be on any of them).
+    // SAFETY: the pointer comes from a successful lookup in this map and the
+    // value is plain old data copied out at once.
+    let previous = DLP_TASK_SOCKET
+        .get_ptr(&pid_tgid)
+        .map(|ptr| unsafe { *ptr });
+    let entry = DlpTaskSocket {
+        socket,
+        at_ns: now,
+        connections: dlp_joined_connections(previous.as_ref(), &socket, now),
+        _padding: 0,
+    };
     if DLP_TASK_SOCKET.insert(&pid_tgid, &entry, 0).is_err() {
         increment_metric!(ATTRIBUTION_METRICS, ATTRIBUTION_METRIC_INSERT_FAILED);
         return;

@@ -279,10 +279,113 @@ pub struct DlpTaskSocket {
     pub socket: DlpSocket,
     /// `bpf_ktime_get_ns` when the socket was recorded.
     pub at_ns: u64,
+    /// How many different connections the socket-attribution join has seen
+    /// this thread establish while its last one was still live, saturating.
+    /// Zero on a kernel TLS correlation, which counts nothing.
+    ///
+    /// The join keeps one socket per thread, the last one established. A
+    /// thread holding one connection is named exactly; a thread multiplexing
+    /// several (an event loop, a connection pool) is handed whichever it
+    /// opened last, which for any given write may be another peer. Past one,
+    /// the tuple is still the best guess the datapath has, so it is kept, but
+    /// it goes out as a correlation rather than as a reading.
+    pub connections: u32,
+    pub _padding: u32,
 }
 
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for DlpTaskSocket {}
+
+/// Whether two sockets name the same connection: the same addresses and
+/// ports. Written out word by word so the eBPF build compiles it to compares
+/// rather than to a `memcmp` call the verifier has no helper for.
+#[inline(always)]
+pub const fn dlp_same_connection(a: &DlpSocket, b: &DlpSocket) -> bool {
+    a.src_port == b.src_port
+        && a.dst_port == b.dst_port
+        && a.family == b.family
+        && a.src_addr[0] == b.src_addr[0]
+        && a.src_addr[1] == b.src_addr[1]
+        && a.src_addr[2] == b.src_addr[2]
+        && a.src_addr[3] == b.src_addr[3]
+        && a.dst_addr[0] == b.dst_addr[0]
+        && a.dst_addr[1] == b.dst_addr[1]
+        && a.dst_addr[2] == b.dst_addr[2]
+        && a.dst_addr[3] == b.dst_addr[3]
+}
+
+/// The `connections` count the socket-attribution join writes beside a socket
+/// it has just seen established for a thread whose entry was `previous`.
+///
+/// A previous joined entry still inside `DLP_JOINED_SOCKET_WINDOW_NS` on
+/// another connection means the thread holds more than one, and the count
+/// grows; the same connection established again keeps it. Anything else (no
+/// entry, an aged one, a kernel TLS correlation) starts over at one. A
+/// sequential client that closed its first connection before opening the next
+/// is counted as holding two until the first one's entry ages out: the cost
+/// is an alert saying correlation where it could have said reading, never the
+/// reverse.
+#[inline(always)]
+pub const fn dlp_joined_connections(
+    previous: Option<&DlpTaskSocket>,
+    socket: &DlpSocket,
+    now: u64,
+) -> u32 {
+    let Some(previous) = previous else {
+        return 1;
+    };
+    if previous.socket.source != DLP_FLOW_SOURCE_KERNEL_SOCKET
+        || now < previous.at_ns
+        || now - previous.at_ns >= DLP_JOINED_SOCKET_WINDOW_NS
+    {
+        return 1;
+    }
+    let held = if previous.connections == 0 {
+        1
+    } else {
+        previous.connections
+    };
+    if dlp_same_connection(&previous.socket, socket) {
+        held
+    } else {
+        held.saturating_add(1)
+    }
+}
+
+/// The socket a library uprobe's event carries, from the thread's entry in
+/// `DLP_TASK_SOCKET` read at `now`. `DLP_FLOW_SOURCE_NONE` (all zero) when the
+/// entry is too old to be about this transfer.
+///
+/// Each writer is aged on its own clock: a kernel TLS correlation is about one
+/// call frame, a joined socket about a connection. A joined socket is a
+/// reading only while the thread is known to hold that one connection; once
+/// the join has counted more, it is a correlation.
+#[inline(always)]
+pub const fn dlp_task_socket_at(entry: &DlpTaskSocket, now: u64) -> DlpSocket {
+    let joined = entry.socket.source == DLP_FLOW_SOURCE_KERNEL_SOCKET;
+    let window = if joined {
+        DLP_JOINED_SOCKET_WINDOW_NS
+    } else {
+        DLP_TASK_SOCKET_WINDOW_NS
+    };
+    if now < entry.at_ns || now - entry.at_ns >= window {
+        return DlpSocket {
+            src_addr: [0; 4],
+            dst_addr: [0; 4],
+            src_port: 0,
+            dst_port: 0,
+            family: 0,
+            protocol: 0,
+            source: DLP_FLOW_SOURCE_NONE,
+            _pad: 0,
+        };
+    }
+    let mut socket = entry.socket;
+    if joined && entry.connections > 1 {
+        socket.source = DLP_FLOW_SOURCE_CORRELATED;
+    }
+    socket
+}
 
 /// DLP event emitted from uprobe-dlp to userspace via RingBuf.
 /// Contains a header with process metadata, the socket the plaintext went
@@ -841,11 +944,128 @@ mod tests {
 
     #[test]
     fn task_socket_entry_carries_its_own_age() {
-        assert_eq!(mem::size_of::<DlpTaskSocket>(), 48);
+        assert_eq!(mem::size_of::<DlpTaskSocket>(), 56);
         assert_eq!(mem::align_of::<DlpTaskSocket>(), 8);
         assert_eq!(mem::offset_of!(DlpTaskSocket, socket), 0);
         assert_eq!(mem::offset_of!(DlpTaskSocket, at_ns), 40);
+        assert_eq!(mem::offset_of!(DlpTaskSocket, connections), 48);
         assert_eq!(DlpTaskSocket::default().at_ns, 0);
+        assert_eq!(DlpTaskSocket::default().connections, 0);
+    }
+
+    fn joined_socket(dst_port: u16) -> DlpSocket {
+        DlpSocket {
+            src_addr: [0x0a00_0001, 0, 0, 0],
+            dst_addr: [0x0a00_0002, 0, 0, 0],
+            src_port: 40000,
+            dst_port,
+            family: DLP_FLOW_FAMILY_IPV4,
+            protocol: DLP_FLOW_PROTOCOL_TCP,
+            source: DLP_FLOW_SOURCE_KERNEL_SOCKET,
+            _pad: 0,
+        }
+    }
+
+    fn joined_entry(dst_port: u16, at_ns: u64, connections: u32) -> DlpTaskSocket {
+        DlpTaskSocket {
+            socket: joined_socket(dst_port),
+            at_ns,
+            connections,
+            _padding: 0,
+        }
+    }
+
+    #[test]
+    fn a_thread_first_seen_holds_one_connection() {
+        assert_eq!(dlp_joined_connections(None, &joined_socket(443), 1_000), 1);
+    }
+
+    #[test]
+    fn a_second_live_connection_on_the_thread_is_counted() {
+        let previous = joined_entry(443, 1_000, 1);
+        assert_eq!(
+            dlp_joined_connections(Some(&previous), &joined_socket(8443), 2_000),
+            2
+        );
+        let previous = joined_entry(8443, 2_000, 2);
+        assert_eq!(
+            dlp_joined_connections(Some(&previous), &joined_socket(9443), 3_000),
+            3
+        );
+    }
+
+    #[test]
+    fn the_same_connection_established_again_is_not_a_second_one() {
+        let previous = joined_entry(443, 1_000, 1);
+        assert_eq!(
+            dlp_joined_connections(Some(&previous), &joined_socket(443), 2_000),
+            1
+        );
+    }
+
+    #[test]
+    fn an_aged_or_correlated_entry_starts_the_count_over() {
+        let aged = joined_entry(443, 1_000, 5);
+        let later = 1_000 + DLP_JOINED_SOCKET_WINDOW_NS;
+        assert_eq!(
+            dlp_joined_connections(Some(&aged), &joined_socket(8443), later),
+            1
+        );
+        let mut correlated = joined_entry(443, 1_000, 0);
+        correlated.socket.source = DLP_FLOW_SOURCE_CORRELATED;
+        assert_eq!(
+            dlp_joined_connections(Some(&correlated), &joined_socket(8443), 2_000),
+            1
+        );
+    }
+
+    #[test]
+    fn the_count_saturates_rather_than_wrapping_to_one() {
+        let previous = joined_entry(443, 1_000, u32::MAX);
+        assert_eq!(
+            dlp_joined_connections(Some(&previous), &joined_socket(8443), 2_000),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn a_thread_holding_one_connection_is_read_as_that_connection() {
+        let socket = dlp_task_socket_at(&joined_entry(443, 1_000, 1), 2_000);
+        assert_eq!(socket.source, DLP_FLOW_SOURCE_KERNEL_SOCKET);
+        assert_eq!(socket.dst_port, 443);
+    }
+
+    #[test]
+    fn a_thread_multiplexing_connections_is_only_a_correlation() {
+        let socket = dlp_task_socket_at(&joined_entry(8443, 1_000, 2), 2_000);
+        assert_eq!(socket.source, DLP_FLOW_SOURCE_CORRELATED);
+        assert_eq!(socket.dst_port, 8443);
+    }
+
+    #[test]
+    fn each_writer_is_aged_on_its_own_window() {
+        let joined = joined_entry(443, 1_000, 1);
+        let past_frame = 1_000 + DLP_TASK_SOCKET_WINDOW_NS;
+        assert_eq!(
+            dlp_task_socket_at(&joined, past_frame).source,
+            DLP_FLOW_SOURCE_KERNEL_SOCKET
+        );
+        assert_eq!(
+            dlp_task_socket_at(&joined, 1_000 + DLP_JOINED_SOCKET_WINDOW_NS),
+            DlpSocket::default()
+        );
+        let mut correlated = joined;
+        correlated.socket.source = DLP_FLOW_SOURCE_CORRELATED;
+        correlated.connections = 0;
+        assert_eq!(
+            dlp_task_socket_at(&correlated, past_frame),
+            DlpSocket::default()
+        );
+        assert_eq!(
+            dlp_task_socket_at(&correlated, 500),
+            DlpSocket::default(),
+            "a stamp from the future is not trusted"
+        );
     }
 
     #[test]

@@ -569,6 +569,48 @@ _dlp_flow_sources_since() {
     ! echo "$sources" | grep -q "kernel_socket"
 }
 
+@test "a thread holding two connections names the last one only as a correlation" {
+    require_root
+    [ -f "$DATA_DIR/tls_server.pid" ] || soft_skip "TLS server not running"
+    command -v python3 &>/dev/null || soft_skip "python3 not installed"
+    [ "$(_attribution_attached)" = "true" ] \
+        || soft_skip "the cgroup socket hooks are not attached on this host"
+
+    # One thread, the shape of an event loop: the TLS connection to the echo
+    # server first, then a plain one to the agent's API, then the secret on
+    # the first. The join keeps the last socket the thread established, the
+    # API's, which is not where these bytes go.
+    local since
+    since="$(date +%s%N)"
+    timeout 10 python3 - <<'PY' 2>/dev/null || true
+import socket, ssl, time
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+tls_raw = socket.create_connection(("127.0.0.1", 9443), timeout=3)
+other = socket.create_connection(("127.0.0.1", 8080), timeout=3)
+with ctx.wrap_socket(tls_raw, server_hostname="localhost") as tls:
+    tls.sendall(b"payment card: 4111111111111111 from a thread holding two sockets\n")
+    time.sleep(3)
+other.close()
+PY
+    sleep 2
+
+    local body
+    body="$(api_get "/api/v1/alerts?component=dlp&from=${since}&limit=200" 2>/dev/null)" || body=""
+    local sources
+    sources="$(echo "$body" | jq -r '[(.alerts // .)[] | .flow_source // "absent"] | join(" ")' 2>/dev/null)" || sources=""
+    [ -n "$sources" ] || soft_skip "no DLP alert was raised by this write"
+    echo "flow sources: ${sources}" >&2
+
+    # Naming the API's port as a reading would be the wrong peer passed off
+    # as the socket the bytes went through.
+    local misnamed
+    misnamed="$(echo "$body" | jq -r '[(.alerts // .)[] | select(.flow_source == "kernel_socket") | select(.dst_port == 8080)] | length' 2>/dev/null)" || misnamed=0
+    [ "${misnamed:-0}" -eq 0 ]
+    echo "$sources" | grep -q "task_socket_correlation"
+}
+
 # CPython's ssl module (3.10 and later) writes through SSL_write_ex and reads
 # through SSL_read_ex, never through SSL_write or SSL_read: it is the client
 # that proves the size-taking calls are probed, read at their return.

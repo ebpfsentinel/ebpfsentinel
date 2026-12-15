@@ -77,11 +77,14 @@ pub struct DlpMatch {
 pub enum DlpIdentitySource {
     /// Resolved from the running process when the alert was raised.
     ProcessAtAlertTime,
-    /// Read from the socket the kernel TLS call was made on.
+    /// Read from the socket the kernel TLS call was made on, or from the one
+    /// connection the socket-attribution join saw the thread establish.
     KernelSocket,
     /// Taken from the last socket the same task wrote through, inside the
-    /// datapath's correlation window. The destination of that write, not
-    /// proof that these bytes went the same way.
+    /// datapath's correlation window, or from the last connection a thread
+    /// holding several established (an event loop, a pool). The destination
+    /// of that write or connection, not proof that these bytes went the same
+    /// way.
     TaskSocketCorrelation,
 }
 
