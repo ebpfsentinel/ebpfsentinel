@@ -22,19 +22,19 @@ use aya_ebpf::helpers::generated::{
 };
 use ebpf_common::{
     ddos::{
-        AmpProtectConfig, AmpProtectKey, CONN_ESTABLISHED, CONN_NEW, CONNTRACK_SUB_ACK_FLOOD,
-        CONNTRACK_SUB_FIN_FLOOD, CONNTRACK_SUB_HALF_OPEN, CONNTRACK_SUB_RST_FLOOD,
-        DDOS_ACTION_DROP, DDOS_ACTION_SYNCOOKIE, DDOS_METRIC_ACK_FLOOD_DROPS,
-        DDOS_METRIC_AMP_DROPPED, DDOS_METRIC_AMP_PASSED, DDOS_METRIC_CONN_TRACKED,
-        DDOS_METRIC_COUNT, DDOS_METRIC_EVENTS_DROPPED, DDOS_METRIC_FIN_FLOOD_DROPS,
-        DDOS_METRIC_HALF_OPEN_DROPS, DDOS_METRIC_ICMP_DROPPED, DDOS_METRIC_ICMP_PASSED,
-        DDOS_METRIC_OVERSIZED_ICMP, DDOS_METRIC_RST_FLOOD_DROPS, DDOS_METRIC_SYN_RECEIVED,
-        DDOS_METRIC_SYNCOOKIE_INVALID, DDOS_METRIC_SYNCOOKIE_VALID, DdosConnTrackConfig,
-        DdosConnTrackKey, DdosConnTrackValue, DdosSynConfig, EVENT_TYPE_DDOS_AMP,
-        EVENT_TYPE_DDOS_CONNTRACK, EVENT_TYPE_DDOS_ICMP, EVENT_TYPE_DDOS_SYN, FLOOD_TYPE_ACK,
-        FLOOD_TYPE_FIN, FLOOD_TYPE_RST, FloodCounterKey, HALF_OPEN_HALF_LIFE_NS, HalfOpenCounter,
-        IcmpConfig, MAX_DDOS_CONN_TABLE_ENTRIES, MAX_DDOS_TRACKED_SOURCES, SynRateState,
-        SyncookieCtx, half_open_aged,
+        AmpBucketKey, AmpProtectConfig, AmpProtectKey, CONN_ESTABLISHED, CONN_NEW,
+        CONNTRACK_SUB_ACK_FLOOD, CONNTRACK_SUB_FIN_FLOOD, CONNTRACK_SUB_HALF_OPEN,
+        CONNTRACK_SUB_RST_FLOOD, DDOS_ACTION_DROP, DDOS_ACTION_SYNCOOKIE,
+        DDOS_METRIC_ACK_FLOOD_DROPS, DDOS_METRIC_AMP_DROPPED, DDOS_METRIC_AMP_PASSED,
+        DDOS_METRIC_CONN_TRACKED, DDOS_METRIC_COUNT, DDOS_METRIC_EVENTS_DROPPED,
+        DDOS_METRIC_FIN_FLOOD_DROPS, DDOS_METRIC_HALF_OPEN_DROPS, DDOS_METRIC_ICMP_DROPPED,
+        DDOS_METRIC_ICMP_PASSED, DDOS_METRIC_OVERSIZED_ICMP, DDOS_METRIC_RST_FLOOD_DROPS,
+        DDOS_METRIC_SYN_RECEIVED, DDOS_METRIC_SYNCOOKIE_INVALID, DDOS_METRIC_SYNCOOKIE_VALID,
+        DdosConnTrackConfig, DdosConnTrackKey, DdosConnTrackValue, DdosSynConfig,
+        EVENT_TYPE_DDOS_AMP, EVENT_TYPE_DDOS_CONNTRACK, EVENT_TYPE_DDOS_ICMP, EVENT_TYPE_DDOS_SYN,
+        FLOOD_TYPE_ACK, FLOOD_TYPE_FIN, FLOOD_TYPE_RST, FloodCounterKey, HALF_OPEN_HALF_LIFE_NS,
+        HalfOpenCounter, IcmpConfig, MAX_DDOS_CONN_TABLE_ENTRIES, MAX_DDOS_TRACKED_SOURCES,
+        SynRateState, SyncookieCtx, half_open_aged,
     },
     event::{EVENT_TYPE_RATELIMIT, FLAG_IPV6, FLAG_VLAN, PacketEvent},
     firewall::{
@@ -200,7 +200,7 @@ static DDOS_SYN_CONFIG: Array<DdosSynConfig, 1> = Array::new();
 /// Per-source SYN rate tracking for threshold mode (per-CPU LRU).
 #[btf_map]
 static SYN_RATE_TRACKER: LruPerCpuHashMap<
-    RateLimitKey,
+    RateLimitKeyV6,
     SynRateState,
     { MAX_DDOS_TRACKED_SOURCES as usize },
 > = LruPerCpuHashMap::new();
@@ -212,7 +212,7 @@ static ICMP_CONFIG: Array<IcmpConfig, 1> = Array::new();
 /// Per-source ICMP rate tracking (per-CPU LRU, fixed window).
 #[btf_map]
 static ICMP_RATE_BUCKETS: LruPerCpuHashMap<
-    RateLimitKey,
+    RateLimitKeyV6,
     FixedWindowValue,
     { MAX_DDOS_TRACKED_SOURCES as usize },
 > = LruPerCpuHashMap::new();
@@ -221,11 +221,11 @@ static ICMP_RATE_BUCKETS: LruPerCpuHashMap<
 #[btf_map]
 static AMP_PROTECT_CONFIG: HashMap<AmpProtectKey, AmpProtectConfig, 64> = HashMap::new();
 
-/// Per-source-per-port UDP amplification rate tracking.
-/// Key is a hash of (src_ip, src_port) packed as u64.
+/// Per-source-per-port UDP amplification rate tracking, keyed by the
+/// source's tenant, full address and port.
 #[btf_map]
 static AMP_RATE_BUCKETS: LruPerCpuHashMap<
-    u64,
+    AmpBucketKey,
     FixedWindowValue,
     { MAX_DDOS_TRACKED_SOURCES as usize },
 > = LruPerCpuHashMap::new();
@@ -273,7 +273,7 @@ static CONN_TABLE: LruPerCpuHashMap<
 /// count halves every `HALF_OPEN_HALF_LIFE_NS` for the ones never seen end.
 #[btf_map]
 static HALF_OPEN_COUNTERS: LruPerCpuHashMap<
-    u32,
+    RateLimitKeyV6,
     HalfOpenCounter,
     { MAX_DDOS_TRACKED_SOURCES as usize },
 > = LruPerCpuHashMap::new();
@@ -530,11 +530,11 @@ fn record(ctx: &XdpContext, action: u32, why: u8) {
     trace::xdp_record(ctx, stage::RATELIMIT, action as u8, why, NO_RULE);
 }
 
-/// Hash an IPv6 source address to a u32 for rate limit bucket lookup.
-/// Uses XOR folding which gives reasonable distribution for rate limiting.
+/// An IPv4 address in its IPv4-mapped IPv6 form (`::ffff:a.b.c.d`), the
+/// form every per-source tracker keys an IPv4 source by.
 #[inline(always)]
-fn hash_ipv6_src(addr: &[u32; 4]) -> u32 {
-    addr[0] ^ addr[1] ^ addr[2] ^ addr[3]
+fn v4_mapped(ip: u32) -> [u32; 4] {
+    [0, 0, 0x0000_ffff, ip]
 }
 
 // ── Packet processing ───────────────────────────────────────────────
@@ -595,13 +595,21 @@ fn process_ratelimit_v4(
     let later = frag::ipv4_fragment(u16::from_be_bytes(unsafe { (*ipv4hdr).frags })) == FRAG_LATER;
     let l4 = launder(u64::from(if later { NO_L4 } else { protocol })) as u8;
 
+    // Resolve the packet's tenant once, before any tracker counts the
+    // source: every per-source table is keyed by the tenant and the full
+    // address, so two tenants reusing an address never share a count.
+    let ifindex = ctx.ingress_ifindex() as u32;
+    let tenant_id = unsafe { resolve_tenant_id(ifindex, vlan_id, src_ip, gates) };
+    let src = RateLimitKeyV6::v4_mapped(tenant_id, src_ip);
+    let dst = v4_mapped(dst_ip);
+
     // ── DDoS: ICMP flood protection ────────────────────────────────
     // With the protection off, ICMP is a packet like any other and the
     // source's rate-limit rule below counts it.
     if l4 == PROTO_ICMP
         && let Some(cfg) = icmp_protection()
     {
-        return process_icmp_v4(ctx, cfg, l4_offset, src_ip, dst_ip, flags, vlan_id);
+        return process_icmp_v4(ctx, cfg, l4_offset, src_ip, dst_ip, &src, flags, vlan_id);
     }
 
     // ── DDoS: SYN cookie ACK validation + SYN flood detection ─────
@@ -610,13 +618,15 @@ fn process_ratelimit_v4(
         if let Some(action) = validate_syncookie_ack_v4(ctx, l3_offset, l4_offset) {
             return Ok(action);
         }
-        if let Some(action) =
-            check_syn_flood_v4(ctx, l3_offset, l4_offset, src_ip, dst_ip, flags, vlan_id)
-        {
+        if let Some(action) = check_syn_flood_v4(
+            ctx, l3_offset, l4_offset, src_ip, dst_ip, &src, flags, vlan_id,
+        ) {
             return Ok(action);
         }
         // Connection tracking & flood detection (RST/FIN/ACK floods, half-open SYNs)
-        if let Some(action) = process_conntrack_v4(ctx, l4_offset, src_ip, dst_ip, flags, vlan_id) {
+        if let Some(action) =
+            process_conntrack_v4(ctx, l4_offset, src_ip, dst_ip, &src, &dst, flags, vlan_id)
+        {
             return Ok(action);
         }
     }
@@ -626,15 +636,10 @@ fn process_ratelimit_v4(
     if l4 == PROTO_UDP
         && !feature_empty(gates, FW_EMPTY_AMP_PORTS)
         && let Some(action) =
-            check_udp_amplification(ctx, l4_offset, src_ip, dst_ip, flags, vlan_id)
+            check_udp_amplification(ctx, l4_offset, src_ip, dst_ip, &src, flags, vlan_id)
     {
         return Ok(action);
     }
-
-    // Resolve the packet's tenant once; rate-limit config + buckets are
-    // tenant-scoped with a fall back to the global (tenant 0) config.
-    let ifindex = ctx.ingress_ifindex() as u32;
-    let tenant_id = unsafe { resolve_tenant_id(ifindex, vlan_id, src_ip, gates) };
 
     // ── Country-tier LPM lookup (before per-IP) ────────────────────
     // No tier CIDR is loaded, so the trie can only miss and every packet
@@ -645,9 +650,8 @@ fn process_ratelimit_v4(
         && let Some(tier_cfg) = RL_TIER_CONFIG.get(tier_val.tier_id as u32)
         && tier_cfg.ns_per_token > 0
     {
-        let bucket = RateLimitKeyV6::v4_mapped(tenant_id, src_ip);
         let now = unsafe { bpf_ktime_get_coarse_ns() };
-        let passed = dispatch_algorithm(traced, &bucket, tier_cfg, now);
+        let passed = dispatch_algorithm(traced, &src, tier_cfg, now);
         if passed {
             increment_metric(traced, METRIC_PASSED);
             return Ok(xdp_action::XDP_PASS);
@@ -680,7 +684,7 @@ fn process_ratelimit_v4(
     // ── Existing: generic rate limiting ────────────────────────────
     let key = RateLimitKey { tenant_id, src_ip };
     let config = lookup_config(traced, &key)?;
-    let bucket = RateLimitKeyV6::v4_mapped(tenant_id, src_ip);
+    let bucket = src;
 
     // Check interface group membership before applying rate limit.
     let iface_groups = get_iface_groups(ctx, gates);
@@ -753,9 +757,15 @@ fn process_ratelimit_v6(
     let (l4, next_hdr) = (l4_word as u8, (l4_word >> 8) as u8);
     let l4_offset = (l4_word >> 16) as usize & L4_OFFSET_MASK;
 
-    // Hash IPv6 src to u32 for the DDoS trackers below, which share the IPv4
-    // maps. The rate limit rules and buckets use the full address instead.
-    let src_hash = hash_ipv6_src(&src_addr);
+    // Resolve the packet's tenant once, before any tracker counts the
+    // source: every per-source table is keyed by the tenant and the full
+    // address.
+    let ifindex = ctx.ingress_ifindex() as u32;
+    let tenant_id = unsafe { resolve_tenant_id_v6(ifindex, vlan_id, &src_addr, gates) };
+    let src = RateLimitKeyV6 {
+        tenant_id,
+        src_addr,
+    };
 
     // ── DDoS: ICMPv6 flood protection ──────────────────────────────
     // With the protection off, an echo request is counted by the source's
@@ -764,7 +774,7 @@ fn process_ratelimit_v6(
     if l4 == PROTO_ICMPV6 {
         if let Some(cfg) = icmp_protection() {
             return process_icmp_v6(
-                ctx, cfg, l4_offset, &src_addr, &dst_addr, src_hash, flags, vlan_id,
+                ctx, cfg, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id,
             );
         }
         let icmphdr: *const IcmpHdr = unsafe { ptr_at(ctx, l4_offset)? };
@@ -781,14 +791,14 @@ fn process_ratelimit_v6(
             return Ok(action);
         }
         if let Some(action) = check_syn_flood_v6(
-            ctx, l3_offset, l4_offset, &src_addr, &dst_addr, src_hash, flags, vlan_id,
+            ctx, l3_offset, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id,
         ) {
             return Ok(action);
         }
         // Connection tracking & flood detection (IPv6)
-        if let Some(action) = process_conntrack_v6(
-            ctx, l4_offset, &src_addr, &dst_addr, src_hash, flags, vlan_id,
-        ) {
+        if let Some(action) =
+            process_conntrack_v6(ctx, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id)
+        {
             return Ok(action);
         }
     }
@@ -796,17 +806,11 @@ fn process_ratelimit_v6(
     // ── DDoS: UDP amplification (IPv6) ─────────────────────────────
     if l4 == PROTO_UDP
         && !feature_empty(gates, FW_EMPTY_AMP_PORTS)
-        && let Some(action) = check_udp_amp_v6(
-            ctx, l4_offset, &src_addr, &dst_addr, src_hash, flags, vlan_id,
-        )
+        && let Some(action) =
+            check_udp_amp_v6(ctx, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id)
     {
         return Ok(action);
     }
-
-    // Resolve the packet's tenant once; rate-limit config + buckets are
-    // tenant-scoped with a fall back to the global (tenant 0) config.
-    let ifindex = ctx.ingress_ifindex() as u32;
-    let tenant_id = unsafe { resolve_tenant_id_v6(ifindex, vlan_id, &src_addr, gates) };
 
     // ── Country-tier LPM lookup (IPv6, before per-IP) ──────────────
     let src_bytes = unsafe { (*ipv6hdr).src_addr };
@@ -816,12 +820,8 @@ fn process_ratelimit_v6(
         && let Some(tier_cfg) = RL_TIER_CONFIG.get(tier_val.tier_id as u32)
         && tier_cfg.ns_per_token > 0
     {
-        let bucket = RateLimitKeyV6 {
-            tenant_id,
-            src_addr,
-        };
         let now = unsafe { bpf_ktime_get_coarse_ns() };
-        let passed = dispatch_algorithm(traced, &bucket, tier_cfg, now);
+        let passed = dispatch_algorithm(traced, &src, tier_cfg, now);
         if passed {
             increment_metric(traced, METRIC_PASSED);
             return Ok(xdp_action::XDP_PASS);
@@ -850,10 +850,7 @@ fn process_ratelimit_v6(
     }
 
     // ── Existing: generic rate limiting ────────────────────────────
-    let bucket = RateLimitKeyV6 {
-        tenant_id,
-        src_addr,
-    };
+    let bucket = src;
     let config = lookup_config_v6(traced, &bucket)?;
 
     // Check interface group membership before applying rate limit.
@@ -1067,6 +1064,7 @@ fn check_syn_flood_v4(
     l4_offset: usize,
     src_ip: u32,
     dst_ip: u32,
+    src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
 ) -> Option<u32> {
@@ -1092,11 +1090,7 @@ fn check_syn_flood_v4(
     // Threshold mode: only activate when SYN rate exceeds threshold
     if cfg.threshold_mode != 0 {
         let now = unsafe { bpf_ktime_get_coarse_ns() };
-        let key = RateLimitKey {
-            tenant_id: 0,
-            src_ip,
-        };
-        if !syn_rate_exceeds_threshold(traced, &key, cfg.threshold_pps, now) {
+        if !syn_rate_exceeds_threshold(traced, src, cfg.threshold_pps, now) {
             return None; // Below threshold - let kernel handle normally
         }
     }
@@ -1149,7 +1143,7 @@ fn check_syn_flood_v6(
     l4_offset: usize,
     src_addr: &[u32; 4],
     dst_addr: &[u32; 4],
-    src_hash: u32,
+    src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
 ) -> Option<u32> {
@@ -1173,11 +1167,7 @@ fn check_syn_flood_v6(
 
     if cfg.threshold_mode != 0 {
         let now = unsafe { bpf_ktime_get_coarse_ns() };
-        let key = RateLimitKey {
-            tenant_id: 0,
-            src_ip: src_hash,
-        };
-        if !syn_rate_exceeds_threshold(traced, &key, cfg.threshold_pps, now) {
+        if !syn_rate_exceeds_threshold(traced, src, cfg.threshold_pps, now) {
             return None;
         }
     }
@@ -1206,8 +1196,9 @@ fn check_syn_flood_v6(
     let in_seq = u32::from_be(unsafe { (*tcphdr).seq_num });
     if let Some(sctx) = SYNCOOKIE_CTX.get_ptr_mut(0) {
         unsafe {
-            (*sctx).src_ip = src_hash; // XOR-folded IPv6 src
-            (*sctx).dst_ip = dst_addr[0] ^ dst_addr[1] ^ dst_addr[2] ^ dst_addr[3];
+            // The reply is forged from the raw addresses below.
+            (*sctx).src_ip = 0;
+            (*sctx).dst_ip = 0;
             (*sctx).src_port = src_port;
             (*sctx).dst_port = dst_port;
             (*sctx).in_seq = in_seq;
@@ -1253,7 +1244,7 @@ fn tcp_header_len(tcphdr: *const TcpHdr) -> u8 {
 #[inline(always)]
 fn syn_rate_exceeds_threshold(
     traced: bool,
-    key: &RateLimitKey,
+    key: &RateLimitKeyV6,
     threshold_pps: u64,
     now: u64,
 ) -> bool {
@@ -1301,6 +1292,7 @@ fn process_icmp_v4(
     l4_offset: usize,
     src_ip: u32,
     dst_ip: u32,
+    src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
 ) -> Result<u32, ()> {
@@ -1341,11 +1333,7 @@ fn process_icmp_v4(
 
     // Per-source rate limiting for ICMP echo
     let now = unsafe { bpf_ktime_get_coarse_ns() };
-    let key = RateLimitKey {
-        tenant_id: 0,
-        src_ip,
-    };
-    if icmp_rate_check(traced, &key, cfg.max_pps as u64, now) {
+    if icmp_rate_check(traced, src, cfg.max_pps as u64, now) {
         increment_ddos_metric(traced, DDOS_METRIC_ICMP_PASSED);
         Ok(xdp_action::XDP_PASS)
     } else {
@@ -1377,7 +1365,7 @@ fn process_icmp_v6(
     l4_offset: usize,
     src_addr: &[u32; 4],
     dst_addr: &[u32; 4],
-    src_hash: u32,
+    src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
 ) -> Result<u32, ()> {
@@ -1415,11 +1403,7 @@ fn process_icmp_v6(
     }
 
     let now = unsafe { bpf_ktime_get_coarse_ns() };
-    let key = RateLimitKey {
-        tenant_id: 0,
-        src_ip: src_hash,
-    };
-    if icmp_rate_check(traced, &key, cfg.max_pps as u64, now) {
+    if icmp_rate_check(traced, src, cfg.max_pps as u64, now) {
         increment_ddos_metric(traced, DDOS_METRIC_ICMP_PASSED);
         Ok(xdp_action::XDP_PASS)
     } else {
@@ -1442,7 +1426,7 @@ fn process_icmp_v6(
 
 /// Fixed-window rate check for ICMP. Returns `true` if under limit.
 #[inline(always)]
-fn icmp_rate_check(traced: bool, key: &RateLimitKey, max_pps: u64, now: u64) -> bool {
+fn icmp_rate_check(traced: bool, key: &RateLimitKeyV6, max_pps: u64, now: u64) -> bool {
     if let Some(bucket) = ICMP_RATE_BUCKETS.get_ptr_mut(key) {
         let mut bucket_shadow = unsafe { *bucket };
         let bucket = if traced {
@@ -1482,6 +1466,7 @@ fn check_udp_amplification(
     l4_offset: usize,
     src_ip: u32,
     dst_ip: u32,
+    src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
 ) -> Option<u32> {
@@ -1503,10 +1488,10 @@ fn check_udp_amplification(
     }
 
     // Per-source-per-port rate limiting
-    let bucket_key = amp_bucket_key(src_ip, src_port);
+    let bucket_key = amp_bucket_key(src, src_port);
     let now = unsafe { bpf_ktime_get_coarse_ns() };
 
-    if amp_rate_check(traced, bucket_key, amp_cfg.max_pps as u64, now) {
+    if amp_rate_check(traced, &bucket_key, amp_cfg.max_pps as u64, now) {
         increment_ddos_metric(traced, DDOS_METRIC_AMP_PASSED);
         None // Under limit - fall through
     } else {
@@ -1536,7 +1521,7 @@ fn check_udp_amp_v6(
     l4_offset: usize,
     src_addr: &[u32; 4],
     dst_addr: &[u32; 4],
-    src_hash: u32,
+    src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
 ) -> Option<u32> {
@@ -1556,10 +1541,10 @@ fn check_udp_amp_v6(
         return None;
     }
 
-    let bucket_key = amp_bucket_key(src_hash, src_port);
+    let bucket_key = amp_bucket_key(src, src_port);
     let now = unsafe { bpf_ktime_get_coarse_ns() };
 
-    if amp_rate_check(traced, bucket_key, amp_cfg.max_pps as u64, now) {
+    if amp_rate_check(traced, &bucket_key, amp_cfg.max_pps as u64, now) {
         increment_ddos_metric(traced, DDOS_METRIC_AMP_PASSED);
         None
     } else {
@@ -1580,16 +1565,21 @@ fn check_udp_amp_v6(
     }
 }
 
-/// Create a composite key for per-source-per-port amplification tracking.
+/// The per-source-per-port amplification bucket of `src` and `src_port`.
 #[inline(always)]
-fn amp_bucket_key(src_ip: u32, src_port: u16) -> u64 {
-    ((src_ip as u64) << 16) | (src_port as u64)
+fn amp_bucket_key(src: &RateLimitKeyV6, src_port: u16) -> AmpBucketKey {
+    AmpBucketKey {
+        tenant_id: src.tenant_id,
+        src_addr: src.src_addr,
+        src_port,
+        _pad: 0,
+    }
 }
 
 /// Fixed-window rate check for amplification. Returns `true` if under limit.
 #[inline(always)]
-fn amp_rate_check(traced: bool, key: u64, max_pps: u64, now: u64) -> bool {
-    if let Some(bucket) = AMP_RATE_BUCKETS.get_ptr_mut(&key) {
+fn amp_rate_check(traced: bool, key: &AmpBucketKey, max_pps: u64, now: u64) -> bool {
+    if let Some(bucket) = AMP_RATE_BUCKETS.get_ptr_mut(key) {
         let mut bucket_shadow = unsafe { *bucket };
         let bucket = if traced {
             &mut bucket_shadow
@@ -1612,7 +1602,7 @@ fn amp_rate_check(traced: bool, key: u64, max_pps: u64, now: u64) -> bool {
             window_start: now,
         };
         if !traced {
-            let _ = AMP_RATE_BUCKETS.insert(&key, &new_val, 0);
+            let _ = AMP_RATE_BUCKETS.insert(key, &new_val, 0);
         }
         true
     }
@@ -1628,6 +1618,8 @@ fn process_conntrack_v4(
     l4_offset: usize,
     src_ip: u32,
     dst_ip: u32,
+    src: &RateLimitKeyV6,
+    dst: &[u32; 4],
     flags: u8,
     vlan_id: u16,
 ) -> Option<u32> {
@@ -1646,8 +1638,8 @@ fn process_conntrack_v4(
     let dst_addr = [dst_ip, 0, 0, 0];
 
     process_conntrack_tcp(
-        ctx, cfg, tcp_flags, src_ip, dst_ip, src_port, dst_port, now, &src_addr, &dst_addr,
-        PROTO_TCP, flags, vlan_id,
+        ctx, cfg, tcp_flags, src, dst, src_port, dst_port, now, &src_addr, &dst_addr, PROTO_TCP,
+        flags, vlan_id,
     )
 }
 
@@ -1658,7 +1650,7 @@ fn process_conntrack_v6(
     l4_offset: usize,
     src_addr: &[u32; 4],
     dst_addr: &[u32; 4],
-    src_hash: u32,
+    src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
 ) -> Option<u32> {
@@ -1673,25 +1665,24 @@ fn process_conntrack_v6(
     let dst_port = u16::from_be(unsafe { (*tcphdr).dst_port });
     let now = unsafe { bpf_ktime_get_coarse_ns() };
 
-    // Use XOR-hashed src for IPv6 (same approach as rate limiting)
-    let dst_hash = hash_ipv6_src(dst_addr);
-
     process_conntrack_tcp(
-        ctx, cfg, tcp_flags, src_hash, dst_hash, src_port, dst_port, now, src_addr, dst_addr,
-        PROTO_TCP, flags, vlan_id,
+        ctx, cfg, tcp_flags, src, dst_addr, src_port, dst_port, now, src_addr, dst_addr, PROTO_TCP,
+        flags, vlan_id,
     )
 }
 
 /// Core connection tracking state machine and flood detection.
-/// Shared between IPv4 and IPv6 paths.
+/// Shared between IPv4 and IPv6 paths: `src` is the source's tenant and full
+/// address, `dst` the full destination address, an IPv4 one in its mapped
+/// form; `src_addr` and `dst_addr` are the addresses as events carry them.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn process_conntrack_tcp(
     ctx: &XdpContext,
     cfg: &DdosConnTrackConfig,
     tcp_flags: u8,
-    src_ip: u32,
-    dst_ip: u32,
+    src: &RateLimitKeyV6,
+    dst: &[u32; 4],
     src_port: u16,
     dst_port: u16,
     now: u64,
@@ -1709,13 +1700,7 @@ fn process_conntrack_tcp(
 
     // ── RST flood detection ──────────────────────────────────────
     if is_rst {
-        if check_flood_rate(
-            traced,
-            src_ip,
-            FLOOD_TYPE_RST,
-            cfg.rst_threshold as u64,
-            now,
-        ) {
+        if check_flood_rate(traced, src, FLOOD_TYPE_RST, cfg.rst_threshold as u64, now) {
             emit_ddos_event(
                 ctx,
                 src_addr,
@@ -1731,19 +1716,13 @@ fn process_conntrack_tcp(
             increment_ddos_metric(traced, DDOS_METRIC_RST_FLOOD_DROPS);
             return Some(xdp_action::XDP_DROP);
         }
-        close_tracked(traced, src_ip, dst_ip, src_port, dst_port);
+        close_tracked(traced, src, dst, src_port, dst_port);
         return None;
     }
 
     // ── FIN flood detection ──────────────────────────────────────
     if is_fin {
-        if check_flood_rate(
-            traced,
-            src_ip,
-            FLOOD_TYPE_FIN,
-            cfg.fin_threshold as u64,
-            now,
-        ) {
+        if check_flood_rate(traced, src, FLOOD_TYPE_FIN, cfg.fin_threshold as u64, now) {
             emit_ddos_event(
                 ctx,
                 src_addr,
@@ -1759,15 +1738,15 @@ fn process_conntrack_tcp(
             increment_ddos_metric(traced, DDOS_METRIC_FIN_FLOOD_DROPS);
             return Some(xdp_action::XDP_DROP);
         }
-        close_tracked(traced, src_ip, dst_ip, src_port, dst_port);
+        close_tracked(traced, src, dst, src_port, dst_port);
         return None;
     }
 
     // ── SYN: create NEW connection entry, track half-open ────────
     if is_syn {
         let key = DdosConnTrackKey {
-            src_ip,
-            dst_ip,
+            src_addr: src.src_addr,
+            dst_addr: *dst,
             src_port,
             dst_port,
         };
@@ -1783,7 +1762,7 @@ fn process_conntrack_tcp(
         }
 
         // Check half-open threshold before adding
-        if let Some(counter) = HALF_OPEN_COUNTERS.get_ptr_mut(&src_ip) {
+        if let Some(counter) = HALF_OPEN_COUNTERS.get_ptr_mut(src) {
             let mut counter_shadow = unsafe { *counter };
             let counter = if traced {
                 &mut counter_shadow
@@ -1818,7 +1797,7 @@ fn process_conntrack_tcp(
                 count: 1,
                 aged_ns: now,
             };
-            let _ = HALF_OPEN_COUNTERS.insert(&src_ip, &initial, 0);
+            let _ = HALF_OPEN_COUNTERS.insert(src, &initial, 0);
         }
 
         // Insert NEW connection
@@ -1838,15 +1817,15 @@ fn process_conntrack_tcp(
     // ── ACK: transition NEW→ESTABLISHED or detect ACK flood ─────
     if is_ack {
         let key = DdosConnTrackKey {
-            src_ip,
-            dst_ip,
+            src_addr: src.src_addr,
+            dst_addr: *dst,
             src_port,
             dst_port,
         };
         // Also check reverse direction (server-side ACK)
         let rev_key = DdosConnTrackKey {
-            src_ip: dst_ip,
-            dst_ip: src_ip,
+            src_addr: *dst,
+            dst_addr: src.src_addr,
             src_port: dst_port,
             dst_port: src_port,
         };
@@ -1862,7 +1841,7 @@ fn process_conntrack_tcp(
             entry.last_seen_ns = now;
             if entry.state == CONN_NEW {
                 entry.state = CONN_ESTABLISHED;
-                release_half_open(traced, src_ip);
+                release_half_open(traced, src);
             }
             true
         } else {
@@ -1882,17 +1861,11 @@ fn process_conntrack_tcp(
                 if entry.state == CONN_NEW {
                     entry.state = CONN_ESTABLISHED;
                     // The original SYN sender is this packet's destination.
-                    release_half_open(traced, dst_ip);
+                    release_half_open(traced, &peer_of(src, dst));
                 }
             } else {
                 // ACK to non-existent connection - potential ACK flood
-                if check_flood_rate(
-                    traced,
-                    src_ip,
-                    FLOOD_TYPE_ACK,
-                    cfg.ack_threshold as u64,
-                    now,
-                ) {
+                if check_flood_rate(traced, src, FLOOD_TYPE_ACK, cfg.ack_threshold as u64, now) {
                     emit_ddos_event(
                         ctx,
                         src_addr,
@@ -1916,8 +1889,8 @@ fn process_conntrack_tcp(
 
     // Other TCP packets: update last_seen_ns if connection exists
     let key = DdosConnTrackKey {
-        src_ip,
-        dst_ip,
+        src_addr: src.src_addr,
+        dst_addr: *dst,
         src_port,
         dst_port,
     };
@@ -1934,13 +1907,24 @@ fn process_conntrack_tcp(
     None
 }
 
+/// The half-open key of `dst`, the far end of a packet from `src`: a
+/// handshake's opener seen on its way back, under the tenant the packet was
+/// resolved to.
+#[inline(always)]
+fn peer_of(src: &RateLimitKeyV6, dst: &[u32; 4]) -> RateLimitKeyV6 {
+    RateLimitKeyV6 {
+        tenant_id: src.tenant_id,
+        src_addr: *dst,
+    }
+}
+
 /// Give `syn_sender` back one half-open handshake: it completed or closed.
 #[inline(always)]
-fn release_half_open(traced: bool, syn_sender: u32) {
+fn release_half_open(traced: bool, syn_sender: &RateLimitKeyV6) {
     if traced {
         return;
     }
-    if let Some(counter) = HALF_OPEN_COUNTERS.get_ptr_mut(&syn_sender) {
+    if let Some(counter) = HALF_OPEN_COUNTERS.get_ptr_mut(syn_sender) {
         let counter = unsafe { &mut *counter };
         counter.count = counter.count.saturating_sub(1);
     }
@@ -1954,33 +1938,33 @@ fn release_half_open(traced: bool, syn_sender: u32) {
 /// entry until its opener closes. A handshake that never completed gives its
 /// opener its half-open count back.
 #[inline(always)]
-fn close_tracked(traced: bool, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16) {
+fn close_tracked(traced: bool, src: &RateLimitKeyV6, dst: &[u32; 4], src_port: u16, dst_port: u16) {
     if traced {
         return;
     }
     let key = DdosConnTrackKey {
-        src_ip,
-        dst_ip,
+        src_addr: src.src_addr,
+        dst_addr: *dst,
         src_port,
         dst_port,
     };
     if let Some(entry) = CONN_TABLE.get_ptr(&key) {
         if unsafe { (*entry).state } == CONN_NEW {
-            release_half_open(traced, src_ip);
+            release_half_open(traced, src);
         }
         let _ = CONN_TABLE.remove(&key);
         return;
     }
     let rev_key = DdosConnTrackKey {
-        src_ip: dst_ip,
-        dst_ip: src_ip,
+        src_addr: *dst,
+        dst_addr: src.src_addr,
         src_port: dst_port,
         dst_port: src_port,
     };
     if let Some(entry) = CONN_TABLE.get_ptr(&rev_key)
         && unsafe { (*entry).state } == CONN_NEW
     {
-        release_half_open(traced, dst_ip);
+        release_half_open(traced, &peer_of(src, dst));
         let _ = CONN_TABLE.remove(&rev_key);
     }
 }
@@ -1988,13 +1972,20 @@ fn close_tracked(traced: bool, src_ip: u32, dst_ip: u32, src_port: u16, dst_port
 /// Check if a flood rate threshold is exceeded for a given source and flood type.
 /// Uses fixed 1-second window. Returns `true` if rate exceeds threshold (should drop).
 #[inline(always)]
-fn check_flood_rate(traced: bool, src_ip: u32, flood_type: u8, threshold: u64, now: u64) -> bool {
+fn check_flood_rate(
+    traced: bool,
+    src: &RateLimitKeyV6,
+    flood_type: u8,
+    threshold: u64,
+    now: u64,
+) -> bool {
     if threshold == 0 {
         return false; // Disabled
     }
 
     let key = FloodCounterKey {
-        src_ip,
+        tenant_id: src.tenant_id,
+        src_addr: src.src_addr,
         flood_type,
         _pad: [0; 3],
     };

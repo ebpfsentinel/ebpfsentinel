@@ -59,9 +59,10 @@ pub struct SynRateState {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SyncookieCtx {
-    /// Source IP (u32 for IPv4, XOR-folded hash for IPv6).
+    /// IPv4 source address; zero for IPv6, whose addresses are in
+    /// `in_src_addr` and `in_dst_addr`.
     pub src_ip: u32,
-    /// Destination IP (u32 for IPv4, XOR-folded hash for IPv6).
+    /// IPv4 destination address; zero for IPv6.
     pub dst_ip: u32,
     /// Source port (host byte order).
     pub src_port: u16,
@@ -141,6 +142,23 @@ pub struct AmpProtectKey {
     pub _pad: u8,
 }
 
+/// Per-source per-port amplification bucket key (`AMP_RATE_BUCKETS`): the
+/// source whole and scoped to its tenant, as in
+/// [`crate::ratelimit::RateLimitKeyV6`].
+///
+/// Size: 24 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmpBucketKey {
+    /// Tenant the source was resolved to (0 = global).
+    pub tenant_id: u32,
+    /// Source address, an IPv4 source in its IPv4-mapped form.
+    pub src_addr: [u32; 4],
+    /// UDP source port the reflected traffic comes from.
+    pub src_port: u16,
+    pub _pad: u16,
+}
+
 /// Configuration for a specific amplification vector.
 /// Written by userspace, read by eBPF.
 ///
@@ -177,14 +195,19 @@ pub struct DdosConnTrackConfig {
     pub ack_threshold: u32,
 }
 
-/// Connection tracking 4-tuple key (IPv4).
+/// Connection tracking 4-tuple key, both addresses whole: an IPv4 address
+/// in its IPv4-mapped form (`::ffff:a.b.c.d`), so connections of either
+/// family never share an entry.
 ///
-/// Size: 12 bytes.
+/// Size: 36 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DdosConnTrackKey {
-    pub src_ip: u32,
-    pub dst_ip: u32,
+    /// Source address as four words, each read from four header bytes in
+    /// network order.
+    pub src_addr: [u32; 4],
+    /// Destination address, same layout.
+    pub dst_addr: [u32; 4],
     pub src_port: u16,
     pub dst_port: u16,
 }
@@ -239,13 +262,17 @@ pub const CONN_ESTABLISHED: u8 = 1;
 /// Connection state: FIN or RST received.
 pub const CONN_CLOSING: u8 = 2;
 
-/// Flood counter key - tracks per-source per-flood-type rate.
+/// Flood counter key - tracks per-source per-flood-type rate, the source
+/// whole and scoped to its tenant, as in [`crate::ratelimit::RateLimitKeyV6`].
 ///
-/// Size: 8 bytes.
+/// Size: 24 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloodCounterKey {
-    pub src_ip: u32,
+    /// Tenant the source was resolved to (0 = global).
+    pub tenant_id: u32,
+    /// Source address, an IPv4 source in its IPv4-mapped form.
+    pub src_addr: [u32; 4],
     /// Flood type: 0=RST, 1=FIN, 2=ACK.
     pub flood_type: u8,
     pub _pad: [u8; 3],
@@ -326,6 +353,8 @@ unsafe impl aya::Pod for DdosConnTrackKey {}
 unsafe impl aya::Pod for DdosConnTrackValue {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for FloodCounterKey {}
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for AmpBucketKey {}
 
 #[cfg(test)]
 mod tests {
@@ -418,7 +447,7 @@ mod tests {
 
     #[test]
     fn ddos_conntrack_key_size() {
-        assert_eq!(mem::size_of::<DdosConnTrackKey>(), 12);
+        assert_eq!(mem::size_of::<DdosConnTrackKey>(), 36);
     }
 
     #[test]
@@ -457,7 +486,14 @@ mod tests {
 
     #[test]
     fn flood_counter_key_size() {
-        assert_eq!(mem::size_of::<FloodCounterKey>(), 8);
+        assert_eq!(mem::size_of::<FloodCounterKey>(), 24);
+        assert_eq!(mem::offset_of!(FloodCounterKey, flood_type), 20);
+    }
+
+    #[test]
+    fn amp_bucket_key_layout() {
+        assert_eq!(mem::size_of::<AmpBucketKey>(), 24);
+        assert_eq!(mem::offset_of!(AmpBucketKey, src_port), 20);
     }
 
     #[test]
