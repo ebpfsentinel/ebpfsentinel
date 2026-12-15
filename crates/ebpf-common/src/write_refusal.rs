@@ -1,8 +1,8 @@
 //! A write refused in the kernel, past a count of write-opens.
 //!
 //! The program decides a write-open, or a truncation by path, under a watched
-//! directory: it counts it against the writer, the thread group or the
-//! cgroup as configured, inside a window, and the open that reaches the
+//! directory: it counts it against the writer, the process with what it
+//! forked or the cgroup as configured, inside a window, and the open that reaches the
 //! threshold is refused. A watched path is in one of two regimes: a data
 //! path is refused at the threshold, a system path at the first write by an
 //! executable not on the expected list, because a write there is anomalous
@@ -16,7 +16,10 @@ pub const WRITE_REFUSAL_MODE_SHADOW: u32 = 0;
 /// threshold, and every one after it inside the window.
 pub const WRITE_REFUSAL_MODE_ENFORCE: u32 = 1;
 
-/// `count_by` in the configuration slot: one counter per thread group.
+/// `count_by` in the configuration slot: one counter per process and the
+/// processes it forked inside its own cgroup, so a run that forks one child
+/// per batch of files still reaches one count. See
+/// [`write_refusal_child_lineage`].
 pub const WRITE_REFUSAL_BY_PROCESS: u32 = 0;
 /// `count_by` in the configuration slot: one counter per cgroup, so the
 /// workers a run forks share the count of the process that forked them.
@@ -52,6 +55,13 @@ pub const WRITE_REFUSAL_MAX_DEPTH: u32 = 16;
 /// least recently, so a run is always counted. Userspace still removes the
 /// writers whose window has passed, so the table rarely has to evict.
 pub const WRITE_REFUSAL_MAX_WRITERS: u32 = 16_384;
+
+/// How many processes `WRITE_REFUSAL_LINEAGE` remembers the forking root of.
+/// An LRU: an entry is written at every fork and read at every counted
+/// write, so the ones it gives up are processes that neither fork nor write
+/// any more, most of them gone. Twice the writer table, because every
+/// process forked has an entry and only the writers have a count.
+pub const WRITE_REFUSAL_MAX_LINEAGE: u32 = 32_768;
 
 /// Capacity of `WRITE_REFUSAL_EVENTS`, in bytes. One record per writer and
 /// window is written, so a node fills a fraction of this.
@@ -93,8 +103,11 @@ pub const WRITE_REFUSAL_METRIC_EVENT_LOST: u32 = 6;
 /// Metric index: writes on a system path by an expected executable, or by
 /// the kernel itself, let through.
 pub const WRITE_REFUSAL_METRIC_EXPECTED: u32 = 7;
+/// Metric index: writes counted against the process that forked the writer
+/// rather than against the writer itself.
+pub const WRITE_REFUSAL_METRIC_INHERITED: u32 = 8;
 /// How many counters the metrics array holds.
-pub const WRITE_REFUSAL_METRIC_COUNT: u32 = 8;
+pub const WRITE_REFUSAL_METRIC_COUNT: u32 = 9;
 
 /// One watched directory, as the kernel names it. `dev` is the kernel's own
 /// encoding, see [`crate::exec_network::kernel_dev`].
@@ -116,6 +129,19 @@ pub struct WriteRefusalCount {
     pub count: u32,
     /// Non-zero once this window was reported.
     pub reported: u32,
+}
+
+/// Whose count a process forked since the program attached writes against,
+/// keyed in `WRITE_REFUSAL_LINEAGE` by the kernel's number of the process.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteRefusalLineage {
+    /// The cgroup the process was forked in. A process that left it, or was
+    /// forked straight into another, counts on its own again.
+    pub cgroup_id: u64,
+    /// The kernel's number of the process whose count it shares.
+    pub root_tgid: u32,
+    pub _pad: u32,
 }
 
 /// The configuration slot: the decision's parameters, and the offsets the
@@ -162,7 +188,8 @@ pub struct WriteRefusalConfig {
     pub mm_exe_file: u32,
     /// `file.f_inode`
     pub file_inode: u32,
-    pub _pad: u32,
+    /// `task_struct.tgid`, read from the child a fork creates.
+    pub task_tgid: u32,
     /// Non-zero once the slot is complete.
     pub valid: u32,
 }
@@ -290,6 +317,49 @@ pub const fn write_refusal_count_key(writer: u64, regime: u8) -> u64 {
     }
 }
 
+/// The lineage of a process `child_tgid` forked by `parent_tgid` in
+/// `cgroup_id`, from the parent's own lineage or `None` for a parent with no
+/// entry.
+///
+/// A child forked in the cgroup its parent was forked in shares the
+/// parent's root, so a chain of forks stays one count however deep it goes.
+/// A parent with no entry, a process older than the program, or one that
+/// left the cgroup it was forked in, is the root of its children: the cgroup
+/// boundary is where a service manager or a container runtime places what
+/// it starts, and two units must never share a count because one started
+/// the other.
+#[must_use]
+pub const fn write_refusal_child_lineage(
+    parent: Option<WriteRefusalLineage>,
+    parent_tgid: u32,
+    cgroup_id: u64,
+) -> WriteRefusalLineage {
+    let root_tgid = match parent {
+        Some(p) if p.cgroup_id == cgroup_id => p.root_tgid,
+        _ => parent_tgid,
+    };
+    WriteRefusalLineage {
+        cgroup_id,
+        root_tgid,
+        _pad: 0,
+    }
+}
+
+/// The process whose count a write by `tgid`, now in `cgroup_id`, goes to:
+/// its root while it is still in the cgroup it was forked in, itself
+/// otherwise or with no entry.
+#[must_use]
+pub const fn write_refusal_writer(
+    lineage: Option<WriteRefusalLineage>,
+    tgid: u32,
+    cgroup_id: u64,
+) -> u32 {
+    match lineage {
+        Some(l) if l.cgroup_id == cgroup_id => l.root_tgid,
+        _ => tgid,
+    }
+}
+
 /// Whether a writer's window has passed at `now_ns`, so its entry can go.
 #[must_use]
 pub const fn write_refusal_expired(count: &WriteRefusalCount, now_ns: u64, window_ns: u64) -> bool {
@@ -304,6 +374,9 @@ unsafe impl aya::Pod for WriteRefusalCount {}
 
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for WriteRefusalConfig {}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for WriteRefusalLineage {}
 
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for WriteRefusalEvent {}
@@ -386,7 +459,9 @@ mod tests {
         assert_eq!(mem::size_of::<WriteRefusalDir>(), 16);
         assert_eq!(mem::size_of::<WriteRefusalCount>(), 16);
         assert_eq!(mem::size_of::<WriteRefusalConfig>(), 80);
+        assert_eq!(mem::offset_of!(WriteRefusalConfig, task_tgid), 72);
         assert_eq!(mem::offset_of!(WriteRefusalConfig, valid), 76);
+        assert_eq!(mem::size_of::<WriteRefusalLineage>(), 16);
         assert_eq!(mem::size_of::<WriteRefusalEvent>(), 104);
         assert_eq!(mem::offset_of!(WriteRefusalEvent, tgid), 32);
         assert_eq!(mem::offset_of!(WriteRefusalEvent, hook), 48);
@@ -422,6 +497,72 @@ mod tests {
             assert_ne!(data, system);
             assert_eq!(system & !WRITE_REFUSAL_SYSTEM_KEY_BIT, writer);
         }
+    }
+
+    /// Fork `child` from `parent` in `cgroup` against `table`, as the fork
+    /// program does.
+    fn fork(table: &mut Vec<(u32, WriteRefusalLineage)>, parent: u32, child: u32, cgroup: u64) {
+        let own = table.iter().find(|(t, _)| *t == parent).map(|(_, l)| *l);
+        let lineage = write_refusal_child_lineage(own, parent, cgroup);
+        table.retain(|(t, _)| *t != child);
+        table.push((child, lineage));
+    }
+
+    fn writer(table: &[(u32, WriteRefusalLineage)], tgid: u32, cgroup: u64) -> u32 {
+        let own = table.iter().find(|(t, _)| *t == tgid).map(|(_, l)| *l);
+        write_refusal_writer(own, tgid, cgroup)
+    }
+
+    #[test]
+    fn a_child_per_file_still_reaches_one_count() {
+        let mut table = Vec::new();
+        // A shell older than the program forks one writer per file, and
+        // each of those forks a helper: every write lands on the shell.
+        for child in 100..120 {
+            fork(&mut table, 10, child, 7);
+            fork(&mut table, child, child + 1000, 7);
+        }
+        let mut counts: Option<WriteRefusalCount> = None;
+        let mut refused = 0;
+        for child in 100..120 {
+            for tgid in [child, child + 1000] {
+                assert_eq!(writer(&table, tgid, 7), 10);
+                let step = write_refusal_step(counts, 1, SECOND, 10);
+                counts = Some(step.next);
+                refused += u32::from(step.over);
+            }
+        }
+        assert_eq!(refused, 31, "the tenth write and every one after it");
+    }
+
+    #[test]
+    fn a_process_with_no_entry_counts_on_its_own() {
+        assert_eq!(writer(&[], 42, 7), 42);
+    }
+
+    #[test]
+    fn a_child_that_leaves_its_cgroup_counts_on_its_own_and_roots_its_children() {
+        let mut table = Vec::new();
+        fork(&mut table, 1, 50, 7);
+        assert_eq!(writer(&table, 50, 7), 1);
+        // A service manager or a container runtime moved it, or it was
+        // forked straight into another cgroup.
+        assert_eq!(writer(&table, 50, 9), 50);
+        fork(&mut table, 50, 51, 9);
+        assert_eq!(writer(&table, 51, 9), 50);
+        fork(&mut table, 51, 52, 9);
+        assert_eq!(writer(&table, 52, 9), 50);
+    }
+
+    #[test]
+    fn a_reused_number_takes_the_lineage_of_its_new_fork() {
+        let mut table = Vec::new();
+        fork(&mut table, 1, 60, 7);
+        // 60 exits and the number comes back for a child of another root:
+        // the fork overwrites the stale entry.
+        fork(&mut table, 2, 60, 8);
+        assert_eq!(writer(&table, 60, 8), 2);
+        assert_eq!(table.iter().filter(|(t, _)| *t == 60).count(), 1);
     }
 
     #[test]

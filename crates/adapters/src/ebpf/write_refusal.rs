@@ -18,7 +18,7 @@ use ebpf_common::write_refusal::{
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use super::event_reader::{drain_tick, watch_ringbuf};
 use super::kfunc;
@@ -34,6 +34,10 @@ pub const WRITE_REFUSAL_OBJECT: &str = "lsm-write-refusal";
 pub const WRITE_REFUSAL_OPEN_PROGRAM: &str = "write_refusal_file_open";
 /// The program deciding a truncation by path.
 pub const WRITE_REFUSAL_TRUNCATE_PROGRAM: &str = "write_refusal_path_truncate";
+/// The program recording, at each fork, whose count the child shares.
+pub const WRITE_REFUSAL_FORK_PROGRAM: &str = "write_refusal_fork";
+/// The raw tracepoint the fork program sits on.
+pub const WRITE_REFUSAL_FORK_TRACEPOINT: &str = "sched_process_fork";
 
 /// What the agent can say about the refusal, for the start-up log and the
 /// kernel-features endpoint.
@@ -106,7 +110,7 @@ pub fn resolve_offsets() -> Result<WriteRefusalConfig, String> {
     let qstr = members("qstr", &["name"])?;
     let inode = members("inode", &["i_ino", "i_sb"])?;
     let sb = members("super_block", &["s_dev"])?;
-    let task = members("task_struct", &["mm"])?;
+    let task = members("task_struct", &["mm", "tgid"])?;
     let mm = members("mm_struct", &["exe_file"])?;
     let exe = members("file", &["f_inode"])?;
     Ok(WriteRefusalConfig {
@@ -120,6 +124,7 @@ pub fn resolve_offsets() -> Result<WriteRefusalConfig, String> {
         inode_sb: inode[1],
         sb_dev: sb[0],
         task_mm: task[0],
+        task_tgid: task[1],
         mm_exe_file: mm[0],
         file_inode: exe[0],
         ..WriteRefusalConfig::default()
@@ -473,12 +478,13 @@ impl WriteRefusalMaps {
     }
 }
 
-/// Holds the two LSM links. Dropping it detaches both, which is the whole of
-/// how the refusal fails open: the links are never pinned, so an agent that
-/// is gone leaves nothing deciding.
+/// Holds the two LSM links and the fork tracepoint. Dropping it detaches
+/// them all, which is the whole of how the refusal fails open: the links
+/// are never pinned, so an agent that is gone leaves nothing deciding.
 #[derive(Default)]
 pub struct WriteRefusalAttacher {
     links: Vec<OwnedFd>,
+    fork: Option<OwnedFd>,
 }
 
 impl WriteRefusalAttacher {
@@ -493,6 +499,33 @@ impl WriteRefusalAttacher {
     ///
     /// Returns the reason the kernel gave for the hook it refused.
     pub fn attach(&mut self, loader: &EbpfLoader) -> Result<(), String> {
+        // The fork tracepoint goes first, so no process forked once the
+        // hooks decide escapes its parent's count. It is not a condition of
+        // the refusal: without it each process counts on its own, which is
+        // still a refusal, and the log says what was lost.
+        let fork = loader
+            .program_fd(WRITE_REFUSAL_FORK_PROGRAM)
+            .ok_or_else(|| {
+                format!("program `{WRITE_REFUSAL_FORK_PROGRAM}` is not in the loaded object")
+            })
+            .and_then(|prog_fd| {
+                kfunc_attach::attach_raw_tracepoint(
+                    WRITE_REFUSAL_FORK_PROGRAM,
+                    prog_fd,
+                    WRITE_REFUSAL_FORK_TRACEPOINT,
+                )
+                .map_err(|e| e.to_string())
+            });
+        let fork = match fork {
+            Ok(link) => Some(link),
+            Err(reason) => {
+                warn!(
+                    reason = %reason,
+                    "write refusal: forks are not followed, each process counts its writes on its own"
+                );
+                None
+            }
+        };
         let mut links = Vec::with_capacity(2);
         for program in [WRITE_REFUSAL_OPEN_PROGRAM, WRITE_REFUSAL_TRUNCATE_PROGRAM] {
             let prog_fd: RawFd = loader
@@ -501,7 +534,11 @@ impl WriteRefusalAttacher {
             links.push(kfunc_attach::attach_lsm(program, prog_fd).map_err(|e| e.to_string())?);
         }
         self.links = links;
-        info!("write refusal attached on file_open and path_truncate");
+        self.fork = fork;
+        info!(
+            follows_forks = self.follows_forks(),
+            "write refusal attached on file_open and path_truncate"
+        );
         Ok(())
     }
 
@@ -509,6 +546,13 @@ impl WriteRefusalAttacher {
     #[must_use]
     pub fn attached(&self) -> bool {
         self.links.len() == 2
+    }
+
+    /// Whether a process forked since the attach counts with the process
+    /// that forked it.
+    #[must_use]
+    pub fn follows_forks(&self) -> bool {
+        self.fork.is_some()
     }
 }
 
@@ -771,6 +815,8 @@ mod tests {
             Ok(offsets) => {
                 assert_eq!(offsets.valid, 0);
                 assert_ne!(offsets.task_mm, 0);
+                assert_ne!(offsets.task_tgid, 0);
+                assert_ne!(offsets.task_tgid, offsets.task_mm);
                 assert_ne!(offsets.file_inode, 0);
                 assert_ne!(offsets.dentry_parent, offsets.dentry_inode);
                 assert_ne!(offsets.inode_sb, offsets.inode_ino);
@@ -778,6 +824,13 @@ mod tests {
             }
             Err(reason) => assert!(reason.contains("BTF"), "{reason}"),
         }
+    }
+
+    #[test]
+    fn a_fresh_attacher_neither_decides_nor_follows_forks() {
+        let attacher = WriteRefusalAttacher::new();
+        assert!(!attacher.attached());
+        assert!(!attacher.follows_forks());
     }
 
     #[test]

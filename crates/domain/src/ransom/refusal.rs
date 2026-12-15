@@ -257,7 +257,10 @@ impl WriteOpenCounter {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum CountBy {
-    /// One count per thread group.
+    /// One count per process. On the BPF LSM route a process forked inside
+    /// the cgroup of the process that forked it shares that count, so a run
+    /// forking one child per batch of files is still one writer; the
+    /// fanotify fallback counts each thread group alone.
     #[default]
     Process,
     /// One count per cgroup, so the workers a run forks share the count of

@@ -7,20 +7,21 @@ use aya_ebpf::helpers::generated::{
 use aya_ebpf::{
     btf_maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     helpers::{bpf_get_current_pid_tgid, bpf_get_current_task, bpf_ktime_get_boot_ns},
-    macros::{btf_map, lsm},
-    programs::LsmContext,
+    macros::{btf_map, lsm, raw_tracepoint},
+    programs::{LsmContext, RawTracePointContext},
 };
 use ebpf_common::write_refusal::{
     WRITE_REFUSAL_BY_CGROUP, WRITE_REFUSAL_CONFIG_SLOT, WRITE_REFUSAL_EVENTS_RINGBUF_BYTES,
     WRITE_REFUSAL_FMODE_WRITE, WRITE_REFUSAL_HOOK_OPEN, WRITE_REFUSAL_HOOK_TRUNCATE,
     WRITE_REFUSAL_MAX_DEPTH, WRITE_REFUSAL_MAX_DIRECTORIES, WRITE_REFUSAL_MAX_EXPECTED_WRITERS,
-    WRITE_REFUSAL_MAX_WRITERS, WRITE_REFUSAL_METRIC_CHECKED, WRITE_REFUSAL_METRIC_COUNT,
-    WRITE_REFUSAL_METRIC_EVENT_LOST, WRITE_REFUSAL_METRIC_EXPECTED, WRITE_REFUSAL_METRIC_REFUSED,
-    WRITE_REFUSAL_METRIC_TABLE_FULL, WRITE_REFUSAL_METRIC_UNRESOLVED, WRITE_REFUSAL_METRIC_WATCHED,
+    WRITE_REFUSAL_MAX_LINEAGE, WRITE_REFUSAL_MAX_WRITERS, WRITE_REFUSAL_METRIC_CHECKED,
+    WRITE_REFUSAL_METRIC_COUNT, WRITE_REFUSAL_METRIC_EVENT_LOST, WRITE_REFUSAL_METRIC_EXPECTED,
+    WRITE_REFUSAL_METRIC_INHERITED, WRITE_REFUSAL_METRIC_REFUSED, WRITE_REFUSAL_METRIC_TABLE_FULL,
+    WRITE_REFUSAL_METRIC_UNRESOLVED, WRITE_REFUSAL_METRIC_WATCHED,
     WRITE_REFUSAL_METRIC_WOULD_REFUSE, WRITE_REFUSAL_MODE_ENFORCE, WRITE_REFUSAL_NAME_BYTES,
     WRITE_REFUSAL_REFUSAL, WRITE_REFUSAL_REGIME_SYSTEM, WriteRefusalConfig, WriteRefusalCount,
-    WriteRefusalDir, WriteRefusalEvent, write_refusal_count_key, write_refusal_step,
-    write_refusal_threshold,
+    WriteRefusalDir, WriteRefusalEvent, WriteRefusalLineage, write_refusal_child_lineage,
+    write_refusal_count_key, write_refusal_step, write_refusal_threshold, write_refusal_writer,
 };
 use ebpf_helpers::increment_metric;
 
@@ -63,6 +64,17 @@ static WRITE_REFUSAL_COUNTS: LruHashMap<
     { WRITE_REFUSAL_MAX_WRITERS as usize },
 > = LruHashMap::new();
 
+/// The process whose count each process forked since the program attached
+/// shares, keyed by the kernel's number of the process. Written at every
+/// fork, so a number the kernel hands out again is overwritten before the
+/// new process can write; an LRU, so a process gone stops taking room.
+#[btf_map]
+static WRITE_REFUSAL_LINEAGE: LruHashMap<
+    u32,
+    WriteRefusalLineage,
+    { WRITE_REFUSAL_MAX_LINEAGE as usize },
+> = LruHashMap::new();
+
 /// Writers that reached the threshold, once per writer and window.
 #[btf_map]
 static WRITE_REFUSAL_EVENTS: RingBuf<
@@ -71,10 +83,55 @@ static WRITE_REFUSAL_EVENTS: RingBuf<
 > = RingBuf::new();
 
 /// Per-CPU counters. Index: 0=checked, 1=watched, 2=refused,
-/// 3=would_refuse, 4=unresolved, 5=table_full, 6=event_lost, 7=expected.
+/// 3=would_refuse, 4=unresolved, 5=table_full, 6=event_lost, 7=expected,
+/// 8=inherited.
 #[btf_map]
 static WRITE_REFUSAL_METRICS: PerCpuArray<u64, { WRITE_REFUSAL_METRIC_COUNT as usize }> =
     PerCpuArray::new();
+
+/// A task created another. `TP_PROTO(parent, child)`, run in the parent
+/// before the child can run, so the child's first write already finds its
+/// lineage.
+///
+/// Without it a per-process count is bypassed by forking one child per
+/// batch of files, each starting at zero. A thread shares its group's
+/// number and is left alone. So is a child of a kernel thread: `kthreadd`
+/// starts every kernel thread, and the `nfsd` threads writing for many
+/// clients must not share one count. A child whose number cannot be read
+/// counts on its own, as it would with no table.
+#[raw_tracepoint(tracepoint = "sched_process_fork")]
+pub fn write_refusal_fork(ctx: RawTracePointContext) -> i32 {
+    let Some(config) = config() else {
+        return 0;
+    };
+    let child = ctx.arg::<u64>(1) as *const u8;
+    let Some(child_tgid) = read_value::<u32>(child, config.task_tgid) else {
+        return 0;
+    };
+    // The kernel's own numbers on both sides, as the count is keyed on.
+    let parent_tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    if child_tgid == parent_tgid || child_tgid == 0 {
+        return 0;
+    }
+    // SAFETY: the helper returns the current task's pointer and takes no
+    // argument; it is only ever read through `bpf_probe_read_kernel`.
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    match read_value::<u64>(task, config.task_mm) {
+        Some(mm) if mm != 0 => {}
+        _ => return 0,
+    }
+    // SAFETY: the helper reads the current task's cgroup and takes no
+    // argument.
+    let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+    // SAFETY: the value is copied out at once, before anything else can
+    // update or evict the entry.
+    let parent = unsafe { WRITE_REFUSAL_LINEAGE.get(&parent_tgid) }.copied();
+    let lineage = write_refusal_child_lineage(parent, parent_tgid, cgroup_id);
+    // A refused update leaves the child counting on its own, the state it
+    // would have had with no table: nothing to undo.
+    let _ = WRITE_REFUSAL_LINEAGE.insert(&child_tgid, &lineage, 0);
+    0
+}
 
 /// `LSM_HOOK(int, 0, file_open, struct file *file)`
 #[lsm(hook = "file_open")]
@@ -181,7 +238,15 @@ fn decide(config: &WriteRefusalConfig, path: *const u8, hook: u8) -> i32 {
         // Counted under the kernel's own number: a task the agent's pid
         // namespace cannot see is reported as pid 0, and every such writer
         // would otherwise share one count.
-        bpf_get_current_pid_tgid() >> 32
+        let own = (bpf_get_current_pid_tgid() >> 32) as u32;
+        // SAFETY: the value is copied out at once, before anything else can
+        // update or evict the entry.
+        let lineage = unsafe { WRITE_REFUSAL_LINEAGE.get(&own) }.copied();
+        let root = write_refusal_writer(lineage, own, cgroup_id);
+        if root != own {
+            increment_metric!(WRITE_REFUSAL_METRICS, WRITE_REFUSAL_METRIC_INHERITED);
+        }
+        u64::from(root)
     };
     let now_ns = unsafe { bpf_ktime_get_boot_ns() };
     let key = write_refusal_count_key(writer, regime);

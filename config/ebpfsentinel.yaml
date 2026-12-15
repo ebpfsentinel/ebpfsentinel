@@ -623,7 +623,7 @@ qos:
 #     system_writers: []         # executables expected to write there
 #     threshold: 100
 #     window_secs: 60            # 1 to 3600
-#     count_by: process          # process, or cgroup for a container or unit
+#     count_by: process          # process (with what it forks), or cgroup for a container or unit
 #     route: auto                # auto, bpf_lsm or fanotify
 
 # ── Attestation ───────────────────────────────────────────────────

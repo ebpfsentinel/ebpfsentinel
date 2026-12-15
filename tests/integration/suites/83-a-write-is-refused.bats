@@ -11,6 +11,9 @@
 #     exists before the open is decided.
 #   * Once refused, truncating a file it had written is refused too.
 #   * Another process is counted on its own and is not refused.
+#   * A run forking one short-lived writer per file is still one writer:
+#     the children count against the process that forked them, and the
+#     tenth file is refused all the same.
 #   * Writes outside the watched directory are never counted.
 #   * One alert names the writer and the directory, and the counters say
 #     what was refused.
@@ -28,7 +31,13 @@
 #     would have been refused under its workload, with when it started
 #     counting.
 #
-# Needs the BPF LSM active at boot (`bpf` in /sys/kernel/security/lsm).
+# Every test is forked from the same bats process, and a process counts
+# with what it forked inside its cgroup, so each writer is started in a
+# cgroup of its own: a moved process counts on its own, the way a unit or a
+# container does.
+#
+# Needs the BPF LSM active at boot (`bpf` in /sys/kernel/security/lsm) and
+# cgroup v2.
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -45,6 +54,7 @@ setup_file() {
     if ! tr ',' '\n' </sys/kernel/security/lsm 2>/dev/null | grep -qx bpf; then
         lane_skip bpf-lsm "the BPF LSM is not active on this host (lsm=bpf at boot)"
     fi
+    [ -f /sys/fs/cgroup/cgroup.controllers ] || env_skip "the host does not run cgroup v2"
 
     export PROJECT_ROOT
     PROJECT_ROOT="$(find_project_root)"
@@ -62,6 +72,8 @@ setup_file() {
     # under any name but its own, so a renamed copy of tee is no tool at all.
     install -m 0755 "$(readlink -f "$(command -v perl)")" "${DATA_DIR}/bin/expected-writer"
     echo original >"${DATA_DIR}/held.conf"
+    export WRITER_CGROUP="/sys/fs/cgroup/ebpfsentinel-test-write-refusal-$$"
+    mkdir -p "${WRITER_CGROUP}"
 
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
@@ -84,6 +96,7 @@ teardown_file() {
     destroy_test_netns 2>/dev/null || true
     rm -rf "${DATA_DIR:-/var/tmp/ebpfsentinel-test-data-write-refusal-$$}"
     rm -f "${PREPARED_CONFIG:-}"
+    rmdir "${WRITER_CGROUP:-/sys/fs/cgroup/ebpfsentinel-test-write-refusal-$$}" 2>/dev/null || true
 }
 
 # ── Helpers (suite-local) ───────────────────────────────────────────
@@ -105,10 +118,16 @@ _wait_enforcing() {
     return 1
 }
 
+# _alone <cmd...> - run <cmd> moved into the writers' cgroup first, so it
+# counts on its own rather than with the bats process that forked it.
+_alone() {
+    bash -c 'echo $$ >"$1/cgroup.procs" || exit 125; shift; exec "$@"' _ "${WRITER_CGROUP}" "$@"
+}
+
 # _write <dir> <count> - one process creating <count> files under <dir>,
 # then truncating the first; prints one line per call, `ok` or the errno.
 _write() {
-    python3 - "$1" "$2" <<'PY'
+    _alone python3 - "$1" "$2" <<'PY'
 import errno, os, sys
 root, count = sys.argv[1], int(sys.argv[2])
 for n in range(count):
@@ -174,6 +193,35 @@ _kill_agent_while_writing() {
     run _write "${dir}" $((THRESHOLD - 2))
     [ "$(grep -cx ok <<<"${output}")" -eq $((THRESHOLD - 2)) ]
     [ "$(tail -n 1 <<<"${output}")" = "truncate ok" ]
+}
+
+# _fork_per_file <dir> <count> - one shell forking a child per file under
+# <dir>, each child creating one file and exiting; prints one line per
+# child, `ok` or `refused`.
+_fork_per_file() {
+    _alone bash -c '
+        for n in $(seq 0 $(($2 - 1))); do
+            if sh -c "echo payload >\"\$1/doc\$2.txt\"" _ "$1" "${n}" 2>/dev/null; then
+                echo ok
+            else
+                echo refused
+            fi
+        done' _ "$1" "$2"
+}
+
+@test "a run forking one writer per file is one writer, refused at the tenth" {
+    local dir="${DATA_DIR}/watched/forks"
+    mkdir -p "${dir}"
+    run _fork_per_file "${dir}" "${ATTEMPTS}"
+    [ "$status" -eq 0 ]
+    # Every child opened one file: counted alone, none would reach ten.
+    [ "$(grep -cx ok <<<"${output}")" -eq $((THRESHOLD - 1)) ]
+    [ "$(grep -cx refused <<<"${output}")" -eq $((ATTEMPTS - THRESHOLD + 1)) ]
+    [ "$(sed -n "${THRESHOLD}p" <<<"${output}")" = "refused" ]
+    [ "$(find "${dir}" -type f -size +0 | wc -l)" -eq $((THRESHOLD - 1)) ]
+    local inherited
+    inherited="$(wait_for_metric ebpfsentinel_packets_total 1 30 '{interface="WRITE_REFUSAL_METRICS",action="inherited"}')"
+    [ "${inherited%.*}" -ge "${ATTEMPTS}" ]
 }
 
 @test "writes outside the watched directory are never counted" {
@@ -265,7 +313,7 @@ _expected_write() {
 
     local after="${DATA_DIR}/watched/run/after"
     mkdir -p "${after}"
-    run timeout 10 bash -c "$(declare -f _write); _write '${after}' ${ATTEMPTS}"
+    run timeout 10 bash -c "$(declare -f _alone _write); _write '${after}' ${ATTEMPTS}"
     [ "$status" -eq 0 ]
     [ "$(grep -cx ok <<<"${output}")" -eq "${ATTEMPTS}" ]
     run timeout 5 tee "${DATA_DIR}/held.conf" <<<"after the kill"

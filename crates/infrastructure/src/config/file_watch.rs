@@ -103,8 +103,9 @@ pub struct WriteRefusalConfig {
     /// The window the count runs over, in seconds.
     pub window_secs: u64,
 
-    /// `process` counts each thread group alone; `cgroup` counts a
-    /// container or a unit as one writer, forks included.
+    /// `process` counts a process with the processes it forked inside its
+    /// own cgroup (the fanotify fallback counts each thread group alone);
+    /// `cgroup` counts a container or a unit as one writer, forks included.
     pub count_by: CountBy,
 
     /// `auto`, the default, refuses through the BPF LSM where it is active
