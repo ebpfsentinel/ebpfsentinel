@@ -227,6 +227,31 @@ knock_v6() {
     }
 }
 
+@test "an overloaded v6 source keeps being refused on the fast path" {
+    require_root
+
+    # The previous test took this address past the ceiling. A v6 source is
+    # held in the same overload table as a v4 one, so what it sends now is
+    # refused before a rule is looked at, as test 3 shows for v4.
+    local before
+    before="$(firewall_metric "dropped")"
+
+    knock_v6 "$EBPF_NS_V6_A" 4
+
+    sleep 12
+
+    local after
+    after="$(firewall_metric "dropped")"
+    local delta=$((after - before))
+
+    echo "firewall dropped before=${before} after=${after} delta=${delta}"
+
+    [ "$delta" -ge 1 ] || {
+        echo "an overloaded v6 source was served again inside its overload window" >&2
+        return 1
+    }
+}
+
 @test "a neighbour in the same /64 is judged on its own address" {
     require_root
 

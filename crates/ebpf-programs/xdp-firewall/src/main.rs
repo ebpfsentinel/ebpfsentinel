@@ -22,8 +22,8 @@ use ebpf_common::{
     conntrack::{
         CT_LIMIT_HOLD_MAX, CT_SRC_COUNTER_MAX, CT_STATE_ESTABLISHED, CT_STATE_NEW,
         CT_STATE_RELATED, ConnTrackConfig, IPS_CONFIRMED, IPS_DYING, IPS_EXPECTED, IPS_SEEN_REPLY,
-        LIMIT_HOLD_NO_RULE, LimitHold, LimitHoldKey, NfConnOffsets, OVERLOAD_SET_ID,
-        SRC_COUNTER_FLAG_OVERLOADED, SrcCounterKey, SrcStateCounter,
+        LIMIT_HOLD_NO_RULE, LimitHold, LimitHoldKey, NfConnOffsets, SRC_COUNTER_FLAG_OVERLOADED,
+        SrcCounterKey, SrcStateCounter,
     },
     event::{EVENT_TYPE_FIREWALL, FLAG_FRAGMENT, FLAG_IPV6, FLAG_VLAN, PacketEvent},
     firewall::{
@@ -32,12 +32,12 @@ use ebpf_common::{
         FIREWALL_RULE_BANKS, FW_EMPTY_HASH_5TUPLE, FW_EMPTY_HASH_PORT, FW_EMPTY_IFACE_GROUPS,
         FW_EMPTY_LPM_V4, FW_EMPTY_LPM_V6, FW_EMPTY_SRC_LIMITS, FW_EMPTY_TENANTS, FW_EMPTY_ZONES,
         FirewallRuleEntry, FirewallRuleEntryV6, FwHashKey5Tuple, FwHashKeyPort, FwHashValue,
-        ICMP_WILDCARD, IPSET_ID_BITS, IpSetKeyV4, LPM_NO_DEADLINE, LpmValue, MATCH_CT_STATE,
-        MATCH_DST_IP, MATCH_DST_PORT, MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT,
-        MATCH_SRC_SET, MATCH2_DSCP, MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE,
-        MATCH2_NEGATE_DST, MATCH2_NEGATE_SRC, MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES,
-        MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT, MAX_IPSET_ENTRIES_V4, MAX_IPSET_PREFIXES,
-        MAX_LPM_RULES, MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE, PacketCtx,
+        ICMP_WILDCARD, IPSET_ID_BITS, LPM_NO_DEADLINE, LpmValue, MATCH_CT_STATE, MATCH_DST_IP,
+        MATCH_DST_PORT, MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT, MATCH_SRC_SET,
+        MATCH2_DSCP, MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE, MATCH2_NEGATE_DST,
+        MATCH2_NEGATE_SRC, MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES,
+        MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT, MAX_IPSET_PREFIXES, MAX_LPM_RULES,
+        MAX_OVERLOAD_ENTRIES, MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE, PacketCtx,
         RULE_HIT_SLOTS, RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, SHADOW_STAT_SLOTS,
         SHADOW_VERDICT_ALLOW, SHADOW_VERDICT_DENY, ShadowFlowKey, ShadowMeta, ShadowRuleStats,
         ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank, generation_count,
@@ -362,10 +362,15 @@ static CT_NF_CONN_OFFSETS: Array<NfConnOffsets, 1> = Array::new();
 
 // ── IP Set maps ─────────────────────────────────────────────────────
 
-/// The overload set: sources past a per-source ceiling, written here.
-/// Key: (set_id, addr). Presence = membership.
+/// Sources past `max_src_conn_rate`, either family, each with the boot time
+/// it was refused from. A table of its own, least recently used out first,
+/// so a flood of refused sources replaces the oldest refusal instead of
+/// filling a table no new one fits in, and a refusal outlives the counter it
+/// was measured on: the counter table may drop a source under a flood of
+/// spoofed ones, the refusal stays until its TTL.
 #[btf_map]
-static FW_IPSET_V4: HashMap<IpSetKeyV4, u8, { MAX_IPSET_ENTRIES_V4 as usize }> = HashMap::new();
+static FW_OVERLOAD: LruHashMap<SrcCounterKey, u64, { MAX_OVERLOAD_ENTRIES as usize }> =
+    LruHashMap::new();
 
 /// The IPv4 prefixes of every alias set a rule names, keyed by
 /// [`ipset_key_v4`]: a host and a network are both a prefix.
@@ -1594,31 +1599,16 @@ fn process_firewall_v4(
     // What userspace has loaded nothing into, read once for this packet.
     let gates = empty_features();
 
-    // Phase 0: Overload blacklist fast-path check.
-    // If source IP is in the overload set (set_id=255), drop immediately -
-    // unless the mark it was written for has run out, in which case the set
-    // entry is the stale half of a decision the counter has already let go of
-    // and leaving it there would make an overload TTL a ban.
-    //
-    // Only check_connection_limits writes that set, and it writes nothing
-    // unless a per-source ceiling is configured, so with neither configured
-    // the probe can only miss.
-    if !feature_empty(gates, FW_EMPTY_SRC_LIMITS) {
-        let overload_key = IpSetKeyV4 {
-            set_id: OVERLOAD_SET_ID as u16,
-            _pad: [0; 2],
-            addr: src_ip,
-        };
-        if unsafe { FW_IPSET_V4.get(&overload_key) }.is_some() {
-            if overload_still_stands(SrcCounterKey::from_v4(src_ip)) {
-                increment_metric(ctx_raw, METRIC_DROPPED);
-                record(ctx_raw, ACTION_DROP, reason::LIST, NO_RULE);
-                return Ok(xdp_action::XDP_DROP);
-            }
-            if !traced(ctx_raw) {
-                let _ = FW_IPSET_V4.remove(&overload_key);
-            }
-        }
+    // Phase 0: a source refused for its connection rate is dropped until
+    // `overload_ttl_secs` has passed. Only check_connection_limits writes
+    // that table, and only with a per-source ceiling configured, so with
+    // none the probe can only miss.
+    if !feature_empty(gates, FW_EMPTY_SRC_LIMITS)
+        && overload_still_stands(&SrcCounterKey::from_v4(src_ip), traced(ctx_raw))
+    {
+        increment_metric(ctx_raw, METRIC_DROPPED);
+        record(ctx_raw, ACTION_DROP, reason::LIST, NO_RULE);
+        return Ok(xdp_action::XDP_DROP);
     }
 
     // Phase 0: Conntrack lookup.
@@ -2261,25 +2251,34 @@ fn mac_eq(a: &[u8; 6], b: &[u8; 6]) -> bool {
     a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
 }
 
-/// Whether an entry in the overload IP set is still to be enforced.
+/// Whether a refusal for this source's connection rate still stands. One
+/// that has run out is taken out of the table on the way, unless the packet
+/// is traced, which writes nothing.
 ///
-/// That set is read on the fast path before a rule is looked at, which is
-/// where a mark that has run out costs most: the source is refused without
-/// the counter that earned the refusal ever being consulted.
-#[inline(always)]
-fn overload_still_stands(src_key: SrcCounterKey) -> bool {
+/// Kept out of line so the IPv6 path, whose frame sits on the deepest call
+/// chain, carries none of this on its own stack.
+#[inline(never)]
+fn overload_still_stands(src_key: &SrcCounterKey, traced: bool) -> bool {
+    let Some(at) = (unsafe { FW_OVERLOAD.get(src_key) }).copied() else {
+        return false;
+    };
     // No configuration yet is no TTL to judge against: keep refusing rather
     // than opening the fast path on a map userspace has not filled.
-    let ttl_secs = match CT_CONFIG.get(0) {
-        Some(cfg) => cfg.overload_ttl_secs,
-        None => 0,
+    let Some(cfg) = CT_CONFIG.get(0) else {
+        return true;
     };
-    match unsafe { CT_SRC_COUNTERS.get(&src_key) } {
-        Some(counter) => counter.is_overloaded(ttl_secs, unsafe { bpf_ktime_get_boot_ns() }),
-        // The counter is gone, so nothing is left to say when the mark was
-        // set. The set entry is then the whole of a decision nobody can date.
-        None => false,
+    // A zero TTL refuses until the agent restarts, as the counter's mark does.
+    if cfg.overload_ttl_secs == 0 {
+        return true;
     }
+    let ttl_ns = u64::from(cfg.overload_ttl_secs) * 1_000_000_000;
+    if unsafe { bpf_ktime_get_boot_ns() }.saturating_sub(at) < ttl_ns {
+        return true;
+    }
+    if !traced {
+        let _ = FW_OVERLOAD.remove(src_key);
+    }
+    false
 }
 
 /// One connection in the first word of a [`SrcStateCounter`]: `conn_count`
@@ -2488,18 +2487,8 @@ fn admit_source(
             ebpf_helpers::atomic::exchange(&raw mut (*c).overloaded_at_ns, now);
             ebpf_helpers::atomic::or(src_flags(c), u64::from(SRC_COUNTER_FLAG_OVERLOADED));
         }
-        // Add to the overload IP set for fast-path rejection. That set is
-        // IPv4-only, so an IPv6 source is refused by the overload flag on its
-        // own counter above rather than by the fast path, and never by one
-        // word of its address standing in for an IPv4 one.
-        if let Some(v4) = src_key.mapped_v4() {
-            let ipset_key = IpSetKeyV4 {
-                set_id: OVERLOAD_SET_ID as u16,
-                _pad: [0; 2],
-                addr: v4,
-            };
-            let _ = FW_IPSET_V4.insert(&ipset_key, &1u8, 0);
-        }
+        // Refused at the fast path from now on, either family.
+        let _ = FW_OVERLOAD.insert(&src_key, &now, 0);
         return None;
     }
     Some(true)
@@ -2949,6 +2938,23 @@ fn process_firewall_v6(
     let src_addr = unsafe { (*pkt_ctx).src_addr };
     let dst_addr = unsafe { (*pkt_ctx).dst_addr };
 
+    let gates = empty_features();
+
+    // Phase 0: a source refused for its connection rate is dropped until
+    // `overload_ttl_secs` has passed, as an IPv4 one is.
+    // The key is read in place: `SrcCounterKey` is the bare `[u32; 4]` an
+    // IPv6 source is, so the context's own address serves as it.
+    if !feature_empty(gates, FW_EMPTY_SRC_LIMITS)
+        && overload_still_stands(
+            unsafe { &*(&raw const (*pkt_ctx).src_addr).cast::<SrcCounterKey>() },
+            traced(ctx_raw),
+        )
+    {
+        increment_metric(ctx_raw, METRIC_DROPPED);
+        record(ctx_raw, ACTION_DROP, reason::LIST, NO_RULE);
+        return Ok(xdp_action::XDP_DROP);
+    }
+
     // Phase 0: Conntrack lookup (IPv6).
     // Look up the connection state once; used for fast-path bypass and
     // ct_state_mask matching during the rule scan.
@@ -2966,8 +2972,6 @@ fn process_firewall_v6(
         ct_state,
         pack_shadow_l4(tcp_flags, icmp_type, icmp_code, dscp),
     );
-
-    let gates = empty_features();
 
     // Phase 1: LPM Trie lookup - O(log n) for CIDR-only rules.
     // Read raw bytes from off-stack PKT_CTX.

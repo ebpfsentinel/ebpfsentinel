@@ -233,8 +233,10 @@ pub const CT_MATCH_INVALID: u8 = 0x08;
 
 // ── IP/Port set types ───────────────────────────────────────────────
 
-/// Maximum entries of the overload set the datapath writes.
-pub const MAX_IPSET_ENTRIES_V4: u32 = 65_536;
+/// Maximum sources the firewall refuses at once for their connection rate,
+/// either family; past it the least recently seen refusal is the one
+/// dropped.
+pub const MAX_OVERLOAD_ENTRIES: u32 = 65_536;
 
 /// Maximum prefixes, every set together, of each family's set trie.
 pub const MAX_IPSET_PREFIXES: u32 = 65_536;
@@ -261,16 +263,6 @@ pub fn ipset_key_v6(set_id: u8, addr: [u8; 16]) -> [u8; 18] {
         i += 1;
     }
     key
-}
-
-/// Key of the overload set, the one set the datapath writes (set id
-/// `OVERLOAD_SET_ID`, IPv4 hosts).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IpSetKeyV4 {
-    pub set_id: u16,
-    pub _pad: [u8; 2],
-    pub addr: u32,
 }
 
 // ── HashMap fast-path key types ─────────────────────────────────────
@@ -568,8 +560,6 @@ unsafe impl aya::Pod for FirewallRuleEntry {}
 unsafe impl aya::Pod for FirewallRuleEntryV6 {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for LpmValue {}
-#[cfg(feature = "userspace")]
-unsafe impl aya::Pod for IpSetKeyV4 {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for FwHashKey5Tuple {}
 #[cfg(feature = "userspace")]
@@ -1014,17 +1004,6 @@ mod tests {
         );
         assert_eq!(key[..4], [0, 7, 0x20, 0x01]);
         assert_eq!(key[17], 1);
-    }
-
-    #[test]
-    fn test_ipset_key_v4_size() {
-        assert_eq!(mem::size_of::<IpSetKeyV4>(), 8);
-    }
-
-    #[test]
-    fn test_ipset_key_v4_field_offsets() {
-        assert_eq!(mem::offset_of!(IpSetKeyV4, set_id), 0);
-        assert_eq!(mem::offset_of!(IpSetKeyV4, addr), 4);
     }
 
     // ── HashMap fast-path types ─────────────────────────────────────

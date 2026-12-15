@@ -292,21 +292,6 @@ impl SrcCounterKey {
     pub const fn from_v6(addr: [u32; 4]) -> Self {
         Self { addr }
     }
-
-    /// The IPv4 address this key stands for, or `None` when the source arrived
-    /// on IPv6 with an address of its own.
-    ///
-    /// The IPv4-only surfaces - the overload IP set among them - are reached
-    /// through this, so a v6 source is never inserted into a v4 table under a
-    /// word of its address.
-    #[must_use]
-    pub const fn mapped_v4(&self) -> Option<u32> {
-        if self.addr[0] == 0 && self.addr[1] == 0 && self.addr[2] == SRC_COUNTER_V4_MAPPED {
-            Some(self.addr[3])
-        } else {
-            None
-        }
-    }
 }
 
 /// Per-source-IP connection counter for overload protection.
@@ -353,9 +338,6 @@ impl SrcStateCounter {
 
 /// Flag indicating the source has been added to the overload table.
 pub const SRC_COUNTER_FLAG_OVERLOADED: u8 = 0x01;
-
-/// Reserved IP set ID for the overload blacklist.
-pub const OVERLOAD_SET_ID: u8 = 255;
 
 // ── Admitted-flow holds ──────────────────────────────────────────────
 
@@ -530,7 +512,7 @@ mod tests {
     fn an_ipv4_source_round_trips_through_the_mapped_form() {
         let addr = u32::from_ne_bytes([203, 0, 113, 7]);
         let key = SrcCounterKey::from_v4(addr);
-        assert_eq!(key.mapped_v4(), Some(addr));
+        assert_eq!(key.addr, [0, 0, SRC_COUNTER_V4_MAPPED, addr]);
         assert_eq!(key.addr[0], 0);
         assert_eq!(key.addr[1], 0);
     }
@@ -538,8 +520,9 @@ mod tests {
     #[test]
     fn an_ipv6_source_is_not_taken_for_an_ipv4_one() {
         // A global unicast address whose last word looks like an IPv4 address.
-        let key = SrcCounterKey::from_v6([1, 2, 3, u32::from_ne_bytes([203, 0, 113, 7])]);
-        assert_eq!(key.mapped_v4(), None);
+        let addr = u32::from_ne_bytes([203, 0, 113, 7]);
+        let key = SrcCounterKey::from_v6([1, 2, 3, addr]);
+        assert_ne!(key, SrcCounterKey::from_v4(addr));
     }
 
     #[test]
@@ -549,7 +532,6 @@ mod tests {
         let addr = u32::from_ne_bytes([203, 0, 113, 7]);
         let on_the_wire = SrcCounterKey::from_v6([0, 0, SRC_COUNTER_V4_MAPPED, addr]);
         assert_eq!(on_the_wire, SrcCounterKey::from_v4(addr));
-        assert_eq!(on_the_wire.mapped_v4(), Some(addr));
     }
 
     #[test]
