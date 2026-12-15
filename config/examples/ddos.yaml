@@ -122,7 +122,7 @@ ddos:
     rst_threshold: 50           # Max RST packets/sec per source
     fin_threshold: 50           # Max FIN packets/sec per source
     ack_threshold: 200          # Max ACK packets/sec per source (no matching conn)
-    max_entries: 65536          # Kernel connection table, per CPU (next start)
+    max_entries: 65536          # Kernel connection table, shared by every CPU (next start)
 
   # ── Detection Policies (userspace domain engine) ──────────────
   #

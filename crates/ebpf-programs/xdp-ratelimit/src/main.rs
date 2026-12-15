@@ -4,7 +4,7 @@
 use aya_ebpf::{
     bindings::xdp_action,
     btf_maps::{
-        Array, HashMap, LpmTrie, LruPerCpuHashMap, PerCpuArray, ProgramArray, RingBuf,
+        Array, HashMap, LpmTrie, LruHashMap, LruPerCpuHashMap, PerCpuArray, ProgramArray, RingBuf,
         lpm_trie::Key,
     },
     helpers::{
@@ -26,7 +26,7 @@ use aya_ebpf::helpers::generated::{
 use core::ffi::c_void;
 use ebpf_common::{
     ddos::{
-        AmpBucketKey, AmpProtectConfig, AmpProtectKey, CONN_ESTABLISHED, CONN_NEW,
+        AmpBucketKey, AmpProtectConfig, AmpProtectKey, CONN_CLOSING, CONN_ESTABLISHED, CONN_NEW,
         CONNTRACK_SUB_ACK_FLOOD, CONNTRACK_SUB_FIN_FLOOD, CONNTRACK_SUB_HALF_OPEN,
         CONNTRACK_SUB_RST_FLOOD, DDOS_ACTION_DROP, DDOS_ACTION_SYNCOOKIE,
         DDOS_METRIC_ACK_FLOOD_DROPS, DDOS_METRIC_AMP_DROPPED, DDOS_METRIC_AMP_PASSED,
@@ -280,14 +280,21 @@ static RL_COOKIE_ISSUED_NS: Array<u64, 1> = Array::new();
 /// minutes of its one-minute counter plus the minute in progress.
 const COOKIE_ACCEPTED_NS: u64 = 180 * NS_PER_SEC;
 
-/// Lightweight connection tracking table (per-CPU LRU).
-/// Tracks TCP connections with 3 states: NEW, ESTABLISHED, CLOSING.
+/// Lightweight connection tracking table, one entry per connection shared by
+/// every CPU: a reply the NIC hashes to another queue than its SYN finds the
+/// connection all the same. Tracks TCP connections with 3 states: NEW,
+/// ESTABLISHED, CLOSING. A state leaves NEW only through
+/// [`conn_moved`], so of two CPUs seeing one handshake complete or close at
+/// once exactly one gives its half-open count back.
 #[btf_map]
-static CONN_TABLE: LruPerCpuHashMap<
+static CONN_TABLE: LruHashMap<
     DdosConnTrackKey,
     DdosConnTrackValue,
     { MAX_DDOS_CONN_TABLE_ENTRIES as usize },
-> = LruPerCpuHashMap::new();
+> = LruHashMap::new();
+
+/// `BPF_NOEXIST`: insert only when the key is absent.
+const BPF_NOEXIST: u64 = 1;
 
 /// Per-source half-open connection counter (per-CPU LRU).
 /// Counts the SYNs of a source whose handshake has neither completed nor
@@ -337,7 +344,6 @@ struct CpuScan<K> {
     now: u64,
     total: i64,
     cpus: u32,
-    found: u32,
 }
 
 /// The CPU count, once learned.
@@ -422,28 +428,6 @@ unsafe extern "C" fn read_half_open_share(index: u32, ctx: *mut c_void) -> i64 {
     0
 }
 
-/// Whether any CPU has seen this connection's handshake complete.
-#[inline(never)]
-unsafe extern "C" fn read_established(index: u32, ctx: *mut c_void) -> i64 {
-    let scan = unsafe { &mut *(ctx as *mut CpuScan<DdosConnTrackKey>) };
-    let slot = unsafe {
-        bpf_map_lookup_percpu_elem(
-            core::ptr::from_ref(&CONN_TABLE).cast_mut().cast(),
-            core::ptr::from_ref(&scan.key).cast(),
-            index,
-        )
-    };
-    if slot.is_null() {
-        scan.cpus = index;
-        return 1;
-    }
-    if unsafe { (*(slot as *const DdosConnTrackValue)).state } == CONN_ESTABLISHED {
-        scan.found = 1;
-        return 1;
-    }
-    0
-}
-
 /// Run `reader` over every CPU for `key` and return what it gathered.
 #[inline(always)]
 fn read_cpus<K: Copy>(
@@ -457,7 +441,6 @@ fn read_cpus<K: Copy>(
         now,
         total: 0,
         cpus: 0,
-        found: 0,
     };
     unsafe {
         bpf_loop(
@@ -500,10 +483,50 @@ fn half_open_over(
             >= ceiling
 }
 
-/// Whether a CPU other than this one saw the connection established.
-#[inline(never)]
-fn established_elsewhere(traced: bool, key: &DdosConnTrackKey) -> bool {
-    read_cpus(traced, read_established, key, 0).found != 0
+/// Move the tracked connection at `entry` from state `from` to `to`; true
+/// when this call made the move. The state shares its first word with
+/// padding that is always zero, so the word is the state, and the atomic
+/// compare-and-exchange on it lets exactly one CPU win a transition.
+#[inline(always)]
+fn conn_moved(entry: *mut DdosConnTrackValue, from: u8, to: u8) -> bool {
+    // A plain read first: a connection long past `from` costs no locked
+    // instruction on every segment.
+    if unsafe { (*entry).state } != from {
+        return false;
+    }
+    let from = u64::from(from);
+    // SAFETY: `entry` is a live value of `CONN_TABLE`, whose first eight
+    // bytes are the state and its padding.
+    unsafe { ebpf_helpers::atomic::compare_exchange(entry.cast(), from, u64::from(to)) == from }
+}
+
+/// Track a new connection for `key`, unless another CPU just did: true when
+/// this call is the one that recorded it, so a SYN copied onto two queues
+/// counts one half-open handshake. A connection already tracked in another
+/// state (a reused tuple) is taken back to NEW by the same rule.
+#[inline(always)]
+fn claim_new_conn(traced: bool, key: &DdosConnTrackKey, now: u64) -> bool {
+    if traced {
+        return true;
+    }
+    if let Some(entry) = CONN_TABLE.get_ptr_mut(key) {
+        let state = unsafe { (*entry).state };
+        if state == CONN_NEW || !conn_moved(entry, state, CONN_NEW) {
+            return false;
+        }
+        unsafe {
+            (*entry).first_seen_ns = now;
+            (*entry).last_seen_ns = now;
+        }
+        return true;
+    }
+    let val = DdosConnTrackValue {
+        state: CONN_NEW,
+        _pad: [0; 7],
+        first_seen_ns: now,
+        last_seen_ns: now,
+    };
+    CONN_TABLE.insert(key, &val, BPF_NOEXIST).is_ok()
 }
 
 // ── Metric indices ──────────────────────────────────────────────────
@@ -2056,24 +2079,21 @@ fn process_conntrack_tcp(
                 increment_ddos_metric(traced, DDOS_METRIC_HALF_OPEN_DROPS);
                 return Some(xdp_action::XDP_DROP);
             }
+            if !claim_new_conn(traced, &key, now) {
+                return None;
+            }
             counter.count += 1;
-        } else if !traced {
-            let initial = HalfOpenCounter {
-                count: 1,
-                aged_ns: now,
-            };
-            let _ = HALF_OPEN_COUNTERS.insert(src, &initial, 0);
-        }
-
-        // Insert NEW connection
-        let val = DdosConnTrackValue {
-            state: CONN_NEW,
-            _pad: [0; 7],
-            first_seen_ns: now,
-            last_seen_ns: now,
-        };
-        if !traced {
-            let _ = CONN_TABLE.insert(&key, &val, 0);
+        } else {
+            if !claim_new_conn(traced, &key, now) {
+                return None;
+            }
+            if !traced {
+                let initial = HalfOpenCounter {
+                    count: 1,
+                    aged_ns: now,
+                };
+                let _ = HALF_OPEN_COUNTERS.insert(src, &initial, 0);
+            }
         }
         increment_ddos_metric(traced, DDOS_METRIC_CONN_TRACKED);
         return None;
@@ -2097,19 +2117,11 @@ fn process_conntrack_tcp(
 
         // Try forward key first, then reverse
         let found_forward = if let Some(entry) = CONN_TABLE.get_ptr_mut(&key) {
-            let mut entry_shadow = unsafe { *entry };
-            let entry = if traced {
-                &mut entry_shadow
-            } else {
-                unsafe { &mut *entry }
-            };
-            entry.last_seen_ns = now;
-            if entry.state == CONN_NEW {
-                entry.state = CONN_ESTABLISHED;
-                // A share still new here may be one this CPU never wrote:
-                // the handshake is given back once, by the first CPU to see
-                // it complete.
-                if !established_elsewhere(traced, &key) {
+            // The handshake is given back once, by the CPU that moves the
+            // connection out of NEW.
+            if !traced {
+                unsafe { (*entry).last_seen_ns = now };
+                if conn_moved(entry, CONN_NEW, CONN_ESTABLISHED) {
                     release_half_open(traced, src);
                 }
             }
@@ -2121,17 +2133,10 @@ fn process_conntrack_tcp(
         if !found_forward {
             // Check reverse direction
             if let Some(entry) = CONN_TABLE.get_ptr_mut(&rev_key) {
-                let mut entry_shadow = unsafe { *entry };
-                let entry = if traced {
-                    &mut entry_shadow
-                } else {
-                    unsafe { &mut *entry }
-                };
-                entry.last_seen_ns = now;
-                if entry.state == CONN_NEW {
-                    entry.state = CONN_ESTABLISHED;
+                if !traced {
+                    unsafe { (*entry).last_seen_ns = now };
                     // The original SYN sender is this packet's destination.
-                    if !established_elsewhere(traced, &rev_key) {
+                    if conn_moved(entry, CONN_NEW, CONN_ESTABLISHED) {
                         release_half_open(traced, &peer_of(src, dst));
                     }
                 }
@@ -2166,14 +2171,8 @@ fn process_conntrack_tcp(
         src_port,
         dst_port,
     };
-    if let Some(entry) = CONN_TABLE.get_ptr_mut(&key) {
-        let mut entry_shadow = unsafe { *entry };
-        let entry = if traced {
-            &mut entry_shadow
-        } else {
-            unsafe { &mut *entry }
-        };
-        entry.last_seen_ns = now;
+    if !traced && let Some(entry) = CONN_TABLE.get_ptr_mut(&key) {
+        unsafe { (*entry).last_seen_ns = now };
     }
 
     None
@@ -2222,8 +2221,10 @@ fn close_tracked(traced: bool, src: &RateLimitKeyV6, dst: &[u32; 4], src_port: u
         src_port,
         dst_port,
     };
-    if let Some(entry) = CONN_TABLE.get_ptr(&key) {
-        if unsafe { (*entry).state } == CONN_NEW && !established_elsewhere(traced, &key) {
+    // Of two CPUs closing one handshake at once, the one that moves it out
+    // of NEW gives it back.
+    if let Some(entry) = CONN_TABLE.get_ptr_mut(&key) {
+        if conn_moved(entry, CONN_NEW, CONN_CLOSING) {
             release_half_open(traced, src);
         }
         let _ = CONN_TABLE.remove(&key);
@@ -2235,9 +2236,8 @@ fn close_tracked(traced: bool, src: &RateLimitKeyV6, dst: &[u32; 4], src_port: u
         src_port: dst_port,
         dst_port: src_port,
     };
-    if let Some(entry) = CONN_TABLE.get_ptr(&rev_key)
-        && unsafe { (*entry).state } == CONN_NEW
-        && !established_elsewhere(traced, &rev_key)
+    if let Some(entry) = CONN_TABLE.get_ptr_mut(&rev_key)
+        && conn_moved(entry, CONN_NEW, CONN_CLOSING)
     {
         release_half_open(traced, &peer_of(src, dst));
         let _ = CONN_TABLE.remove(&rev_key);
@@ -2325,7 +2325,7 @@ fn note_cookie_issued(traced: bool) {
 
 /// Whether this TCP segment could carry a cookie this node issued: SYN
 /// protection on, a bare ACK, a cookie sent within the time the kernel still
-/// accepts one, and no connection this CPU already tracks for the flow. Only
+/// accepts one, and no connection the node already tracks for the flow. Only
 /// such an ACK is checked, and only its failure counts as an invalid cookie.
 #[inline(always)]
 fn cookie_candidate(
@@ -2366,7 +2366,7 @@ fn cookie_flow(src: &RateLimitKeyV6, dst: &[u32; 4], tcphdr: *const TcpHdr) -> D
 }
 
 /// Counts the cookie check's outcome and, for a valid one, records the flow
-/// established, so its next segments are a connection this CPU knows rather
+/// established, so its next segments are a connection the node knows rather
 /// than ACKs to nothing.
 #[inline(always)]
 fn cookie_checked(
