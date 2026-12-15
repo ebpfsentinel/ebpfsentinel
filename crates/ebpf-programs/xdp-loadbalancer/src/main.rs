@@ -1186,7 +1186,7 @@ fn flow_backend(
 #[inline(always)]
 fn uncount(state: *mut u64, backend_id: u32) {
     // SAFETY: `state` is the state word of a live `LB_FLOWS` value.
-    let was = unsafe { exchange(state, LB_FLOW_UNCOUNTED) };
+    let was = unsafe { ebpf_helpers::atomic::exchange(state, LB_FLOW_UNCOUNTED) };
     if was == LB_FLOW_COUNTED {
         add_conns(backend_id, -1);
     }
@@ -1198,62 +1198,7 @@ fn uncount(state: *mut u64, backend_id: u32) {
 fn add_conns(backend_id: u32, delta: i64) {
     if let Some(n) = LB_BACKEND_CONNS.get_ptr_mut(&backend_id) {
         // SAFETY: `n` is a live, aligned map value.
-        unsafe { atomic_add(n.cast::<u64>(), delta as u64) };
-    }
-}
-
-/// Add `value` to the word at `at` with the instruction's own lock, so two
-/// CPUs adding to one shared map value both land. `core`'s atomics offer no
-/// read-modify-write on this target, the instruction itself does.
-///
-/// # Safety
-/// `at` points at a live, aligned `u64` of a map value.
-#[inline(always)]
-unsafe fn atomic_add(at: *mut u64, value: u64) {
-    #[cfg(target_arch = "bpf")]
-    // SAFETY: the caller hands a live aligned word; the instruction reads
-    // and writes only that word.
-    unsafe {
-        core::arch::asm!(
-            "lock *(u64 *)({at} + 0) += {value}",
-            at = in(reg) at,
-            value = in(reg) value,
-            options(nostack),
-        );
-    }
-    #[cfg(not(target_arch = "bpf"))]
-    // SAFETY: the caller hands a live aligned word.
-    unsafe {
-        *at = (*at).wrapping_add(value);
-    }
-}
-
-/// Write `value` to the word at `at` and return what it held, in one
-/// locked instruction.
-///
-/// # Safety
-/// `at` points at a live, aligned `u64` of a map value.
-#[inline(always)]
-unsafe fn exchange(at: *mut u64, value: u64) -> u64 {
-    #[cfg(target_arch = "bpf")]
-    {
-        let mut v = value;
-        // SAFETY: the caller hands a live aligned word; the instruction
-        // reads and writes only that word.
-        unsafe {
-            core::arch::asm!(
-                "{v} = xchg_64({at} + 0, {v})",
-                at = in(reg) at,
-                v = inout(reg) v,
-                options(nostack),
-            );
-        }
-        v
-    }
-    #[cfg(not(target_arch = "bpf"))]
-    // SAFETY: the caller hands a live aligned word.
-    unsafe {
-        core::ptr::replace(at, value)
+        unsafe { ebpf_helpers::atomic::add(n.cast::<u64>(), delta as u64) };
     }
 }
 

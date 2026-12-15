@@ -11,7 +11,6 @@
 
 #![no_std]
 #![no_main]
-#![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use aya_ebpf::{
     btf_maps::{Array, HashMap, LruHashMap, PerCpuArray, PerCpuHashMap},
@@ -404,37 +403,11 @@ fn record(rtt: *mut TcpEdgeRtt, us: u64) {
     // SAFETY: the pointer is a live map value for the length of this
     // program, and every write to it goes through these atomic adds.
     unsafe {
-        atomic_add(&raw mut (*rtt).buckets[bucket], 1);
-        atomic_add(&raw mut (*rtt).sum_us, us);
-        atomic_add(&raw mut (*rtt).count, 1);
+        ebpf_helpers::atomic::add(&raw mut (*rtt).buckets[bucket], 1);
+        ebpf_helpers::atomic::add(&raw mut (*rtt).sum_us, us);
+        ebpf_helpers::atomic::add(&raw mut (*rtt).count, 1);
     }
     increment_metric!(TCP_HEALTH_METRICS, TCP_HEALTH_METRIC_COUNTED);
-}
-
-/// Add `value` to the word at `at` with the instruction's own lock, so two
-/// CPUs adding to one shared map value both land. `core`'s atomics offer no
-/// read-modify-write on this target, the instruction itself does.
-///
-/// # Safety
-/// `at` points at a live, aligned `u64` of a map value.
-#[inline(always)]
-unsafe fn atomic_add(at: *mut u64, value: u64) {
-    #[cfg(target_arch = "bpf")]
-    // SAFETY: the caller hands a live aligned word; the instruction reads
-    // and writes only that word.
-    unsafe {
-        core::arch::asm!(
-            "lock *(u64 *)({at} + 0) += {value}",
-            at = in(reg) at,
-            value = in(reg) value,
-            options(nostack),
-        );
-    }
-    #[cfg(not(target_arch = "bpf"))]
-    // SAFETY: the caller hands a live aligned word.
-    unsafe {
-        *at = (*at).wrapping_add(value);
-    }
 }
 
 #[inline(always)]

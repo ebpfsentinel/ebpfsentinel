@@ -19,11 +19,13 @@
 //! - [`frag`] -- Which fragment a packet is, and the ports of a first
 //!   fragment for the fragments after it.
 //! - [`gate`] -- At most one event a second per flow and verdict.
+//! - [`atomic`] -- Locked add, exchange, or and and on a shared map word.
 
 #![no_std]
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 pub mod asm;
+pub mod atomic;
 pub mod checksum;
 pub mod event;
 pub mod frag;
