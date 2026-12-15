@@ -304,6 +304,41 @@ teardown_file() {
     }
 }
 
+# Dial <ip>:<port> from the agent host with every segment marked as a
+# forensics mirror copy (SO_MARK), so they leave through the inspected
+# interface's egress hook carrying the mark the IDS passes uninspected.
+_dial_with_mirror_mark() {
+    local script='
+import socket, sys
+for _ in range(5):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, 36, 0x4D495252)
+    s.settimeout(1)
+    try:
+        s.connect((sys.argv[1], int(sys.argv[2])))
+        s.sendall(b"MIRRORED")
+    except OSError:
+        pass
+    s.close()
+'
+    _agent_ssh_sudo "$(printf '%q ' python3 -c "${script}" "$1" "$2")"
+}
+
+@test "a packet carrying the mirror mark passes the IDS and is counted" {
+    require_root
+
+    local before after
+    before="$(ebpf_counter IDS_METRICS mirror_copies_passed)"
+    _dial_with_mirror_mark "$EBPF_NS_IP" 4444 || true
+    after="$(ebpf_counter_above IDS_METRICS mirror_copies_passed "${before:-0}")"
+
+    [ "${after:-0}" -gt "${before:-0}" ] || {
+        echo "marked segments to 4444 left no trace on mirror_copies_passed (before ${before}, after ${after})" >&2
+        dump_ebpf_counters IDS_METRICS >&2
+        return 1
+    }
+}
+
 # ── MITRE coverage sweep ───────────────────────────────────────────
 
 @test "alerts emitted by this suite carry a MITRE technique mapping" {

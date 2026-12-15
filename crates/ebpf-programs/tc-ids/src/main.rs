@@ -30,9 +30,9 @@ use ebpf_common::{
         IDS_ACTION_DROP, IDS_CAPTURE_PORT_ENTRIES, IDS_METRIC_CGROUP_ATTRIBUTED,
         IDS_METRIC_CGROUP_TENANT_RESOLVED, IDS_METRIC_COUNT, IDS_METRIC_CT_KILL_CONFIRMED,
         IDS_METRIC_DROPPED, IDS_METRIC_ERRORS, IDS_METRIC_EVENTS_DROPPED,
-        IDS_METRIC_L7_FLOW_DROPPED, IDS_METRIC_MATCHED, IDS_METRIC_PACKETS_CAPTURED,
-        IDS_METRIC_PACKETS_LOST, IDS_METRIC_PACKETS_TRUNCATED, IDS_METRIC_TOTAL_SEEN,
-        IDS_MIRROR_COPY_MARK, IDS_SAMPLING_RANDOM, IDS_SCOPE_WORKLOAD,
+        IDS_METRIC_L7_FLOW_DROPPED, IDS_METRIC_MATCHED, IDS_METRIC_MIRROR_COPIES_PASSED,
+        IDS_METRIC_PACKETS_CAPTURED, IDS_METRIC_PACKETS_LOST, IDS_METRIC_PACKETS_TRUNCATED,
+        IDS_METRIC_TOTAL_SEEN, IDS_MIRROR_COPY_MARK, IDS_SAMPLING_RANDOM, IDS_SCOPE_WORKLOAD,
         IDS_WORKLOAD_SCOPE_MAX_ENTRIES, IdsCaptureKey, IdsPatternKey, IdsPatternValue,
         IdsSamplingConfig, IdsWorkloadScopeKey, L7_DENIED_FLOW_TTL_NS, L7_DENIED_FLOWS_MAX_ENTRIES,
         L7FlowKey, L7FlowVerdict, WORKLOAD_LINK_MAX_ENTRIES, is_mirror_copy,
@@ -407,6 +407,7 @@ const METRIC_L7_FLOW_DROPPED: u32 = IDS_METRIC_L7_FLOW_DROPPED;
 const METRIC_PACKETS_CAPTURED: u32 = IDS_METRIC_PACKETS_CAPTURED;
 const METRIC_PACKETS_LOST: u32 = IDS_METRIC_PACKETS_LOST;
 const METRIC_PACKETS_TRUNCATED: u32 = IDS_METRIC_PACKETS_TRUNCATED;
+const METRIC_MIRROR_COPIES_PASSED: u32 = IDS_METRIC_MIRROR_COPIES_PASSED;
 
 /// Returns `true` if the EVENTS RingBuf has backpressure (>75% full).
 #[inline(always)]
@@ -614,9 +615,12 @@ unsafe fn resolve_skb_cgroup_id(ctx: &TcContext) -> u64 {
 pub fn tc_ids(ctx: TcContext) -> i32 {
     // A forensics mirror copy is this program's own output, not traffic. On a
     // mirror target that carries the chain it would match the rule that
-    // mirrored it and be cloned again, so it passes untouched and uncounted.
+    // mirrored it and be cloned again, so it passes uninspected. It is still
+    // counted: anything else carrying the mark escapes the IDS the same way,
+    // and the counter is where an operator sees that happen.
     // SAFETY: `mark` is a readable field of the classifier's `__sk_buff`.
     if is_mirror_copy(unsafe { (*raw_skb(&ctx)).mark }) {
+        increment_metric(false, METRIC_MIRROR_COPIES_PASSED);
         return -1;
     }
     // A traced packet is matched like any other, and moves no counter,

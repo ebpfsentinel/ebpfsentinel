@@ -132,7 +132,8 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
         // eighth counts the packets of a connection an L7 rule refused. The
         // last three count the packets handed up whole for the rules decided
         // on each packet, those the ring had no room for, and those cut at
-        // the record's size.
+        // the record's size. The last one counts the packets passed on
+        // uninspected because they carry the forensics mirror's mark.
         "IDS_METRICS" => &[
             (0, "matched"),
             (1, "dropped"),
@@ -146,6 +147,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (9, "packets_captured"),
             (10, "packets_lost"),
             (11, "packets_truncated"),
+            (12, "mirror_copies_passed"),
         ],
         // What tc-ids decided on a request's first segment, before the server
         // saw it: one slot per verdict, then why a request went unread, then
@@ -751,6 +753,20 @@ mod tests {
         assert_eq!(
             labels.iter().find(|(idx, _)| *idx == 1).map(|(_, l)| *l),
             Some("dropped")
+        );
+    }
+
+    #[test]
+    fn a_packet_passed_for_its_mirror_mark_is_counted_under_its_own_name() {
+        // Such a packet escapes every rule, so it must never read as a
+        // packet inspected or matched.
+        let labels = metric_labels("IDS_METRICS");
+        assert_eq!(
+            labels
+                .iter()
+                .find(|(idx, _)| *idx == ebpf_common::ids::IDS_METRIC_MIRROR_COPIES_PASSED)
+                .map(|(_, l)| *l),
+            Some("mirror_copies_passed")
         );
     }
 

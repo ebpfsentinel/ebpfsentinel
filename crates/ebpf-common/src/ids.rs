@@ -51,8 +51,12 @@ pub const IDS_METRIC_PACKETS_LOST: u32 = 10;
 /// Metric index: a captured packet longer than the record, cut at
 /// `MAX_PACKET_CAPTURE` bytes.
 pub const IDS_METRIC_PACKETS_TRUNCATED: u32 = 11;
+/// Metric index: a packet carrying `IDS_MIRROR_COPY_MARK`, passed on without
+/// being inspected. Counted so a host whose own traffic happens to carry that
+/// mark, and so escapes the IDS, shows it rather than going quiet.
+pub const IDS_METRIC_MIRROR_COPIES_PASSED: u32 = 12;
 /// Total number of IDS metric slots (one past the last index).
-pub const IDS_METRIC_COUNT: u32 = 12;
+pub const IDS_METRIC_COUNT: u32 = 13;
 
 /// Entries the `IDS_CAPTURE_PORTS` table holds.
 pub const IDS_CAPTURE_PORT_ENTRIES: u32 = 4096;
@@ -346,6 +350,28 @@ mod tests {
         assert!(!is_mirror_copy(0));
         assert!(!is_mirror_copy(crate::trace::TC_TRACE_MARK));
         assert_ne!(IDS_MIRROR_COPY_MARK, crate::trace::TC_TRACE_MARK);
+    }
+
+    #[test]
+    fn a_passed_mirror_copy_has_a_slot_of_its_own() {
+        // The last slot, inside the array the kernel sizes from the count.
+        assert_eq!(IDS_METRIC_MIRROR_COPIES_PASSED, IDS_METRIC_COUNT - 1);
+        for other in [
+            IDS_METRIC_MATCHED,
+            IDS_METRIC_DROPPED,
+            IDS_METRIC_ERRORS,
+            IDS_METRIC_EVENTS_DROPPED,
+            IDS_METRIC_TOTAL_SEEN,
+            IDS_METRIC_CGROUP_TENANT_RESOLVED,
+            IDS_METRIC_CGROUP_ATTRIBUTED,
+            IDS_METRIC_CT_KILL_CONFIRMED,
+            IDS_METRIC_L7_FLOW_DROPPED,
+            IDS_METRIC_PACKETS_CAPTURED,
+            IDS_METRIC_PACKETS_LOST,
+            IDS_METRIC_PACKETS_TRUNCATED,
+        ] {
+            assert_ne!(IDS_METRIC_MIRROR_COPIES_PASSED, other);
+        }
     }
 
     #[test]
