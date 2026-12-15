@@ -262,6 +262,16 @@ const XDP_ACTION_SYNCOOKIE: u32 = 0xFE;
 #[btf_map]
 static CONNTRACK_CONFIG: Array<DdosConnTrackConfig, 1> = Array::new();
 
+/// When this node last answered a SYN with a cookie (coarse monotonic
+/// nanoseconds). An ACK is checked as a cookie only while one it could carry
+/// is still accepted by the kernel; outside that window no cookie is out.
+#[btf_map]
+static RL_COOKIE_ISSUED_NS: Array<u64, 1> = Array::new();
+
+/// How long after its SYN-ACK the kernel still accepts a cookie: two whole
+/// minutes of its one-minute counter plus the minute in progress.
+const COOKIE_ACCEPTED_NS: u64 = 180 * NS_PER_SEC;
+
 /// Lightweight connection tracking table (per-CPU LRU).
 /// Tracks TCP connections with 3 states: NEW, ESTABLISHED, CLOSING.
 #[btf_map]
@@ -815,18 +825,20 @@ fn process_ratelimit_v4(
 
     // ── DDoS: SYN cookie ACK validation + SYN flood detection ─────
     if l4 == PROTO_TCP {
-        // If this is a bare ACK, check if it completes a SYN cookie handshake
-        if let Some(action) = validate_syncookie_ack_v4(ctx, l3_offset, l4_offset) {
-            return Ok(action);
-        }
-        if let Some(action) = check_syn_flood_v4(
-            ctx, l3_offset, l4_offset, src_ip, dst_ip, &src, flags, vlan_id,
-        ) {
+        // A bare ACK completing a cookie handshake skips the SYN and
+        // connection checks, and the source's rate limit below still counts it.
+        let cookie = syncookie_ack_valid_v4(ctx, l3_offset, l4_offset, &src, &dst);
+        if !cookie
+            && let Some(action) = check_syn_flood_v4(
+                ctx, l3_offset, l4_offset, src_ip, dst_ip, &src, flags, vlan_id,
+            )
+        {
             return Ok(action);
         }
         // Connection tracking & flood detection (RST/FIN/ACK floods, half-open SYNs)
-        if let Some(action) =
-            process_conntrack_v4(ctx, l4_offset, src_ip, dst_ip, &src, &dst, flags, vlan_id)
+        if !cookie
+            && let Some(action) =
+                process_conntrack_v4(ctx, l4_offset, src_ip, dst_ip, &src, &dst, flags, vlan_id)
         {
             return Ok(action);
         }
@@ -987,18 +999,20 @@ fn process_ratelimit_v6(
 
     // ── DDoS: SYN cookie ACK validation + SYN flood detection (IPv6)
     if l4 == PROTO_TCP {
-        // If this is a bare ACK, check if it completes a SYN cookie handshake
-        if let Some(action) = validate_syncookie_ack_v6(ctx, l3_offset, l4_offset) {
-            return Ok(action);
-        }
-        if let Some(action) = check_syn_flood_v6(
-            ctx, l3_offset, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id,
-        ) {
+        // A bare ACK completing a cookie handshake skips the SYN and
+        // connection checks, and the source's rate limit below still counts it.
+        let cookie = syncookie_ack_valid_v6(ctx, l3_offset, l4_offset, &src, &dst_addr);
+        if !cookie
+            && let Some(action) = check_syn_flood_v6(
+                ctx, l3_offset, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id,
+            )
+        {
             return Ok(action);
         }
         // Connection tracking & flood detection (IPv6)
-        if let Some(action) =
-            process_conntrack_v6(ctx, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id)
+        if !cookie
+            && let Some(action) =
+                process_conntrack_v6(ctx, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id)
         {
             return Ok(action);
         }
@@ -1330,6 +1344,7 @@ fn check_syn_flood_v4(
             (*sctx).th_len = tcp_header_len(tcphdr);
         }
     }
+    note_cookie_issued(traced);
     // Return sentinel - the entry point will tail-call to syncookie program.
     Some(XDP_ACTION_SYNCOOKIE)
 }
@@ -1414,6 +1429,7 @@ fn check_syn_flood_v6(
             (*sctx).th_len = tcp_header_len(tcphdr);
         }
     }
+    note_cookie_issued(traced);
     Some(XDP_ACTION_SYNCOOKIE)
 }
 
@@ -2263,63 +2279,147 @@ fn check_flood_rate(
 // SYN cookie generation/validation now uses the kernel
 // `bpf_tcp_raw_gen_syncookie` / `bpf_tcp_raw_check_syncookie` helpers
 // (forging lives in xdp-ratelimit-syncookie; validation in
-// `validate_syncookie_ack_v4/v6` above), so no custom cookie PRF is needed.
+// `syncookie_ack_valid_v4/v6` below), so no custom cookie PRF is needed.
 
 // ── SYN Cookie: ACK Validation ──────────────────────────────────────
 
-/// Check if an incoming ACK completes a SYN cookie handshake (IPv4).
-/// Returns `Some(XDP_PASS)` if valid, `None` if not a cookie ACK.
+/// Records that a cookie went out now, at most once a second so the shared
+/// slot is not written by every CPU on every SYN of a flood.
 #[inline(always)]
-fn validate_syncookie_ack_v4(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> Option<u32> {
-    let traced = trace::xdp(ctx);
-    let flags_ptr: *const u8 = unsafe { ptr_at::<u8>(ctx, l4_off + 13).ok()? };
-    let flags = unsafe { *flags_ptr };
-    if flags != TCP_FLAG_ACK {
-        return None;
+fn note_cookie_issued(traced: bool) {
+    if traced {
+        return;
     }
-
-    // Validate the kernel-issued cookie carried by this ACK. On success the
-    // kernel (with net.ipv4.tcp_syncookies enabled) reconstructs the socket
-    // from the passed ACK, completing the handshake for legitimate clients.
-    let iphdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_off).ok()? };
-    let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_off).ok()? };
-    let valid = unsafe {
-        bpf_tcp_raw_check_syncookie_ipv4(iphdr as *mut iphdr, tcphdr as *mut tcphdr) >= 0
-    };
-    if valid {
-        increment_ddos_metric(traced, DDOS_METRIC_SYNCOOKIE_VALID);
-        Some(xdp_action::XDP_PASS)
-    } else {
-        increment_ddos_metric(traced, DDOS_METRIC_SYNCOOKIE_INVALID);
-        None
+    let now = unsafe { bpf_ktime_get_coarse_ns() };
+    if let Some(slot) = RL_COOKIE_ISSUED_NS.get_ptr_mut(0)
+        && now.saturating_sub(unsafe { *slot }) >= NS_PER_SEC
+    {
+        unsafe { *slot = now };
     }
 }
 
-/// Check if an incoming ACK completes a SYN cookie handshake (IPv6).
-/// Returns `Some(XDP_PASS)` if valid, `None` if not a cookie ACK.
+/// Whether this TCP segment could carry a cookie this node issued: SYN
+/// protection on, a bare ACK, a cookie sent within the time the kernel still
+/// accepts one, and no connection this CPU already tracks for the flow. Only
+/// such an ACK is checked, and only its failure counts as an invalid cookie.
 #[inline(always)]
-fn validate_syncookie_ack_v6(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> Option<u32> {
-    let traced = trace::xdp(ctx);
-    let flags_ptr: *const u8 = unsafe { ptr_at::<u8>(ctx, l4_off + 13).ok()? };
-    let flags = unsafe { *flags_ptr };
-    if flags != TCP_FLAG_ACK {
+fn cookie_candidate(
+    ctx: &XdpContext,
+    l4_off: usize,
+    src: &RateLimitKeyV6,
+    dst: &[u32; 4],
+) -> Option<()> {
+    let cfg = DDOS_SYN_CONFIG.get(0)?;
+    if cfg.enabled == 0 {
         return None;
     }
-
-    // Validate the kernel-issued cookie carried by this ACK (see the IPv4
-    // path); a valid cookie ACK is passed for the kernel to complete.
-    let ipv6hdr: *const Ipv6Hdr = unsafe { ptr_at(ctx, l3_off).ok()? };
     let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_off).ok()? };
+    if unsafe { (*tcphdr).flags } != TCP_FLAG_ACK {
+        return None;
+    }
+    let issued = *RL_COOKIE_ISSUED_NS.get(0)?;
+    let now = unsafe { bpf_ktime_get_coarse_ns() };
+    if issued == 0 || now.saturating_sub(issued) >= COOKIE_ACCEPTED_NS {
+        return None;
+    }
+    let key = cookie_flow(src, dst, tcphdr);
+    if unsafe { CONN_TABLE.get(&key) }.is_some() {
+        return None;
+    }
+    Some(())
+}
+
+/// The connection-table key of the flow a TCP segment belongs to.
+#[inline(always)]
+fn cookie_flow(src: &RateLimitKeyV6, dst: &[u32; 4], tcphdr: *const TcpHdr) -> DdosConnTrackKey {
+    DdosConnTrackKey {
+        src_addr: src.src_addr,
+        dst_addr: *dst,
+        src_port: u16::from_be(unsafe { (*tcphdr).src_port }),
+        dst_port: u16::from_be(unsafe { (*tcphdr).dst_port }),
+    }
+}
+
+/// Counts the cookie check's outcome and, for a valid one, records the flow
+/// established, so its next segments are a connection this CPU knows rather
+/// than ACKs to nothing.
+#[inline(always)]
+fn cookie_checked(
+    traced: bool,
+    valid: bool,
+    src: &RateLimitKeyV6,
+    dst: &[u32; 4],
+    tcphdr: *const TcpHdr,
+) -> bool {
+    if !valid {
+        increment_ddos_metric(traced, DDOS_METRIC_SYNCOOKIE_INVALID);
+        return false;
+    }
+    increment_ddos_metric(traced, DDOS_METRIC_SYNCOOKIE_VALID);
+    if !traced {
+        let now = unsafe { bpf_ktime_get_coarse_ns() };
+        let val = DdosConnTrackValue {
+            state: CONN_ESTABLISHED,
+            _pad: [0; 7],
+            first_seen_ns: now,
+            last_seen_ns: now,
+        };
+        let _ = CONN_TABLE.insert(&cookie_flow(src, dst, tcphdr), &val, 0);
+    }
+    true
+}
+
+/// Whether this IPv4 segment is an ACK carrying a valid cookie this node
+/// issued. On success the kernel (with `net.ipv4.tcp_syncookies` enabled)
+/// rebuilds the socket from the passed ACK.
+#[inline(never)]
+fn syncookie_ack_valid_v4(
+    ctx: &XdpContext,
+    l3_off: usize,
+    l4_off: usize,
+    src: &RateLimitKeyV6,
+    dst: &[u32; 4],
+) -> bool {
+    if cookie_candidate(ctx, l4_off, src, dst).is_none() {
+        return false;
+    }
+    let traced = trace::xdp(ctx);
+    let Ok(iphdr) = (unsafe { ptr_at::<Ipv4Hdr>(ctx, l3_off) }) else {
+        return false;
+    };
+    let Ok(tcphdr) = (unsafe { ptr_at::<TcpHdr>(ctx, l4_off) }) else {
+        return false;
+    };
+    let valid = unsafe {
+        bpf_tcp_raw_check_syncookie_ipv4(iphdr as *mut iphdr, tcphdr as *mut tcphdr) >= 0
+    };
+    cookie_checked(traced, valid, src, dst, tcphdr)
+}
+
+/// Whether this IPv6 segment is an ACK carrying a valid cookie this node
+/// issued (see the IPv4 check).
+#[inline(never)]
+fn syncookie_ack_valid_v6(
+    ctx: &XdpContext,
+    l3_off: usize,
+    l4_off: usize,
+    src: &RateLimitKeyV6,
+    dst: &[u32; 4],
+) -> bool {
+    if cookie_candidate(ctx, l4_off, src, dst).is_none() {
+        return false;
+    }
+    let traced = trace::xdp(ctx);
+    let Ok(ipv6hdr) = (unsafe { ptr_at::<Ipv6Hdr>(ctx, l3_off) }) else {
+        return false;
+    };
+    let Ok(tcphdr) = (unsafe { ptr_at::<TcpHdr>(ctx, l4_off) }) else {
+        return false;
+    };
     let valid = unsafe {
         bpf_tcp_raw_check_syncookie_ipv6(ipv6hdr as *mut ipv6hdr, tcphdr as *mut tcphdr) >= 0
     };
-    if valid {
-        increment_ddos_metric(traced, DDOS_METRIC_SYNCOOKIE_VALID);
-        Some(xdp_action::XDP_PASS)
-    } else {
-        increment_ddos_metric(traced, DDOS_METRIC_SYNCOOKIE_INVALID);
-        None
-    }
+    cookie_checked(traced, valid, src, dst, tcphdr)
 }
 
 // ── DDoS Event Emission ────────────────────────────────────────────
