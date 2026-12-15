@@ -72,10 +72,21 @@ pub fn reject_allowed<const N: usize>(
             if traced {
                 return (*bucket).tokens > 0 || elapsed >= REJECT_RL_REFILL_NS;
             }
-            let refill = (elapsed / REJECT_RL_REFILL_NS) as u32;
+            let refill = elapsed / REJECT_RL_REFILL_NS;
             if refill > 0 {
-                (*bucket).tokens = (*bucket).tokens.saturating_add(refill).min(REJECT_RL_BURST);
-                (*bucket).last_refill_ns = now;
+                let filled = u64::from((*bucket).tokens).saturating_add(refill);
+                if filled >= u64::from(REJECT_RL_BURST) {
+                    // A full bucket holds no credit towards the next token.
+                    (*bucket).tokens = REJECT_RL_BURST;
+                    (*bucket).last_refill_ns = now;
+                } else {
+                    // Below the burst, `filled` fits the token count. The part
+                    // of an interval already elapsed is kept, not dropped.
+                    (*bucket).tokens = filled as u32;
+                    (*bucket).last_refill_ns = (*bucket)
+                        .last_refill_ns
+                        .wrapping_add(refill.wrapping_mul(REJECT_RL_REFILL_NS));
+                }
             }
             if (*bucket).tokens > 0 {
                 (*bucket).tokens -= 1;

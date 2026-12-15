@@ -2577,8 +2577,21 @@ fn token_bucket_check(bucket: &mut RateLimitValue, config: &RateLimitConfig, now
     let new_tokens = elapsed / config.ns_per_token;
 
     if new_tokens > 0 {
-        bucket.tokens = core::cmp::min(config.burst, bucket.tokens.saturating_add(new_tokens));
-        bucket.last_refill_ns = now;
+        let filled = bucket.tokens.saturating_add(new_tokens);
+        if filled >= config.burst {
+            // A full bucket holds no credit towards the next token.
+            bucket.tokens = config.burst;
+            bucket.last_refill_ns = now;
+        } else {
+            // Advance by the tokens granted only, keeping the part of a token
+            // already earned: resetting to `now` dropped it on every refill,
+            // so a source sending just under one packet per interval was held
+            // well below its configured rate.
+            bucket.tokens = filled;
+            bucket.last_refill_ns = bucket
+                .last_refill_ns
+                .wrapping_add(new_tokens.wrapping_mul(config.ns_per_token));
+        }
     }
 
     if bucket.tokens > 0 {
