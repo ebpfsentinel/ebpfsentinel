@@ -93,6 +93,8 @@ pub fn scan_dlp_targets(proc_root: &Path) -> Vec<DlpTarget> {
                 ino: key.1,
                 ssl_write_offset: write_off,
                 ssl_read_offset: read_off,
+                ssl_write_ex_offset: symbol_offset(&file, "SSL_write_ex").unwrap_or(0),
+                ssl_read_ex_offset: symbol_offset(&file, "SSL_read_ex").unwrap_or(0),
             });
         }
     }

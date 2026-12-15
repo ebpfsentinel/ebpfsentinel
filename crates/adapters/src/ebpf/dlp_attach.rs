@@ -223,6 +223,10 @@ pub struct UprobeTarget {
     ssl_write_offset: u64,
     /// `SSL_read` offset pre-resolved by the warden scan (`0` = resolve locally).
     ssl_read_offset: u64,
+    /// `SSL_write_ex` and `SSL_read_ex` offsets, as `(write, read)`,
+    /// pre-resolved by the warden scan; read only when `preresolved`, where a
+    /// `0` means the library does not export that call.
+    ssl_ex_offsets: (u64, u64),
     /// When `true` the offsets are authoritative and the agent must NOT read the
     /// ELF (a neighbour container's library it cannot access) - a `0` offset then
     /// means the symbol is absent and its probe is skipped. When `false` (local
@@ -250,6 +254,7 @@ impl UprobeTarget {
             ino: t.ino,
             ssl_write_offset: t.ssl_write_offset,
             ssl_read_offset: t.ssl_read_offset,
+            ssl_ex_offsets: (t.ssl_write_ex_offset, t.ssl_read_ex_offset),
             preresolved: true,
             symbol_names: None,
         }
@@ -645,6 +650,7 @@ impl DlpUprobeAttacher {
                     ino: key.1,
                     ssl_write_offset: 0,
                     ssl_read_offset: 0,
+                    ssl_ex_offsets: (0, 0),
                     preresolved: false,
                     symbol_names: None,
                 });
@@ -875,6 +881,7 @@ impl DlpUprobeAttacher {
             // demand (works in both postures).
             ssl_write_offset: 0,
             ssl_read_offset: 0,
+            ssl_ex_offsets: (0, 0),
             preresolved: false,
             symbol_names: None,
         };
@@ -935,6 +942,7 @@ impl DlpUprobeAttacher {
             ino: key.1,
             ssl_write_offset: write.1,
             ssl_read_offset: read.1,
+            ssl_ex_offsets: (0, 0),
             preresolved: true,
             symbol_names: Some((write.0.to_owned(), read.0.to_owned())),
         };
@@ -1001,16 +1009,27 @@ impl DlpUprobeAttacher {
                 on_return: *retprobe,
             });
         }
-        // The `_ex` calls are resolved only on a library the agent reads
-        // itself and that is OpenSSL's: an authoritative plan carries no
-        // offset for them, and a library with its own symbol names has no
-        // such call. A library that does not export them keeps the rest.
-        if !t.preresolved && t.symbol_names.is_none() {
+        // The `_ex` calls are OpenSSL's: a library with its own symbol names
+        // has no such call. The agent resolves them on a library it reads
+        // itself; on a neighbour's library the warden's offsets stand, a `0`
+        // meaning the call is not exported. A library without them keeps the
+        // rest.
+        if t.symbol_names.is_none() {
             // Entry and return sit on one symbol: it is resolved once.
             let mut last: Option<(&str, Option<u64>)> = None;
             for (i, (program, symbol, retprobe)) in SSL_EX_UPROBES.iter().enumerate() {
                 let offset = match last {
                     Some((name, offset)) if name == *symbol => offset,
+                    _ if t.preresolved => {
+                        let preset = if *symbol == "SSL_write_ex" {
+                            t.ssl_ex_offsets.0
+                        } else {
+                            t.ssl_ex_offsets.1
+                        };
+                        let offset = (preset != 0).then_some(preset);
+                        last = Some((*symbol, offset));
+                        offset
+                    }
                     _ => {
                         let offset = kfunc_attach::resolve_symbol_offset(path, symbol)
                             .map_err(|e| {
@@ -1090,6 +1109,7 @@ impl DlpUprobeAttacher {
             ino: key.1,
             ssl_write_offset: write.1,
             ssl_read_offset: read.1,
+            ssl_ex_offsets: (0, 0),
             preresolved: true,
             symbol_names: Some((write.0.to_owned(), read.0.to_owned())),
         };
@@ -1619,6 +1639,8 @@ mod tests {
             ino: 77,
             ssl_write_offset: write,
             ssl_read_offset: read,
+            ssl_write_ex_offset: 0,
+            ssl_read_ex_offset: 0,
         })
     }
 
@@ -1640,6 +1662,24 @@ mod tests {
         assert_eq!(reads.len(), 2);
         assert!(reads.iter().all(|p| p.offset == 0x2_2000));
         assert_eq!(reads.iter().filter(|p| p.retprobe).count(), 1);
+    }
+
+    #[test]
+    fn a_warden_target_takes_the_ex_calls_at_the_offsets_the_warden_resolved() {
+        // A neighbour's library is never read by the agent: the `_ex` probes
+        // stand on the warden's offsets, and a call it did not find is skipped.
+        let mut t = warden_target(0x1_1000, 0x2_2000);
+        t.ssl_ex_offsets = (0x3_3000, 0);
+
+        let planned = DlpUprobeAttacher::plan_probes(&t, "/proc/9/root/lib/libssl.so.3").unwrap();
+
+        let ex: Vec<_> = planned.iter().filter(|p| p.index >= SSL_EX_BASE).collect();
+        assert_eq!(ex.len(), 2);
+        assert!(
+            ex.iter()
+                .all(|p| p.symbol == "SSL_write_ex" && p.offset == 0x3_3000)
+        );
+        assert_eq!(ex.iter().filter(|p| p.retprobe).count(), 1);
     }
 
     #[test]
@@ -1667,6 +1707,7 @@ mod tests {
             ino: 88,
             ssl_write_offset: 0x3000,
             ssl_read_offset: 0x4000,
+            ssl_ex_offsets: (0, 0),
             preresolved: true,
             symbol_names: Some((
                 "gnutls_record_send".to_owned(),
@@ -1868,6 +1909,7 @@ mod tests {
             ino: 2,
             ssl_write_offset: 0,
             ssl_read_offset: 0,
+            ssl_ex_offsets: (0, 0),
             preresolved: false,
             symbol_names: None,
         };

@@ -23,7 +23,7 @@ use std::io::{self, Read, Write};
 /// Protocol version negotiated by the [`Command::Hello`] handshake. Bump on any
 /// wire-breaking change so a mismatched agent/warden image pair refuses to talk
 /// rather than misinterpreting each other's frames.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Largest frame payload accepted from a peer. A TPM quote is the largest
 /// legitimate message: the measurement log ([`TPM_MEASUREMENT_LOG_MAX`]), the
@@ -103,6 +103,10 @@ pub struct DlpTarget {
     pub ssl_write_offset: u64,
     /// File offset of `SSL_read` (`0` if not exported by this library).
     pub ssl_read_offset: u64,
+    /// File offset of `SSL_write_ex` (`0` if not exported by this library).
+    pub ssl_write_ex_offset: u64,
+    /// File offset of `SSL_read_ex` (`0` if not exported by this library).
+    pub ssl_read_ex_offset: u64,
 }
 
 /// The executable a process runs, as `/proc/<pid>/exe` names it.
@@ -2952,6 +2956,8 @@ mod tests {
                     ino: 917_962,
                     ssl_write_offset: 0x1111,
                     ssl_read_offset: 0x2222,
+                    ssl_write_ex_offset: 0x3333,
+                    ssl_read_ex_offset: 0x4444,
                 }],
             },
             Response::Extension {
