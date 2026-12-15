@@ -275,8 +275,16 @@ pub fn parse(ctx: &TcContext) -> Result<PktMeta, ()> {
         if ihl < IPV4_HDR_LEN {
             return Err(());
         }
+        // A fragment after the first carries no transport header: it is
+        // given the number the IPv6 walk gives one, so no reader takes its
+        // payload for ports.
+        let frags: *const [u8; 2] = unsafe { ptr_at(ctx, l3 + 6)? };
         meta.flags |= FLAG_IPV4;
-        meta.proto = unsafe { *proto };
+        meta.proto = if crate::frag::ipv4_is_later(unsafe { *frags }) {
+            crate::frag::LATER_FRAGMENT_PROTO
+        } else {
+            unsafe { *proto }
+        };
         l3 + ihl
     } else if walk.ether_type == ETH_P_IPV6 {
         let next_hdr: *const u8 = unsafe { ptr_at(ctx, l3 + 6)? };

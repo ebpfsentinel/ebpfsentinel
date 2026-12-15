@@ -4,7 +4,7 @@
 use aya_ebpf::helpers::generated::bpf_xdp_get_buff_len;
 use aya_ebpf::programs::XdpContext;
 use core::mem;
-use ebpf_common::ipv6::walk_ipv6_ext_headers;
+use ebpf_common::ipv6::{Ipv6Chain, walk_ipv6_chain, walk_ipv6_ext_headers};
 
 use crate::kfuncs::xdp_pull_data;
 
@@ -140,4 +140,102 @@ pub unsafe fn pull_past_first_buffer(ctx_raw: *mut core::ffi::c_void) -> bool {
     // the call rather than reused from above it.
     unsafe { crate::barrier() };
     pulled
+}
+
+/// Walk the IPv6 extension headers and say which fragment the packet is, with
+/// its identification: [`ebpf_common::ipv6::walk_ipv6_chain`] over this
+/// context's packet window. A later fragment stops the walk on its Fragment
+/// header, so nothing past it is read as a transport header.
+#[inline(always)]
+pub fn ipv6_chain(ctx: &XdpContext, start_offset: usize, next_hdr: u8) -> Option<Ipv6Chain> {
+    // SAFETY: `data()..data_end()` is the readable packet window the kernel
+    // handed this program invocation.
+    unsafe { walk_ipv6_chain(ctx.data(), ctx.data_end(), start_offset, next_hdr) }
+}
+
+/// What a walk declared by [`ipv6_walk_fn!`] returns when the extension
+/// headers cannot be walked.
+pub const IPV6_WALK_FAILED: u64 = u64::MAX;
+
+/// The furthest the extension headers can start: past the Ethernet header, a
+/// few VLAN tags and the fixed IPv6 header. A walk verified on its own knows
+/// nothing of its caller and is told again.
+pub const IPV6_WALK_START_LIMIT: u32 = 128;
+
+/// Every transport offset fits under it: the walk refuses a chain ending past
+/// [`ebpf_common::ipv6::IPV6_EXT_MAX_OFFSET`], and an IPv4 header is at most
+/// 60 bytes. Applied as a mask to an offset the verifier no longer bounds; a
+/// mask is one the compiler cannot move away from the value it bounds, as it
+/// may a comparison.
+pub const L4_OFFSET_MASK: usize = 0x3FF;
+
+/// [`ipv6_chain`] from a raw context, packed into one word: the transport
+/// protocol in bits 0 to 7, the fragment kind in 8 to 15, the transport
+/// offset in 16 to 31 and the fragment identification in 32 to 63. The body
+/// of the global function [`ipv6_walk_fn!`] declares.
+#[inline(always)]
+#[must_use]
+pub fn ipv6_chain_packed(ctx: *mut aya_ebpf::bindings::xdp_md, start: u32, next_hdr: u32) -> u64 {
+    if start > IPV6_WALK_START_LIMIT {
+        return IPV6_WALK_FAILED;
+    }
+    let ctx_owned = XdpContext::new(ctx);
+    match ipv6_chain(&ctx_owned, start as usize, next_hdr as u8) {
+        Some(chain) => {
+            u64::from(chain.proto)
+                | (u64::from(chain.frag) << 8)
+                | ((chain.l4_off as u64 & 0xFFFF) << 16)
+                | (u64::from(chain.frag_id) << 32)
+        }
+        None => IPV6_WALK_FAILED,
+    }
+}
+
+/// The chain a word from [`ipv6_chain_packed`] carries, its transport offset
+/// bounded by [`L4_OFFSET_MASK`].
+#[inline(always)]
+#[must_use]
+pub fn ipv6_chain_unpack(walked: u64) -> Option<Ipv6Chain> {
+    if walked == IPV6_WALK_FAILED {
+        return None;
+    }
+    Some(Ipv6Chain {
+        proto: walked as u8,
+        frag: (walked >> 8) as u8,
+        l4_off: (walked >> 16) as usize & L4_OFFSET_MASK,
+        frag_id: (walked >> 32) as u32,
+    })
+}
+
+/// Declare `fn $name(ctx, start, next_hdr) -> u64`, a global function walking
+/// the IPv6 extension headers ([`ipv6_chain_packed`]). The verifier checks a
+/// global function once, on its own, and hands its caller an unknown value:
+/// the rest of the IPv6 path is then walked once, rather than once per chain
+/// of headers the walk could end on, which costs a program several times its
+/// verification budget. Read the answer with [`ipv6_chain_unpack`].
+#[macro_export]
+macro_rules! ipv6_walk_fn {
+    ($name:ident) => {
+        /// Walk the IPv6 extension headers, verified once on its own: see
+        /// `ebpf_helpers::ipv6_walk_fn`.
+        #[unsafe(no_mangle)]
+        #[inline(never)]
+        extern "C" fn $name(
+            ctx: *mut aya_ebpf::bindings::xdp_md,
+            start: u32,
+            next_hdr: u32,
+        ) -> u64 {
+            $crate::xdp::ipv6_chain_packed(ctx, start, next_hdr)
+        }
+    };
+}
+
+/// The IPv4 flags and fragment offset word of the header at `l3`, in host
+/// order: what [`ebpf_common::frag::ipv4_fragment`] classifies.
+#[allow(clippy::result_unit_err)]
+#[inline(always)]
+pub fn ipv4_flags_offset(ctx: &XdpContext, l3: usize) -> Result<u16, ()> {
+    // SAFETY: bounds-checked against the packet window.
+    let word: *const [u8; 2] = unsafe { ptr_at(ctx, l3 + 6)? };
+    Ok(u16::from_be_bytes(unsafe { *word }))
 }

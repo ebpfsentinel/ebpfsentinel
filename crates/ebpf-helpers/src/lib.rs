@@ -16,6 +16,8 @@
 //!   live traffic is and writes nothing.
 //! - [`ringbuf`] -- Backpressure constants and `ringbuf_has_backpressure!`
 //!   macro.
+//! - [`frag`] -- Which fragment a packet is, and the ports of a first
+//!   fragment for the fragments after it.
 //! - [`gate`] -- At most one event a second per flow and verdict.
 
 #![no_std]
@@ -24,6 +26,7 @@
 pub mod asm;
 pub mod checksum;
 pub mod event;
+pub mod frag;
 pub mod gate;
 pub mod kfuncs;
 pub mod metrics;

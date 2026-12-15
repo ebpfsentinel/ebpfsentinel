@@ -3,7 +3,7 @@
 
 use aya_ebpf::programs::TcContext;
 use core::mem;
-use ebpf_common::ipv6::walk_ipv6_ext_headers;
+use ebpf_common::ipv6::{Ipv6Chain, walk_ipv6_chain, walk_ipv6_ext_headers};
 
 /// Bounds-checked read-only pointer access for TC programs.
 ///
@@ -47,4 +47,25 @@ pub fn skip_ipv6_ext_headers(
     // SAFETY: `data()..data_end()` is the readable packet window the kernel
     // handed this program invocation.
     unsafe { walk_ipv6_ext_headers(ctx.data(), ctx.data_end(), start_offset, next_hdr) }
+}
+
+/// Walk the IPv6 extension headers and say which fragment the packet is, with
+/// its identification: [`ebpf_common::ipv6::walk_ipv6_chain`] over this
+/// context's packet window. A later fragment stops the walk on its Fragment
+/// header, so nothing past it is read as a transport header.
+#[inline(always)]
+pub fn ipv6_chain(ctx: &TcContext, start_offset: usize, next_hdr: u8) -> Option<Ipv6Chain> {
+    // SAFETY: `data()..data_end()` is the readable packet window the kernel
+    // handed this program invocation.
+    unsafe { walk_ipv6_chain(ctx.data(), ctx.data_end(), start_offset, next_hdr) }
+}
+
+/// The IPv4 flags and fragment offset word of the header at `l3`, in host
+/// order: what [`ebpf_common::frag::ipv4_fragment`] classifies.
+#[allow(clippy::result_unit_err)]
+#[inline(always)]
+pub fn ipv4_flags_offset(ctx: &TcContext, l3: usize) -> Result<u16, ()> {
+    // SAFETY: bounds-checked against the packet window.
+    let word: *const [u8; 2] = unsafe { ptr_at(ctx, l3 + 6)? };
+    Ok(u16::from_be_bytes(unsafe { *word }))
 }
