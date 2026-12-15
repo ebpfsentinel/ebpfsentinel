@@ -19,7 +19,7 @@ use aya_ebpf::{
     macros::{btf_map, xdp},
     programs::XdpContext,
 };
-use ebpf_common::event::FLAG_IPV6;
+use ebpf_common::event::{FLAG_FRAGMENT, FLAG_IPV6};
 use ebpf_common::firewall::{
     ACTION_DROP, FIREWALL_METRIC_COUNT, FIREWALL_METRIC_REJECT_THROTTLED, FIREWALL_METRIC_REJECTED,
     PacketCtx,
@@ -96,6 +96,19 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
     let protocol = unsafe { (*pkt).protocol };
     let flags = unsafe { (*pkt).flags };
     let is_ipv6 = (flags & FLAG_IPV6) != 0;
+
+    // A fragment after the first carries no transport header to answer
+    // from, and no error is sent about one (RFC 1122 3.2.2): it is dropped.
+    if flags & FLAG_FRAGMENT != 0 {
+        trace::xdp_record(
+            ctx,
+            stage::FIREWALL,
+            ACTION_DROP,
+            reason::MALFORMED,
+            NO_RULE,
+        );
+        return Ok(xdp_action::XDP_DROP);
+    }
 
     // Rate-limit forged replies per source to bound reflection abuse. The
     // parent firewall already populated `src_addr` ([v4, 0, 0, 0] for IPv4,
