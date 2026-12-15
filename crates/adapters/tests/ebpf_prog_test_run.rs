@@ -687,10 +687,10 @@ fn scrub_normalises_the_tos_byte_to_the_configured_value() {
     );
 }
 
-/// Reserved bits and NS are cleared on every segment; CWR and ECE are cleared
-/// on a non-SYN segment and kept on a SYN, where they negotiate ECN.
+/// Reserved bits and NS are cleared on every segment; CWR and ECE stay on
+/// every segment, the SYN that negotiates ECN and the segments that echo it.
 #[test]
-fn scrub_clears_reserved_tcp_bits_and_keeps_ecn_negotiation_on_syn() {
+fn scrub_clears_reserved_tcp_bits_and_keeps_the_ecn_flags_on_every_segment() {
     let flags = ebpf_common::scrub::ScrubFlags {
         scrub_tcp_flags: 1,
         ..scrub_on()
@@ -705,7 +705,7 @@ fn scrub_clears_reserved_tcp_bits_and_keeps_ecn_negotiation_on_syn() {
         out[46], 0x50,
         "reserved bits and NS cleared, data offset kept"
     );
-    assert_eq!(out[47], 0x10, "CWR and ECE cleared on a non-SYN segment");
+    assert_eq!(out[47], 0xd0, "CWR and ECE kept on a non-SYN segment");
     assert!(ipv4_tcp_verifies(&out, 14), "TCP checksum after flag scrub");
 
     // SYN with CWR and ECE set: ECN negotiation survives.
@@ -718,6 +718,17 @@ fn scrub_clears_reserved_tcp_bits_and_keeps_ecn_negotiation_on_syn() {
     assert!(
         ipv4_tcp_verifies(&out, 14),
         "TCP checksum after SYN flag scrub"
+    );
+
+    // An ACK echoing a congestion mark with nothing reserved set is left
+    // exactly as it came.
+    let echo = tcp_v4_with(0, 0, 0x50, &[]);
+    let Some((_, out)) = scrub_run(flags, &echo) else {
+        return;
+    };
+    assert_eq!(
+        out, echo,
+        "an ECE echo with clean reserved bits is untouched"
     );
 }
 

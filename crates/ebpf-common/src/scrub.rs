@@ -21,9 +21,9 @@ pub struct ScrubFlags {
     pub max_mss: u16,
     /// Minimum IPv6 Hop Limit to enforce. 0 means no enforcement.
     pub min_hop_limit: u8,
-    /// Clear TCP reserved bits (NS/CWR/ECE) to prevent OS fingerprinting
-    /// and covert channels. CWR/ECE only cleared on non-SYN packets to
-    /// preserve ECN negotiation. (0 = no, 1 = yes).
+    /// Clear the TCP reserved bits and NS to prevent OS fingerprinting and
+    /// covert channels. CWR and ECE are ECN signals and stay on every
+    /// segment; `strip_ecn` is the switch for no ECN. (0 = no, 1 = yes).
     pub scrub_tcp_flags: u8,
     /// Clear ECN bits (2 LSBs) in IPv4 TOS / IPv6 Traffic Class (0 = no, 1 = yes).
     pub strip_ecn: u8,
@@ -84,7 +84,7 @@ pub const SCRUB_METRIC_ERRORS: u32 = 5;
 pub const SCRUB_METRIC_HOP_FIXED: u32 = 6;
 /// Metric index: total packets seen (unconditional, first instruction).
 pub const SCRUB_METRIC_TOTAL_SEEN: u32 = 7;
-/// TCP reserved/CWR/ECE flags scrubbed.
+/// TCP reserved bits and NS scrubbed.
 pub const SCRUB_METRIC_TCP_FLAGS_SCRUBBED: u32 = 8;
 /// ECN bits stripped from IP header.
 pub const SCRUB_METRIC_ECN_STRIPPED: u32 = 9;

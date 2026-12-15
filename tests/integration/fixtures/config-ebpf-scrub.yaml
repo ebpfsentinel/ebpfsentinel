@@ -27,6 +27,8 @@ firewall:
     max_mss: 1460
     random_ip_id: true
     strip_tcp_timestamps: true
+    # Reserved bits and NS only: the ECN flags CWR and ECE pass untouched.
+    scrub_tcp_flags: true
     min_hop_limit: 64
 
 ids:

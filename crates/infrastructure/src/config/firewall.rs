@@ -394,8 +394,8 @@ pub struct ScrubConfig {
     /// Minimum IPv6 Hop Limit to enforce. 0 or `None` means no enforcement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_hop_limit: Option<u8>,
-    /// Clear TCP reserved bits (NS/CWR/ECE) to prevent OS fingerprinting.
-    /// CWR/ECE only cleared on non-SYN packets to preserve ECN negotiation.
+    /// Clear the TCP reserved bits and NS to prevent OS fingerprinting.
+    /// CWR and ECE are ECN signals and stay on every segment.
     #[serde(default)]
     pub scrub_tcp_flags: bool,
     /// Clear ECN bits (2 LSBs) in IPv4 TOS / IPv6 Traffic Class.

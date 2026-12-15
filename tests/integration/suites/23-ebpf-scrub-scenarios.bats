@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 # 23-ebpf-scrub-scenarios.bats - Packet normalization (tc-scrub) eBPF tests
-# Requires: root, kernel >= 6.18, bpftool, ping, ncat
+# Requires: root, kernel >= 6.18, bpftool, ping, ncat, hping3
 #
 # Tests tc-scrub program with:
 #   - Program attachment and health checks
@@ -10,6 +10,7 @@
 #   - Fragmented packet handling
 #   - TCP timestamp strip and IPv6 hop-limit floor counted on real traffic
 #   - TCP timestamp strip kept to the handshake on a real transfer
+#   - CWR/ECE left on segments past the handshake
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -226,6 +227,41 @@ teardown_file() {
     after="$(ebpf_counter SCRUB_METRICS tcp_ts_stripped)"
     [ "$((after - before))" -le 2 ] || {
         echo "tcp_ts_stripped moved by $((after - before)) for one handshake: data segments were stripped" >&2
+        return 1
+    }
+}
+
+# CWR and ECE are the ECN signals of RFC 3168, set on segments well past
+# the SYN by a sender that negotiated ECN. With scrub_tcp_flags on, a segment
+# carrying them and nothing reserved is not rewritten: total_seen proves the
+# segments went through the program, tcp_flags_scrubbed that none was touched.
+@test "Scrub leaves CWR and ECE on a segment past the handshake" {
+    require_root
+    require_tool hping3
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] \
+        && env_skip "local lane: the namespace end is the one that sends the crafted segments"
+
+    wait_for_ebpf_counters SCRUB_METRICS
+    local seen_before scrubbed_before seen_after scrubbed_after
+    seen_before="$(ebpf_counter SCRUB_METRICS total_seen)"
+    seen_before="${seen_before:-0}"
+    scrubbed_before="$(ebpf_counter SCRUB_METRICS tcp_flags_scrubbed)"
+    scrubbed_before="${scrubbed_before:-0}"
+
+    # ACK with ECE (-X) and CWR (-Y), TTL above the fixture's floor so the
+    # TTL rewrite stays out of the way.
+    ip netns exec "$EBPF_TEST_NS" \
+        hping3 -A -X -Y -t 128 -p 9925 -c 5 -i u100000 "$EBPF_HOST_IP" >/dev/null 2>&1 || true
+
+    seen_after="$(ebpf_counter_above SCRUB_METRICS total_seen "$((seen_before + 4))")"
+    [ "$seen_after" -ge "$((seen_before + 5))" ] || {
+        echo "total_seen moved from ${seen_before} to ${seen_after}: the segments never reached tc-scrub" >&2
+        return 1
+    }
+    scrubbed_after="$(ebpf_counter SCRUB_METRICS tcp_flags_scrubbed)"
+    scrubbed_after="${scrubbed_after:-0}"
+    [ "$scrubbed_after" -eq "$scrubbed_before" ] || {
+        echo "tcp_flags_scrubbed moved from ${scrubbed_before} to ${scrubbed_after}: CWR/ECE were cleared" >&2
         return 1
     }
 }

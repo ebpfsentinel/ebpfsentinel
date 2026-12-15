@@ -593,34 +593,27 @@ fn scrub_tcp_options(ctx: &mut TcContext, cfg: &ScrubFlags, l4_offset: usize) ->
 
 // ── New scrubbing functions ─────────────────────────────────────────
 
-/// Clear TCP reserved bits (NS) and, on non-SYN packets, CWR/ECE flags.
+/// Clear the TCP reserved bits and NS, on every segment.
 ///
-/// Byte at `l4_offset + 12`: upper 4 bits = data offset, bit 0 = NS.
-/// Byte at `l4_offset + 13`: CWR (0x80), ECE (0x40), then URG/ACK/PSH/RST/SYN/FIN.
-///
-/// We preserve ECN negotiation by only clearing CWR/ECE on non-SYN packets.
+/// Byte at `l4_offset + 12`: upper 4 bits = data offset, lower 4 bits = three
+/// reserved bits and NS. CWR and ECE in byte 13 are left alone on every
+/// segment: they are the ECN signals of RFC 3168, not reserved bits. Keeping
+/// them on the SYN and clearing them afterwards let a connection negotiate ECN
+/// and then lose every echo of a congestion mark, the shaper's included, so
+/// the sender never slowed down. A host that wants no ECN at all strips the
+/// codepoint from the IP header with `strip_ecn`.
 #[inline(always)]
 fn scrub_tcp_reserved_flags(ctx: &mut TcContext, l4_offset: usize) -> Result<(), ()> {
     let tcp_csum_offset = (l4_offset + 16) as u32;
 
-    // Read the doff/reserved/NS byte (offset 12) and flags byte (offset 13)
+    // Read the doff/reserved/NS byte (offset 12) and the flags byte (offset
+    // 13): the checksum is updated over the 16-bit word they form.
     let byte12: u8 = ctx.load(l4_offset + 12).map_err(|_| ())?;
     let byte13: u8 = ctx.load(l4_offset + 13).map_err(|_| ())?;
 
-    // Clear reserved bits and NS (bit 0) in byte 12.
-    // Upper 4 bits are data offset (must keep), lower 4 bits are reserved+NS.
-    // Bits 3-1 are reserved (should be 0), bit 0 is NS.
-    let new_byte12 = byte12 & 0xF0; // keep only data offset nibble
-
-    // For non-SYN packets, also clear CWR (0x80) and ECE (0x40) in byte 13.
-    let is_syn = byte13 & TCP_SYN != 0;
-    let new_byte13 = if is_syn {
-        byte13 // preserve CWR/ECE on SYN for ECN negotiation
-    } else {
-        byte13 & !0xC0 // clear CWR (0x80) and ECE (0x40)
-    };
-
-    if new_byte12 == byte12 && new_byte13 == byte13 {
+    // Keep the data offset nibble, clear the reserved bits and NS.
+    let new_byte12 = byte12 & 0xF0;
+    if new_byte12 == byte12 {
         return Ok(()); // nothing to change
     }
 
@@ -628,14 +621,9 @@ fn scrub_tcp_reserved_flags(ctx: &mut TcContext, l4_offset: usize) -> Result<(),
     // the way the helper reads the checksum: the packet's bytes loaded as a
     // native integer, never assembled into host order.
     let old_val = u16::from_ne_bytes([byte12, byte13]);
-    let new_val = u16::from_ne_bytes([new_byte12, new_byte13]);
+    let new_val = u16::from_ne_bytes([new_byte12, byte13]);
 
-    if new_byte12 != byte12 {
-        ctx.store(l4_offset + 12, &new_byte12, 0).map_err(|_| ())?;
-    }
-    if new_byte13 != byte13 {
-        ctx.store(l4_offset + 13, &new_byte13, 0).map_err(|_| ())?;
-    }
+    ctx.store(l4_offset + 12, &new_byte12, 0).map_err(|_| ())?;
 
     // Update TCP checksum
     unsafe {
