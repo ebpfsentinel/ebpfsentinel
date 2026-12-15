@@ -14,11 +14,31 @@ use crate::net::{PROTO_ICMPV6, PROTO_TCP};
 /// at most `N` which fits in 16 bits for any practical header size. Three
 /// fold iterations handle any overflow chain.
 #[inline(always)]
-fn fold32(mut sum: u32) -> u16 {
+#[must_use]
+pub const fn fold32(mut sum: u32) -> u16 {
     sum = (sum & 0xFFFF) + (sum >> 16);
     sum = (sum & 0xFFFF) + (sum >> 16);
     sum = (sum & 0xFFFF) + (sum >> 16);
     !(sum as u16)
+}
+
+/// One 16-bit word of a one's-complement sum replaced (RFC 1624, eqn. 3):
+/// the old word is added in complement, never subtracted. Subtracting in
+/// two's complement is off by one whenever it borrows, which is how one
+/// rewritten packet in a few hundred reached its peer with a checksum it
+/// dropped. Fold the result with [`fold32`].
+#[inline(always)]
+#[must_use]
+pub const fn replace16(sum: u32, old: u16, new: u16) -> u32 {
+    sum + (!old) as u32 + new as u32
+}
+
+/// Both halves of a 32-bit value replaced, as [`replace16`].
+#[inline(always)]
+#[must_use]
+pub const fn replace32(sum: u32, old: u32, new: u32) -> u32 {
+    let sum = replace16(sum, (old & 0xFFFF) as u16, (new & 0xFFFF) as u16);
+    replace16(sum, (old >> 16) as u16, (new >> 16) as u16)
 }
 
 /// Sum `count` bytes (must be even) from `ptr` as big-endian u16 words.
@@ -163,4 +183,42 @@ pub unsafe fn compute_icmpv6_csum(
         sum += sum_bytes(icmpv6_data, 56);
     }
     fold32(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fold32, replace16, replace32};
+
+    /// The checksum of `words`, computed from scratch.
+    fn full(words: &[u16]) -> u16 {
+        fold32(words.iter().map(|&w| u32::from(w)).sum())
+    }
+
+    #[test]
+    fn replacing_a_word_gives_the_checksum_computed_from_scratch() {
+        let before = [0x4500, 0x0054, 0x1c46, 0x4000, 0x4001, 0x0a00, 0x0001];
+        let mut after = before;
+        after[5] = 0xc0a8;
+        let sum = u32::from(!full(&before));
+        assert_eq!(fold32(replace16(sum, before[5], after[5])), full(&after));
+    }
+
+    #[test]
+    fn a_replacement_that_borrows_is_not_off_by_one() {
+        let before = [0x0001, 0xffff, 0x0000];
+        let after = [0x0001, 0xffff, 0x0002];
+        let sum = u32::from(!full(&before));
+        assert_eq!(fold32(replace16(sum, before[2], after[2])), full(&after));
+    }
+
+    #[test]
+    fn replacing_an_address_replaces_both_halves() {
+        let before = [0x0a00, 0x0001, 0x1234];
+        let after = [0xc0a8, 0x0102, 0x1234];
+        let sum = u32::from(!full(&before));
+        assert_eq!(
+            fold32(replace32(sum, 0x0a00_0001, 0xc0a8_0102)),
+            full(&after)
+        );
+    }
 }

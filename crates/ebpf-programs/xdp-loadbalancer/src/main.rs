@@ -29,6 +29,7 @@ use ebpf_common::{
         MaglevLookup, lb_fnv1a_u32, lb_service_index,
     },
 };
+use ebpf_helpers::checksum::{fold32, replace16, replace32};
 use ebpf_helpers::frag::{self, FRAG_FIRST, FRAG_LATER, FragPorts};
 use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due};
 use ebpf_helpers::kfuncs::{xdp_rx_hash, xdp_rx_timestamp};
@@ -1085,8 +1086,8 @@ fn lower_ttl(ipv4hdr: *mut Ipv4Hdr) -> bool {
     unsafe {
         (*ipv4hdr).ttl = ttl - 1;
         let field = u16::from_be_bytes((*ipv4hdr).check);
-        let sum = csum_replace16(u32::from(!field), old_word, new_word);
-        (*ipv4hdr).check = csum_fold(sum).to_be_bytes();
+        let sum = replace16(u32::from(!field), old_word, new_word);
+        (*ipv4hdr).check = fold32(sum).to_be_bytes();
     }
     true
 }
@@ -1456,32 +1457,6 @@ fn fnv1a(val: u32) -> u32 {
 
 // ── Checksum Helpers ────────────────────────────────────────────────
 
-/// One 16-bit word of a one's-complement sum replaced (RFC 1624, eqn. 3):
-/// the old word is added in complement, never subtracted. Subtracting in
-/// two's complement is off by one whenever it borrows, which is how one
-/// rewritten packet in a few hundred reached the backend with a checksum it
-/// dropped.
-#[inline(always)]
-fn csum_replace16(sum: u32, old: u16, new: u16) -> u32 {
-    sum + u32::from(!old) + u32::from(new)
-}
-
-/// Both halves of a 32-bit value replaced.
-#[inline(always)]
-fn csum_replace32(sum: u32, old: u32, new: u32) -> u32 {
-    let sum = csum_replace16(sum, (old & 0xFFFF) as u16, (new & 0xFFFF) as u16);
-    csum_replace16(sum, (old >> 16) as u16, (new >> 16) as u16)
-}
-
-/// Fold an accumulator back to the 16-bit field value.
-#[inline(always)]
-fn csum_fold(mut sum: u32) -> u16 {
-    sum = (sum & 0xFFFF) + (sum >> 16);
-    sum = (sum & 0xFFFF) + (sum >> 16);
-    sum = (sum & 0xFFFF) + (sum >> 16);
-    !(sum as u16)
-}
-
 /// Offset of the TCP or UDP checksum field.
 #[inline(always)]
 fn l4_csum_offset(l4_offset: usize, protocol: u8) -> usize {
@@ -1503,7 +1478,7 @@ fn edit_l4_checksum(ctx: &XdpContext, l4_offset: usize, protocol: u8, edit: impl
             if protocol != PROTO_TCP && field == 0 {
                 return;
             }
-            let mut out = csum_fold(edit(u32::from(!field)));
+            let mut out = fold32(edit(u32::from(!field)));
             if protocol != PROTO_TCP && out == 0 {
                 out = 0xFFFF;
             }
@@ -1517,8 +1492,8 @@ fn edit_l4_checksum(ctx: &XdpContext, l4_offset: usize, protocol: u8, edit: impl
 fn update_ip_checksum(ipv4hdr: *mut Ipv4Hdr, old_val: u32, new_val: u32) {
     unsafe {
         let field = u16::from_be_bytes((*ipv4hdr).check);
-        let sum = csum_replace32(u32::from(!field), old_val, new_val);
-        (*ipv4hdr).check = csum_fold(sum).to_be_bytes();
+        let sum = replace32(u32::from(!field), old_val, new_val);
+        (*ipv4hdr).check = fold32(sum).to_be_bytes();
     }
 }
 
@@ -1534,8 +1509,8 @@ fn update_l4_checksum_v4(
     new_port: u16,
 ) {
     edit_l4_checksum(ctx, l4_offset, protocol, |sum| {
-        let sum = csum_replace32(sum, old_ip, new_ip);
-        csum_replace16(sum, u16::from_be(old_port), u16::from_be(new_port))
+        let sum = replace32(sum, old_ip, new_ip);
+        replace16(sum, u16::from_be(old_port), u16::from_be(new_port))
     });
 }
 
@@ -1549,7 +1524,7 @@ fn update_l4_checksum_port_only(
     new_port: u16,
 ) {
     edit_l4_checksum(ctx, l4_offset, protocol, |sum| {
-        csum_replace16(sum, u16::from_be(old_port), u16::from_be(new_port))
+        replace16(sum, u16::from_be(old_port), u16::from_be(new_port))
     });
 }
 
@@ -1574,10 +1549,10 @@ fn update_l4_checksum_v6_dnat(
         while i < 16 {
             let old_word = u16::from_be_bytes([old_addr[i], old_addr[i + 1]]);
             let new_word = u16::from_be_bytes([new_addr[i], new_addr[i + 1]]);
-            sum = csum_replace16(sum, old_word, new_word);
+            sum = replace16(sum, old_word, new_word);
             i += 2;
         }
-        csum_replace16(sum, u16::from_be(old_port), u16::from_be(new_port))
+        replace16(sum, u16::from_be(old_port), u16::from_be(new_port))
     });
 }
 
