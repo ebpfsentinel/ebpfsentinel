@@ -76,6 +76,9 @@ pub fn derive(config: &AgentConfig) -> WardenPolicy {
         } else {
             Vec::new()
         },
+        // Always-on kernel SYN cookies change every handshake on the host, so
+        // only the configuration that answers floods with them asks for it.
+        syn_cookies: config.ddos.enabled && config.ddos.syn_protection.enabled,
         policy_routing: policy_routing(config),
     }
 }
@@ -443,6 +446,19 @@ mod tests {
         assert!(not_asked.fq_interfaces.is_empty());
         let off = derive(&config("qos:\n  enabled: false\n  install_fq: true\n"));
         assert!(off.fq_interfaces.is_empty());
+    }
+
+    #[test]
+    fn kernel_syn_cookies_are_asked_for_only_by_the_syn_protection() {
+        assert!(!derive(&config("")).syn_cookies);
+        let on = derive(&config(
+            "ratelimit:\n  enabled: true\nddos:\n  enabled: true\n  syn_protection:\n    enabled: true\n",
+        ));
+        assert!(on.syn_cookies);
+        let guard_off = derive(&config(
+            "ddos:\n  enabled: false\n  syn_protection:\n    enabled: true\n",
+        ));
+        assert!(!guard_off.syn_cookies);
     }
 
     #[test]

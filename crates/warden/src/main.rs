@@ -183,9 +183,12 @@ fn serve(
     max_connections: usize,
     tpm_log_dir: &Path,
 ) -> ExitCode {
-    // Privileged setup the agent cannot perform once rootless (the XDP syncookie
-    // offload needs always-on kernel syncookies).
-    enable_tcp_syncookies();
+    // Privileged setup the agent cannot perform once rootless: the XDP
+    // SYN-cookie answer needs always-on kernel SYN cookies, set only when the
+    // configuration turns it on.
+    if policy.syn_cookies {
+        enable_tcp_syncookies();
+    }
 
     // Open the module-BTF and pcap fds once (privileged: BTF enumeration needs
     // CAP_SYS_ADMIN, the AF_PACKET pool needs CAP_NET_RAW). They are handed to the

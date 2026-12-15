@@ -122,6 +122,12 @@ pub struct WardenPolicy {
     /// The interfaces the `QoS` shaper may put `fq` at the root of; none
     /// turns shaping's qdisc install off.
     pub fq_interfaces: Vec<String>,
+    /// Whether the kernel always validates SYN cookies
+    /// (`net.ipv4.tcp_syncookies=2`), set once at start: the XDP SYN-cookie
+    /// answer needs it for the kernel to accept the cookies it forged. Off
+    /// leaves the host's value alone, since mode 2 sends every handshake on
+    /// the host through a cookie and turns TCP Fast Open off.
+    pub syn_cookies: bool,
     /// Every rule and gateway route the routing policies the configuration
     /// names can compile into; an agent writes a subset of them as gateways
     /// fail and recover. No rule turns policy routing off.
@@ -514,6 +520,7 @@ mod tests {
                 device: "/dev/tpmrm0".into(),
             }),
             fq_interfaces: vec!["eth0".into()],
+            syn_cookies: true,
             policy_routing: PolicyRouting {
                 rules: vec![policy_rule(20_010)],
                 routes: vec![policy_route()],

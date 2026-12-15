@@ -61,7 +61,8 @@ TimeoutStopSec=20s
 # its writes.
 # ProtectSystem=full rather than strict: a canary the file watch plants may
 # sit in any data directory the configuration names. Tunables stay writable:
-# the warden turns on TCP syncookies at start.
+# the warden turns on always-on TCP syncookies at start when the configuration
+# enables SYN protection.
 NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=read-only
