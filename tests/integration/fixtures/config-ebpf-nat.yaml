@@ -3,6 +3,8 @@
 # UDP and a TCP redirect rule driven end to end: a flow to the host on the
 # match port must reach the host on the translated port, destination address
 # unchanged, and the reply must come back from the port the client sent to.
+# Eight destination rules, so the program's per-flow rule record is in use,
+# and a reload must make it walk the rules again.
 #
 # Network topology:
 #   Host: 10.200.0.1 (veth-ebpf0)
@@ -54,6 +56,40 @@ nat:
       match_src: "10.200.0.8/29"
       match_protocol: udp
   dnat_rules:
+    # Five rules no test flow matches put the set past the length from which
+    # tc-nat-ingress records the rule a set of match values met, so every
+    # flow below goes through that record. The reload test turns the first
+    # one onto the UDP redirect's match port, ahead of the rule recorded.
+    - id: nat-filler-0
+      type: redirect
+      translated_port: 18120
+      match_dst: "10.200.0.1/32"
+      match_dst_port: 18110
+      match_protocol: udp
+    - id: nat-filler-1
+      type: redirect
+      translated_port: 18121
+      match_dst: "10.200.0.1/32"
+      match_dst_port: 18111
+      match_protocol: udp
+    - id: nat-filler-2
+      type: redirect
+      translated_port: 18122
+      match_dst: "10.200.0.1/32"
+      match_dst_port: 18112
+      match_protocol: udp
+    - id: nat-filler-3
+      type: redirect
+      translated_port: 18123
+      match_dst: "10.200.0.1/32"
+      match_dst_port: 18113
+      match_protocol: udp
+    - id: nat-filler-4
+      type: redirect
+      translated_port: 18124
+      match_dst: "10.200.0.1/32"
+      match_dst_port: 18114
+      match_protocol: udp
     - id: nat-redirect-udp
       type: redirect
       translated_port: 18094

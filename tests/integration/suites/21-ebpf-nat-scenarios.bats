@@ -692,3 +692,84 @@ for name, addr in (("a", a), ("b", b)):
     exhausted_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_PORT_EXHAUSTED_LABELS")" || true
     [ "${exhausted_after:-0}" = "${exhausted_before:-0}" ]
 }
+
+# ── Rule record across a reload ──────────────────────────────────
+#
+# With eight destination rules the program records, per set of match values,
+# the rule the first packet met, and the next flow with the same values takes
+# that rule after checking it still matches. A reload that puts an earlier
+# rule on the same values leaves the recorded one matching: only the rule
+# set's generation, which the reload moves on, sends the next flow through
+# the walk that finds the earlier rule.
+
+# _nat_reloads_done - how many NAT reloads the agent has logged.
+_nat_reloads_done() {
+    grep -c "NAT configuration reloaded" "$AGENT_LOG_FILE" 2>/dev/null || true
+}
+
+# _nat_reload - send the agent a reload and wait for its NAT line.
+_nat_reload() {
+    local before i
+    before="$(_nat_reloads_done)"
+    if type signal_agent &>/dev/null; then
+        signal_agent HUP
+    else
+        kill -HUP "$(cat "$AGENT_PID_FILE")"
+    fi
+    for i in $(seq 1 30); do
+        [ "$(_nat_reloads_done)" -gt "${before:-0}" ] && return 0
+        sleep 1
+    done
+    echo "the agent never reloaded NAT. Log tail:" >&2
+    tail -20 "$AGENT_LOG_FILE" >&2
+    return 1
+}
+
+# _nat_udp_send <marker> - one datagram from a fresh socket in the namespace
+# to the UDP redirect's match port.
+_nat_udp_send() {
+    ip netns exec "$EBPF_TEST_NS" python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(3):
+    s.sendto(sys.argv[1].encode(), (sys.argv[2], 18093))
+' "$1" "$EBPF_HOST_IP"
+}
+
+@test "a reload that puts an earlier rule on recorded match values sends the next flow to that rule" {
+    require_root
+    _require_local_client
+    require_tool python3
+
+    # The first flow records the UDP redirect for these match values.
+    local out="${DATA_DIR}/record-before.out"
+    _nat_echo_listener udp 18094 "$out"
+    sleep 1
+    _nat_udp_send "record-before-$$"
+    wait "$NAT_LISTENER_PID" || true
+    [ "$(cat "$out" 2>/dev/null)" = "record-before-$$" ]
+
+    # The first filler rule now matches the same values and sends elsewhere.
+    sed -i "s/^      translated_port: 18120$/      translated_port: 18100/; s/^      match_dst_port: 18110$/      match_dst_port: 18093/" "$PREPARED_CONFIG"
+    grep -q "^      match_dst_port: 18093$" "$PREPARED_CONFIG"
+    _nat_reload
+
+    out="${DATA_DIR}/record-after.out"
+    _nat_echo_listener udp 18100 "$out"
+    sleep 1
+    _nat_udp_send "record-after-$$"
+    wait "$NAT_LISTENER_PID" || true
+    local got
+    got="$(cat "$out" 2>/dev/null)" || true
+
+    # Put the fixture back for any test run after this one.
+    sed -i "s/^      translated_port: 18100$/      translated_port: 18120/" "$PREPARED_CONFIG"
+    sed -i "0,/^      match_dst_port: 18093$/s//      match_dst_port: 18110/" "$PREPARED_CONFIG"
+    _nat_reload
+
+    if [ "$got" != "record-after-$$" ]; then
+        echo "the flow after the reload did not follow the earlier rule" >&2
+        dump_ebpf_counters NAT_METRICS >&2
+        return 1
+    fi
+}

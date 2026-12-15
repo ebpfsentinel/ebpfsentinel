@@ -12,12 +12,13 @@ use aya_ebpf::{
 use ebpf_common::{
     nat::{
         MAX_NAT_REVERSE_ENTRIES, MAX_NAT_RULES, MAX_NAT_RULES_V6, MAX_NPTV6_RULES,
-        NAT_MATCH_DST_IP, NAT_MATCH_DST_PORT, NAT_MATCH_PROTO, NAT_MATCH_SRC_IP, NAT_METRIC_COUNT,
-        NAT_METRIC_ERRORS, NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED,
-        NAT_METRIC_NPTV6_TRANSLATED, NAT_METRIC_PORT_EXHAUSTED, NAT_METRIC_REVERSE_APPLIED,
-        NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_SNAT_APPLIED,
-        NAT_METRIC_TOTAL_SEEN, NAT_METRIC_XFRM_FAILED, NAT_METRIC_XFRM_STEERED,
-        NAT_TYPE_MASQUERADE, NatReverseKeyV4, NatReverseKeyV6, NatReverseValueV4,
+        NAT_DECISION_ENTRIES, NAT_DECISION_MIN_RULES, NAT_DECISION_NONE, NAT_MATCH_DST_IP,
+        NAT_MATCH_DST_PORT, NAT_MATCH_PROTO, NAT_MATCH_SRC_IP, NAT_METRIC_COUNT, NAT_METRIC_ERRORS,
+        NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED, NAT_METRIC_NPTV6_TRANSLATED,
+        NAT_METRIC_PORT_EXHAUSTED, NAT_METRIC_REVERSE_APPLIED, NAT_METRIC_REVERSE_UNTRACKED,
+        NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_SNAT_APPLIED, NAT_METRIC_TOTAL_SEEN,
+        NAT_METRIC_XFRM_FAILED, NAT_METRIC_XFRM_STEERED, NAT_TYPE_MASQUERADE, NatDecision,
+        NatDecisionKeyV4, NatDecisionKeyV6, NatReverseKeyV4, NatReverseKeyV6, NatReverseValueV4,
         NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry, SNAT_PORT_PROBES,
         snat_candidate_port, snat_port_spread,
     },
@@ -148,6 +149,35 @@ static NAT_SNAT_REVERSE_V6: LruHashMap<
     NatReverseValueV6,
     { MAX_NAT_REVERSE_ENTRIES as usize },
 > = LruHashMap::new();
+
+/// The first SNAT rule each set of match values met, so a flow walks the
+/// rules once per rule set rather than once per packet. Read only when the
+/// rule set is large enough for the lookup to cost less than the walk.
+#[btf_map]
+static NAT_SNAT_DECISIONS: LruHashMap<
+    NatDecisionKeyV4,
+    NatDecision,
+    { NAT_DECISION_ENTRIES as usize },
+> = LruHashMap::new();
+
+/// IPv6 variant of [`NAT_SNAT_DECISIONS`].
+#[btf_map]
+static NAT_SNAT_DECISIONS_V6: LruHashMap<
+    NatDecisionKeyV6,
+    NatDecision,
+    { NAT_DECISION_ENTRIES as usize },
+> = LruHashMap::new();
+
+/// The IPv6 decision key, built here rather than on a stack the port probe
+/// already fills.
+#[btf_map]
+static NAT_SNAT_DECISION_KEY_V6: PerCpuArray<NatDecisionKeyV6, 1> = PerCpuArray::new();
+
+/// Generation of the SNAT rule set, moved on by userspace before and after
+/// it rewrites either table: a decision recorded under another one is taken
+/// again.
+#[btf_map]
+static NAT_SNAT_GENERATION: Array<u32, 1> = Array::new();
 
 /// NPTv6 prefix translation rules (RFC 6296).
 #[btf_map]
@@ -387,6 +417,8 @@ struct SnatScanCtx {
     fou_dport: u16,
     /// FOU/GUE type from the matched rule.
     fou_type: u8,
+    /// Result: index of the matched rule.
+    index: u32,
 }
 
 /// Opaque context passed through `bpf_loop` to the IPv6 SNAT rule-scan callback.
@@ -413,6 +445,8 @@ struct SnatScanCtxV6 {
     iface_groups: u32,
     /// Resolved tenant ID for the current packet.
     tenant_id: u32,
+    /// Result: index of the matched rule.
+    index: u32,
 }
 
 // ── bpf_loop callbacks ─────────────────────────────────────────────
@@ -454,6 +488,7 @@ unsafe extern "C" fn scan_snat_rule_v4(index: u32, ctx: *mut c_void) -> i64 {
                 lctx.fou_sport = rule.fou_sport;
                 lctx.fou_dport = rule.fou_dport;
                 lctx.fou_type = rule.fou_type;
+                lctx.index = index;
                 lctx.matched = 1;
                 return 1;
             }
@@ -497,11 +532,153 @@ unsafe extern "C" fn scan_snat_rule_v6(index: u32, ctx: *mut c_void) -> i64 {
                 lctx.port_start = rule.nat_port_start;
                 lctx.port_end = rule.nat_port_end;
                 lctx.nat_type = rule.nat_type;
+                lctx.index = index;
                 lctx.matched = 1;
                 return 1;
             }
         }
         0
+    }
+}
+
+// ── Rule decisions ─────────────────────────────────────────────────
+
+/// The current SNAT rule set generation.
+#[inline(always)]
+fn snat_generation() -> u32 {
+    match NAT_SNAT_GENERATION.get(0) {
+        Some(&g) => g,
+        None => 0,
+    }
+}
+
+/// Find the first IPv4 SNAT rule for `scan`: from the decision recorded for
+/// the same match values under the current rule set when the set is large
+/// enough for it, else by walking the rules, recording what the walk found.
+///
+/// A recorded rule is read and matched again, so a translation userspace
+/// changed in place (a masquerade address) is the one applied, and a rule
+/// that no longer matches sends the packet back to the walk. A traced packet
+/// records nothing.
+#[inline(never)]
+fn snat_decide_v4(ctx: &TcContext, scan: &mut SnatScanCtx) {
+    let cached = scan.count >= NAT_DECISION_MIN_RULES;
+    let generation = snat_generation();
+    let key = NatDecisionKeyV4 {
+        src_ip: scan.src_ip,
+        dst_ip: scan.dst_ip,
+        iface_groups: scan.iface_groups,
+        tenant_id: scan.tenant_id,
+        xfrm_if_id: 0,
+        dst_port: scan.dst_port,
+        protocol: scan.protocol,
+        _pad: 0,
+    };
+    if cached {
+        // SAFETY: the value is copied out at once; a concurrent update can at
+        // worst hand back an older decision, which the generation refuses.
+        if let Some(&decision) = unsafe { NAT_SNAT_DECISIONS.get(&key) } {
+            if decision.generation == generation {
+                if decision.rule == NAT_DECISION_NONE {
+                    return;
+                }
+                // SAFETY: `scan` is this frame's context, the one the walk
+                // hands the callback.
+                unsafe {
+                    scan_snat_rule_v4(decision.rule, scan as *mut SnatScanCtx as *mut c_void)
+                };
+                if scan.matched != 0 {
+                    return;
+                }
+            }
+        }
+    }
+    // SAFETY: the callback reads and writes `scan` only.
+    unsafe {
+        bpf_loop(
+            MAX_NAT_RULES,
+            scan_snat_rule_v4 as *mut c_void,
+            scan as *mut SnatScanCtx as *mut c_void,
+            0,
+        );
+    }
+    if cached && !trace::tc(ctx) {
+        let decision = NatDecision {
+            generation,
+            rule: if scan.matched != 0 {
+                scan.index
+            } else {
+                NAT_DECISION_NONE
+            },
+        };
+        // A decision that cannot be recorded is taken again next packet.
+        let _ = NAT_SNAT_DECISIONS.insert(&key, &decision, 0);
+    }
+}
+
+/// IPv6 variant of [`snat_decide_v4`], its key built in a per-CPU slot.
+#[inline(never)]
+fn snat_decide_v6(ctx: &TcContext, scan: &mut SnatScanCtxV6) {
+    let cached = scan.count >= NAT_DECISION_MIN_RULES;
+    let generation = snat_generation();
+    let key = if cached {
+        NAT_SNAT_DECISION_KEY_V6.get_ptr_mut(0)
+    } else {
+        None
+    };
+    if let Some(key) = key {
+        // SAFETY: the per-CPU slot is this CPU's alone for the program's run,
+        // which nothing preempts on this hook.
+        unsafe {
+            *key = NatDecisionKeyV6 {
+                src_addr: scan.src_addr,
+                dst_addr: scan.dst_addr,
+                iface_groups: scan.iface_groups,
+                tenant_id: scan.tenant_id,
+                xfrm_if_id: 0,
+                dst_port: scan.dst_port,
+                protocol: scan.protocol,
+                _pad: 0,
+            };
+        }
+        // SAFETY: as for IPv4, the value is copied out at once.
+        if let Some(&decision) = unsafe { NAT_SNAT_DECISIONS_V6.get(&*key) } {
+            if decision.generation == generation {
+                if decision.rule == NAT_DECISION_NONE {
+                    return;
+                }
+                // SAFETY: `scan` is this frame's context.
+                unsafe {
+                    scan_snat_rule_v6(decision.rule, scan as *mut SnatScanCtxV6 as *mut c_void)
+                };
+                if scan.matched != 0 {
+                    return;
+                }
+            }
+        }
+    }
+    // SAFETY: the callback reads and writes `scan` only.
+    unsafe {
+        bpf_loop(
+            MAX_NAT_RULES_V6,
+            scan_snat_rule_v6 as *mut c_void,
+            scan as *mut SnatScanCtxV6 as *mut c_void,
+            0,
+        );
+    }
+    if let Some(key) = key {
+        if !trace::tc(ctx) {
+            let decision = NatDecision {
+                generation,
+                rule: if scan.matched != 0 {
+                    scan.index
+                } else {
+                    NAT_DECISION_NONE
+                },
+            };
+            // SAFETY: the slot was filled above in this run.
+            let _ = NAT_SNAT_DECISIONS_V6.insert(unsafe { &*key }, &decision, 0);
+        }
     }
 }
 
@@ -642,15 +819,9 @@ fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         fou_sport: 0,
         fou_dport: 0,
         fou_type: 0,
+        index: NAT_DECISION_NONE,
     };
-    unsafe {
-        bpf_loop(
-            MAX_NAT_RULES,
-            scan_snat_rule_v4 as *mut c_void,
-            &mut scan_ctx as *mut SnatScanCtx as *mut c_void,
-            0,
-        );
-    }
+    snat_decide_v4(ctx, &mut scan_ctx);
 
     if scan_ctx.matched != 0 {
         let translated_ip = scan_ctx.new_src_ip;
@@ -889,15 +1060,9 @@ fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         matched: 0,
         iface_groups,
         tenant_id,
+        index: NAT_DECISION_NONE,
     };
-    unsafe {
-        bpf_loop(
-            MAX_NAT_RULES_V6,
-            scan_snat_rule_v6 as *mut c_void,
-            &mut scan_ctx as *mut SnatScanCtxV6 as *mut c_void,
-            0,
-        );
-    }
+    snat_decide_v6(ctx, &mut scan_ctx);
 
     if scan_ctx.matched != 0 {
         let translated_addr = scan_ctx.new_src_addr;

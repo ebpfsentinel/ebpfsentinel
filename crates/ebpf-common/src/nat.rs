@@ -344,6 +344,59 @@ pub const fn snat_candidate_port(i: u32, spread: u32, own_port: u16, start: u16,
     }
 }
 
+/// Rule decisions each translation program keeps, least recently used out.
+pub const NAT_DECISION_ENTRIES: u32 = 16_384;
+
+/// Fewest rules for which a program looks its decision up before scanning:
+/// below it, walking the rules costs less than the lookup and its update.
+pub const NAT_DECISION_MIN_RULES: u32 = 8;
+
+/// A decision recording that no rule matched.
+pub const NAT_DECISION_NONE: u32 = u32::MAX;
+
+/// What an IPv4 rule is matched on: a packet carrying the same values meets
+/// the same first rule while the rule set stays the same. The source port is
+/// left out because no rule names it. 24 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NatDecisionKeyV4 {
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub iface_groups: u32,
+    pub tenant_id: u32,
+    /// The xfrm interface the packet came through; 0 on the source side,
+    /// where no rule matches on it.
+    pub xfrm_if_id: u32,
+    pub dst_port: u16,
+    pub protocol: u8,
+    pub _pad: u8,
+}
+
+/// IPv6 variant of [`NatDecisionKeyV4`]. 48 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NatDecisionKeyV6 {
+    pub src_addr: [u32; 4],
+    pub dst_addr: [u32; 4],
+    pub iface_groups: u32,
+    pub tenant_id: u32,
+    pub xfrm_if_id: u32,
+    pub dst_port: u16,
+    pub protocol: u8,
+    pub _pad: u8,
+}
+
+/// The first rule a key met, under the rule set generation it was met in.
+/// Userspace moves the generation on before and after it rewrites a rule
+/// table, so a decision taken under any other one is taken again. 8 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NatDecision {
+    pub generation: u32,
+    /// Index of the rule, or [`NAT_DECISION_NONE`].
+    pub rule: u32,
+}
+
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for NatRuleEntry {}
 #[cfg(feature = "userspace")]
@@ -530,6 +583,15 @@ mod tests {
         assert_eq!(mem::size_of::<NatReverseValueV6>(), 20);
         assert_eq!(mem::offset_of!(NatReverseValueV6, addr), 0);
         assert_eq!(mem::offset_of!(NatReverseValueV6, port), 16);
+    }
+
+    #[test]
+    fn decision_layouts_match_the_programs() {
+        assert_eq!(mem::size_of::<NatDecisionKeyV4>(), 24);
+        assert_eq!(mem::size_of::<NatDecisionKeyV6>(), 48);
+        assert_eq!(mem::size_of::<NatDecision>(), 8);
+        assert_eq!(mem::offset_of!(NatDecisionKeyV4, dst_port), 20);
+        assert_eq!(mem::offset_of!(NatDecisionKeyV6, dst_port), 44);
     }
 
     #[test]

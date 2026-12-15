@@ -27,7 +27,9 @@ use std::sync::OnceLock;
 
 use aya_obj::generated::bpf_map_type;
 use ebpf_common::conntrack::{CT_LIMIT_HOLD_MAX, CT_SRC_COUNTER_MAX};
-use ebpf_common::nat::{MAX_HAIRPIN_CT, MAX_NAT_REVERSE_ENTRIES};
+use ebpf_common::nat::{
+    MAX_HAIRPIN_CT, MAX_NAT_REVERSE_ENTRIES, NAT_DECISION_ENTRIES, NAT_DECISION_MIN_RULES,
+};
 use ebpf_common::netpol::NETPOL_MAX_REPLIES;
 use infrastructure::config::{AgentConfig, NetworkPolicyMode};
 
@@ -60,6 +62,10 @@ pub const SIZED_MAPS: &[(&str, &str)] = &[
     ("NAT_DNAT_REVERSE_V6", "nat.enabled"),
     ("NAT_SNAT_REVERSE", "nat.enabled"),
     ("NAT_SNAT_REVERSE_V6", "nat.enabled"),
+    ("NAT_SNAT_DECISIONS", "nat.snat_rules"),
+    ("NAT_SNAT_DECISIONS_V6", "nat.snat_rules"),
+    ("NAT_DNAT_DECISIONS", "nat.dnat_rules"),
+    ("NAT_DNAT_DECISIONS_V6", "nat.dnat_rules"),
     (
         "REJECT_RATELIMIT",
         "firewall.rules[].action, l7.rules[].action",
@@ -153,6 +159,17 @@ impl MapSizing {
         } else {
             IDLE_TABLE_ENTRIES
         };
+        // A translation program records its rule decisions only once its
+        // rule set is long enough for the lookup to cost less than the walk.
+        let decisions = |rules: usize| {
+            if config.nat.enabled && rules >= NAT_DECISION_MIN_RULES as usize {
+                NAT_DECISION_ENTRIES
+            } else {
+                IDLE_TABLE_ENTRIES
+            }
+        };
+        let snat_decisions = decisions(config.nat.snat_rules.len());
+        let dnat_decisions = decisions(config.nat.dnat_rules.len());
         // The reject throttle is reached only through a rule that forges a
         // refusal: a firewall reject, or an L7 deny answered with a RST pair
         // before the server. A rule added through the API after the agent
@@ -196,6 +213,8 @@ impl MapSizing {
                     "firewall.rules[].max_states" => limit_holds,
                     "nat.hairpin.enabled" => hairpin,
                     "nat.enabled" => nat_reverse,
+                    "nat.snat_rules" => snat_decisions,
+                    "nat.dnat_rules" => dnat_decisions,
                     "firewall.rules[].action, l7.rules[].action" => reject,
                     "attribution.max_sockets" => sockets,
                     "loadbalancer.max_maglev_services" => maglev,
@@ -338,6 +357,8 @@ mod tests {
         assert_eq!(p.get("NAT_HAIRPIN_CT"), Some(IDLE_TABLE_ENTRIES));
         assert_eq!(p.get("NAT_DNAT_REVERSE"), Some(IDLE_TABLE_ENTRIES));
         assert_eq!(p.get("NAT_SNAT_REVERSE_V6"), Some(IDLE_TABLE_ENTRIES));
+        assert_eq!(p.get("NAT_SNAT_DECISIONS"), Some(IDLE_TABLE_ENTRIES));
+        assert_eq!(p.get("NAT_DNAT_DECISIONS_V6"), Some(IDLE_TABLE_ENTRIES));
         assert_eq!(p.get("REJECT_RATELIMIT"), Some(IDLE_TABLE_ENTRIES));
         assert_eq!(p.get("NETPOL_REPLIES"), Some(IDLE_TABLE_ENTRIES));
     }
@@ -365,6 +386,26 @@ mod tests {
         ] {
             assert_eq!(p.get(name), Some(MAX_NAT_REVERSE_ENTRIES), "{name}");
         }
+    }
+
+    #[test]
+    fn a_long_rule_set_brings_its_decision_tables_back() {
+        let mut config = default_config();
+        config.nat.enabled = true;
+        let short = MapSizing::from_config(&config);
+        assert_eq!(short.get("NAT_SNAT_DECISIONS"), Some(IDLE_TABLE_ENTRIES));
+        let rule: infrastructure::config::NatRuleConfig = serde_json::from_value(
+            serde_json::json!({"id": "r", "type": "snat", "translated_addr": "192.0.2.1"}),
+        )
+        .expect("a rule");
+        config.nat.snat_rules = vec![rule; NAT_DECISION_MIN_RULES as usize];
+        let long = MapSizing::from_config(&config);
+        assert_eq!(long.get("NAT_SNAT_DECISIONS"), Some(NAT_DECISION_ENTRIES));
+        assert_eq!(
+            long.get("NAT_SNAT_DECISIONS_V6"),
+            Some(NAT_DECISION_ENTRIES)
+        );
+        assert_eq!(long.get("NAT_DNAT_DECISIONS"), Some(IDLE_TABLE_ENTRIES));
     }
 
     #[test]
