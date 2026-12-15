@@ -13,6 +13,9 @@
 #     classifier counts it unread (segmented), the server logs it, and the
 #     agent's refusal, made once the reassembler holds the whole request, is
 #     marked refused_after_request;
+#   * a denied request carried in the SYN itself (TCP Fast Open) is left to
+#     the agent: the server reads it and the agent's refusal is marked
+#     refused_after_request;
 #   * a cleartext HTTP/2 preface is counted unread (not_http1_tls) and reaches
 #     the server;
 #   * an allowed request is answered;
@@ -38,6 +41,7 @@ setup_file() {
     require_tool ncat
     require_tool python3
     require_tool openssl
+    require_tool nstat
 
     export PROJECT_ROOT
     PROJECT_ROOT="$(find_project_root)"
@@ -60,6 +64,23 @@ setup_file() {
         { echo "eBPF programs not loaded (degraded mode)" >&2; return 1; }
     }
 
+    # TCP Fast Open without a cookie: the attacking namespace puts data in its
+    # SYN, the agent's side takes it on every listener. The kernel grants a
+    # listener its Fast Open queue when it starts listening, so this comes
+    # before the listeners; teardown_file gives the host its value back, the
+    # attacking namespace goes with it.
+    # A SYN answered with a cookie is never a Fast Open one, and a suite run
+    # before with SYN protection on leaves the host in always-on cookie mode
+    # (2): this file runs in mode 1, the kernel's default.
+    EBPFSENTINEL_HOST_TFO="$(sysctl -n net.ipv4.tcp_fastopen)"
+    EBPFSENTINEL_HOST_SYNCOOKIES="$(sysctl -n net.ipv4.tcp_syncookies)"
+    export EBPFSENTINEL_HOST_TFO EBPFSENTINEL_HOST_SYNCOOKIES
+    sysctl -qw net.ipv4.tcp_syncookies=1
+    # 1538 = 0x602: server on, no cookie required, every listener.
+    # 5 = 0x5: client on, no cookie required.
+    sysctl -qw net.ipv4.tcp_fastopen=1538
+    ip netns exec "${EBPF_TEST_NS}" sysctl -qw net.ipv4.tcp_fastopen=5
+
     # Both listeners belong to the file: one started inside a test records its
     # process in that test's shell, which teardown_file never sees, and the
     # orphan holds the run open.
@@ -69,6 +90,10 @@ setup_file() {
 
 teardown_file() {
     wire_stop_listeners 2>/dev/null || true
+    [ -z "${EBPFSENTINEL_HOST_TFO:-}" ] ||
+        sysctl -qw net.ipv4.tcp_fastopen="${EBPFSENTINEL_HOST_TFO}" 2>/dev/null || true
+    [ -z "${EBPFSENTINEL_HOST_SYNCOOKIES:-}" ] ||
+        sysctl -qw net.ipv4.tcp_syncookies="${EBPFSENTINEL_HOST_SYNCOOKIES}" 2>/dev/null || true
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
     rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-l7-edge-$$}"
@@ -241,6 +266,55 @@ _logged() {
         return 1
     }
     _logged "GET /private"
+}
+
+# _tfo_passive - the server side's count of connections opened by a SYN
+# carrying data, in the agent host's namespace where the responder listens.
+_tfo_passive() {
+    local value
+    value="$(nstat -az TcpExtTCPFastOpenPassive 2>/dev/null | awk '/TcpExtTCPFastOpenPassive/ {print $2}')"
+    echo "${value:-0}"
+}
+
+@test "a denied request carried in the SYN reaches the server and is refused after it" {
+    local opened refused
+    opened="$(_tfo_passive)"
+    refused="$(_edge_verdict refused)"
+    local outcome
+    outcome="$(wire_client timeout 12 python3 -c '
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(4)
+try:
+    s.sendto(sys.argv[3].encode(), socket.MSG_FASTOPEN, (host, port))
+    print("answered" if s.recv(4096) else "closed")
+except ConnectionResetError:
+    print("reset")
+except socket.timeout:
+    print("silent")
+' "${EBPF_HOST_IP}" 8888 $'GET /admin/fast-open HTTP/1.1\r\nHost: testhost\r\n\r\n' 2>/dev/null || echo "error")"
+
+    [ "$(_tfo_passive)" -gt "${opened}" ] || {
+        echo "the server opened no connection from a SYN carrying data (${outcome})" >&2
+        return 1
+    }
+    _logged "GET /admin/fast-open" || {
+        echo "the request carried in the SYN did not reach the server: ${outcome}" >&2
+        cat "${EBPFSENTINEL_REQUEST_LOG}" >&2
+        return 1
+    }
+    wait_for_alert \
+        '.[] | select(.rule_id == "l7-edge-deny-admin" and .mitigation_status == "refused_after_request")' \
+        15 1 >/dev/null || {
+        echo "no l7-edge-deny-admin alert marked refused_after_request" >&2
+        api_get /api/v1/alerts >&2 || true
+        return 1
+    }
+    [ "$(_edge_verdict refused)" = "${refused}" ] || {
+        echo "the classifier counted a refusal for a request it never read" >&2
+        return 1
+    }
 }
 
 @test "a cleartext HTTP/2 preface is counted unread and reaches the server" {
