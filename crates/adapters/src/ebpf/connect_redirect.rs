@@ -22,7 +22,8 @@ use aya::maps::{Array, HashMap as AyaHashMap, MapData};
 use domain::common::error::DomainError;
 use ebpf_common::redirect::{
     REDIRECT_ANCESTOR_LEVELS, REDIRECT_FAMILY_IPV4, REDIRECT_FAMILY_IPV6, REDIRECT_MAX_CGROUPS,
-    REDIRECT_MAX_EXEMPT, REDIRECT_MAX_PORTS, RedirectOrigin, RedirectPeerKey, RedirectTarget,
+    REDIRECT_MAX_EXEMPT, REDIRECT_MAX_PORTS, REDIRECT_ORIGIN_TTL_NS, RedirectOrigin,
+    RedirectPeerKey, RedirectTarget,
 };
 use ports::secondary::dlp_scope_map_port::DlpScopeMapPort;
 use ports::secondary::redirect_origin_port::{RedirectOriginPort, RedirectedConnection};
@@ -31,6 +32,7 @@ use tracing::{info, warn};
 use super::kfunc_attach;
 use super::loader::EbpfLoader;
 use crate::ebpf::map_store::MapStore;
+use crate::ebpf::ringbuf_observer::boottime_now_ns;
 
 /// `BPF_CGROUP_SOCK_OPS` from `enum bpf_attach_type`.
 pub const BPF_CGROUP_SOCK_OPS: u32 = 3;
@@ -362,6 +364,11 @@ impl RedirectOriginPort for RedirectOriginTable {
         // Removed before it is used: the source port is reused, and the next
         // connection from it must not inherit this one's destination.
         let _ = map.remove(&key);
+        if !origin_is_fresh(&origin, boottime_now_ns()) {
+            // Left by a connection this listener never accepted: the one in
+            // hand only shares its source address and port.
+            return Ok(None);
+        }
         Ok(
             origin_destination(&origin).map(|destination| RedirectedConnection {
                 destination,
@@ -476,6 +483,14 @@ pub fn peer_key(peer: SocketAddr) -> RedirectPeerKey {
             _pad: 0,
         },
     }
+}
+
+/// Whether a recorded origin is still young enough to be honoured at
+/// `now_ns`, on the `CLOCK_BOOTTIME` clock the kernel half stamps it with.
+/// A clock that cannot be read (`now_ns` zero) does not age a record.
+#[must_use]
+pub fn origin_is_fresh(origin: &RedirectOrigin, now_ns: u64) -> bool {
+    now_ns.saturating_sub(origin.published_ns) <= REDIRECT_ORIGIN_TTL_NS
 }
 
 /// The destination a recorded origin names, or `None` for a family the
@@ -647,6 +662,7 @@ mod tests {
             port: 443,
             family: REDIRECT_FAMILY_IPV4,
             _pad: [0; 5],
+            published_ns: 0,
         };
         assert_eq!(
             origin_destination(&origin),
@@ -668,6 +684,31 @@ mod tests {
             ..origin
         };
         assert_eq!(origin_destination(&unknown), None);
+    }
+
+    #[test]
+    fn an_origin_older_than_its_lifetime_is_not_honoured() {
+        let published_ns = 5_000_000_000;
+        let origin = RedirectOrigin {
+            cgroup_id: 42,
+            addr: [0x5db8_d822, 0, 0, 0],
+            port: 443,
+            family: REDIRECT_FAMILY_IPV4,
+            _pad: [0; 5],
+            published_ns,
+        };
+        assert!(origin_is_fresh(&origin, published_ns));
+        assert!(origin_is_fresh(
+            &origin,
+            published_ns + REDIRECT_ORIGIN_TTL_NS
+        ));
+        assert!(!origin_is_fresh(
+            &origin,
+            published_ns + REDIRECT_ORIGIN_TTL_NS + 1
+        ));
+        // A clock read that failed, or one behind the stamp, ages nothing.
+        assert!(origin_is_fresh(&origin, 0));
+        assert!(origin_is_fresh(&origin, published_ns - 1));
     }
 
     #[test]

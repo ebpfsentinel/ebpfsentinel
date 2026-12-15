@@ -17,7 +17,7 @@
 
 use aya_ebpf::{
     btf_maps::{Array, HashMap, LruHashMap, PerCpuArray},
-    helpers::{bpf_get_current_cgroup_id, generated},
+    helpers::{bpf_get_current_cgroup_id, bpf_ktime_get_boot_ns, generated},
     macros::{btf_map, cgroup_sock_addr, sock_ops},
     programs::{SockAddrContext, SockOpsContext},
 };
@@ -59,7 +59,10 @@ static REDIRECT_BY_COOKIE: LruHashMap<u64, RedirectOrigin, { REDIRECT_MAX_PENDIN
     LruHashMap::new();
 
 /// Source address as the listener sees it -> where the connection was going.
-/// Read and deleted by the listener when it accepts.
+/// Read and deleted by the listener when it accepts. Each value carries the
+/// moment it was published and the listener ignores one past
+/// `REDIRECT_ORIGIN_TTL_NS`; the LRU bounds how many a listener that never
+/// accepts can leave behind.
 #[btf_map]
 static REDIRECT_BY_PEER: LruHashMap<
     RedirectPeerKey,
@@ -159,6 +162,7 @@ fn steer(ctx: &SockAddrContext, hook_family: u32) -> i32 {
         port,
         family,
         _pad: [0; 5],
+        published_ns: 0,
     };
     if REDIRECT_BY_COOKIE.insert(&cookie, &origin, 0).is_err() {
         increment_metric!(REDIRECT_METRICS, REDIRECT_METRIC_REFUSED);
@@ -282,8 +286,12 @@ fn publish(ctx: &SockOpsContext) {
         // Not a connection this program steered.
         return;
     };
-    let origin = unsafe { *origin_ptr };
+    let mut origin = unsafe { *origin_ptr };
     let _ = REDIRECT_BY_COOKIE.remove(&cookie);
+    // Stamped here, as the SYN leaves: the listener's clock for how long the
+    // record may still be honoured starts when the connection can first
+    // reach it.
+    origin.published_ns = unsafe { bpf_ktime_get_boot_ns() };
 
     let Some(key) = source_of(ctx) else {
         increment_metric!(REDIRECT_METRICS, REDIRECT_METRIC_PUBLISH_FAILED);

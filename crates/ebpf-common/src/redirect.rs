@@ -22,7 +22,10 @@
 //!   to the real destination is never sent back to the listener.
 //! - The listener finds the destination by the address it sees the
 //!   connection come from, written by the `sockops` hook once the kernel has
-//!   chosen a source port. Nothing else is shared between the two sides.
+//!   chosen a source port. Nothing else is shared between the two sides. The
+//!   record carries when it was written and is honoured for a bounded time,
+//!   so a connection the listener never accepted cannot lend its destination
+//!   to a later one from the same source address and port.
 
 /// Address family of a [`RedirectPeerKey`] or [`RedirectOrigin`]: IPv4.
 pub const REDIRECT_FAMILY_IPV4: u8 = 4;
@@ -57,6 +60,15 @@ pub const REDIRECT_MAX_PORTS: u32 = 64;
 /// listener's lookup. LRU: a connection nobody ever accepted ages out rather
 /// than holding a slot.
 pub const REDIRECT_MAX_PENDING: u32 = 65_536;
+
+/// How long a published origin is honoured, in nanoseconds of
+/// `CLOCK_BOOTTIME`. The listener normally reads it within milliseconds of
+/// the SYN; the bound covers a handshake that waits through every SYN
+/// retransmission the kernel's defaults allow (about 127 seconds). An origin
+/// older than this belongs to a connection the listener never accepted, and
+/// honouring it would hand its destination to whatever later reaches the
+/// listener from the same source address and port.
+pub const REDIRECT_ORIGIN_TTL_NS: u64 = 150 * 1_000_000_000;
 
 /// How many ancestors of the task's cgroup are tested after its own, which
 /// is how a selection naming a pod slice covers every container under it.
@@ -114,6 +126,10 @@ pub struct RedirectOrigin {
     /// `REDIRECT_FAMILY_*`.
     pub family: u8,
     pub _pad: [u8; 5],
+    /// `bpf_ktime_get_boot_ns()` when the record was published under its
+    /// source address; the listener refuses it past
+    /// [`REDIRECT_ORIGIN_TTL_NS`].
+    pub published_ns: u64,
 }
 
 #[cfg(feature = "userspace")]
@@ -137,10 +153,11 @@ mod tests {
         assert_eq!(mem::offset_of!(RedirectPeerKey, port), 16);
         assert_eq!(mem::offset_of!(RedirectPeerKey, family), 18);
 
-        assert_eq!(mem::size_of::<RedirectOrigin>(), 32);
+        assert_eq!(mem::size_of::<RedirectOrigin>(), 40);
         assert_eq!(mem::offset_of!(RedirectOrigin, addr), 8);
         assert_eq!(mem::offset_of!(RedirectOrigin, port), 24);
         assert_eq!(mem::offset_of!(RedirectOrigin, family), 26);
+        assert_eq!(mem::offset_of!(RedirectOrigin, published_ns), 32);
     }
 
     #[test]
