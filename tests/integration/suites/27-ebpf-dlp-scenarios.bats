@@ -495,6 +495,57 @@ _send_tls_data_and_linger() {
     [ "$port" = "9443" ]
 }
 
+@test "a probed TLS write buys no pass for other bytes sent straight through kernel TLS" {
+    require_root
+    [ -f "$DATA_DIR/tls_server.pid" ] || soft_skip "TLS server not running"
+    command -v python3 &>/dev/null || soft_skip "python3 not installed"
+    modprobe tls 2>/dev/null || true
+    grep -qw tls /proc/modules 2>/dev/null || soft_skip "kernel TLS module not loaded"
+
+    # One thread: a harmless write through the library, probed, then at once
+    # a secret sent with send() on a socket switched to kernel TLS by hand.
+    # The kernel probe used to stand down for 100 ms after any library call;
+    # it now stands down only for the bytes the library probe scanned.
+    local since
+    since="$(date +%s%N)"
+    local outcome
+    outcome="$(timeout 10 python3 - <<'PY' 2>/dev/null
+import socket, ssl, struct, time
+SOL_TLS, TLS_TX, TCP_ULP = 282, 1, 31
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+raw = socket.create_connection(listener.getsockname(), timeout=3)
+peer, _ = listener.accept()
+try:
+    raw.setsockopt(socket.IPPROTO_TCP, TCP_ULP, b"tls")
+    # TLS 1.2, AES-GCM-128: version, cipher, iv[8], key[16], salt[4], rec_seq[8].
+    info = struct.pack("<HH", 0x0303, 51) + bytes(8) + bytes(range(16)) + bytes(4) + bytes(8)
+    raw.setsockopt(SOL_TLS, TLS_TX, info)
+except OSError:
+    print("no-ktls")
+    raise SystemExit
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with socket.create_connection(("127.0.0.1", 9443), timeout=3) as tcp:
+    with ctx.wrap_socket(tcp, server_hostname="localhost") as tls:
+        tls.sendall(b"nothing to see in this line\n")
+        raw.send(b"Employee SSN: 321-54-9876 sent past the library\n")
+        print("sent")
+        time.sleep(3)
+PY
+)" || outcome=""
+    [ "$outcome" = "no-ktls" ] && soft_skip "this kernel refused a hand-made kernel TLS socket"
+    [ "$outcome" = "sent" ] || soft_skip "the client did not get as far as sending"
+    sleep 2
+
+    local count
+    count="$(api_get "/api/v1/alerts?component=dlp&from=${since}&limit=200" 2>/dev/null \
+        | jq '[(.alerts // .)[] | select(.flow_source == "kernel_socket")] | length' 2>/dev/null)" || count=0
+    [ "${count:-0}" -ge 1 ]
+}
+
 # ── Socket attribution: the join, and what happens without it ──
 #
 # Two writers fill the task-socket map and the alert says which one the

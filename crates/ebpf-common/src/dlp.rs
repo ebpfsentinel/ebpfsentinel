@@ -87,12 +87,84 @@ pub const DLP_SCOPE_ANCESTOR_LEVELS: u32 = 8;
 /// Capacity of `DLP_CGROUP_ALLOW`: cgroups a DLP scope may name on one node.
 pub const DLP_SCOPE_MAX_CGROUPS: u32 = 4096;
 
-/// A kernel TLS call whose plaintext was captured by a uprobe on the calling
-/// library stays suppressed for this long. `SSL_write` and `SSL_read` reach
-/// `tls_sw_sendmsg` / `tls_sw_recvmsg` inside the same syscall, so the window
-/// only has to outlive one call frame; a direct kernel TLS writer that has not
-/// been through a probed library for longer than this is captured normally.
+/// A kernel TLS send whose plaintext was captured by a uprobe on the calling
+/// library stays suppressed for at most this long. `SSL_write` reaches
+/// `tls_sw_sendmsg` inside the same call, so the window only has to outlive
+/// one call frame; a direct kernel TLS writer that has not been through a
+/// probed library for longer than this is captured normally.
 pub const DLP_KTLS_SUPPRESS_WINDOW_NS: u64 = 100_000_000;
+
+/// The user bytes a library uprobe scanned on this thread, the only bytes a
+/// kernel TLS send may be suppressed for. Value type of `DLP_UPROBE_ACTIVE`.
+///
+/// Suppression exists so one leak is not reported twice, once by the library
+/// probe and once by the kernel one. Keyed on time alone it would be a hole: a
+/// process calls `SSL_write` with anything, then sends other bytes through
+/// `send()` on its kernel TLS socket inside the window, and the kernel probe
+/// stands down for bytes nobody scanned. OpenSSL hands kernel TLS the
+/// application's own buffer, so the bytes the kernel is asked to send lie
+/// inside the range the uprobe read; anything else is scanned. A suppressed
+/// send consumes its part of the range, so the same scanned bytes cannot
+/// cover a second send rewritten in place.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DlpCapturedRange {
+    /// First user address the uprobe scanned and no send has consumed yet.
+    pub start: u64,
+    /// One past the last user address the uprobe scanned.
+    pub end: u64,
+    /// `bpf_ktime_get_boot_ns` when the uprobe scanned it.
+    pub at_ns: u64,
+}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for DlpCapturedRange {}
+
+/// The range a library uprobe scanning `len` bytes at `buf` covers, at `now`.
+/// An address range that would wrap the address space covers nothing.
+#[inline(always)]
+pub const fn dlp_captured_range(buf: u64, len: u64, now: u64) -> DlpCapturedRange {
+    match buf.checked_add(len) {
+        Some(end) => DlpCapturedRange {
+            start: buf,
+            end,
+            at_ns: now,
+        },
+        None => DlpCapturedRange {
+            start: 0,
+            end: 0,
+            at_ns: now,
+        },
+    }
+}
+
+/// Whether a kernel TLS send of `len` user bytes at `base`, at `now`, is the
+/// plaintext a library uprobe already scanned: inside the range, inside the
+/// window, and not empty.
+#[inline(always)]
+pub const fn dlp_ktls_send_covered(
+    range: &DlpCapturedRange,
+    base: u64,
+    len: u64,
+    now: u64,
+) -> bool {
+    if now < range.at_ns || now - range.at_ns >= DLP_KTLS_SUPPRESS_WINDOW_NS {
+        return false;
+    }
+    if len == 0 || base < range.start || base >= range.end {
+        return false;
+    }
+    len <= range.end - base
+}
+
+/// Whether the uprobe scanned anything on this thread recently enough that a
+/// kernel TLS send it cannot read the iterator of (a kernel vector, a page
+/// queue) belongs to the same call. Nothing is emitted either way; this only
+/// decides which counter the call is reported under.
+#[inline(always)]
+pub const fn dlp_captured_recently(range: &DlpCapturedRange, now: u64) -> bool {
+    range.end > range.start && now >= range.at_ns && now - range.at_ns < DLP_KTLS_SUPPRESS_WINDOW_NS
+}
 
 /// Flow provenance: the event carries no socket, so nothing is known about
 /// where the plaintext went. A `SSL_write` over a plain TCP socket the probes
@@ -1112,6 +1184,55 @@ mod tests {
         assert_eq!(DLP_RECORD_MAX, 1 << 14);
         assert_eq!(DLP_RECORD_MIN as usize, DLP_MAX_EXCERPT);
         const { assert!(DLP_RECORD_MIN < DLP_RECORD_MAX) };
+    }
+
+    #[test]
+    fn a_captured_range_is_plain_old_data_of_three_words() {
+        assert_eq!(mem::size_of::<DlpCapturedRange>(), 24);
+        assert_eq!(mem::offset_of!(DlpCapturedRange, start), 0);
+        assert_eq!(mem::offset_of!(DlpCapturedRange, end), 8);
+        assert_eq!(mem::offset_of!(DlpCapturedRange, at_ns), 16);
+    }
+
+    #[test]
+    fn a_send_of_the_scanned_bytes_is_covered() {
+        let range = dlp_captured_range(0x1000, 0x4000, 1_000);
+        assert!(dlp_ktls_send_covered(&range, 0x1000, 0x4000, 2_000));
+        // OpenSSL cuts a large write into records sent one after the other.
+        assert!(dlp_ktls_send_covered(&range, 0x1000, 0x2000, 2_000));
+        assert!(dlp_ktls_send_covered(&range, 0x3000, 0x2000, 2_000));
+    }
+
+    #[test]
+    fn a_send_of_other_bytes_is_not_covered() {
+        let range = dlp_captured_range(0x1000, 0x100, 1_000);
+        assert!(!dlp_ktls_send_covered(&range, 0x9000, 0x100, 2_000));
+        assert!(!dlp_ktls_send_covered(&range, 0x0f00, 0x100, 2_000));
+        // More bytes than were scanned, starting where the scan started.
+        assert!(!dlp_ktls_send_covered(&range, 0x1000, 0x101, 2_000));
+        assert!(!dlp_ktls_send_covered(&range, 0x1100, 1, 2_000));
+        assert!(!dlp_ktls_send_covered(&range, 0x1000, 0, 2_000));
+    }
+
+    #[test]
+    fn a_scan_covers_nothing_past_its_window() {
+        let range = dlp_captured_range(0x1000, 0x100, 1_000);
+        let late = 1_000 + DLP_KTLS_SUPPRESS_WINDOW_NS;
+        assert!(!dlp_ktls_send_covered(&range, 0x1000, 0x100, late));
+        assert!(!dlp_ktls_send_covered(&range, 0x1000, 0x100, 500));
+        assert!(!dlp_captured_recently(&range, late));
+        assert!(dlp_captured_recently(&range, 2_000));
+    }
+
+    #[test]
+    fn an_empty_or_wrapping_scan_covers_nothing() {
+        let empty = dlp_captured_range(0x1000, 0, 1_000);
+        assert!(!dlp_ktls_send_covered(&empty, 0x1000, 1, 2_000));
+        assert!(!dlp_captured_recently(&empty, 2_000));
+        let wrapping = dlp_captured_range(u64::MAX - 1, 4, 1_000);
+        assert!(!dlp_ktls_send_covered(&wrapping, u64::MAX - 1, 1, 2_000));
+        assert!(!dlp_captured_recently(&wrapping, 2_000));
+        assert_eq!(DlpCapturedRange::default().end, 0);
     }
 
     #[test]

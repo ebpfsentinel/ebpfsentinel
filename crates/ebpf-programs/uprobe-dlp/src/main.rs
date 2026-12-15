@@ -14,15 +14,15 @@ use core::ffi::c_void;
 use ebpf_common::dlp::{
     DLP_DIRECTION_READ, DLP_DIRECTION_WRITE, DLP_FLOW_FAMILY_IPV4, DLP_FLOW_FAMILY_IPV6,
     DLP_FLOW_PROTOCOL_TCP, DLP_FLOW_SOURCE_CORRELATED, DLP_FLOW_SOURCE_KERNEL_SOCKET,
-    DLP_KTLS_SUPPRESS_WINDOW_NS, DLP_MAX_EXCERPT, DLP_METRIC_COUNT, DLP_METRIC_ERRORS,
-    DLP_METRIC_EVENTS_DROPPED, DLP_METRIC_KTLS_EVENTS, DLP_METRIC_KTLS_SUPPRESSED,
-    DLP_METRIC_KTLS_UNREADABLE, DLP_METRIC_OUT_OF_SCOPE, DLP_METRIC_OVER_BUDGET,
-    DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN, DLP_METRIC_WRITE_EVENTS,
-    DLP_PROCESS_BUDGET_MAX_TASKS, DLP_RECORD_MAX, DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS,
-    DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT, DLP_TASK_SOCKET_MAX_TASKS, DlpEvent,
-    DlpEventSmall, DlpProcessBudget, DlpRecordHeader, DlpSocket, DlpTaskSocket, KtlsIterOffsets,
-    SockOffsets, SslExArgs, SslReadArgs, dlp_budget_admit, dlp_ex_buf_len, dlp_ex_len,
-    dlp_task_socket_at,
+    DLP_MAX_EXCERPT, DLP_METRIC_COUNT, DLP_METRIC_ERRORS, DLP_METRIC_EVENTS_DROPPED,
+    DLP_METRIC_KTLS_EVENTS, DLP_METRIC_KTLS_SUPPRESSED, DLP_METRIC_KTLS_UNREADABLE,
+    DLP_METRIC_OUT_OF_SCOPE, DLP_METRIC_OVER_BUDGET, DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN,
+    DLP_METRIC_WRITE_EVENTS, DLP_PROCESS_BUDGET_MAX_TASKS, DLP_RECORD_MAX,
+    DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS, DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT,
+    DLP_TASK_SOCKET_MAX_TASKS, DlpCapturedRange, DlpEvent, DlpEventSmall, DlpProcessBudget,
+    DlpRecordHeader, DlpSocket, DlpTaskSocket, KtlsIterOffsets, SockOffsets, SslExArgs,
+    SslReadArgs, dlp_budget_admit, dlp_captured_range, dlp_captured_recently, dlp_ex_buf_len,
+    dlp_ex_len, dlp_ktls_send_covered, dlp_task_socket_at,
 };
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::kfuncs::BpfDynptr;
@@ -77,17 +77,19 @@ static GO_READ_ARGS: LruHashMap<[u64; 2], SslReadArgs, 10240> = LruHashMap::new(
 #[btf_map]
 static KTLS_READ_ARGS: LruHashMap<u64, SslReadArgs, 10240> = LruHashMap::new();
 
-/// Last time each thread entered a probed TLS library call, stamped by
-/// `ssl_write` and `ssl_read_entry`.
+/// The user bytes each thread's last probed TLS write scanned, recorded by
+/// `ssl_write` and `ssl_write_ex_entry` once their arguments are known valid.
 ///
 /// An OpenSSL build with kernel TLS enabled hands the plaintext to
 /// `tls_sw_sendmsg`, so both the uprobe and the kernel probe see the same
-/// bytes and the scanner would raise two alerts for one leak. The uprobe frame
-/// strictly encloses the kernel call within one syscall, so a stamp younger
-/// than `DLP_KTLS_SUPPRESS_WINDOW_NS` means the plaintext has already been
-/// captured and the kernel probe stands down.
+/// bytes and the scanner would raise two alerts for one leak. The kernel probe
+/// stands down only for bytes inside this range and inside
+/// `DLP_KTLS_SUPPRESS_WINDOW_NS`, and consumes them as it does: a library call
+/// cannot buy a pass for other bytes sent straight through the socket. Reads
+/// need no range, an `SSL_read` frame being open is what says the library
+/// probe reports them (`ssl_read_frame_open`).
 #[btf_map]
-static DLP_UPROBE_ACTIVE: LruHashMap<u64, u64, 10240> = LruHashMap::new();
+static DLP_UPROBE_ACTIVE: LruHashMap<u64, DlpCapturedRange, 10240> = LruHashMap::new();
 
 /// Byte offsets of the kernel message-iterator fields, resolved from the
 /// running kernel's BTF by userspace. The kernel TLS probes read nothing while
@@ -220,7 +222,7 @@ pub fn ssl_read_ret(ctx: RetProbeContext) {
 #[uprobe]
 pub fn ssl_write_ex_entry(ctx: ProbeContext) {
     increment_metric(DLP_METRIC_TOTAL_SEEN);
-    match try_ssl_ex_entry(&ctx, &SSL_WRITE_EX_ARGS) {
+    match try_ssl_ex_entry(&ctx, &SSL_WRITE_EX_ARGS, true) {
         Ok(()) => {}
         Err(()) => increment_metric(DLP_METRIC_ERRORS),
     }
@@ -243,7 +245,7 @@ pub fn ssl_read_ex_entry(ctx: ProbeContext) {
     increment_metric(DLP_METRIC_TOTAL_SEEN);
     // Whatever an earlier frame left belongs to another read.
     let _ = SSL_READ_SOCKET.remove(&bpf_get_current_pid_tgid());
-    match try_ssl_ex_entry(&ctx, &SSL_READ_EX_ARGS) {
+    match try_ssl_ex_entry(&ctx, &SSL_READ_EX_ARGS, false) {
         Ok(()) => {}
         Err(()) => increment_metric(DLP_METRIC_ERRORS),
     }
@@ -341,7 +343,6 @@ pub fn ktls_recvmsg_ret(ctx: RetProbeContext) {
 fn try_ssl_write(ctx: &ProbeContext) -> Result<(), ()> {
     // SSL_write(SSL *ssl, const void *buf, int num)
     //   arg(0) = ssl, arg(1) = buf, arg(2) = num
-    stamp_uprobe_active();
     // A library whose `SSL_write_ex` is a wrapper over `SSL_write` (BoringSSL)
     // reaches here inside the `_ex` frame. This probe takes the bytes, so the
     // frame's return probe must find nothing to take a second time.
@@ -353,6 +354,9 @@ fn try_ssl_write(ctx: &ProbeContext) -> Result<(), ()> {
         return Ok(());
     }
 
+    // Recorded only once the call is known to carry bytes, and only for those
+    // bytes: an empty or null write scans nothing and covers nothing.
+    record_captured_range(buf as u64, num as u64);
     emit_dlp_event(buf, num as u32, DLP_DIRECTION_WRITE, task_socket());
     increment_metric(DLP_METRIC_WRITE_EVENTS);
     Ok(())
@@ -362,7 +366,6 @@ fn try_ssl_write(ctx: &ProbeContext) -> Result<(), ()> {
 fn try_ssl_read_entry(ctx: &ProbeContext) -> Result<(), ()> {
     // SSL_read(SSL *ssl, void *buf, int num)
     //   arg(0) = ssl, arg(1) = buf, arg(2) = num
-    stamp_uprobe_active();
     let pid_tgid = bpf_get_current_pid_tgid();
     // Whatever an earlier frame left belongs to another read.
     let _ = SSL_READ_SOCKET.remove(&pid_tgid);
@@ -432,13 +435,15 @@ fn try_ssl_read_ret(ctx: &RetProbeContext) -> Result<(), ()> {
 ///
 /// The arguments are `(ssl, buf, num, count)`, `num` and `*count` being
 /// `size_t`. What an earlier frame on this thread left is dropped first, so a
-/// return probe can only ever pair with the entry of its own call.
+/// return probe can only ever pair with the entry of its own call. A write
+/// (`records_send`) records the range its return probe will scan, so the
+/// kernel TLS send made inside the call stands down for those bytes alone.
 #[inline(always)]
 fn try_ssl_ex_entry(
     ctx: &ProbeContext,
     args: &LruHashMap<u64, SslExArgs, 10240>,
+    records_send: bool,
 ) -> Result<(), ()> {
-    stamp_uprobe_active();
     let pid_tgid = bpf_get_current_pid_tgid();
     let _ = args.remove(&pid_tgid);
     let buf: u64 = ctx.arg(1).ok_or(())?;
@@ -454,6 +459,9 @@ fn try_ssl_ex_entry(
         _padding: 0,
     };
     let _ = args.insert(&pid_tgid, &saved, 0);
+    if records_send {
+        record_captured_range(buf, u64::from(saved.buf_len));
+    }
     Ok(())
 }
 
@@ -648,26 +656,62 @@ struct KtlsBuf {
     len: u64,
 }
 
-/// Record that this thread is inside a probed TLS library call.
+/// Record the user bytes a library uprobe scanned, or is about to scan at
+/// its return, on this thread.
 #[inline(always)]
-fn stamp_uprobe_active() {
+fn record_captured_range(buf: u64, len: u64) {
     let pid_tgid = bpf_get_current_pid_tgid();
     let now = unsafe { bpf_ktime_get_boot_ns() };
-    let _ = DLP_UPROBE_ACTIVE.insert(&pid_tgid, &now, 0);
+    let range = dlp_captured_range(buf, len, now);
+    let _ = DLP_UPROBE_ACTIVE.insert(&pid_tgid, &range, 0);
 }
 
-/// Whether a uprobe on the calling library already captured this plaintext.
+/// Whether a kernel TLS send of `buf` is plaintext a library uprobe on this
+/// thread already scanned. A covered send consumes its bytes from the range,
+/// so a second send of the same addresses, rewritten in between, is scanned.
 #[inline(always)]
-fn uprobe_already_captured() -> bool {
+fn ktls_send_covered(buf: &KtlsBuf) -> bool {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let Some(range_ptr) = DLP_UPROBE_ACTIVE.get_ptr_mut(&pid_tgid) else {
+        return false;
+    };
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    // SAFETY: the pointer comes from a successful lookup on this map; the
+    // entry is keyed by the running thread, which is the only writer.
+    let range = unsafe { &mut *range_ptr };
+    if !dlp_ktls_send_covered(range, buf.base, buf.len, now) {
+        return false;
+    }
+    // Inside the range, so `base + len <= end` and the sum cannot wrap.
+    range.start = buf.base + buf.len;
+    true
+}
+
+/// Whether a library uprobe on this thread scanned anything recently: decides
+/// only which counter an unreadable kernel TLS send is reported under.
+#[inline(always)]
+fn ktls_send_recently_captured() -> bool {
     let pid_tgid = bpf_get_current_pid_tgid();
     match DLP_UPROBE_ACTIVE.get_ptr(&pid_tgid) {
-        Some(stamp_ptr) => {
-            let stamp = unsafe { *stamp_ptr };
+        Some(range_ptr) => {
+            // SAFETY: the pointer comes from a successful lookup on this map
+            // and the value is plain old data copied out at once.
+            let range = unsafe { *range_ptr };
             let now = unsafe { bpf_ktime_get_boot_ns() };
-            now >= stamp && now - stamp < DLP_KTLS_SUPPRESS_WINDOW_NS
+            dlp_captured_recently(&range, now)
         }
         None => false,
     }
+}
+
+/// Whether an `SSL_read` or `SSL_read_ex` call carrying a buffer is open on
+/// this thread, so the bytes a kernel TLS receive returns are the ones its
+/// return probe reports. The frame is the call itself: opened at entry, taken
+/// at return, never stretched by a clock.
+#[inline(always)]
+fn ssl_read_frame_open() -> bool {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    SSL_READ_ARGS.get_ptr(&pid_tgid).is_some() || SSL_READ_EX_ARGS.get_ptr(&pid_tgid).is_some()
 }
 
 /// Whether the running task's plaintext may leave the kernel.
@@ -959,11 +1003,6 @@ fn try_ktls_sendmsg(ctx: &ProbeContext) -> Result<(), ()> {
         _ => DlpSocket::default(),
     };
 
-    if uprobe_already_captured() {
-        increment_metric(DLP_METRIC_KTLS_SUPPRESSED);
-        return Ok(());
-    }
-
     let msg: u64 = ctx.arg(1).ok_or(())?;
     if msg == 0 {
         return Ok(());
@@ -972,12 +1011,24 @@ fn try_ktls_sendmsg(ctx: &ProbeContext) -> Result<(), ()> {
     let buf = match ktls_iter_buf(msg) {
         Ok(Some(buf)) => buf,
         // Either the offsets were never pushed or the iterator holds no single
-        // user buffer. Both leave this call unread, and neither is an error.
+        // user buffer. Both leave this call unread, and neither is an error;
+        // inside a probed write it is that write's own bytes, already scanned.
         Ok(None) | Err(()) => {
-            increment_metric(DLP_METRIC_KTLS_UNREADABLE);
+            if ktls_send_recently_captured() {
+                increment_metric(DLP_METRIC_KTLS_SUPPRESSED);
+            } else {
+                increment_metric(DLP_METRIC_KTLS_UNREADABLE);
+            }
             return Ok(());
         }
     };
+
+    // Stand down only for the very bytes a library uprobe scanned: a send of
+    // anything else, inside the window or not, is read here.
+    if ktls_send_covered(&buf) {
+        increment_metric(DLP_METRIC_KTLS_SUPPRESSED);
+        return Ok(());
+    }
 
     if buf.len == 0 || buf.len > i32::MAX as u64 {
         return Ok(());
@@ -1008,15 +1059,13 @@ fn try_ktls_recvmsg_entry(ctx: &ProbeContext) -> Result<(), ()> {
         _ => None,
     };
 
-    if uprobe_already_captured() {
-        // The library probe reports these bytes; what it cannot see is the
-        // socket, which this call is reading off, so it is handed to the
-        // `SSL_read` frame open on this thread. No frame open, nothing kept.
-        let pid_tgid = bpf_get_current_pid_tgid();
-        if let Some(socket) = socket
-            && (SSL_READ_ARGS.get_ptr(&pid_tgid).is_some()
-                || SSL_READ_EX_ARGS.get_ptr(&pid_tgid).is_some())
-        {
+    if ssl_read_frame_open() {
+        // The library probe reports these bytes at its return; what it cannot
+        // see is the socket, which this call is reading off, so it is handed
+        // to the `SSL_read` frame open on this thread. A receive outside any
+        // such frame, a direct `recv` on the kernel TLS socket, is read here.
+        if let Some(socket) = socket {
+            let pid_tgid = bpf_get_current_pid_tgid();
             let _ = SSL_READ_SOCKET.insert(&pid_tgid, &socket, 0);
         }
         increment_metric(DLP_METRIC_KTLS_SUPPRESSED);
