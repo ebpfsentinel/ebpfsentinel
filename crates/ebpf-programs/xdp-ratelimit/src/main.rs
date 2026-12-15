@@ -908,7 +908,10 @@ fn process_ratelimit_v4(
 
     // ── Existing: generic rate limiting ────────────────────────────
     let key = RateLimitKey { tenant_id, src_ip };
-    let config = lookup_config(traced, &key)?;
+    // No rule for this source is a pass, already counted by the lookup.
+    let Some(config) = lookup_config(traced, &key) else {
+        return Ok(xdp_action::XDP_PASS);
+    };
     let bucket = src;
 
     // Check interface group membership before applying rate limit.
@@ -1081,7 +1084,10 @@ fn process_ratelimit_v6(
 
     // ── Existing: generic rate limiting ────────────────────────────
     let bucket = src;
-    let config = lookup_config_v6(traced, &bucket)?;
+    // No rule for this source is a pass, already counted by the lookup.
+    let Some(config) = lookup_config_v6(traced, &bucket) else {
+        return Ok(xdp_action::XDP_PASS);
+    };
 
     // Check interface group membership before applying rate limit.
     let iface_groups = get_iface_groups(ctx, gates);
@@ -1126,9 +1132,10 @@ fn process_ratelimit_v6(
 /// `(tenant, src_ip)` → `(tenant, 0)` (tenant default) → `(0, src_ip)` (global
 /// per-IP) → `(0, 0)` (global default). A standalone OSS agent only ever
 /// resolves tenant 0, so this collapses to the original `src_ip → 0` chain.
-/// Returns Err(()) if no config is found (no rate limit → pass).
+/// Returns `None` when no rule applies, after counting the packet as passed:
+/// a source without a rule is the common case, not an error.
 #[inline(always)]
-fn lookup_config(traced: bool, key: &RateLimitKey) -> Result<&'static RateLimitConfig, ()> {
+fn lookup_config(traced: bool, key: &RateLimitKey) -> Option<&'static RateLimitConfig> {
     let config = match unsafe { RATELIMIT_CONFIG.get(key) } {
         Some(cfg) => cfg,
         None => {
@@ -1160,7 +1167,7 @@ fn lookup_config(traced: bool, key: &RateLimitKey) -> Result<&'static RateLimitC
                 Some(cfg) => cfg,
                 None => {
                     increment_metric(traced, METRIC_PASSED);
-                    return Err(());
+                    return None;
                 }
             }
         }
@@ -1169,10 +1176,10 @@ fn lookup_config(traced: bool, key: &RateLimitKey) -> Result<&'static RateLimitC
     // Disabled config (ns_per_token == 0) → pass
     if config.ns_per_token == 0 {
         increment_metric(traced, METRIC_PASSED);
-        return Err(());
+        return None;
     }
 
-    Ok(config)
+    Some(config)
 }
 
 /// Look up the rate limit config of an IPv6 source, with the same tenant
@@ -1180,9 +1187,10 @@ fn lookup_config(traced: bool, key: &RateLimitKey) -> Result<&'static RateLimitC
 /// map, keyed by the full address, then the tenant and global defaults, which
 /// live in the IPv4 map under source 0. A rule written for an IPv4 host is
 /// never matched by an IPv6 source.
-/// Returns Err(()) if no config is found (no rate limit → pass).
+/// Returns `None` when no rule applies, after counting the packet as passed:
+/// a source without a rule is the common case, not an error.
 #[inline(always)]
-fn lookup_config_v6(traced: bool, key: &RateLimitKeyV6) -> Result<&'static RateLimitConfig, ()> {
+fn lookup_config_v6(traced: bool, key: &RateLimitKeyV6) -> Option<&'static RateLimitConfig> {
     let tenant_default = RateLimitKey {
         tenant_id: key.tenant_id,
         src_ip: 0,
@@ -1208,16 +1216,16 @@ fn lookup_config_v6(traced: bool, key: &RateLimitKeyV6) -> Result<&'static RateL
     }
     let Some(config) = found else {
         increment_metric(traced, METRIC_PASSED);
-        return Err(());
+        return None;
     };
 
     // Disabled config (ns_per_token == 0) → pass
     if config.ns_per_token == 0 {
         increment_metric(traced, METRIC_PASSED);
-        return Err(());
+        return None;
     }
 
-    Ok(config)
+    Some(config)
 }
 
 /// Dispatch to the appropriate rate limiting algorithm.

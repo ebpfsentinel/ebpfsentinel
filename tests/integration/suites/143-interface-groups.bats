@@ -16,6 +16,7 @@
 #   - tc-qos sends the `inside` port into a pipe that loses every packet;
 #   - xdp-ratelimit drops a flood from the source its `inside` rule names
 #     and none from the source of its twin.
+#     A source no rule names passes as passed, never as an error.
 # A program that ignored the scope would act on both twins; one that never
 # matched a group would act on neither.
 #
@@ -233,6 +234,28 @@ PY
     }
     [ "$(_rl_counter dropped)" = "$dropped_before" ] || {
         echo "rl-group-outside dropped on a link outside its group" >&2
+        dump_ebpf_counters RATELIMIT_METRICS >&2
+        return 1
+    }
+}
+
+@test "a source no rate limit rule names is passed and not counted as an error" {
+    wait_for_ebpf_counters RATELIMIT_METRICS
+
+    local errors_before passed_before passed_after
+    errors_before="$(_rl_counter errors)"
+    passed_before="$(_rl_counter passed)"
+    # No default bucket in the fixture and no rule names this address.
+    _flood_as 10.200.0.9
+    passed_after="$(ebpf_counter_above RATELIMIT_METRICS passed "$((passed_before + 299))")"
+
+    [ $((passed_after - passed_before)) -ge 300 ] || {
+        echo "the flood from 10.200.0.9 was not seen passing (before ${passed_before}, after ${passed_after})" >&2
+        dump_ebpf_counters RATELIMIT_METRICS >&2
+        return 1
+    }
+    [ "$(_rl_counter errors)" = "$errors_before" ] || {
+        echo "a source without a rule was counted as an error" >&2
         dump_ebpf_counters RATELIMIT_METRICS >&2
         return 1
     }
