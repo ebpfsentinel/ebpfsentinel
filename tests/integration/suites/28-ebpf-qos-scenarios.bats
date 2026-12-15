@@ -371,6 +371,63 @@ teardown_file() {
     }
 }
 
+# A veth with segmentation offload on hands the host one skb per TSO burst:
+# tens of segments behind a linear head that holds little more than the
+# headers. The policer charges the length the packet carries, so a bulk
+# upload made of such packets is held to the pipe's rate all the same.
+@test "QoS policer holds a segmentation-offloaded upload to the pipe rate" {
+    require_root
+    require_tool iperf3
+    require_tool ethtool
+
+    # A veth offers segmentation offload on every kernel above the floor, so
+    # one that refuses it is a broken test namespace, not a lane to skip.
+    ip netns exec "$EBPF_TEST_NS" ethtool -K "$EBPF_VETH_NS" tso on gso on sg on >/dev/null 2>&1 || true
+    ip netns exec "$EBPF_TEST_NS" ethtool -k "$EBPF_VETH_NS" 2>/dev/null \
+        | grep -q '^tcp-segmentation-offload: on' || {
+        echo "segmentation offload is off on ${EBPF_VETH_NS} in ${EBPF_TEST_NS}" >&2
+        return 1
+    }
+
+    api_post /api/v1/qos/classifiers \
+        '{"id":"cls-gso-5203","queue_id":"queue-test-1","priority":10,"match_rule":{"dst_port":5203,"protocol":6}}' >/dev/null 2>&1 || true
+    sleep 1
+
+    iperf3 -s -p 5203 -D --logfile /tmp/iperf3-qos-gso-$$.log 2>/dev/null || true
+    sleep 1
+
+    local result
+    result="$(iperf3_from_ns "$EBPF_HOST_IP" 5 "" -p 5203 -b 200M 2>/dev/null)" || true
+
+    pkill -f "iperf3 -s -p 5203" 2>/dev/null || true
+    rm -f /tmp/iperf3-qos-gso-$$.log
+    api_delete /api/v1/qos/classifiers/cls-gso-5203 >/dev/null 2>&1 || true
+
+    if [ -z "$result" ]; then
+        soft_skip "iperf3 did not produce output"
+    fi
+
+    local bps
+    bps="$(echo "$result" | jq -r \
+        '.end.sum_received.bits_per_second // .end.sum.bits_per_second' 2>/dev/null)" || true
+    if [ -z "$bps" ] || [ "$bps" = "null" ]; then
+        soft_skip "iperf3 JSON output not parseable"
+    fi
+
+    # Charged by its linear head, a 64 KB TSO packet paid for a few hundred
+    # bytes and the upload ran at many times the 10 Mbps pipe. Charged by its
+    # length it stays within the cap plus the burst spread over five seconds.
+    local max_bps=15728640   # 15 * 1024 * 1024
+    local bps_int
+    bps_int="$(echo "$bps" | cut -d. -f1)"
+    [ "$bps_int" -le "$max_bps" ] || {
+        echo "offloaded upload above the pipe cap: ${bps_int} bps (ceiling ${max_bps})" >&2
+        echo "qos counters:" >&2
+        dump_ebpf_counters QOS_METRICS >&2
+        return 1
+    }
+}
+
 # ── Classifier priority ordering ────────────────────────────────
 
 @test "QoS classifier priority ordering" {

@@ -1124,7 +1124,12 @@ fn apply_qos(
     // both buckets as they stand and writes neither back.
     if pipe_cfg.ns_per_byte > 0 && !paced {
         let now_ns = unsafe { bpf_ktime_get_boot_ns() };
-        let pkt_len = ctx.data_end().saturating_sub(ctx.data()) as u64;
+        // The bucket is charged what the packet puts on the wire, which is
+        // skb->len like the pacing paths above: a GSO packet carries tens of
+        // segments past its linear head, and data_end - data covers only
+        // that head, so it would pass a whole burst at the price of one MTU.
+        // SAFETY: the context of a TC classifier is a live __sk_buff.
+        let pkt_len = u64::from(unsafe { (*raw_skb(ctx)).len });
 
         let should_drop = match (
             QOS_PIPE_STATE.get_ptr_mut(pipe_id),
