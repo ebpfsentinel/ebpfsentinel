@@ -6,6 +6,11 @@
 # suite promotes them by rewriting `mode: shadow` to `mode: enforce` and
 # restarting, which is how an operator does it.
 #
+# hr-exec also names a copy of bash reached through an overlay whose layers
+# sit on two filesystems, where stat(2) answers the layer's device and the
+# kernel reads the overlay's: the rule holds only if the agent keys the file
+# by the device the kernel reads.
+#
 # hr-tcp and hr-udp narrow a connect by protocol, each on a port of its
 # own: the TCP rule must count a TCP connect and not a UDP one, the UDP rule
 # the reverse, through the BPF LSM and through the sys_enter fallback alike.
@@ -39,7 +44,7 @@ host_rules:
       description: the suite's copy of bash, started
       when:
         process.starts:
-          exe: [__DATA_DIR__/hr-exec]
+          exe: [__DATA_DIR__/hr-exec, __DATA_DIR__/ovl/merged/hr-ovl]
       then: [refuse]
       mode: shadow
     - id: hr-connect

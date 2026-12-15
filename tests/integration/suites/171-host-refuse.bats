@@ -15,6 +15,9 @@
 #     the bind holds its port, the chroot is made.
 #   * Promoted to enforce, each act fails with EPERM and the rule counts it
 #     refused, on the route and on ebpfsentinel_host_refusals_total.
+#   * An executable reached through an overlay whose layers sit on two
+#     filesystems, where stat(2) and the kernel name different devices, is
+#     refused like any other the rule names.
 #   * A socket connected or listening before the exec that hands it to the
 #     executable a rule names is decided on its use: the send is the
 #     connect to the peer's port, the accept the bind of the local port.
@@ -73,6 +76,18 @@ setup_file() {
     install -m 0755 "$(readlink -f "$(command -v bash)")" "${DATA_DIR}/hr-notice"
     install -m 0755 "$(readlink -f "$(command -v sleep)")" "${DATA_DIR}/hr-sleep"
     mkdir -p "${DATA_DIR}/mnt"
+    # Lower and upper layers on two filesystems of their own, without xino:
+    # stat(2) answers a regular file with the lower layer's device, the
+    # kernel reads the overlay's.
+    local ovl="${DATA_DIR}/ovl"
+    mkdir -p "${ovl}/a" "${ovl}/b" "${ovl}/merged"
+    mount -t tmpfs hr-ovl-lower "${ovl}/a"
+    mount -t tmpfs hr-ovl-upper "${ovl}/b"
+    mkdir -p "${ovl}/a/lower" "${ovl}/b/up" "${ovl}/b/work"
+    install -m 0755 "$(readlink -f "$(command -v bash)")" "${ovl}/a/lower/hr-ovl"
+    mount -t overlay hr-ovl \
+        -o "lowerdir=${ovl}/a/lower,upperdir=${ovl}/b/up,workdir=${ovl}/b/work,xino=off" \
+        "${ovl}/merged"
 
     export OTLP_LOG="${DATA_DIR}/otlp.jsonl"
     setsid python3 "${BATS_TEST_DIRNAME}/../scripts/otlp-sink.py" \
@@ -116,6 +131,10 @@ teardown_file() {
         [ -f "${DATA_DIR}/${pid}.pid" ] && kill "$(cat "${DATA_DIR}/${pid}.pid")" 2>/dev/null || true
     done
     umount "${DATA_DIR}/mnt" 2>/dev/null || true
+    local m
+    for m in merged b a; do
+        umount "${DATA_DIR}/ovl/${m}" 2>/dev/null || true
+    done
     rm -rf "${DATA_DIR:-/var/tmp/ebpfsentinel-test-data-host-refuse-$$}"
     rm -f "${PREPARED_CONFIG:-}"
 }
@@ -457,6 +476,29 @@ _promote() {
     metrics="$(scrape_metrics)"
     grep -E '^ebpfsentinel_host_refusals_total\{[^}]*rule="hr-connect"[^}]*outcome="refused"[^}]*\} [1-9]' \
         <<<"${metrics}"
+}
+
+@test "in enforce an executable on an overlay over two filesystems is refused" {
+    _requires_bpf_lsm
+    [ "$(api_get /api/v1/host-rules | jq -r '.rules[] | select(.id == "hr-exec") | .mode')" = "enforce" ] \
+        || _promote
+
+    local exe="${DATA_DIR}/ovl/merged/hr-ovl"
+    # The case this test is for: stat answers another device than the
+    # overlay's own, the one the kernel keys the file by.
+    local stat_dev overlay_dev
+    stat_dev="$(stat -c '%Hd:%Ld' "${exe}")"
+    overlay_dev="$(findmnt -n -o MAJ:MIN --mountpoint "${DATA_DIR}/ovl/merged" | tr -d ' ')"
+    [ -n "${overlay_dev}" ]
+    [ "${stat_dev}" != "${overlay_dev}" ] || {
+        echo "# stat and the overlay agree on ${stat_dev}: the layers share a device" >&3
+        false
+    }
+
+    local before
+    before="$(_count hr-exec refused)"
+    [ "$(_act exec "${exe}")" = "EPERM" ]
+    _wait_count hr-exec refused $((before + 1))
 }
 
 @test "in enforce a socket opened before the exec is decided on its use" {
