@@ -1,7 +1,7 @@
 //! Nobody but the agent stops it, traces it or takes its pins away, decided
 //! at the BPF LSM hooks.
 //!
-//! Five hooks, all inert until userspace writes a valid configuration slot,
+//! Eight hooks, all inert until userspace writes a valid configuration slot,
 //! which only a licensed build does:
 //!
 //! - `task_kill` refuses the signals in the configured set to the protected
@@ -18,6 +18,13 @@
 //! - `file_open` refuses a write-open of `cgroup.kill` or `cgroup.freeze` in
 //!   a protected cgroup directory, which would kill or freeze the agent
 //!   without sending it a signal.
+//! - `sb_umount` refuses unmounting a mount whose root is protected: the
+//!   BPF filesystem holding the pins, whose last unmount releases them, and
+//!   the mount a configuration file is read through.
+//! - `sb_mount` and `move_mount` refuse a mount placed over a protected file
+//!   or directory, or over the root of the mount holding one, which would
+//!   have the agent read another configuration at its next reload; and
+//!   `move_mount` refuses moving away a mount whose root is a protected file.
 //!
 //! A protected task, and any task while the stop window is open, passes all
 //! of them except `ptrace_access_check`: a stop that was authorised needs to
@@ -68,6 +75,13 @@ pub const TAMPER_GUARD_INODE_FILE: u8 = 2;
 /// A cgroup directory holding a protected task, whose `cgroup.kill` and
 /// `cgroup.freeze` are refused for writing.
 pub const TAMPER_GUARD_INODE_CGROUP: u8 = 3;
+/// The root of the mount a protected file or directory is reached through:
+/// neither unmounted nor mounted over.
+pub const TAMPER_GUARD_INODE_MOUNT: u8 = 4;
+/// The root of a mount enclosing that one: not unmounted, since a lazy
+/// unmount takes every mount below it along. Mounting over it is left to
+/// the hosts that do so for their services.
+pub const TAMPER_GUARD_INODE_ENCLOSING: u8 = 5;
 
 /// A signal was refused.
 pub const TAMPER_GUARD_KIND_SIGNAL: u8 = 1;
@@ -79,6 +93,15 @@ pub const TAMPER_GUARD_KIND_UNLINK: u8 = 3;
 pub const TAMPER_GUARD_KIND_RENAME: u8 = 4;
 /// A write-open of a cgroup's kill or freeze file was refused.
 pub const TAMPER_GUARD_KIND_CGROUP: u8 = 5;
+/// A mount over a protected path, or a protected mount moved away, was
+/// refused.
+pub const TAMPER_GUARD_KIND_MOUNT: u8 = 6;
+/// An unmount of a protected mount was refused.
+pub const TAMPER_GUARD_KIND_UNMOUNT: u8 = 7;
+
+/// `MS_REMOUNT` and the propagation flags of `mount(2)`: a call carrying
+/// one changes an existing mount and places nothing over a path.
+pub const TAMPER_GUARD_MS_CHANGES: u64 = 0x20 | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
 
 /// Metric index: decisions about a protected object.
 pub const TAMPER_GUARD_METRIC_CHECKED: u32 = 0;
@@ -156,6 +179,10 @@ pub struct TamperGuardConfig {
     /// Byte offset of `task_struct.start_boottime`; zero when the kernel's
     /// BTF did not name it, which leaves a task's start time unchecked.
     pub task_start_boottime: u32,
+    /// Byte offset of `path.dentry`.
+    pub path_dentry: u32,
+    /// Byte offset of `vfsmount.mnt_root`.
+    pub vfsmount_root: u32,
 }
 
 /// One protected inode, by number and by device in the kernel's encoding.
@@ -173,7 +200,7 @@ pub struct TamperGuardInode {
 pub struct TamperGuardEvent {
     /// `bpf_ktime_get_boot_ns` at the refusal.
     pub at_ns: u64,
-    /// Inode refused, for an unlink, a rename or a cgroup file; zero
+    /// Inode refused, for an unlink, a rename, a cgroup file or a mount; zero
     /// otherwise.
     pub ino: u64,
     /// Thread group of the caller, as the kernel numbers it at the top.
@@ -183,7 +210,7 @@ pub struct TamperGuardEvent {
     pub target_tgid: u32,
     /// Device of the inode refused, in the kernel's encoding.
     pub dev: u32,
-    /// The signal refused, or the ptrace mode.
+    /// The signal refused, the ptrace mode, or the mount flags.
     pub detail: u32,
     /// One of the `TAMPER_GUARD_KIND_*` values.
     pub kind: u8,
@@ -207,9 +234,10 @@ mod tests {
 
     #[test]
     fn the_config_is_laid_out_as_the_kernel_reads_it() {
-        assert_eq!(mem::size_of::<TamperGuardConfig>(), 72);
+        assert_eq!(mem::size_of::<TamperGuardConfig>(), 80);
         assert_eq!(mem::offset_of!(TamperGuardConfig, valid), 8);
         assert_eq!(mem::offset_of!(TamperGuardConfig, sb_dev), 64);
+        assert_eq!(mem::offset_of!(TamperGuardConfig, vfsmount_root), 76);
     }
 
     #[test]

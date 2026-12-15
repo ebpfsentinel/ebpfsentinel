@@ -6,7 +6,7 @@
 //!
 //! Every hook first returns the verdict of the program before it, so a
 //! refusal by another LSM program is never turned into an admission here.
-//! The verdict sits after the hook's own parameters, and the five hooks have
+//! The verdict sits after the hook's own parameters, and the eight hooks have
 //! kept their parameter counts since the agent's kernel floor; userspace
 //! checks the counts against the running kernel's BTF before it attaches.
 
@@ -27,11 +27,13 @@ use aya_ebpf::{
 use ebpf_common::bpf_guard::{BpfGuardTask, started_as};
 use ebpf_common::tamper_guard::{
     TAMPER_GUARD_CONFIG_SLOT, TAMPER_GUARD_EVENTS_RINGBUF_BYTES, TAMPER_GUARD_FMODE_WRITE,
-    TAMPER_GUARD_INODE_CGROUP, TAMPER_GUARD_INODE_DIRECTORY, TAMPER_GUARD_KIND_CGROUP,
-    TAMPER_GUARD_KIND_PTRACE, TAMPER_GUARD_KIND_RENAME, TAMPER_GUARD_KIND_SIGNAL,
-    TAMPER_GUARD_KIND_UNLINK, TAMPER_GUARD_MAX_INODES, TAMPER_GUARD_MAX_TASKS,
-    TAMPER_GUARD_METRIC_CHECKED, TAMPER_GUARD_METRIC_COUNT, TAMPER_GUARD_METRIC_EVENT_LOST,
-    TAMPER_GUARD_METRIC_REFUSED, TAMPER_GUARD_METRIC_WINDOW, TAMPER_GUARD_NAME_BYTES,
+    TAMPER_GUARD_INODE_CGROUP, TAMPER_GUARD_INODE_DIRECTORY, TAMPER_GUARD_INODE_ENCLOSING,
+    TAMPER_GUARD_INODE_FILE, TAMPER_GUARD_INODE_MOUNT, TAMPER_GUARD_KIND_CGROUP,
+    TAMPER_GUARD_KIND_MOUNT, TAMPER_GUARD_KIND_PTRACE, TAMPER_GUARD_KIND_RENAME,
+    TAMPER_GUARD_KIND_SIGNAL, TAMPER_GUARD_KIND_UNLINK, TAMPER_GUARD_KIND_UNMOUNT,
+    TAMPER_GUARD_MAX_INODES, TAMPER_GUARD_MAX_TASKS, TAMPER_GUARD_METRIC_CHECKED,
+    TAMPER_GUARD_METRIC_COUNT, TAMPER_GUARD_METRIC_EVENT_LOST, TAMPER_GUARD_METRIC_REFUSED,
+    TAMPER_GUARD_METRIC_WINDOW, TAMPER_GUARD_MS_CHANGES, TAMPER_GUARD_NAME_BYTES,
     TAMPER_GUARD_PID_NS_LEVELS, TAMPER_GUARD_PTRACE_MODE_ATTACH, TAMPER_GUARD_REFUSAL,
     TAMPER_GUARD_UPID_SIZE, TamperGuardConfig, TamperGuardEvent, TamperGuardInode,
     tamper_guard_signal_bit,
@@ -176,11 +178,130 @@ pub fn tamper_guard_rename(ctx: LsmContext) -> i32 {
         return 0;
     };
     match unsafe { TAMPER_GUARD_INODES.get(&target) } {
-        Some(kind) if *kind != TAMPER_GUARD_INODE_CGROUP => {
+        Some(kind) if guards_itself(*kind) => {
             gate(&config, TAMPER_GUARD_KIND_RENAME, target, new_dentry)
         }
         _ => 0,
     }
+}
+
+/// `LSM_HOOK(int, 0, sb_umount, struct vfsmount *mnt, int flags)`
+///
+/// Asked for every `umount(2)`, lazy ones included, before anything is
+/// detached.
+#[lsm(hook = "sb_umount")]
+pub fn tamper_guard_umount(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let mnt: *const u8 = ctx.arg(0);
+    let Some(root) = read_ptr(mnt, config.vfsmount_root) else {
+        return 0;
+    };
+    let Some(key) = dentry_key(&config, root) else {
+        return 0;
+    };
+    match unsafe { TAMPER_GUARD_INODES.get(&key) } {
+        Some(kind) if *kind != TAMPER_GUARD_INODE_CGROUP => {
+            let flags: i32 = ctx.arg(1);
+            gate_detail(&config, TAMPER_GUARD_KIND_UNMOUNT, key, root, flags as u32)
+        }
+        _ => 0,
+    }
+}
+
+/// `LSM_HOOK(int, 0, sb_mount, const char *dev_name, const struct path
+/// *path, const char *type, unsigned long flags, void *data)`
+///
+/// A new mount, a bind or an old-style move whose destination is a protected
+/// path. A remount or a propagation change places nothing over the path and
+/// is let through.
+#[lsm(hook = "sb_mount")]
+pub fn tamper_guard_mount(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(5);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let flags: u64 = ctx.arg(3);
+    if flags & TAMPER_GUARD_MS_CHANGES != 0 {
+        return 0;
+    }
+    let path: *const u8 = ctx.arg(1);
+    decide_mount_over(&config, path, flags as u32)
+}
+
+/// `LSM_HOOK(int, 0, move_mount, const struct path *from_path, const struct
+/// path *to_path)`
+#[lsm(hook = "move_mount")]
+pub fn tamper_guard_move_mount(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let to_path: *const u8 = ctx.arg(1);
+    let verdict = decide_mount_over(&config, to_path, 0);
+    if verdict != 0 {
+        return verdict;
+    }
+    // Moving away the mount a configuration file is bound through leaves the
+    // agent reading whatever lies below it. A clone of the BPF filesystem
+    // attached elsewhere is how runtimes hand it to a container, so a mount
+    // root is not decided here, only a protected file or directory.
+    let from_path: *const u8 = ctx.arg(0);
+    let Some(from) = read_ptr(from_path, config.path_dentry) else {
+        return 0;
+    };
+    let Some(key) = dentry_key(&config, from) else {
+        return 0;
+    };
+    match unsafe { TAMPER_GUARD_INODES.get(&key) } {
+        Some(kind) if *kind == TAMPER_GUARD_INODE_FILE || *kind == TAMPER_GUARD_INODE_DIRECTORY => {
+            gate_detail(&config, TAMPER_GUARD_KIND_MOUNT, key, from, 0)
+        }
+        _ => 0,
+    }
+}
+
+/// A mount placed at `path`: refused when the path is a protected file or
+/// directory or the root of the mount holding one.
+#[inline(always)]
+fn decide_mount_over(config: &TamperGuardConfig, path: *const u8, flags: u32) -> i32 {
+    let Some(dentry) = read_ptr(path, config.path_dentry) else {
+        return 0;
+    };
+    let Some(key) = dentry_key(config, dentry) else {
+        return 0;
+    };
+    match unsafe { TAMPER_GUARD_INODES.get(&key) } {
+        Some(kind)
+            if *kind == TAMPER_GUARD_INODE_FILE
+                || *kind == TAMPER_GUARD_INODE_DIRECTORY
+                || *kind == TAMPER_GUARD_INODE_MOUNT =>
+        {
+            gate_detail(config, TAMPER_GUARD_KIND_MOUNT, key, dentry, flags)
+        }
+        _ => 0,
+    }
+}
+
+/// Whether an inode of `kind` is protected itself against an unlink or a
+/// rename. A cgroup directory and a mount root are protected for what they
+/// hold, and the kernel refuses moving a mount root anyway.
+#[inline(always)]
+fn guards_itself(kind: u8) -> bool {
+    kind != TAMPER_GUARD_INODE_CGROUP
+        && kind != TAMPER_GUARD_INODE_MOUNT
+        && kind != TAMPER_GUARD_INODE_ENCLOSING
 }
 
 /// `LSM_HOOK(int, 0, file_open, struct file *file)`
@@ -233,7 +354,7 @@ fn decide_entry(config: &TamperGuardConfig, dir: *const u8, dentry: *const u8, k
     }
     if let Some(key) = dentry_key(config, dentry)
         && let Some(found) = unsafe { TAMPER_GUARD_INODES.get(&key) }
-        && *found != TAMPER_GUARD_INODE_CGROUP
+        && guards_itself(*found)
     {
         return gate(config, kind, key, dentry);
     }
@@ -244,6 +365,17 @@ fn decide_entry(config: &TamperGuardConfig, dir: *const u8, dentry: *const u8, k
 /// pass, anybody else is refused and reported.
 #[inline(always)]
 fn gate(config: &TamperGuardConfig, kind: u8, inode: TamperGuardInode, dentry: *const u8) -> i32 {
+    gate_detail(config, kind, inode, dentry, 0)
+}
+
+#[inline(always)]
+fn gate_detail(
+    config: &TamperGuardConfig,
+    kind: u8,
+    inode: TamperGuardInode,
+    dentry: *const u8,
+    detail: u32,
+) -> i32 {
     increment_metric!(TAMPER_GUARD_METRICS, TAMPER_GUARD_METRIC_CHECKED);
     if caller_protected(config) {
         return 0;
@@ -256,7 +388,7 @@ fn gate(config: &TamperGuardConfig, kind: u8, inode: TamperGuardInode, dentry: *
     refuse(&Refusal {
         kind,
         target_tgid: 0,
-        detail: 0,
+        detail,
         inode,
         name,
     })
