@@ -83,6 +83,14 @@ dlp:
   # most 4096 whatever this says.
   record_bytes: 16384
 
+  # Most DLP events one process emits per second (default 1024, about one
+  # ring buffer of full events). Past it that process's plaintext is left
+  # unread for the rest of the second and counted under
+  # ebpfsentinel_packets_total{interface="DLP_METRICS",action="over_budget"},
+  # so one process writing TLS fast cannot crowd the others out of the ring
+  # buffer. 0 is no budget. Read at start.
+  process_events_per_second: 1024
+
   # ── Custom patterns - PROFESSIONAL AND ABOVE ───────────────────────
   #
   # Defining your own regex patterns (any non-built-in ID), per-pattern mode

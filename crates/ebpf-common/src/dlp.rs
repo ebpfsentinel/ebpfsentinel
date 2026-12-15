@@ -37,8 +37,30 @@ pub const DLP_METRIC_KTLS_UNREADABLE: u32 = 7;
 /// `SSL_write`, so on a shared node this counter is how an operator sees that
 /// the probes are armed and the neighbours' bytes are not being read.
 pub const DLP_METRIC_OUT_OF_SCOPE: u32 = 8;
+/// Metric index: plaintext left in the kernel because the calling process had
+/// already spent its event budget for the current window. One process writing
+/// fast enough to fill the ring buffer would otherwise push every other
+/// process's events out of it; this counter is how an operator sees that the
+/// budget, not the ring buffer, is what stopped them.
+pub const DLP_METRIC_OVER_BUDGET: u32 = 9;
 /// Total number of DLP metric slots (one past the last index).
-pub const DLP_METRIC_COUNT: u32 = 9;
+pub const DLP_METRIC_COUNT: u32 = 10;
+
+/// Length of the window a process's event budget is counted over.
+pub const DLP_PROCESS_WINDOW_NS: u64 = 1_000_000_000;
+
+/// Events one process may emit per window when the configuration says nothing.
+///
+/// The 4 MiB ring buffer holds about 1,000 full events: at this rate one
+/// process can fill it for a second and no longer, so a process flooding its
+/// own TLS writes costs the other processes on the node one second of capture,
+/// not all of it.
+pub const DLP_PROCESS_BUDGET_DEFAULT: u32 = 1024;
+
+/// Capacity of `DLP_PROCESS_BUDGET_STATE`: processes whose window is tracked.
+/// An LRU map, so a node with more TLS processes than this forgets the one
+/// idle longest, which then starts a fresh window.
+pub const DLP_PROCESS_BUDGET_MAX_TASKS: u32 = 16384;
 
 /// DLP captures every task's plaintext, whatever cgroup it runs in. This is
 /// what a host agent is for and what a node agent must not do unasked: one
@@ -448,6 +470,41 @@ pub const fn dlp_ex_buf_len(num: u64) -> u32 {
     }
 }
 
+/// One process's event count in its current budget window, keyed by tgid.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DlpProcessBudget {
+    /// Boot-clock time the current window opened at.
+    pub window_start_ns: u64,
+    /// Events admitted since the window opened.
+    pub events: u32,
+    /// Explicit padding for alignment.
+    pub _padding: u32,
+}
+
+/// Admit one event against a process's budget, updating its window.
+///
+/// `budget` zero means no budget: every event is admitted and the state is
+/// left alone. A window older than `DLP_PROCESS_WINDOW_NS`, or one stamped
+/// after `now` (a state written by a CPU whose clock read came later), is
+/// restarted at `now` with this event as its first.
+#[must_use]
+pub const fn dlp_budget_admit(state: &mut DlpProcessBudget, now: u64, budget: u32) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    if now < state.window_start_ns || now - state.window_start_ns >= DLP_PROCESS_WINDOW_NS {
+        state.window_start_ns = now;
+        state.events = 1;
+        return true;
+    }
+    if state.events < budget {
+        state.events += 1;
+        return true;
+    }
+    false
+}
+
 // SAFETY: These types are #[repr(C)], Copy, 'static, and contain only primitive
 // types with explicit padding. Safe for zero-copy eBPF map operations via aya.
 #[cfg(feature = "userspace")]
@@ -456,6 +513,8 @@ unsafe impl aya::Pod for DlpEvent {}
 unsafe impl aya::Pod for SslReadArgs {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for SslExArgs {}
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for DlpProcessBudget {}
 
 #[cfg(test)]
 mod tests {
@@ -500,6 +559,73 @@ mod tests {
         assert_eq!(mem::offset_of!(SslReadArgs, buf_ptr), 0);
         assert_eq!(mem::offset_of!(SslReadArgs, buf_len), 8);
         assert_eq!(mem::offset_of!(SslReadArgs, _padding), 12);
+    }
+
+    #[test]
+    fn process_budget_is_a_fixed_layout_map_value() {
+        assert_eq!(mem::size_of::<DlpProcessBudget>(), 16);
+        assert_eq!(mem::offset_of!(DlpProcessBudget, window_start_ns), 0);
+        assert_eq!(mem::offset_of!(DlpProcessBudget, events), 8);
+    }
+
+    #[test]
+    fn a_process_is_admitted_up_to_its_budget_and_no_further() {
+        let mut state = DlpProcessBudget::default();
+        let start = 5 * DLP_PROCESS_WINDOW_NS;
+        for i in 0..3 {
+            assert!(dlp_budget_admit(&mut state, start + i, 3), "event {i}");
+        }
+        assert!(!dlp_budget_admit(&mut state, start + 10, 3));
+        assert!(!dlp_budget_admit(
+            &mut state,
+            start + DLP_PROCESS_WINDOW_NS - 1,
+            3
+        ));
+        assert_eq!(state.events, 3);
+    }
+
+    #[test]
+    fn a_new_window_gives_the_whole_budget_back() {
+        let mut state = DlpProcessBudget::default();
+        let start = 5 * DLP_PROCESS_WINDOW_NS;
+        assert!(dlp_budget_admit(&mut state, start, 1));
+        assert!(!dlp_budget_admit(&mut state, start + 1, 1));
+        assert!(dlp_budget_admit(
+            &mut state,
+            start + DLP_PROCESS_WINDOW_NS,
+            1
+        ));
+        assert_eq!(state.window_start_ns, start + DLP_PROCESS_WINDOW_NS);
+        assert_eq!(state.events, 1);
+    }
+
+    #[test]
+    fn a_fresh_process_opens_its_window_on_its_first_event() {
+        // A new map entry reads as a window opened at boot, long past.
+        let mut state = DlpProcessBudget::default();
+        assert!(dlp_budget_admit(&mut state, 7 * DLP_PROCESS_WINDOW_NS, 4));
+        assert_eq!(state.window_start_ns, 7 * DLP_PROCESS_WINDOW_NS);
+        assert_eq!(state.events, 1);
+    }
+
+    #[test]
+    fn a_window_stamped_in_the_future_restarts_rather_than_lasting() {
+        let mut state = DlpProcessBudget {
+            window_start_ns: 9 * DLP_PROCESS_WINDOW_NS,
+            events: 4,
+            _padding: 0,
+        };
+        assert!(dlp_budget_admit(&mut state, 8 * DLP_PROCESS_WINDOW_NS, 4));
+        assert_eq!(state.events, 1);
+    }
+
+    #[test]
+    fn no_budget_admits_everything_and_tracks_nothing() {
+        let mut state = DlpProcessBudget::default();
+        for i in 0..10_000 {
+            assert!(dlp_budget_admit(&mut state, i, 0));
+        }
+        assert_eq!(state, DlpProcessBudget::default());
     }
 
     #[test]
@@ -622,7 +748,8 @@ mod tests {
         assert_eq!(DLP_METRIC_KTLS_SUPPRESSED, 6);
         assert_eq!(DLP_METRIC_KTLS_UNREADABLE, 7);
         assert_eq!(DLP_METRIC_OUT_OF_SCOPE, 8);
-        assert_eq!(DLP_METRIC_COUNT, 9);
+        assert_eq!(DLP_METRIC_OVER_BUDGET, 9);
+        assert_eq!(DLP_METRIC_COUNT, 10);
     }
 
     #[test]
@@ -631,6 +758,7 @@ mod tests {
         const _: () = assert!(DLP_METRIC_TOTAL_SEEN < DLP_METRIC_COUNT);
         const _: () = assert!(DLP_METRIC_KTLS_UNREADABLE < DLP_METRIC_COUNT);
         const _: () = assert!(DLP_METRIC_OUT_OF_SCOPE < DLP_METRIC_COUNT);
+        const _: () = assert!(DLP_METRIC_OVER_BUDGET < DLP_METRIC_COUNT);
     }
 
     #[test]

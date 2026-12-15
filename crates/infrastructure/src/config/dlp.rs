@@ -3,7 +3,7 @@
 use domain::common::entity::RuleId;
 use domain::dlp::entity::DlpPattern;
 use domain::dlp::scope::{DlpScopePolicy, DlpScopeSelector};
-use ebpf_common::dlp::{DLP_RECORD_MAX, DLP_RECORD_MIN};
+use ebpf_common::dlp::{DLP_PROCESS_BUDGET_DEFAULT, DLP_RECORD_MAX, DLP_RECORD_MIN};
 use serde::{Deserialize, Serialize};
 
 use super::common::{
@@ -32,10 +32,22 @@ pub struct DlpConfig {
     /// one TLS record holds (RFC 8446 section 5.1).
     #[serde(default = "default_record_bytes")]
     pub record_bytes: u32,
+
+    /// The most DLP events one process emits per second; past it the probes
+    /// leave that process's plaintext unread for the rest of the second and
+    /// count it under `over_budget`. The ring buffer is shared by every
+    /// process on the node, so this is what keeps one process writing TLS
+    /// fast enough from crowding the others out of it. Zero is no budget.
+    #[serde(default = "default_process_events_per_second")]
+    pub process_events_per_second: u32,
 }
 
 fn default_record_bytes() -> u32 {
     DLP_RECORD_MAX
+}
+
+fn default_process_events_per_second() -> u32 {
+    DLP_PROCESS_BUDGET_DEFAULT
 }
 
 impl Default for DlpConfig {
@@ -46,6 +58,7 @@ impl Default for DlpConfig {
             patterns: Vec::new(),
             scope: DlpScopeConfig::default(),
             record_bytes: default_record_bytes(),
+            process_events_per_second: default_process_events_per_second(),
         }
     }
 }
@@ -375,6 +388,22 @@ mod tests {
         let cfg: DlpConfig = serde_norway::from_str("enabled: true").expect("parse");
         assert_eq!(cfg.record_bytes, 16_384);
         assert!(cfg.validate_record_bytes().is_ok());
+    }
+
+    #[test]
+    fn a_process_budget_defaults_to_about_one_ring_buffer_a_second() {
+        let cfg: DlpConfig = serde_norway::from_str("enabled: true").expect("parse");
+        assert_eq!(cfg.process_events_per_second, 1024);
+        assert_eq!(
+            DlpConfig::default().process_events_per_second,
+            cfg.process_events_per_second
+        );
+    }
+
+    #[test]
+    fn a_process_budget_of_zero_is_read_as_written() {
+        let cfg: DlpConfig = serde_norway::from_str("process_events_per_second: 0").expect("parse");
+        assert_eq!(cfg.process_events_per_second, 0);
     }
 
     #[test]

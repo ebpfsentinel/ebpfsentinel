@@ -9086,6 +9086,10 @@ pub fn try_load_uprobe_dlp(
     // the bounded excerpt, and the size stays at zero so nothing asks it to.
     push_dlp_record_size(&mut loader, config);
 
+    // How many events one process may emit per second, in before the first
+    // probe fires so no process gets a window without it.
+    push_dlp_process_budget(&mut loader, config);
+
     // Discover SSL libraries through the host proc root (`/host/proc` when the
     // host proc is bind-mounted into the agent), so the DLP uprobe sees
     // neighbouring containers' TLS, not only the agent's own. The same path is
@@ -9228,6 +9232,21 @@ fn push_dlp_record_size(loader: &mut EbpfLoader, config: &AgentConfig) {
         );
     }
     adapters::ebpf::dlp_record::publish_status(status);
+}
+
+/// Write `dlp.process_events_per_second` into the probes. A failed write
+/// leaves the probes without a budget, which is what they did before one
+/// existed, so it warns rather than refusing DLP.
+fn push_dlp_process_budget(loader: &mut EbpfLoader, config: &AgentConfig) {
+    let events = config.dlp.process_events_per_second;
+    match adapters::ebpf::dlp_budget::push_dlp_process_budget(loader.ebpf_mut(), events) {
+        Ok(()) if events == 0 => info!("DLP probes run without a per-process event budget"),
+        Ok(()) => info!(
+            events_per_second = events,
+            "DLP probes hold each process to an event budget"
+        ),
+        Err(e) => warn!("DLP per-process event budget not written, no process is held to one: {e}"),
+    }
 }
 
 fn push_dlp_cgroup_scope(

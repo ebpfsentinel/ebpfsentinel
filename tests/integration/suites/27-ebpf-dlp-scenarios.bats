@@ -611,6 +611,54 @@ PY
     echo "$paths" | grep -q "python"
 }
 
+# One process writing as fast as it can, many small writes on one connection,
+# each one an event the probes would otherwise put in the shared ring buffer.
+_flood_tls_writes() {
+    local writes="$1"
+    timeout 10 python3 - "$writes" <<'PY' 2>/dev/null || true
+import socket, ssl, sys
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with socket.create_connection(("127.0.0.1", 9443), timeout=3) as raw:
+    with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+        for i in range(int(sys.argv[1])):
+            tls.sendall(b"filler line %d with nothing sensitive in it\n" % i)
+PY
+}
+
+@test "a process past its event budget is cut, and the next process is still read" {
+    require_root
+    [ -f "$DATA_DIR/tls_server.pid" ] || soft_skip "TLS server not running"
+    command -v python3 &>/dev/null || soft_skip "python3 not installed"
+
+    local before
+    before="$(get_metrics_value ebpfsentinel_packets_total '{interface="DLP_METRICS",action="over_budget"}')" || before=""
+    before="${before%.*}"
+
+    # The fixture holds a process to 64 events a second: 2,000 writes from one
+    # client cross it many times over.
+    _flood_tls_writes 2000
+
+    local after
+    after="$(wait_for_metric ebpfsentinel_packets_total "$((${before:-0} + 1))" 10 '{interface="DLP_METRICS",action="over_budget"}')" || {
+        echo "no event was counted over budget after the flood (before: '${before}')" >&2
+        scrape_metrics | grep 'DLP_METRICS' >&2 || true
+        return 1
+    }
+    echo "over_budget: ${before:-0} -> ${after}" >&2
+
+    # The budget is per process: a different writer, right after the flood,
+    # still has its plaintext read and its secret raised.
+    local since
+    since="$(date +%s%N)"
+    _send_tls_data_and_linger "Employee SSN: 321-54-9876 sent after a neighbour flooded"
+    local count
+    count="$(api_get "/api/v1/alerts?component=dlp&from=${since}&limit=200" 2>/dev/null \
+        | jq '[(.alerts // .)[]] | length' 2>/dev/null)" || count=0
+    [ "${count:-0}" -ge 1 ]
+}
+
 @test "TLS echo server cleanup" {
     _stop_tls_echo_server
 }

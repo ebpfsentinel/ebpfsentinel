@@ -39,6 +39,9 @@ ips:
 dlp:
   enabled: true
   mode: alert
+  # Low enough that one client flooding writes crosses it inside a second,
+  # high enough that every other case here, one process per send, never does.
+  process_events_per_second: 64
   # All default OSS patterns - tests validate each regex matches real data
   patterns:
     # ── PCI ──

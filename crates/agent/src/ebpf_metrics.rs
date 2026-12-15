@@ -196,6 +196,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (6, "ktls_suppressed"),
             (7, "ktls_unreadable"),
             (8, "out_of_scope"),
+            (9, "over_budget"),
         ],
         // The hooks counted apart, so an operator can see which of them is
         // doing the work on this node: the six socket hooks fold into the

@@ -17,11 +17,12 @@ use ebpf_common::dlp::{
     DLP_JOINED_SOCKET_WINDOW_NS, DLP_KTLS_SUPPRESS_WINDOW_NS, DLP_MAX_EXCERPT, DLP_METRIC_COUNT,
     DLP_METRIC_ERRORS, DLP_METRIC_EVENTS_DROPPED, DLP_METRIC_KTLS_EVENTS,
     DLP_METRIC_KTLS_SUPPRESSED, DLP_METRIC_KTLS_UNREADABLE, DLP_METRIC_OUT_OF_SCOPE,
-    DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN, DLP_METRIC_WRITE_EVENTS, DLP_RECORD_MAX,
-    DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS, DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT,
-    DLP_TASK_SOCKET_MAX_TASKS, DLP_TASK_SOCKET_WINDOW_NS, DlpEvent, DlpEventSmall, DlpRecordHeader,
-    DlpSocket, DlpTaskSocket, KtlsIterOffsets, SockOffsets, SslExArgs, SslReadArgs, dlp_ex_buf_len,
-    dlp_ex_len,
+    DLP_METRIC_OVER_BUDGET, DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN, DLP_METRIC_WRITE_EVENTS,
+    DLP_PROCESS_BUDGET_MAX_TASKS, DLP_RECORD_MAX, DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS,
+    DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT, DLP_TASK_SOCKET_MAX_TASKS,
+    DLP_TASK_SOCKET_WINDOW_NS, DlpEvent, DlpEventSmall, DlpProcessBudget, DlpRecordHeader,
+    DlpSocket, DlpTaskSocket, KtlsIterOffsets, SockOffsets, SslExArgs, SslReadArgs,
+    dlp_budget_admit, dlp_ex_buf_len, dlp_ex_len,
 };
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::kfuncs::BpfDynptr;
@@ -115,6 +116,23 @@ static DLP_SCOPE: Array<u32, 1> = Array::new();
 /// every buffer on the bounded copy of `DLP_MAX_EXCERPT` bytes.
 #[btf_map]
 static DLP_RECORD_BYTES: Array<u32, 1> = Array::new();
+
+/// Events one process may emit per `DLP_PROCESS_WINDOW_NS`, slot 0. Written by
+/// userspace from `dlp.process_events_per_second`; unset or zero is no budget.
+#[btf_map]
+static DLP_PROCESS_BUDGET: Array<u32, 1> = Array::new();
+
+/// Each process's count in its current budget window, keyed by tgid.
+///
+/// Shared by every CPU and updated without an atomic: two threads of one
+/// process on two CPUs can lose an increment between them, which lets that
+/// process a few events past its budget and never holds back one under it.
+#[btf_map]
+static DLP_PROCESS_BUDGET_STATE: LruHashMap<
+    u32,
+    DlpProcessBudget,
+    { DLP_PROCESS_BUDGET_MAX_TASKS as usize },
+> = LruHashMap::new();
 
 /// Byte offsets of the `struct sock` members the kernel TLS probes read,
 /// resolved from the running kernel's BTF by userspace. No socket is read
@@ -1118,6 +1136,10 @@ fn emit_dlp_event(user_buf: *const u8, data_len: u32, direction: u8, flow: DlpSo
         increment_metric(DLP_METRIC_OUT_OF_SCOPE);
         return;
     }
+    if !within_process_budget() {
+        increment_metric(DLP_METRIC_OVER_BUDGET);
+        return;
+    }
     if data_len <= DLP_SMALL_EXCERPT as u32 {
         emit_dlp_small(user_buf, data_len, direction, flow);
         return;
@@ -1131,6 +1153,36 @@ fn emit_dlp_event(user_buf: *const u8, data_len: u32, direction: u8, flow: DlpSo
         return;
     }
     emit_dlp_full(user_buf, data_len, direction, flow);
+}
+
+/// Whether the calling process may emit one more event in its current window.
+///
+/// The ring buffer is shared by every process on the node, so without a
+/// budget one process writing TLS fast enough keeps it full and every other
+/// process's plaintext is dropped unread. A process that cannot be tracked
+/// (its state could not be inserted) is admitted: the budget limits a noisy
+/// process, it never decides that a quiet one goes unseen.
+#[inline(always)]
+fn within_process_budget() -> bool {
+    let budget = match DLP_PROCESS_BUDGET.get(0) {
+        Some(b) => *b,
+        None => 0,
+    };
+    if budget == 0 {
+        return true;
+    }
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    // SAFETY: helper with no argument, callable from any probe.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    if let Some(state) = DLP_PROCESS_BUDGET_STATE.get_ptr_mut(&tgid) {
+        // SAFETY: the pointer came from a lookup on this map and the value
+        // stays valid for the length of this program.
+        return dlp_budget_admit(unsafe { &mut *state }, now, budget);
+    }
+    let mut state = DlpProcessBudget::default();
+    let admitted = dlp_budget_admit(&mut state, now, budget);
+    let _ = DLP_PROCESS_BUDGET_STATE.insert(&tgid, &state, 0);
+    admitted
 }
 
 /// Whole-record DLP event: a `DlpRecordHeader` and then up to `limit` bytes of

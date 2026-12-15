@@ -537,7 +537,10 @@ const REREAD: &[(&str, Reread)] = &[
     ("zones", Reread::All),
     ("loadbalancer", Reread::All),
     ("interface_groups", Reread::All),
-    ("dlp", Reread::AllBut(&["scope", "record_bytes"])),
+    (
+        "dlp",
+        Reread::AllBut(&["scope", "record_bytes", "process_events_per_second"]),
+    ),
     ("qos", Reread::AllBut(&["enabled"])),
     ("threatintel", Reread::AllBut(&["crowdsec", "max_entries"])),
     ("dns", Reread::Only(&["enabled"])),
