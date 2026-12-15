@@ -191,8 +191,9 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
 /// and not itself a RST or an ICMP error. Anything that cannot be read is
 /// not answered.
 ///
-/// `#[inline(never)]` keeps its reads out of the entry frame.
-#[inline(never)]
+/// Inlined: called as a function, LLVM passes the context as its two packet
+/// bounds and the kernel refuses arithmetic on the end one.
+#[inline(always)]
 fn may_answer(ctx: &XdpContext, l3_off: usize, l4_off: usize, protocol: u8, is_ipv6: bool) -> bool {
     // SAFETY: `ptr_at` bounds-checks the header against `data_end` and
     // returns an error past it.
@@ -242,12 +243,15 @@ fn may_answer(ctx: &XdpContext, l3_off: usize, l4_off: usize, protocol: u8, is_i
     let icmp_v4 = !is_ipv6 && protocol == PROTO_ICMP;
     let icmp_v6 = is_ipv6 && protocol == PROTO_ICMPV6;
     if icmp_v4 || icmp_v6 {
+        // Type and code read as one two-byte window: a one-byte bound check
+        // compiles to `ptr >= end`, which the verifier does not take as a
+        // bound on a variable packet pointer.
         // SAFETY: as above, bounds-checked against `data_end`.
-        let Ok(icmp) = (unsafe { ptr_at::<u8>(ctx, l4_off) }) else {
+        let Ok(icmp) = (unsafe { ptr_at::<[u8; 2]>(ctx, l4_off) }) else {
             return false;
         };
-        // SAFETY: `ptr_at` checked the type byte lies in the packet.
-        let icmp_type = unsafe { *icmp };
+        // SAFETY: `ptr_at` checked both bytes lie in the packet.
+        let icmp_type = unsafe { (*icmp)[0] };
         return if icmp_v6 {
             !icmpv6_is_error(icmp_type)
         } else {
