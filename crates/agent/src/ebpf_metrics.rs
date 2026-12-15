@@ -341,7 +341,12 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
         // Every descriptor asked for on one of the agent's own maps or
         // links that the guard decided, then the refusals: a writable map
         // descriptor, or a link descriptor, asked for by another task.
-        "BPF_GUARD_METRICS" => &[(0, "checked"), (1, "refused_map"), (2, "refused_link")],
+        "BPF_GUARD_METRICS" => &[
+            (0, "checked"),
+            (1, "refused_map"),
+            (2, "refused_link"),
+            (3, "refused_attach"),
+        ],
         // Every signal, trace, unlink, rename or cgroup write aimed at a
         // protected task or inode that the tamper guard decided, the
         // refusals, what passed because a signed stop had opened the window,

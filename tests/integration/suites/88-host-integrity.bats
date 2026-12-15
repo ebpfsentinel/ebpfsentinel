@@ -117,16 +117,19 @@ _wait_socket_of() {
 # the descriptors that hold it rather than listed by id, because with the
 # guard on the kernel refuses even root a descriptor to the link, and a
 # listing stops at the first link it cannot open.
-_agent_xdp_link() {
+_agent_xdp_link_and_prog() {
+    # Every loaded xdp_firewall, not the first: a program an earlier run left
+    # behind through a pinned map is still listed, and its id is lower.
     local prog
     prog="$(bpftool -j prog show 2>/dev/null \
-        | jq -r '[.[] | select(.name == "xdp_firewall") | .id] | first // empty')"
+        | jq -r '[.[] | select(.name == "xdp_firewall") | .id | tostring] | join(",")')"
     [ -n "$prog" ] || return 1
     # grep, not awk over the glob: a process that exits between the glob and
     # the read takes its fdinfo with it, and awk stops on the first file it
     # cannot open where grep reports it and reads on.
     grep -H -E '^(link_type|link_id|prog_id):' /proc/[0-9]*/fdinfo/* 2>/dev/null \
         | awk -v p="$prog" '
+            BEGIN { n = split(p, ids, ","); for (i = 1; i <= n; i++) want[ids[i]] = 1 }
             {
                 split($0, part, ":")
                 file = part[1]; key = part[2]; value = $NF
@@ -134,8 +137,14 @@ _agent_xdp_link() {
             }
             key == "link_type" && value == "xdp" { xdp = 1 }
             key == "link_id" { id = value }
-            key == "prog_id" && value == p && xdp && id != "" { print id; exit }
+            key == "prog_id" && (value in want) && xdp && id != "" { print id, value; exit }
         '
+}
+
+_agent_xdp_link() {
+    local pair
+    pair="$(_agent_xdp_link_and_prog)" || return 1
+    printf '%s\n' "${pair%% *}"
 }
 
 @test "a packet socket opened after start-up is listed with its holder and alerts once" {
@@ -233,15 +242,111 @@ _agent_xdp_link() {
     [ "$status" -ne 0 ]
     [ "$(_agent_xdp_link)" = "$link" ]
 
+    # The same link reached through its pin: the open itself is refused, so
+    # no descriptor exists for a second thread to swap under the detach.
+    local pins="${EBPFSENTINEL_LINK_PIN_DIR:-/sys/fs/bpf/ebpfsentinel-links}" pin opened=0
+    [ -n "$(ls -A "$pins" 2>/dev/null)" ] || {
+        echo "# the agent pinned no link under ${pins}" >&3
+        false
+    }
+    for pin in "$pins"/*; do
+        [ -e "$pin" ] || continue
+        run bpftool -j link show pinned "$pin"
+        if [ "$status" -eq 0 ]; then
+            opened=$((opened + 1))
+            echo "# ${pin} opened by another process: ${output}" >&3
+        fi
+    done
+    [ "$opened" -eq 0 ]
+    run bpftool link detach pinned "$(printf '%s\n' "$pins"/* | head -1)"
+    [ "$status" -ne 0 ]
+    [ "$(_agent_xdp_link)" = "$link" ]
+
     # A map the firewall reads, opened for writing by another process.
-    local map
-    map="$(bpftool -j prog show 2>/dev/null \
-        | jq -r '[.[] | select(.name == "xdp_firewall") | .map_ids[]?] | first // empty')"
+    # Read off the program the agent's link holds, not a leftover one.
+    local map prog
+    # The guard refuses another process the link itself, so the program id
+    # comes from the agent's own descriptor.
+    prog="$(_agent_xdp_link_and_prog)"
+    prog="${prog##* }"
+    map="$(bpftool -j prog show id "$prog" | jq -r '.map_ids[0] // empty')"
     [ -n "$map" ]
     run bpftool map update id "$map" key 0 0 0 0 value 0 0 0 0
     echo "# ${output}" >&3
     [ "$status" -ne 0 ]
     [[ "$output" == *"Operation not permitted"* ]]
+}
+
+# One TCX hook the agent classifies on, as `<ifindex> <attach_type>`. On the
+# test host the agent is the only holder of a TCX link.
+_agent_tcx_hook() {
+    grep -H -E '^(link_type|ifindex|attach_type):' /proc/[0-9]*/fdinfo/* 2>/dev/null \
+        | awk '
+            {
+                split($0, part, ":")
+                file = part[1]; key = part[2]; sub(/^[^:]*:[^:]*:[ \t]*/, "", $0); value = $1
+                if (file != seen) { seen = file; tcx = 0; ifindex = "" }
+            }
+            key == "link_type" && value == "tcx" { tcx = 1 }
+            key == "ifindex" { ifindex = value }
+            key == "attach_type" && tcx && ifindex != "" { print ifindex, value; exit }
+        '
+}
+
+@test "with the BPF LSM active, a program put ahead of the agent's classifiers is refused, and one at the tail is not" {
+    grep -qw bpf /sys/kernel/security/lsm 2>/dev/null \
+        || lane_skip bpf-lsm "the BPF LSM is not among this host's security modules"
+    local obj="${EBPF_PROGRAM_DIR:-${PROJECT_ROOT}/target/bpfel-unknown-none/release}/xdp-pass"
+    [ -f "$obj" ] || soft_skip "no xdp-pass object at $obj"
+    _start
+
+    local report waited=0
+    while [ "$waited" -lt 30 ]; do
+        report="$(api_get /api/v1/ebpf/kernel-features | jq -c '.self_protection')"
+        [ "$(echo "$report" | jq -r '.protected')" = "true" ] && break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    [ "$(echo "$report" | jq -r '.protected')" = "true" ]
+
+    local hook ifindex attach dev direction
+    hook="$(_agent_tcx_hook)"
+    [ -n "$hook" ] || {
+        echo "# the agent holds no TCX link" >&3
+        false
+    }
+    read -r ifindex attach <<<"$hook"
+    dev="$(ip -j link show | jq -r --argjson i "$ifindex" '.[] | select(.ifindex == $i) | .ifname')"
+    [ -n "$dev" ]
+    direction=tcx_ingress
+    [ "$attach" = 47 ] && direction=tcx_egress
+    local before
+    before="$(bpftool -j net show dev "$dev" | jq -c '[.[].tc[]? | .id]')"
+
+    # Any classifier will do; the pass program loaded as one returns 2, which
+    # tc reads as a drop, so it never stays on the hook.
+    local pin="/sys/fs/bpf/ebpfsentinel-test-tcx-$$"
+    bpftool prog load "$obj" "$pin" type tc
+    run bpftool net attach "$direction" pinned "$pin" dev "$dev" prepend
+    echo "# prepend: ${output}" >&3
+    [ "$status" -ne 0 ] || {
+        bpftool net detach "$direction" dev "$dev" 2>/dev/null || true
+        rm -f "$pin"
+        false
+    }
+    [ "$(bpftool -j net show dev "$dev" | jq -c '[.[].tc[]? | .id]')" = "$before" ]
+
+    run bpftool net attach "$direction" pinned "$pin" dev "$dev"
+    local tail_status="$status" tail_output="$output"
+    local prog
+    prog="$(bpftool -j prog show pinned "$pin" | jq -r '.id')"
+    bpftool -j net show dev "$dev" | jq -e --argjson p "$prog" '[.[].tc[]? | select(.id == $p)] | length == 1' >/dev/null \
+        && bpftool net detach "$direction" dev "$dev" 2>/dev/null
+    rm -f "$pin"
+    [ "$tail_status" -eq 0 ] || {
+        echo "# tail: ${tail_output}" >&3
+        false
+    }
 }
 
 @test "with bpf masked out of the modules, the node is unprotected and a detach alerts" {

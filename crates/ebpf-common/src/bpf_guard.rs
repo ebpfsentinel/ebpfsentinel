@@ -16,6 +16,12 @@
 //! agent holds. A descriptor to anything else reads as some other id and
 //! the kernel refuses the call itself.
 //!
+//! That read happens before the kernel resolves the descriptor, so another
+//! thread of the caller could swap it in between. The descriptor itself is
+//! therefore refused at its source: `inode_permission` runs when a pinned
+//! path is opened, and refuses the pin of a link the agent holds, named by
+//! the link the bpffs inode carries rather than by any path.
+//!
 //! The `bpf` hook gained a parameter in a later kernel, and the verdict of
 //! the program before sits after the last one. The verifier refuses a read
 //! past the hook's arguments even on a branch never taken, so the hook is
@@ -35,6 +41,16 @@ pub const BPF_GUARD_CMD_PROGRAM_3: &str = "bpf_guard_cmd3";
 /// The program deciding `bpf(2)` on a kernel whose hook gained a fourth
 /// parameter, saying the call comes from the kernel itself.
 pub const BPF_GUARD_CMD_PROGRAM_4: &str = "bpf_guard_cmd4";
+
+/// The program deciding the opening of a pinned link.
+pub const BPF_GUARD_PIN_PROGRAM: &str = "bpf_guard_pin";
+
+/// `BPF_FS_MAGIC`, the superblock magic of a bpffs.
+pub const BPF_GUARD_BPFFS_MAGIC: u64 = 0xcafe_4a11;
+
+/// `MAY_WRITE | MAY_READ`: the access an open of a pin asks for. A path walk
+/// through a directory asks `MAY_EXEC` alone and is never decided here.
+pub const BPF_GUARD_MAY_OPEN: i32 = 0x2 | 0x4;
 
 /// Index of the single slot in `BPF_GUARD_CONFIG`.
 pub const BPF_GUARD_CONFIG_SLOT: u32 = 0;
@@ -61,6 +77,30 @@ pub const BPF_GUARD_CMD_LINK_UPDATE: i32 = 29;
 /// `BPF_LINK_DETACH` in `enum bpf_cmd`: takes a link off its hook.
 pub const BPF_GUARD_CMD_LINK_DETACH: i32 = 34;
 
+/// `BPF_PROG_ATTACH` in `enum bpf_cmd`.
+pub const BPF_GUARD_CMD_PROG_ATTACH: i32 = 8;
+/// `BPF_LINK_CREATE` in `enum bpf_cmd`.
+pub const BPF_GUARD_CMD_LINK_CREATE: i32 = 28;
+/// `BPF_TCX_INGRESS` in `enum bpf_attach_type`; `BPF_TCX_EGRESS` follows.
+pub const BPF_GUARD_TCX_INGRESS: u32 = 46;
+/// `BPF_TCX_EGRESS` in `enum bpf_attach_type`.
+pub const BPF_GUARD_TCX_EGRESS: u32 = 47;
+/// `BPF_F_BEFORE`, `BPF_F_AFTER` and `BPF_F_ID`: the placement flags of the
+/// multi-program attach. A program attached with none of them, or with
+/// `BPF_F_AFTER` and no relative, joins the tail of the chain.
+pub const BPF_GUARD_F_BEFORE: u32 = 1 << 3;
+pub const BPF_GUARD_F_AFTER: u32 = 1 << 4;
+pub const BPF_GUARD_F_ID: u32 = 1 << 5;
+/// How many TCX hooks the guard keeps the head of.
+pub const BPF_GUARD_MAX_TCX_HOOKS: u32 = 1_024;
+
+/// The key of a TCX hook: its interface index, shifted left once, with the
+/// low bit set for egress.
+#[must_use]
+pub const fn tcx_hook_key(ifindex: u32, egress: bool) -> u32 {
+    (ifindex << 1) | egress as u32
+}
+
 /// `FMODE_WRITE`, the bit a writable map descriptor carries.
 pub const BPF_GUARD_FMODE_WRITE: u32 = 0x2;
 
@@ -70,8 +110,10 @@ pub const BPF_GUARD_METRIC_CHECKED: u32 = 0;
 pub const BPF_GUARD_METRIC_REFUSED_MAP: u32 = 1;
 /// Metric index: link descriptors refused.
 pub const BPF_GUARD_METRIC_REFUSED_LINK: u32 = 2;
+/// Metric index: attaches ahead of the agent's classifiers refused.
+pub const BPF_GUARD_METRIC_REFUSED_ATTACH: u32 = 3;
 /// How many counters the metrics array holds.
-pub const BPF_GUARD_METRIC_COUNT: u32 = 3;
+pub const BPF_GUARD_METRIC_COUNT: u32 = 4;
 
 /// The configuration slot.
 ///
@@ -102,7 +144,19 @@ pub struct BpfGuardConfig {
     pub file_private_data: u32,
     /// Byte offset of `bpf_link.id`.
     pub link_id: u32,
-    pub _pad: u32,
+    /// Non-zero once the three offsets below were read, which recognising
+    /// the pin of a link needs. Without them a pin is opened under the
+    /// kernel's own permission checks, and the descriptor walk above is all
+    /// that decides a detach through it.
+    pub pin_walk: u32,
+    /// Byte offset of `inode.i_sb`.
+    pub inode_sb: u32,
+    /// Byte offset of `super_block.s_magic`.
+    pub sb_magic: u32,
+    /// Byte offset of `inode.i_private`, the object a bpffs inode pins.
+    pub inode_private: u32,
+    /// Byte offset of `bpf_link.type`.
+    pub link_type: u32,
 }
 
 /// One thread group allowed to act on the protected objects.
@@ -131,11 +185,12 @@ mod tests {
     use core::mem;
 
     #[test]
-    fn the_config_is_ten_words() {
-        assert_eq!(mem::size_of::<BpfGuardConfig>(), 40);
+    fn the_config_is_fourteen_words() {
+        assert_eq!(mem::size_of::<BpfGuardConfig>(), 56);
         assert_eq!(mem::offset_of!(BpfGuardConfig, valid), 4);
         assert_eq!(mem::offset_of!(BpfGuardConfig, fd_walk), 8);
         assert_eq!(mem::offset_of!(BpfGuardConfig, link_id), 32);
+        assert_eq!(mem::offset_of!(BpfGuardConfig, inode_private), 48);
     }
 
     #[test]
@@ -151,5 +206,15 @@ mod tests {
         assert_eq!(BPF_GUARD_CMD_LINK_GET_FD_BY_ID, 30);
         assert_eq!(BPF_GUARD_CMD_LINK_UPDATE, 29);
         assert_eq!(BPF_GUARD_CMD_LINK_DETACH, 34);
+        assert_eq!(BPF_GUARD_CMD_PROG_ATTACH, 8);
+        assert_eq!(BPF_GUARD_CMD_LINK_CREATE, 28);
+        assert_eq!(BPF_GUARD_TCX_INGRESS, 46);
+        assert_eq!(BPF_GUARD_TCX_EGRESS, 47);
+    }
+
+    #[test]
+    fn a_tcx_hook_key_keeps_direction_apart() {
+        assert_eq!(tcx_hook_key(3, false), 6);
+        assert_eq!(tcx_hook_key(3, true), 7);
     }
 }

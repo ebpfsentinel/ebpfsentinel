@@ -1,6 +1,6 @@
 //! The guard on the agent's own eBPF objects: the sets of map and link ids
 //! the kernel refuses to anybody else, the thread groups allowed past it, and
-//! the two LSM links that decide it.
+//! the three LSM links that decide it.
 //!
 //! The ids are the agent's own descriptors as `/proc/self/fdinfo` lists them,
 //! re-read on a timer and as soon as an object is loaded after the guard: a
@@ -13,14 +13,18 @@
 //! is named by its thread group in its own pid namespace, so a task in a
 //! container is compared the way the container numbers it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use aya::maps::{Array, HashMap as AyaHashMap, MapData};
-pub use ebpf_common::bpf_guard::{BPF_GUARD_CMD_PROGRAM_3, BPF_GUARD_CMD_PROGRAM_4};
-use ebpf_common::bpf_guard::{BPF_GUARD_CONFIG_SLOT, BpfGuardConfig, BpfGuardTask};
+pub use ebpf_common::bpf_guard::{
+    BPF_GUARD_CMD_PROGRAM_3, BPF_GUARD_CMD_PROGRAM_4, BPF_GUARD_PIN_PROGRAM,
+};
+use ebpf_common::bpf_guard::{
+    BPF_GUARD_CONFIG_SLOT, BPF_GUARD_TCX_EGRESS, BpfGuardConfig, BpfGuardTask, tcx_hook_key,
+};
 use ebpf_common::exec_network::kernel_dev;
 use ebpfsentinel_warden_client::{ReconnectingClient, TaskIdentity};
 use tracing::{debug, info, warn};
@@ -39,7 +43,7 @@ pub const BPF_GUARD_MAP_PROGRAM: &str = "bpf_guard_map";
 /// kernel-features endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BpfGuardStatus {
-    /// Both hooks are attached and the sets are written.
+    /// The three hooks are attached and the sets are written.
     pub protected: bool,
     /// How many of the agent's maps the kernel refuses to open for writing
     /// to anybody else.
@@ -148,6 +152,20 @@ pub fn resolve_layout() -> Result<GuardLayout, String> {
              own permission checks"
         ),
     }
+    match pin_walk_offsets() {
+        Ok([inode_sb, sb_magic, inode_private, link_type]) if config.fd_walk != 0 => {
+            config.inode_sb = inode_sb;
+            config.sb_magic = sb_magic;
+            config.inode_private = inode_private;
+            config.link_type = link_type;
+            config.pin_walk = 1;
+        }
+        Ok(_) => {}
+        Err(reason) => warn!(
+            reason,
+            "a pinned link of the agent's opens under the kernel's own permission checks"
+        ),
+    }
     Ok(GuardLayout {
         config,
         cmd_program,
@@ -177,6 +195,30 @@ pub fn fd_walk_offsets() -> Result<[u32; 6], String> {
         one("fdtable", "fd")?,
         one("file", "private_data")?,
         one("bpf_link", "id")?,
+    ])
+}
+
+/// The offsets the pin of a link is recognised through: `inode.i_sb`,
+/// `super_block.s_magic`, `inode.i_private` and `bpf_link.type`. The
+/// link's id is read at the offset the descriptor walk already resolved.
+///
+/// # Errors
+///
+/// Returns the struct or member the kernel's BTF does not describe.
+pub fn pin_walk_offsets() -> Result<[u32; 4], String> {
+    let one = |structure: &str, member: &str| -> Result<u32, String> {
+        kfunc::vmlinux_struct_member_offsets(structure, &[member])
+            .map_err(|e| format!("the kernel BTF does not describe `{structure}`: {e}"))?
+            .first()
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("the kernel BTF has no `{structure}.{member}`"))
+    };
+    Ok([
+        one("inode", "i_sb")?,
+        one("super_block", "s_magic")?,
+        one("inode", "i_private")?,
+        one("bpf_link", "type")?,
     ])
 }
 
@@ -252,28 +294,84 @@ impl GuardTasks {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnIds {
     pub maps: HashSet<u32>,
-    pub links: HashSet<u32>,
+    /// Each link's id, and its `enum bpf_link_type`: the opening of a pin is
+    /// matched on both, so the word a program pin carries where a link keeps
+    /// its id is never taken for one. Zero when the kernel named a type this
+    /// table does not know, which matches the id alone.
+    pub links: HashMap<u32, u32>,
+    /// The TCX hooks those links sit on, keyed by [`tcx_hook_key`]: a
+    /// foreign program joins them at the tail only.
+    pub tcx_hooks: HashSet<u32>,
 }
+
+/// `enum bpf_link_type` for the names `fdinfo` prints, in the kernel's
+/// order. A type the kernel has no name for is printed as `<n>`.
+fn link_type_number(name: &str) -> u32 {
+    const NAMES: [&str; 14] = [
+        "raw_tracepoint",
+        "tracing",
+        "cgroup",
+        "iter",
+        "netns",
+        "xdp",
+        "perf_event",
+        "kprobe_multi",
+        "struct_ops",
+        "netfilter",
+        "tcx",
+        "uprobe_multi",
+        "netkit",
+        "sockmap",
+    ];
+    if let Some(n) = name.strip_prefix('<').and_then(|n| n.strip_suffix('>')) {
+        return n.parse().unwrap_or(0);
+    }
+    NAMES
+        .iter()
+        .position(|known| *known == name)
+        .and_then(|i| u32::try_from(i + 1).ok())
+        .unwrap_or(0)
+}
+
+/// `link_type` of a TCX link in `fdinfo`.
+const TCX_LINK_TYPE: u32 = 11;
 
 /// The ids named by one `fdinfo` entry.
 fn ids_in(text: &str, ids: &mut OwnIds) {
+    let mut link_type = 0;
+    let mut ifindex = None;
+    let mut attach_type = None;
     for line in text.lines() {
         let mut parts = line.splitn(2, ':');
         let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
             continue;
         };
-        let Ok(id) = value.trim().parse::<u32>() else {
+        let key = key.trim();
+        if key == "link_type" {
+            link_type = link_type_number(value.trim());
+            continue;
+        }
+        // `attach_type` of a TCX link reads `47 (egress)`.
+        let Some(Ok(id)) = value.split_whitespace().next().map(str::parse::<u32>) else {
             continue;
         };
-        match key.trim() {
+        match key {
             "map_id" => {
                 ids.maps.insert(id);
             }
             "link_id" => {
-                ids.links.insert(id);
+                ids.links.insert(id, link_type);
             }
+            "ifindex" => ifindex = Some(id),
+            "attach_type" => attach_type = Some(id),
             _ => {}
         }
+    }
+    if link_type == TCX_LINK_TYPE
+        && let (Some(ifindex), Some(attach_type)) = (ifindex, attach_type)
+    {
+        ids.tcx_hooks
+            .insert(tcx_hook_key(ifindex, attach_type == BPF_GUARD_TCX_EGRESS));
     }
 }
 
@@ -306,13 +404,14 @@ pub struct BpfGuardMaps {
     config: Array<MapData, BpfGuardConfig>,
     tasks: Array<MapData, BpfGuardTask>,
     maps: AyaHashMap<MapData, u32, u8>,
-    links: AyaHashMap<MapData, u32, u8>,
+    links: AyaHashMap<MapData, u32, u32>,
+    tcx_hooks: AyaHashMap<MapData, u32, u8>,
     held: OwnIds,
     task_count: usize,
 }
 
 impl BpfGuardMaps {
-    /// Take the four maps out of a loaded guard object.
+    /// Take the five maps out of a loaded guard object.
     ///
     /// # Errors
     ///
@@ -327,6 +426,7 @@ impl BpfGuardMaps {
             tasks: Array::try_from(take("BPF_GUARD_TASKS")?)?,
             maps: AyaHashMap::try_from(take("BPF_GUARD_MAPS")?)?,
             links: AyaHashMap::try_from(take("BPF_GUARD_LINKS")?)?,
+            tcx_hooks: AyaHashMap::try_from(take("BPF_GUARD_TCX_HOOKS")?)?,
             held: OwnIds::default(),
             task_count: 0,
         })
@@ -371,7 +471,17 @@ impl BpfGuardMaps {
     ///
     /// Returns the first write the kernel refused.
     pub fn replace(&mut self, ids: &OwnIds) -> Result<(), anyhow::Error> {
-        sync(&mut self.maps, &self.held.maps, &ids.maps, "BPF_GUARD_MAPS")?;
+        let maps: HashMap<u32, u8> = ids.maps.iter().map(|id| (*id, 1)).collect();
+        let held_maps: HashMap<u32, u8> = self.held.maps.iter().map(|id| (*id, 1)).collect();
+        sync(&mut self.maps, &held_maps, &maps, "BPF_GUARD_MAPS")?;
+        let hooks: HashMap<u32, u8> = ids.tcx_hooks.iter().map(|k| (*k, 1)).collect();
+        let held_hooks: HashMap<u32, u8> = self.held.tcx_hooks.iter().map(|k| (*k, 1)).collect();
+        sync(
+            &mut self.tcx_hooks,
+            &held_hooks,
+            &hooks,
+            "BPF_GUARD_TCX_HOOKS",
+        )?;
         sync(
             &mut self.links,
             &self.held.links,
@@ -401,17 +511,19 @@ impl BpfGuardMaps {
     }
 }
 
-fn sync(
-    map: &mut AyaHashMap<MapData, u32, u8>,
-    held: &HashSet<u32>,
-    wanted: &HashSet<u32>,
+fn sync<V: aya::Pod + PartialEq>(
+    map: &mut AyaHashMap<MapData, u32, V>,
+    held: &HashMap<u32, V>,
+    wanted: &HashMap<u32, V>,
     name: &str,
 ) -> Result<(), anyhow::Error> {
-    for id in wanted.difference(held) {
-        map.insert(id, &1, 0)
-            .map_err(|e| anyhow::anyhow!("{name} write failed: {e}"))?;
+    for (id, value) in wanted {
+        if held.get(id) != Some(value) {
+            map.insert(id, value, 0)
+                .map_err(|e| anyhow::anyhow!("{name} write failed: {e}"))?;
+        }
     }
-    for id in held.difference(wanted) {
+    for id in held.keys().filter(|id| !wanted.contains_key(id)) {
         if let Err(e) = map.remove(id) {
             debug!("{name} entry already gone: {e}");
         }
@@ -419,7 +531,7 @@ fn sync(
     Ok(())
 }
 
-/// Holds the two LSM links. Dropping it detaches both.
+/// Holds the three LSM links. Dropping it detaches them.
 #[derive(Default)]
 pub struct BpfGuardAttacher {
     links: Vec<OwnedFd>,
@@ -431,15 +543,16 @@ impl BpfGuardAttacher {
         Self::default()
     }
 
-    /// Attach the map hook and `cmd_program` of `loader`, or neither.
+    /// Attach the map hook, `cmd_program` and the pin hook of `loader`, or
+    /// none of them.
     ///
     /// # Errors
     ///
     /// Returns the reason the kernel gave for the program it refused to load
     /// or the hook it refused to attach.
     pub fn attach(&mut self, loader: &EbpfLoader, cmd_program: &str) -> Result<(), String> {
-        let mut links = Vec::with_capacity(2);
-        for program in [BPF_GUARD_MAP_PROGRAM, cmd_program] {
+        let mut links = Vec::with_capacity(3);
+        for program in [BPF_GUARD_MAP_PROGRAM, cmd_program, BPF_GUARD_PIN_PROGRAM] {
             if let Some(refusal) = loader.refused_program(program) {
                 return Err(format!("the kernel refused `{program}`: {refusal}"));
             }
@@ -449,14 +562,16 @@ impl BpfGuardAttacher {
             links.push(kfunc_attach::attach_lsm(program, prog_fd).map_err(|e| e.to_string())?);
         }
         self.links = links;
-        info!("the agent's maps and links are guarded on the bpf and bpf_map hooks");
+        info!(
+            "the agent's maps and links are guarded on the bpf, bpf_map and inode_permission hooks"
+        );
         Ok(())
     }
 
-    /// Whether both links are held.
+    /// Whether the three links are held.
     #[must_use]
     pub fn attached(&self) -> bool {
-        self.links.len() == 2
+        self.links.len() == 3
     }
 }
 
@@ -485,7 +600,42 @@ mod tests {
         );
         ids_in("pos:\t0\nflags:\t0100000\n", &mut ids);
         assert_eq!(ids.maps, HashSet::from([42]));
-        assert_eq!(ids.links, HashSet::from([7]));
+        assert_eq!(ids.links, HashMap::from([(7, 11)]));
+        assert!(
+            ids.tcx_hooks.is_empty(),
+            "a link without its hook names none"
+        );
+    }
+
+    #[test]
+    fn a_tcx_link_names_its_interface_and_direction() {
+        let mut ids = OwnIds::default();
+        ids_in(
+            "link_type:\ttcx\nlink_id:\t7\nprog_id:\t99\nifindex:\t3\nattach_type:\t47 (egress)\n",
+            &mut ids,
+        );
+        ids_in(
+            "link_type:\ttcx\nlink_id:\t8\nprog_id:\t98\nifindex:\t3\nattach_type:\t46 (ingress)\n",
+            &mut ids,
+        );
+        ids_in(
+            "link_type:\txdp\nlink_id:\t9\nprog_id:\t97\nifindex:\t4\n",
+            &mut ids,
+        );
+        assert_eq!(
+            ids.tcx_hooks,
+            HashSet::from([tcx_hook_key(3, true), tcx_hook_key(3, false)])
+        );
+    }
+
+    #[test]
+    fn a_link_type_is_numbered_as_the_kernel_numbers_it() {
+        assert_eq!(link_type_number("raw_tracepoint"), 1);
+        assert_eq!(link_type_number("xdp"), 6);
+        assert_eq!(link_type_number("tcx"), 11);
+        assert_eq!(link_type_number("sockmap"), 14);
+        assert_eq!(link_type_number("<15>"), 15);
+        assert_eq!(link_type_number("future_kind"), 0);
     }
 
     #[test]
@@ -524,6 +674,11 @@ mod tests {
         assert!(
             layout.config.link_id > 0,
             "a link's id sits after its counter"
+        );
+        assert_eq!(layout.config.pin_walk, 1, "the pin of a link is recognised");
+        assert!(
+            layout.config.link_type > layout.config.link_id,
+            "a link's type sits after its id"
         );
     }
 
