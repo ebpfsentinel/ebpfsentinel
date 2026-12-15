@@ -75,7 +75,24 @@ _run_amp_and_assert() {
     before="$(get_metrics_value "$metric" || echo "0")"
     [ -z "$before" ] && before="0"
 
+    # The attack in progress is read while the flood runs: a candidate
+    # expires a few seconds after its traffic stops, so a read after the
+    # flood races that expiry.
+    local active_file
+    active_file="$(mktemp)"
+    (
+        for _ in $(seq 1 40); do
+            v="$(get_metrics_value ebpfsentinel_ddos_attacks_active 2>/dev/null || echo 0)"
+            if [ "${v%%.*}" -ge 1 ] 2>/dev/null; then
+                echo seen > "$active_file"
+                break
+            fi
+            sleep 0.5
+        done
+    ) &
+    local sampler=$!
     amp_run "$vector" "$AMP_COUNT" "$AMP_RATE" || true
+    wait "$sampler" 2>/dev/null || true
 
     assert_metric_increased "$metric" "$before" 1
     assert_alert_has_mitre_technique T1498.002 || \
@@ -90,10 +107,12 @@ _run_amp_and_assert() {
         echo "ebpfsentinel_ddos_attacks_detected_total did not move" >&2
         return 1
     }
-    wait_for_metric ebpfsentinel_ddos_attacks_active 1 15 >/dev/null || {
+    if [ ! -s "$active_file" ]; then
+        rm -f "$active_file"
         echo "ebpfsentinel_ddos_attacks_active did not report the attack in progress" >&2
         return 1
-    }
+    fi
+    rm -f "$active_file"
 }
 
 # ── Per-vector tests ──────────────────────────────────────────────────
@@ -124,6 +143,10 @@ _run_amp_and_assert() {
     # amplification ports (53/123/1900/11211).
     local iface="${EBPF_AGENT_INTERFACE:-eth1}"
     local bpf='udp and (src port 53 or src port 123 or src port 1900 or src port 11211)'
+
+    # The floods above can leave this host refused at the agent's datapath
+    # for a while; the capture is started over SSH, so wait that out first.
+    _agent_ssh_wait_reachable || true
 
     local remote_pcap
     remote_pcap="$(capture_on agent "$iface" "$bpf")" || soft_skip "capture_on failed on agent VM"
