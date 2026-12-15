@@ -31,6 +31,7 @@ use ebpf_common::nat::{
     MAX_HAIRPIN_CT, MAX_NAT_REVERSE_ENTRIES, NAT_DECISION_ENTRIES, NAT_DECISION_MIN_RULES,
 };
 use ebpf_common::netpol::NETPOL_MAX_REPLIES;
+use ebpf_common::qos::MAX_QOS_FLOW_STATES;
 use infrastructure::config::{AgentConfig, NetworkPolicyMode};
 
 /// The maps the plan sizes, with the configuration field each one follows.
@@ -79,6 +80,7 @@ pub const SIZED_MAPS: &[(&str, &str)] = &[
     ("LB_FLOWS", "loadbalancer.max_flows"),
     ("LB_REVERSE", "loadbalancer.max_flows"),
     ("NETPOL_REPLIES", "container.kubernetes.network_policy.mode"),
+    ("QOS_FLOW_STATE", "qos.pipes[].delay"),
 ];
 
 /// What a table belonging to a feature the configuration switches off is
@@ -212,6 +214,7 @@ impl MapSizing {
             } else {
                 NETPOL_MAX_REPLIES
             };
+        let qos_flows = qos_flow_states(config);
         let maglev = config.loadbalancer.maglev_capacity();
         let lb_backends = config.loadbalancer.backend_capacity();
         let lb_flows = config.loadbalancer.flow_capacity();
@@ -244,6 +247,7 @@ impl MapSizing {
                     "loadbalancer.max_backends" => lb_backends,
                     "loadbalancer.max_flows" => lb_flows,
                     "container.kubernetes.network_policy.mode" => netpol_replies,
+                    "qos.pipes[].delay" => qos_flows,
                     other => unreachable!("unmapped sizing field {other}"),
                 };
                 (*name, kernel_capacity(n))
@@ -337,6 +341,16 @@ pub fn installed() -> Option<&'static MapSizing> {
 #[must_use]
 pub fn override_for(name: &str, map_type: u32) -> Option<u32> {
     planned_capacity(installed(), name, map_type)
+}
+
+/// The pacing state is written only for a packet whose pipe adds a delay;
+/// a shaper with none keeps no per-flow departure time.
+fn qos_flow_states(config: &AgentConfig) -> u32 {
+    if config.qos.enabled && config.qos.pipes.iter().any(|p| p.delay > 0) {
+        MAX_QOS_FLOW_STATES
+    } else {
+        IDLE_TABLE_ENTRIES
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +451,19 @@ mod tests {
         assert_eq!(p.get("NAT_DNAT_DECISIONS_V6"), Some(IDLE_TABLE_ENTRIES));
         assert_eq!(p.get("REJECT_RATELIMIT"), Some(IDLE_TABLE_ENTRIES));
         assert_eq!(p.get("NETPOL_REPLIES"), Some(IDLE_TABLE_ENTRIES));
+        assert_eq!(p.get("QOS_FLOW_STATE"), Some(IDLE_TABLE_ENTRIES));
+    }
+
+    #[test]
+    fn a_delaying_pipe_brings_the_pacing_table_back() {
+        let config = AgentConfig::from_yaml(
+            "agent:\n  interfaces: [eth0]\nqos:\n  enabled: true\n  pipes:\n    - id: slow\n      bandwidth: 10mbps\n      delay: 20\n",
+        )
+        .expect("config with a delaying pipe parses");
+        assert_eq!(
+            MapSizing::from_config(&config).get("QOS_FLOW_STATE"),
+            Some(MAX_QOS_FLOW_STATES)
+        );
     }
 
     #[test]

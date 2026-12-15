@@ -23,14 +23,14 @@ use ebpf_common::{
     firewall::FW_EMPTY_QOS_CLASSIFIERS,
     qos::{
         MAX_QOS_CGROUP_LINKS, MAX_QOS_CGROUP_SHAPES, MAX_QOS_DSCP_UNTRUSTED,
-        MAX_QOS_EDT_INTERFACES, QOS_METRIC_COUNT, QOS_METRIC_DELAYED, QOS_METRIC_DROPPED_LOSS,
-        QOS_METRIC_DROPPED_QUEUE, QOS_METRIC_ERRORS, QOS_METRIC_SHAPED, QOS_METRIC_TOTAL_SEEN,
-        QOS_MODE_SHAPE, QOS_SCOPE_MASK, QOS_SCOPE_SHAPES_EMPTY, QOS_SCOPE_STRIDE,
-        QOS_SHAPE_CATCHALL, QOS_SHAPE_DPORT, QOS_SHAPE_DSCP, QOS_SHAPE_FULL, QOS_SHAPE_HOSTS,
-        QOS_SHAPE_HOSTS_DPORT, QOS_SHAPE_NO_DSCP, QOS_SHAPE_PORTS, QOS_SHAPE_PROTO,
-        QOS_SHAPE_SPORT, QosBucketWords, QosCgroupCounters, QosCgroupShape, QosCharge,
-        QosClassifierKey, QosClassifierValue, QosFlowKey, QosFlowState, QosPace, QosPipeConfig,
-        QosPipeState, QosQueueConfig, QosQueueState, QosWord, VLAN_ANY, qos_charge,
+        MAX_QOS_EDT_INTERFACES, MAX_QOS_FLOW_STATES, QOS_METRIC_COUNT, QOS_METRIC_DELAYED,
+        QOS_METRIC_DROPPED_LOSS, QOS_METRIC_DROPPED_QUEUE, QOS_METRIC_ERRORS, QOS_METRIC_SHAPED,
+        QOS_METRIC_TOTAL_SEEN, QOS_MODE_SHAPE, QOS_SCOPE_MASK, QOS_SCOPE_SHAPES_EMPTY,
+        QOS_SCOPE_STRIDE, QOS_SHAPE_CATCHALL, QOS_SHAPE_DPORT, QOS_SHAPE_DSCP, QOS_SHAPE_FULL,
+        QOS_SHAPE_HOSTS, QOS_SHAPE_HOSTS_DPORT, QOS_SHAPE_NO_DSCP, QOS_SHAPE_PORTS,
+        QOS_SHAPE_PROTO, QOS_SHAPE_SPORT, QosBucketWords, QosCgroupCounters, QosCgroupShape,
+        QosCharge, QosClassifierKey, QosClassifierValue, QosFlowKey, QosFlowState, QosPace,
+        QosPipeConfig, QosPipeState, QosQueueConfig, QosQueueState, QosWord, VLAN_ANY, qos_charge,
         qos_charge_shared, qos_direction_matches, qos_dscp_to_set, qos_pace, qos_pipe_horizon_ns,
         qos_spacing_ns, qos_tos_with_dscp,
     },
@@ -175,7 +175,11 @@ static QOS_DSCP_UNTRUSTED: HashMap<u32, u8, { MAX_QOS_DSCP_UNTRUSTED as usize }>
 /// departure computed below is the monotonic clock or the socket's own
 /// departure time, each non-decreasing for one flow, plus a constant delay.
 #[btf_map]
-static QOS_FLOW_STATE: LruPerCpuHashMap<QosFlowKey, QosFlowState, 65536> = LruPerCpuHashMap::new();
+static QOS_FLOW_STATE: LruPerCpuHashMap<
+    QosFlowKey,
+    QosFlowState,
+    { MAX_QOS_FLOW_STATES as usize },
+> = LruPerCpuHashMap::new();
 
 /// Per-CPU packet counters, the whole of what this program reports.
 ///
