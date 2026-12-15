@@ -25,6 +25,11 @@ tcp_health:
   # connection opens and closes remains.
   send_latency: true
 
+  # Time the writes of one established connection in this many (1 to 65536).
+  # Each write of a timed connection costs a sock_ops run, a few hundred
+  # nanoseconds on a small write; 1 times every connection.
+  send_latency_sample: 8
+
   # Alert on a source drawing resets faster than its line.
   reset_scan:
     enabled: true

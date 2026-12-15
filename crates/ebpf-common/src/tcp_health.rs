@@ -34,7 +34,9 @@
 //! established, through `SK_BPF_CB_FLAGS`, and a write is tagged with the
 //! `bpf_sock_ops_enable_tx_tstamp` kfunc; both arrived in Linux 6.15, below
 //! the agent's floor, so what can still turn them off is the program being
-//! refused or not attached on a host.
+//! refused or not attached on a host. Only a sample of the connections opts
+//! in, one in `send_one_in` drawn from the socket cookie, because each write
+//! of an opted-in socket costs a `sock_ops` run.
 //!
 //! The structure reads all come from the running kernel's BTF through the
 //! configuration, and a program handed none counts nothing.
@@ -132,6 +134,25 @@ pub const fn send_stage(op: u32) -> Option<usize> {
 #[must_use]
 pub const fn send_in_flight(since_ns: u64, now_ns: u64) -> bool {
     now_ns >= since_ns && now_ns - since_ns < TCP_SEND_STALE_NS
+}
+
+/// Whether the connection behind socket cookie `cookie` has its writes timed
+/// when one connection in `one_in` is.
+///
+/// Opting a socket in costs every write it makes a `sock_ops` run, a few
+/// hundred nanoseconds on a small write, so a busy node times a sample of its
+/// connections rather than all of them. The cookie is drawn from a counter,
+/// so it is mixed before the remainder is taken: consecutive connections of
+/// one client do not all land on the same side of the sample. A whole
+/// connection is in or out, which keeps each timed write's stages from one
+/// socket.
+#[must_use]
+#[inline(always)]
+pub fn send_sampled(cookie: u64, one_in: u32) -> bool {
+    if one_in <= 1 {
+        return true;
+    }
+    (cookie.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % u64::from(one_in) == 0
 }
 
 /// `AF_INET`, as `sock_common.skc_family` holds it.
@@ -319,6 +340,9 @@ pub struct TcpHealthConfig {
     /// `tcp_sock.srtt_us`, the smoothed round-trip time in microseconds
     /// shifted left by three.
     pub tcp_srtt_us: u32,
+    /// One established connection in this many has its writes timed; zero
+    /// and one time every connection. See [`send_sampled`].
+    pub send_one_in: u32,
 }
 
 #[cfg(feature = "userspace")]
@@ -386,10 +410,32 @@ mod tests {
     fn the_shared_types_carry_no_implicit_padding() {
         assert_eq!(mem::size_of::<TcpEdgeKey>(), 48);
         assert_eq!(mem::size_of::<TcpEdgeCounts>(), 48);
-        assert_eq!(mem::size_of::<TcpHealthConfig>(), 80);
+        assert_eq!(mem::size_of::<TcpHealthConfig>(), 84);
         assert_eq!(mem::size_of::<TcpEdgeRtt>(), 144);
         assert_eq!(mem::size_of::<TcpEdgeSend>(), 432);
         assert_eq!(mem::size_of::<TcpSendPending>(), 64);
+    }
+
+    #[test]
+    fn a_sample_of_one_or_none_times_every_connection() {
+        for cookie in [0, 1, 7, u64::MAX] {
+            assert!(send_sampled(cookie, 0));
+            assert!(send_sampled(cookie, 1));
+        }
+    }
+
+    #[test]
+    fn a_sample_takes_about_one_connection_in_n_of_consecutive_cookies() {
+        for one_in in [2_u32, 8, 64] {
+            let timed = (1..=64_000_u64)
+                .filter(|cookie| send_sampled(*cookie, one_in))
+                .fold(0_u64, |n, _| n + 1);
+            let expected = 64_000 / u64::from(one_in);
+            assert!(
+                timed > expected * 9 / 10 && timed < expected * 11 / 10,
+                "{timed} of 64000 timed at one in {one_in}"
+            );
+        }
     }
 
     #[test]

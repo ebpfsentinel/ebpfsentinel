@@ -554,6 +554,7 @@ qos:
 #   enabled: true
 #   poll_interval_secs: 10       # 1 to 3600
 #   send_latency: true           # time writes from the kernel's transmit timestamps
+#   send_latency_sample: 8       # on one connection in N (1 to 65536, 1 = all)
 #   reset_scan:
 #     enabled: true
 #     window_secs: 60            # 1 to 3600

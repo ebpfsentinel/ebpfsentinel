@@ -7397,19 +7397,23 @@ pub fn start_kernel_drops(
 /// family, the ports, the addresses and the state, where a socket keeps its
 /// cgroup, and where `sk_buff` keeps its headers. A kernel missing one of
 /// them is refused here, in one sentence, before anything loads. The program
-/// timing writes is optional: a kernel refusing it leaves the counter whole.
+/// timing writes is optional: a kernel refusing it leaves the counter whole,
+/// and it times the writes of one established connection in `send_one_in`.
 ///
 /// # Errors
 ///
 /// Returns why the counter cannot run on this host.
 pub fn try_load_tcp_health(
     ebpf_dir: &str,
+    send_one_in: u32,
 ) -> anyhow::Result<(
     EbpfLoader,
     adapters::ebpf::tcp_health::TcpHealthCounter,
     adapters::ebpf::tcp_health::TcpHealthAttacher,
 )> {
-    let layout = adapters::ebpf::tcp_health::resolve_from_btf().map_err(|e| anyhow::anyhow!(e))?;
+    let mut layout =
+        adapters::ebpf::tcp_health::resolve_from_btf().map_err(|e| anyhow::anyhow!(e))?;
+    layout.send_one_in = send_one_in;
     let program_bytes = read_ebpf_program(ebpf_dir, "tracepoint-tcp-health")?;
     let mut loader = EbpfLoader::load_with_pin_path_optional(
         &program_bytes,
@@ -7433,8 +7437,9 @@ pub fn try_load_tcp_health(
 /// The loader handed back holds the program: dropping it detaches it.
 ///
 /// Writes are timed from the kernel's timestamps when `send_latency` is on,
-/// by a `sock_ops` program attached to `cgroup_root`; its status is published
-/// on its own, and a refusal there leaves the counter running.
+/// on one connection in `send_latency_sample`, by a `sock_ops` program
+/// attached to `cgroup_root`; its status is published on its own, and a
+/// refusal there leaves the counter running.
 pub fn start_tcp_health(
     config: &infrastructure::config::TcpHealthConfig,
     cgroup_root: &str,
@@ -7458,7 +7463,8 @@ pub fn start_tcp_health(
         );
         return None;
     }
-    let (loader, counter, mut attacher) = match try_load_tcp_health(ebpf_dir) {
+    let sample = config.send_latency_sample;
+    let (loader, counter, mut attacher) = match try_load_tcp_health(ebpf_dir, sample) {
         Ok(loaded) => loaded,
         Err(e) => {
             warn!("TCP health not counted: {e}");

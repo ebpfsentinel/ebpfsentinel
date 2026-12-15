@@ -27,6 +27,8 @@ tcp_health:
   enabled: true
   poll_interval_secs: 1
   send_latency: true
+  # Every connection, so the three the suite opens are all timed.
+  send_latency_sample: 1
 
 ids:
   enabled: false

@@ -15,6 +15,8 @@ const MAX_POLL_INTERVAL_SECS: u64 = 3_600;
 const DEFAULT_SCAN_WINDOW_SECS: u64 = 60;
 const MAX_SCAN_WINDOW_SECS: u64 = 3_600;
 const DEFAULT_SCAN_RESETS: u64 = 100;
+const DEFAULT_SEND_LATENCY_SAMPLE: u32 = 8;
+const MAX_SEND_LATENCY_SAMPLE: u32 = 65_536;
 
 /// The TCP health counter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -32,6 +34,12 @@ pub struct TcpHealthConfig {
     /// `attribution.cgroup_root`; off, or refused by the kernel, the
     /// round-trip time sampled when a connection opens and closes remains.
     pub send_latency: bool,
+
+    /// One established connection in this many has its writes timed when
+    /// `send_latency` is on. A timed connection costs each of its writes a
+    /// `sock_ops` run, a few hundred nanoseconds on a small write, so the
+    /// default times one in eight; `1` times every connection.
+    pub send_latency_sample: u32,
 
     /// The alert raised for a source drawing resets faster than its line.
     pub reset_scan: ResetScanConfig,
@@ -69,6 +77,7 @@ impl Default for TcpHealthConfig {
             enabled: true,
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             send_latency: true,
+            send_latency_sample: DEFAULT_SEND_LATENCY_SAMPLE,
             reset_scan: ResetScanConfig::default(),
         }
     }
@@ -80,12 +89,19 @@ impl TcpHealthConfig {
     /// # Errors
     ///
     /// Returns [`ConfigError::Validation`] when the interval or the scan
-    /// window is zero or longer than an hour, or the scan line is zero.
+    /// window is zero or longer than an hour, the scan line is zero, or the
+    /// send sample is zero or above one in 65536.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.poll_interval_secs == 0 || self.poll_interval_secs > MAX_POLL_INTERVAL_SECS {
             return Err(ConfigError::Validation {
                 field: "tcp_health.poll_interval_secs".to_string(),
                 message: format!("must be between 1 and {MAX_POLL_INTERVAL_SECS} seconds"),
+            });
+        }
+        if self.send_latency_sample == 0 || self.send_latency_sample > MAX_SEND_LATENCY_SAMPLE {
+            return Err(ConfigError::Validation {
+                field: "tcp_health.send_latency_sample".to_string(),
+                message: format!("must be between 1 and {MAX_SEND_LATENCY_SAMPLE} connections"),
             });
         }
         let scan = &self.reset_scan;
@@ -115,6 +131,7 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.poll_interval_secs, 10);
         assert!(config.send_latency);
+        assert_eq!(config.send_latency_sample, 8);
         assert!(config.reset_scan.enabled);
         assert_eq!(config.reset_scan.window_secs, 60);
         assert_eq!(config.reset_scan.resets, 100);
@@ -142,6 +159,24 @@ mod tests {
                 ..TcpHealthConfig::default()
             };
             assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn a_send_sample_out_of_range_is_refused() {
+        for sample in [0, MAX_SEND_LATENCY_SAMPLE + 1] {
+            let config = TcpHealthConfig {
+                send_latency_sample: sample,
+                ..TcpHealthConfig::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for sample in [1, MAX_SEND_LATENCY_SAMPLE] {
+            let config = TcpHealthConfig {
+                send_latency_sample: sample,
+                ..TcpHealthConfig::default()
+            };
+            assert!(config.validate().is_ok());
         }
     }
 

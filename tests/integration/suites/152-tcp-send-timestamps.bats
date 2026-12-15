@@ -13,6 +13,9 @@
 #     carries the callbacks, so an inactive entry is a refusal to explain.
 #   * A write a client sends is timed to scheduled, sent and acked on its
 #     edge.
+#   * A sample of one connection in 65536 leaves the writes of forty
+#     connections untimed while their round trips are all sampled: a
+#     connection outside the sample is never opted in.
 #   * Turning the counter's timing off leaves the round-trip histogram
 #     running and names the configuration in the report.
 #   * No event was lost to a full table or a refused timestamp.
@@ -54,7 +57,7 @@ teardown_file() {
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
     rm -rf "${DATA_DIR:-/tmp/ebpfsentinel-test-data-tcp-send-$$}"
-    rm -f "${PREPARED_CONFIG:-}" "${OFF_CONFIG:-}"
+    rm -f "${PREPARED_CONFIG:-}" "${SAMPLED_CONFIG:-}" "${OFF_CONFIG:-}"
 }
 
 # ── Helpers (suite-local) ───────────────────────────────────────────
@@ -138,6 +141,33 @@ _capability() {
     uncounted="$(echo "$output" | grep '^ebpfsentinel_tcp_health_uncounted_total ' | awk '{print $2}' | head -1)"
     [ -n "$uncounted" ] || { echo "ebpfsentinel_tcp_health_uncounted_total is not exported" >&2; return 1; }
     [ "$uncounted" -eq 0 ] || { echo "events left uncounted: ${uncounted}" >&2; return 1; }
+}
+
+@test "a connection outside the sample has no write timed" {
+    stop_ebpf_agent 2>/dev/null || true
+    SAMPLED_CONFIG="${DATA_DIR}/config-send-sampled.yaml"
+    export SAMPLED_CONFIG
+    sed 's/^  send_latency_sample: 1$/  send_latency_sample: 65536/' "$PREPARED_CONFIG" >"$SAMPLED_CONFIG"
+    grep -q '^  send_latency_sample: 65536$' "$SAMPLED_CONFIG" \
+        || { echo "the fixture carries no send_latency_sample line" >&2; return 1; }
+
+    start_ebpf_agent "$SAMPLED_CONFIG"
+    wait_for_ebpf_loaded 30 || { echo "eBPF programs not loaded" >&2; return 1; }
+    wait_for_ebpf_program "tracepoint-tcp-health" 30 || { echo "the TCP health counter did not attach" >&2; return 1; }
+
+    _listen 7116
+    local i
+    for i in $(seq 1 40); do
+        echo "sampled ${i}" | ncat -w 2 "${EBPF_NS_IP}" 7116 >/dev/null 2>&1 || true
+    done
+    run _wait_sum ebpfsentinel_tcp_rtt_seconds_count 'role="client"' 40
+    [ "$status" -eq 0 ] || { echo "client round-trip samples: ${output}, want at least 40" >&2; return 1; }
+
+    # One in 65536 makes a single timed connection out of forty unlikely and
+    # all forty impossible in practice; forty would mean the sample is ignored.
+    local timed
+    timed="$(_sum ebpfsentinel_tcp_send_latency_seconds_count 'role="client".*stage="acked"')"
+    [ "$timed" -lt 40 ] || { echo "writes timed outside the sample: ${timed} of 40 connections" >&2; return 1; }
 }
 
 @test "with send_latency off the round trip is still sampled and the report names the configuration" {

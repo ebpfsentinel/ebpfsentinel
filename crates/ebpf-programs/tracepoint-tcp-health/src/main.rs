@@ -27,7 +27,7 @@ use ebpf_common::tcp_health::{
     TCP_RTT_BUCKETS, TCP_SEND_MAX_PENDING, TCP_SEND_STAGE_ACKED, TCP_SEND_STAGES,
     TCP_STATE_ESTABLISHED, TCP_STATE_NEW_SYN_RECV, TCP_STATE_TIME_WAIT, TcpEdgeCounts, TcpEdgeKey,
     TcpEdgeRtt, TcpEdgeSend, TcpHealthConfig, TcpSendPending, Transition, rtt_bucket,
-    send_in_flight, send_stage, service_port, transition,
+    send_in_flight, send_sampled, send_stage, service_port, transition,
 };
 use ebpf_helpers::{
     increment_metric,
@@ -185,7 +185,7 @@ pub fn tcp_health_set_state(ctx: RawTracePointContext) -> i32 {
 
 /// Time writes with the kernel's own timestamps, attached to a cgroup.
 ///
-/// An established connection opts in; each write the application hands over
+/// An established connection in the configured sample opts in; each write the application hands over
 /// while none is in flight on its socket is tagged, and the callbacks the tag
 /// turns on add the time since to the edge's histograms. A write handed over
 /// while another is in flight is not timed, so each socket costs one entry
@@ -206,9 +206,19 @@ pub fn tcp_health_send_timestamps(ctx: SockOpsContext) -> u32 {
     1
 }
 
-/// Turn the timestamp callbacks on for a connection that came up.
+/// Turn the timestamp callbacks on for a connection that came up, when it
+/// falls in the configured sample. A socket left out costs nothing past this
+/// callback: no `sock_ops` run on its writes, no tag, no pending entry.
 #[inline(always)]
 fn opt_in(ctx: &SockOpsContext) {
+    let Some(config) = config() else {
+        return;
+    };
+    // SAFETY: `ctx.ops` is the live context of this callback.
+    let cookie = unsafe { generated::bpf_get_socket_cookie(ctx.ops.cast()) };
+    if !send_sampled(cookie, config.send_one_in) {
+        return;
+    }
     let mut flags: i32 = SK_BPF_CB_TX_TIMESTAMPING;
     // SAFETY: `ctx.ops` is the live context of this callback and `flags` a
     // stack word of the length given.

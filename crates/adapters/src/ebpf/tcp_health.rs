@@ -148,6 +148,9 @@ fn offsets(struct_name: &str, members: &[&str]) -> Result<Vec<u32>, String> {
 
 /// Read the layout the program needs off the running kernel's BTF.
 ///
+/// Every connection has its writes timed in the layout returned; the caller
+/// narrows `send_one_in` to the configured sample before it is written.
+///
 /// # Errors
 ///
 /// Returns why the counter cannot run on this kernel, in one sentence.
@@ -193,6 +196,7 @@ pub fn resolve_from_btf() -> Result<TcpHealthConfig, String> {
         skb_transport_header: skb[2],
         inet_sport: inet[0],
         tcp_srtt_us: tcp[0],
+        send_one_in: 1,
     })
 }
 
