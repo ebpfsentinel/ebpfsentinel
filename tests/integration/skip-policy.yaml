@@ -86,6 +86,7 @@ env:
   - "suite 167 stops the agent from beside it (local lane only)"
   - "suite 170 runs a software TPM beside the agent (local lane only)"
   - "suite 171 makes its calls on the agent's host (local lane only)"
+  - "suite 183 occupies the host side of the test veth (local lane only)"
   - "systemd-run not installed - cannot run the agent under a unit"
   - "systemd is not PID 1 here - cannot run the agent under a unit"
   - "this lane claims the tamper guard; the refusals below are its assertions"
