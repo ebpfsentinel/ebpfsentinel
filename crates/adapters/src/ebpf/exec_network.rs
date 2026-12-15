@@ -1,12 +1,12 @@
 #![allow(unsafe_code)] // Required for eBPF RingBuf record parsing (read_unaligned)
 //! The allow-list of executables that reach the network: the maps it is
-//! written through, the two LSM links that decide it, and the ring its
+//! written through, the three LSM links that decide it, and the ring its
 //! refusals come back on.
 //!
 //! Order is what makes it safe. The executables and the offsets are written
 //! before either hook is attached, so the first call the kernel decides is
 //! decided against the list as configured rather than against an empty set,
-//! and the two hooks are attached together or not at all: a node refusing
+//! and the three hooks are attached together or not at all: a node refusing
 //! `socket_create` and not `connect` would be an allow-list a parent process
 //! walks around by handing a socket down.
 //!
@@ -46,12 +46,20 @@ pub const EXEC_NETWORK_OBJECT: &str = "lsm-exec-network";
 pub const EXEC_NETWORK_CREATE_PROGRAM: &str = "exec_network_socket_create";
 /// The program deciding a connection.
 pub const EXEC_NETWORK_CONNECT_PROGRAM: &str = "exec_network_socket_connect";
+/// The program deciding a send.
+pub const EXEC_NETWORK_SENDMSG_PROGRAM: &str = "exec_network_socket_sendmsg";
+/// The three programs, attached together or not at all.
+pub const EXEC_NETWORK_PROGRAMS: [&str; 3] = [
+    EXEC_NETWORK_CREATE_PROGRAM,
+    EXEC_NETWORK_CONNECT_PROGRAM,
+    EXEC_NETWORK_SENDMSG_PROGRAM,
+];
 
 /// What the agent can say about the allow-list, for the start-up log and the
 /// kernel-features endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecNetworkStatus {
-    /// Both hooks are attached and deciding.
+    /// Every hook is attached and deciding.
     pub attached: bool,
     /// The kernel refuses calls outside the list rather than reporting them.
     pub enforcing: bool,
@@ -86,9 +94,9 @@ pub fn status() -> ExecNetworkStatus {
         .clone()
 }
 
-/// The six offsets the hooks walk, read off the running kernel's BTF.
+/// The nine offsets the hooks walk, read off the running kernel's BTF.
 ///
-/// All six or an error: a hook handed a partial layout would read some other
+/// All nine or an error: a hook handed a partial layout would read some other
 /// field as an inode and refuse whatever that field happened to hold.
 ///
 /// # Errors
@@ -119,6 +127,9 @@ pub fn resolve_offsets() -> Result<ExecNetConfig, String> {
         inode_ino,
         inode_sb,
         sb_dev: one("super_block", "s_dev")?,
+        socket_sk: one("socket", "sk")?,
+        socket_file: one("socket", "file")?,
+        sk_family: one("sock_common", "skc_family")?,
         mode: EXEC_NET_MODE_OBSERVE,
         valid: 0,
     })
@@ -256,7 +267,7 @@ impl ExecNetworkMaps {
     }
 }
 
-/// Holds the two LSM links. Dropping it detaches both.
+/// Holds the three LSM links. Dropping it detaches them.
 #[derive(Default)]
 pub struct ExecNetworkAttacher {
     links: Vec<OwnedFd>,
@@ -268,14 +279,14 @@ impl ExecNetworkAttacher {
         Self::default()
     }
 
-    /// Attach both hooks of `loader`, or neither.
+    /// Attach every hook of `loader`, or none.
     ///
     /// # Errors
     ///
     /// Returns the reason the kernel gave for the hook it refused.
     pub fn attach(&mut self, loader: &EbpfLoader) -> Result<(), String> {
-        let mut links = Vec::with_capacity(2);
-        for program in [EXEC_NETWORK_CREATE_PROGRAM, EXEC_NETWORK_CONNECT_PROGRAM] {
+        let mut links = Vec::with_capacity(EXEC_NETWORK_PROGRAMS.len());
+        for program in EXEC_NETWORK_PROGRAMS {
             let prog_fd: RawFd = loader
                 .program_fd(program)
                 .ok_or_else(|| format!("program `{program}` is not in the loaded object"))?;
@@ -284,14 +295,14 @@ impl ExecNetworkAttacher {
             links.push(kfunc_attach::attach_lsm(program, prog_fd).map_err(|e| e.to_string())?);
         }
         self.links = links;
-        info!("network executables attached on socket_create and socket_connect");
+        info!("network executables attached on socket_create, socket_connect and socket_sendmsg");
         Ok(())
     }
 
-    /// Whether both links are held.
+    /// Whether every link is held.
     #[must_use]
     pub fn attached(&self) -> bool {
-        self.links.len() == 2
+        self.links.len() == EXEC_NETWORK_PROGRAMS.len()
     }
 }
 

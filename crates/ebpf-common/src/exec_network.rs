@@ -57,6 +57,10 @@ pub const EXEC_NET_EVENTS_RINGBUF_BYTES: u32 = 4 * 4096;
 pub const EXEC_NET_HOOK_CREATE: u8 = 0;
 /// `hook` on a record: the task was connecting one.
 pub const EXEC_NET_HOOK_CONNECT: u8 = 1;
+/// `hook` on a record: the task was sending to an address on one it never
+/// connected, which is how a datagram socket handed down by a parent reaches
+/// the network.
+pub const EXEC_NET_HOOK_SEND: u8 = 2;
 
 /// `AF_INET`, one of the two families the hooks decide.
 pub const EXEC_NET_AF_INET: u16 = 2;
@@ -121,6 +125,13 @@ pub struct ExecNetConfig {
     pub inode_sb: u32,
     /// `super_block.s_dev`
     pub sb_dev: u32,
+    /// `socket.sk`
+    pub socket_sk: u32,
+    /// `socket.file`, null for a socket the kernel opened for itself.
+    pub socket_file: u32,
+    /// `sock_common.skc_family`, the first member of `sock` being its
+    /// `sock_common`.
+    pub sk_family: u32,
     /// `EXEC_NET_MODE_*`.
     pub mode: u32,
     /// Non-zero once the slot is complete.
@@ -180,10 +191,10 @@ mod tests {
     }
 
     #[test]
-    fn the_config_is_eight_words() {
-        assert_eq!(mem::size_of::<ExecNetConfig>(), 32);
-        assert_eq!(mem::offset_of!(ExecNetConfig, mode), 24);
-        assert_eq!(mem::offset_of!(ExecNetConfig, valid), 28);
+    fn the_config_is_eleven_words() {
+        assert_eq!(mem::size_of::<ExecNetConfig>(), 44);
+        assert_eq!(mem::offset_of!(ExecNetConfig, mode), 36);
+        assert_eq!(mem::offset_of!(ExecNetConfig, valid), 40);
     }
 
     #[test]

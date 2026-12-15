@@ -3041,7 +3041,7 @@ mod tests {
     }
 
     #[test]
-    fn the_built_lsm_object_names_both_its_hooks() {
+    fn the_built_lsm_object_names_its_three_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/bpfel-unknown-none/release/lsm-exec-network"
@@ -3052,7 +3052,10 @@ mod tests {
         };
         let mut hooks: Vec<String> = lsm_hooks(&elf).expect("parse").into_values().collect();
         hooks.sort();
-        assert_eq!(hooks, vec!["socket_connect", "socket_create"]);
+        assert_eq!(
+            hooks,
+            vec!["socket_connect", "socket_create", "socket_sendmsg"]
+        );
     }
 
     #[test]
@@ -3108,7 +3111,7 @@ mod tests {
     }
 
     #[test]
-    fn the_built_host_refuse_object_names_its_eleven_hooks() {
+    fn the_built_host_refuse_object_names_its_twelve_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/bpfel-unknown-none/release/lsm-host-refuse"
@@ -3132,6 +3135,7 @@ mod tests {
                 "sb_mount",
                 "socket_bind",
                 "socket_connect",
+                "socket_sendmsg",
                 "task_fix_setuid"
             ]
         );
@@ -3163,6 +3167,7 @@ mod tests {
                 ("bpf_guard_cmd3".to_string(), "bpf".to_string()),
                 ("bpf_guard_cmd4".to_string(), "bpf".to_string()),
                 ("bpf_guard_map".to_string(), "bpf_map".to_string()),
+                ("bpf_guard_pin".to_string(), "inode_permission".to_string()),
             ]
         );
     }

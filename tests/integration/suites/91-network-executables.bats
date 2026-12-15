@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # 91-network-executables.bats - only the executables in the list open an
-# internet socket on this host, decided in the kernel at socket_create and
-# socket_connect.
+# internet socket on this host, decided in the kernel at socket_create,
+# socket_connect and socket_sendmsg.
 #
 # The suite asserts:
 #
@@ -12,6 +12,8 @@
 #   * In enforce, the same call is refused with a permission error, the
 #     alert says refused, and the listed executable and the agent's own API
 #     keep working.
+#   * In enforce, a datagram socket that existed before the list started
+#     sends nothing to an address from an executable outside it.
 #   * With the agent stopped, the refusal is gone: the call goes through.
 #
 # Requires: root, kernel >= 6.18, the BPF LSM active at boot, jq, python3,
@@ -174,6 +176,46 @@ PY
     api_get /healthz >/dev/null
     _load_http_status
     [ "$HTTP_STATUS" = "200" ]
+}
+
+@test "in enforce a datagram socket opened before the list sends nothing to an address" {
+    _require_bpf_lsm
+
+    # The socket exists before the agent starts, as one handed down by a
+    # parent would: neither socket_create nor socket_connect is ever asked
+    # about it, so the send to an address is the only call left to decide.
+    local go="${BATS_TEST_TMPDIR}/go" out="${BATS_TEST_TMPDIR}/out"
+    mkfifo "$go"
+    "$PYTHON_BIN" - "$EBPF_NS_IP" "$go" "$out" 3>&- <<'PY' &
+import errno, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+open(sys.argv[3] + ".ready", "w").close()
+open(sys.argv[2]).read()
+try:
+    s.sendto(b"x", (sys.argv[1], 9))
+    result = "ok"
+except OSError as e:
+    result = "refused " + errno.errorcode.get(e.errno, str(e.errno))
+with open(sys.argv[3], "w") as f:
+    f.write(result)
+PY
+    local holder=$! attempt=0
+    while [ ! -e "${out}.ready" ] && [ "$attempt" -lt 50 ]; do
+        sleep 0.1
+        attempt=$((attempt + 1))
+    done
+    [ -e "${out}.ready" ]
+
+    _start enforce
+    echo go > "$go"
+    wait "$holder"
+    case "$(cat "$out")" in
+        "refused EPERM" | "refused EACCES") ;;
+        *)
+            echo "# the send went through: $(cat "$out")" >&3
+            false
+            ;;
+    esac
 }
 
 @test "with the agent stopped the refusal is gone" {

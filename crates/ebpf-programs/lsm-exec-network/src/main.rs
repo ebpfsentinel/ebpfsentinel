@@ -1,9 +1,13 @@
 //! Only the executables in the set reach the network.
 //!
-//! Two LSM hooks, one decision. `socket_create` refuses an internet socket to
-//! a task whose executable is outside the set, and `socket_connect` refuses
-//! the connection, which is the one that matters for a socket handed over by
-//! a parent that was allowed to create it.
+//! Three LSM hooks, one decision. `socket_create` refuses an internet socket
+//! to a task whose executable is outside the set, `socket_connect` refuses
+//! the connection, and `socket_sendmsg` refuses a send that names its own
+//! address, which is the one that matters for a datagram socket handed over
+//! by a parent that was allowed to create it and that never connects. A send
+//! on a connected socket is not decided: the list governs what a task opens,
+//! and a server's accepted connections and a socket handed over already
+//! connected stay its business.
 //!
 //! The executable is read in the kernel, from the task making the call, so a
 //! process that execs and connects at once is decided like any other: there
@@ -28,8 +32,8 @@ use aya_ebpf::{
 };
 use ebpf_common::exec_network::{
     EXEC_NET_AF_INET, EXEC_NET_AF_INET6, EXEC_NET_CONFIG_SLOT, EXEC_NET_EVENTS_RINGBUF_BYTES,
-    EXEC_NET_HOOK_CONNECT, EXEC_NET_HOOK_CREATE, EXEC_NET_MAX_EXECUTABLES, EXEC_NET_MAX_REPORTED,
-    EXEC_NET_METRIC_ALLOWED, EXEC_NET_METRIC_CHECKED, EXEC_NET_METRIC_COUNT,
+    EXEC_NET_HOOK_CONNECT, EXEC_NET_HOOK_CREATE, EXEC_NET_HOOK_SEND, EXEC_NET_MAX_EXECUTABLES,
+    EXEC_NET_MAX_REPORTED, EXEC_NET_METRIC_ALLOWED, EXEC_NET_METRIC_CHECKED, EXEC_NET_METRIC_COUNT,
     EXEC_NET_METRIC_EVENT_LOST, EXEC_NET_METRIC_REFUSED, EXEC_NET_METRIC_UNREADABLE,
     EXEC_NET_METRIC_WOULD_REFUSE, EXEC_NET_MODE_ENFORCE, EXEC_NET_REFUSAL,
     EXEC_NET_REPORT_INTERVAL_NS, ExecNetConfig, ExecNetEvent, ExecNetKey,
@@ -103,7 +107,40 @@ pub fn exec_network_socket_connect(ctx: LsmContext) -> i32 {
     decide(family, EXEC_NET_HOOK_CONNECT)
 }
 
-/// The decision both hooks share: zero to let the call through, the refusal
+/// `LSM_HOOK(int, 0, socket_sendmsg, struct socket *sock, struct msghdr *msg, int size)`
+///
+/// Decided only when the send names an address (`msg->msg_name`, the kernel's
+/// copy, null on a connected send). The family is the socket's own, read
+/// through `sock->sk`. A socket with no file is one the kernel opened for
+/// itself and is never decided.
+#[lsm(hook = "socket_sendmsg")]
+pub fn exec_network_socket_sendmsg(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    let config = match EXEC_NET_CONFIG.get(EXEC_NET_CONFIG_SLOT) {
+        Some(c) if c.valid != 0 => *c,
+        _ => return 0,
+    };
+    let msg: *const u8 = ctx.arg(1);
+    if read_ptr(msg, 0).is_none() {
+        return 0;
+    }
+    let sock: *const u8 = ctx.arg(0);
+    if read_ptr(sock, config.socket_file).is_none() {
+        return 0;
+    }
+    let Some(sk) = read_ptr(sock, config.socket_sk) else {
+        return 0;
+    };
+    let Some(family) = read_value::<u16>(sk, config.sk_family) else {
+        return 0;
+    };
+    decide(family, EXEC_NET_HOOK_SEND)
+}
+
+/// The decision the hooks share: zero to let the call through, the refusal
 /// otherwise.
 #[inline(always)]
 fn decide(family: u16, hook: u8) -> i32 {

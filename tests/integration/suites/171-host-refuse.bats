@@ -151,7 +151,7 @@ _route() {
     api_get /api/v1/host-rules/refusals | jq -r '.route'
 }
 
-# _act <exec|connect|connect-udp|bind|chroot|root|module|trace|mount> [arg] - make the call as the suite's copy
+# _act <exec|connect|connect-udp|sendto-udp|bind|chroot|root|module|trace|mount> [arg] - make the call as the suite's copy
 # of python3 and print `ok`, or the error the call returned by name.
 _act() {
     "${DATA_DIR}/hr-py" - "$@" 2>/dev/null <<'PY'
@@ -168,6 +168,12 @@ try:
     elif kind == "connect-udp":
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("127.0.0.1", int(arg)))
+        s.close()
+    elif kind == "sendto-udp":
+        # A datagram sent to an address on a socket never connected: no
+        # connect for the connect hook to hear.
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(b"x", ("127.0.0.1", int(arg)))
         s.close()
     elif kind == "bind":
         s = socket.socket()
@@ -384,6 +390,10 @@ _promote() {
     [ "$(_act connect-udp "${UDP_PORT}")" = "EPERM" ]
     [ "$(_act connect-udp "${TCP_PORT}")" = "ok" ]
     [ "$(_act connect "${UDP_PORT}")" = "ECONNREFUSED" ]
+
+    # A datagram sent to the address without a connect is the same connect.
+    [ "$(_act sendto-udp "${UDP_PORT}")" = "EPERM" ]
+    [ "$(_act sendto-udp "${TCP_PORT}")" = "ok" ]
 
     # The same calls by another executable are not the rules' business.
     run python3 -c "import socket; socket.create_connection(('127.0.0.1', ${CONNECT_PORT}), timeout=3).close()"

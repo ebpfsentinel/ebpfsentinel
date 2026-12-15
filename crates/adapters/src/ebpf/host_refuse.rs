@@ -61,6 +61,9 @@ pub const HOST_REFUSE_OBJECT: &str = "lsm-host-refuse";
 pub const HOST_REFUSE_EXEC_PROGRAM: &str = "host_refuse_bprm_check";
 /// The program deciding a connect.
 pub const HOST_REFUSE_CONNECT_PROGRAM: &str = "host_refuse_socket_connect";
+/// The program deciding a datagram or Fast Open send to an address, as the
+/// connect to it.
+pub const HOST_REFUSE_SENDMSG_PROGRAM: &str = "host_refuse_socket_sendmsg";
 /// The program deciding a bind, internet or `AF_ALG`.
 pub const HOST_REFUSE_BIND_PROGRAM: &str = "host_refuse_socket_bind";
 /// The program deciding a chroot.
@@ -97,7 +100,8 @@ pub const HOST_REFUSE_CORE_PROGRAMS: [&str; 4] = [
 /// its hook and the number of parameters the program was written for: it
 /// reads the previous program's verdict from the argument after them, so a
 /// kernel whose hook takes another count is not attached to.
-pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 7] = [
+pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 8] = [
+    (HOST_REFUSE_SENDMSG_PROGRAM, "bpf_lsm_socket_sendmsg", 3),
     (HOST_REFUSE_SETUID_PROGRAM, "bpf_lsm_task_fix_setuid", 3),
     (
         HOST_REFUSE_SETUID_EXEC_PROGRAM,
@@ -121,9 +125,10 @@ pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 7] = [
 
 /// Every LSM program, which loads only on a kernel built with the BPF LSM:
 /// the object is still worth loading for its fallback without them.
-pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 11] = [
+pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 12] = [
     HOST_REFUSE_EXEC_PROGRAM,
     HOST_REFUSE_CONNECT_PROGRAM,
+    HOST_REFUSE_SENDMSG_PROGRAM,
     HOST_REFUSE_BIND_PROGRAM,
     HOST_REFUSE_CHROOT_PROGRAM,
     HOST_REFUSE_SETUID_PROGRAM,

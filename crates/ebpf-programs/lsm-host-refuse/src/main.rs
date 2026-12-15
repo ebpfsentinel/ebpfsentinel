@@ -136,6 +136,42 @@ pub fn host_refuse_socket_bind(ctx: LsmContext) -> i32 {
     socket_hook(&ctx, HOST_REFUSE_HOOK_BIND)
 }
 
+/// `LSM_HOOK(int, 0, socket_sendmsg, struct socket *sock, struct msghdr *msg, int size)`
+///
+/// A datagram sent with an address, and a TCP Fast Open `sendto`, reach the
+/// peer without a `connect`: the address they carry is decided as a connect
+/// to it. A send on a connected socket names no address and was decided when
+/// the socket connected. `msg_name` is the first member of `msghdr` and holds
+/// the kernel's copy of the address by the time the hook runs.
+#[lsm(hook = "socket_sendmsg")]
+pub fn host_refuse_socket_sendmsg(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    let msg: *const u8 = ctx.arg(1);
+    let Some(address) = read_ptr(msg, 0) else {
+        return 0;
+    };
+    let Some(config) = config() else {
+        return 0;
+    };
+    let sock: *const u8 = ctx.arg(0);
+    let protocol = read_ptr(sock, config.socket_sk)
+        .and_then(|sk| read_value::<u16>(sk, config.sock_protocol))
+        .map_or(0, |p| p as u8);
+    match address_act(
+        address,
+        HOST_REFUSE_HOOK_CONNECT,
+        protocol,
+        HOST_REFUSE_SOURCE_LSM,
+        false,
+    ) {
+        Some(act) => decide(config, &act),
+        None => 0,
+    }
+}
+
 /// `LSM_HOOK(int, 0, path_chroot, const struct path *path)`
 ///
 /// The record names the new root by its dentry, which carries the last

@@ -90,6 +90,8 @@ pub enum ExecNetworkHook {
     Create,
     /// The task was connecting one.
     Connect,
+    /// The task was sending a datagram to an address on one it never connected.
+    Send,
 }
 
 impl ExecNetworkHook {
@@ -100,6 +102,7 @@ impl ExecNetworkHook {
         match value {
             0 => Some(Self::Create),
             1 => Some(Self::Connect),
+            2 => Some(Self::Send),
             _ => None,
         }
     }
@@ -110,6 +113,7 @@ impl ExecNetworkHook {
         match self {
             Self::Create => "creating an internet socket",
             Self::Connect => "connecting a socket",
+            Self::Send => "sending to an address",
         }
     }
 }
