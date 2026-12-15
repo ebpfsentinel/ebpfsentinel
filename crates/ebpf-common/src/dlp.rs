@@ -369,21 +369,26 @@ pub struct DlpTaskSocket {
 unsafe impl aya::Pod for DlpTaskSocket {}
 
 /// Whether two sockets name the same connection: the same addresses and
-/// ports. Written out word by word so the eBPF build compiles it to compares
-/// rather than to a `memcmp` call the verifier has no helper for.
+/// ports. Every word is folded into one difference with `^` and `|` and only
+/// that is tested, so the eBPF build carries no branch per field: eleven
+/// compares joined with `&&` become eleven booleans the verifier tracks one
+/// by one, a path per combination, and the program then outgrows the
+/// verifier's instruction budget. No `memcmp` either, which it has no helper
+/// for.
 #[inline(always)]
 pub const fn dlp_same_connection(a: &DlpSocket, b: &DlpSocket) -> bool {
-    a.src_port == b.src_port
-        && a.dst_port == b.dst_port
-        && a.family == b.family
-        && a.src_addr[0] == b.src_addr[0]
-        && a.src_addr[1] == b.src_addr[1]
-        && a.src_addr[2] == b.src_addr[2]
-        && a.src_addr[3] == b.src_addr[3]
-        && a.dst_addr[0] == b.dst_addr[0]
-        && a.dst_addr[1] == b.dst_addr[1]
-        && a.dst_addr[2] == b.dst_addr[2]
-        && a.dst_addr[3] == b.dst_addr[3]
+    let ports = ((a.src_port ^ b.src_port) as u32)
+        | ((a.dst_port ^ b.dst_port) as u32)
+        | ((a.family ^ b.family) as u32);
+    let addresses = (a.src_addr[0] ^ b.src_addr[0])
+        | (a.src_addr[1] ^ b.src_addr[1])
+        | (a.src_addr[2] ^ b.src_addr[2])
+        | (a.src_addr[3] ^ b.src_addr[3])
+        | (a.dst_addr[0] ^ b.dst_addr[0])
+        | (a.dst_addr[1] ^ b.dst_addr[1])
+        | (a.dst_addr[2] ^ b.dst_addr[2])
+        | (a.dst_addr[3] ^ b.dst_addr[3]);
+    (ports | addresses) == 0
 }
 
 /// The `connections` count the socket-attribution join writes beside a socket
