@@ -34,10 +34,8 @@
 /// [`crate::ringbuf::submit_flags`]); the reader drains the rest on its tick.
 #[macro_export]
 macro_rules! emit_packet_event {
-    // TC variant with an explicit cgroup id. Used when the caller resolved
-    // the cgroup via a fallback chain (connect-hook cookie map, skb cgroup)
-    // instead of relying on `bpf_get_current_cgroup_id`, which is 0 on
-    // ingress softirq.
+    // TC variant with an explicit cgroup id, for a caller that resolved the
+    // cgroup itself (and counts how often it found one).
     ($ringbuf:expr, $metrics:expr, $metric_dropped:expr,
      $src_addr:expr, $dst_addr:expr, $src_port:expr, $dst_port:expr,
      $protocol:expr, $event_type:expr, $action:expr, $rule_id:expr,
@@ -112,10 +110,12 @@ macro_rules! emit_packet_event {
                 (*ptr).socket_cookie =
                     aya_ebpf::helpers::bpf_get_socket_cookie($crate::raw_skb(skb) as *mut _);
                 (*ptr).pkt_len = skb.len();
-                // Valid only when current task owns the skb (egress).
-                // Ingress softirq has no process context, so this returns
-                // 0 and userspace falls back to /proc parsing.
-                (*ptr).cgroup_id = aya_ebpf::helpers::bpf_get_current_cgroup_id();
+                // The cgroup of the socket the packet carries, never the task
+                // the CPU happens to run: 0 for a packet without a full
+                // socket (ingress before demux, forwarded traffic), and
+                // userspace then falls back to /proc parsing.
+                (*ptr).cgroup_id =
+                    aya_ebpf::helpers::generated::bpf_skb_cgroup_id($crate::raw_skb(skb) as *mut _);
                 // Zero the trailing fields this TC path does not populate.
                 // `RingBuf::reserve` returns uninitialised storage, so leaving
                 // them unset would leak stale kernel ring-buffer bytes to

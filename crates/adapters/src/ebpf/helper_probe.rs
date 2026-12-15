@@ -364,10 +364,10 @@ pub const REQUIREMENTS: &[ObjectRequirements] = &[
     tc(
         "tc-threatintel",
         &[
-            BPF_FUNC_get_current_cgroup_id,
             BPF_FUNC_get_smp_processor_id,
             BPF_FUNC_get_socket_cookie,
             BPF_FUNC_ktime_get_boot_ns,
+            BPF_FUNC_skb_cgroup_id,
         ],
         true,
     ),
@@ -961,7 +961,7 @@ mod tests {
         }
 
         // `emit_packet_event!` has three arms: the bare one stamps time and
-        // CPU, `; tc ctx` adds the socket cookie and the task's cgroup, and
+        // CPU, `; tc ctx` adds the socket cookie and the socket's cgroup, and
         // `; tc ctx, cgroup id` takes the cgroup from the caller instead.
         let mut rest = code.as_str();
         while let Some(at) = rest.find("emit_packet_event!(") {
@@ -976,7 +976,7 @@ mod tests {
             if args.contains("; tc") {
                 add(&["bpf_get_socket_cookie"]);
                 if !args.contains(", cgroup ") {
-                    add(&["bpf_get_current_cgroup_id"]);
+                    add(&["bpf_skb_cgroup_id"]);
                 }
             }
             rest = &tail[end..];
@@ -1092,11 +1092,12 @@ let s = my_bpf_loop(x); // not a helper call
 
         let tc = indirect_calls_in("emit_packet_event!(EV, M, D,\n a, b; tc ctx);");
         assert!(tc.contains("bpf_get_socket_cookie"));
-        assert!(tc.contains("bpf_get_current_cgroup_id"));
+        assert!(tc.contains("bpf_skb_cgroup_id"));
+        assert!(!tc.contains("bpf_get_current_cgroup_id"));
 
         let given = indirect_calls_in("emit_packet_event!(EV, M, D, a; tc ctx, cgroup id);");
         assert!(given.contains("bpf_get_socket_cookie"));
-        assert!(!given.contains("bpf_get_current_cgroup_id"));
+        assert!(!given.contains("bpf_skb_cgroup_id"));
 
         let commented = indirect_calls_in("// ctx.store(0, &x, 0)\nlet y = 1;");
         assert!(commented.is_empty());
