@@ -2,10 +2,8 @@
 #![no_main]
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
-use aya_ebpf::bindings::{
-    BPF_FIB_LKUP_RET_NO_NEIGH, BPF_FIB_LKUP_RET_SUCCESS, bpf_fib_lookup as BpfFibLookupParams,
-};
-use aya_ebpf::helpers::generated::{bpf_fib_lookup, bpf_loop, bpf_redirect};
+use aya_ebpf::bindings::{BPF_FIB_LKUP_RET_SUCCESS, bpf_fib_lookup as BpfFibLookupParams};
+use aya_ebpf::helpers::generated::{bpf_fib_lookup, bpf_loop};
 use aya_ebpf::{
     bindings::xdp_action,
     btf_maps::{DevMap, HashMap, LruHashMap, PerCpuArray, RingBuf},
@@ -165,9 +163,9 @@ static LB_FRAG_PORTS: FragPorts = FragPorts::new();
 static LB_L4_SCRATCH: PerCpuArray<u64, 1> = PerCpuArray::new();
 
 /// DevMap for high-performance XDP redirect to backend interfaces.
-/// Userspace populates this with backend ifindex values. A DNAT packet
-/// whose next hop leaves by another interface is redirected through the
-/// entry for its backend, or through `bpf_redirect` when none exists.
+/// Userspace populates this with backend ifindex values. An L2 DSR frame
+/// leaves through its backend's entry, or by `XDP_TX` when none exists;
+/// a DNAT packet routed to another interface is left to the stack.
 #[btf_map]
 static LB_DEVMAP: DevMap<256> = DevMap::new();
 
@@ -497,7 +495,7 @@ fn process_v4(
     // Route the rewritten packet: the next hop towards the backend decides
     // both MACs and the interface it leaves by.
     let dst = [u32::from_ne_bytes(new_dst_ip.to_be_bytes()), 0, 0, 0];
-    forward_to_backend(ctx, backend_id, FIB_AF_INET, src_addr, dst, protocol)
+    forward_to_backend(ctx, l3_offset, FIB_AF_INET, src_addr, dst, protocol)
 }
 
 // ── IPv6 Processing ─────────────────────────────────────────────────
@@ -737,7 +735,7 @@ fn process_v6(
     }
     forward_to_backend(
         ctx,
-        backend_id,
+        l3_offset,
         FIB_AF_INET6,
         wire_words(&src_bytes),
         wire_words(&dst_bytes),
@@ -821,7 +819,7 @@ fn reverse_v4(
     }
     forward_to_backend(
         ctx,
-        NO_DEVMAP_SLOT,
+        l3_offset,
         FIB_AF_INET,
         original.addr,
         reply.dst_addr,
@@ -873,7 +871,7 @@ fn reverse_v6(
     }
     forward_to_backend(
         ctx,
-        NO_DEVMAP_SLOT,
+        l3_offset,
         FIB_AF_INET6,
         wire_words(&new_src),
         wire_words(&u32x4_to_ipv6_bytes(&reply.dst_addr)),
@@ -956,10 +954,6 @@ fn try_dsr_forward(
 
 // ── DNAT Forwarding ─────────────────────────────────────────────────
 
-/// A `forward_to_backend` key no backend holds: the packet leaves by the
-/// interface the route names, not by a backend's `LB_DEVMAP` slot.
-const NO_DEVMAP_SLOT: u32 = u32::MAX;
-
 /// Send a DNAT-rewritten packet to its backend.
 ///
 /// The destination IP now names the backend, but the Ethernet header
@@ -967,16 +961,18 @@ const NO_DEVMAP_SLOT: u32 = u32::MAX;
 /// and the client-side router as source. `bpf_fib_lookup` with neighbour
 /// resolution answers the three things the rewrite needs - the interface
 /// the backend is reached by, the next hop's MAC and the MAC of that
-/// interface - so both addresses are written before the packet leaves.
+/// interface.
 ///
-/// - Next hop on the ingress interface: `XDP_TX`.
-/// - Next hop elsewhere: the backend's `LB_DEVMAP` entry, or
-///   `bpf_redirect` to the interface the FIB named.
-/// - Route known but neighbour not yet resolved: `XDP_PASS`, so the stack
-///   forwards this packet and resolves the neighbour for the next one.
-/// - No route: the frame is bounced back to the router it came from
-///   (MAC swap + `XDP_TX`), which only reaches a backend that router can
-///   route to.
+/// - Next hop on the ingress interface: the TTL or hop limit is lowered
+///   as a router lowers it, both MACs are written and the packet leaves by
+///   `XDP_TX`. A packet with no hop left goes to the stack, which answers
+///   it with the ICMP time exceeded a router owes.
+/// - Next hop on another interface, a neighbour not yet resolved, or no
+///   route at all: `XDP_PASS`. The stack forwards the rewritten packet by
+///   its own table (lowering the TTL itself), resolves the neighbour for
+///   the next one, or answers that the backend is unreachable. A packet
+///   is never sent back to the router it came from, so two hops that each
+///   route the backend through the other cannot loop it.
 ///
 /// `src`/`dst` carry the addresses in wire order: word 0 alone for IPv4,
 /// all four for IPv6. The scratch buffer is per-CPU and reused, so every
@@ -984,7 +980,7 @@ const NO_DEVMAP_SLOT: u32 = u32::MAX;
 #[inline(always)]
 fn forward_to_backend(
     ctx: &XdpContext,
-    backend_id: u32,
+    l3_offset: usize,
     family: u8,
     src: [u32; 4],
     dst: [u32; 4],
@@ -1021,42 +1017,56 @@ fn forward_to_backend(
             0,
         )
     };
-
-    let ethhdr_mut: *mut EthHdr = unsafe { ptr_at_mut(ctx, 0)? };
-    let p = ethhdr_mut as *mut u8;
-
-    if rc == BPF_FIB_LKUP_RET_SUCCESS as i64 {
-        let egress = unsafe { (*params).ifindex };
-        if egress != ingress {
-            return Ok(xdp_action::XDP_PASS);
-        }
-        unsafe {
-            copy_mac_asm!(p, (*params).__bindgen_anon_6.__bindgen_anon_2.dmac.as_ptr());
-            copy_mac_asm!(
-                p.add(6),
-                (*params).__bindgen_anon_6.__bindgen_anon_2.smac.as_ptr()
-            );
-        }
-        if egress == ingress {
-            return Ok(xdp_action::XDP_TX);
-        }
-        if LB_DEVMAP.redirect(backend_id, 0).is_ok() {
-            return Ok(xdp_action::XDP_REDIRECT);
-        }
-        return Ok(unsafe { bpf_redirect(egress, 0) } as u32);
+    if rc != BPF_FIB_LKUP_RET_SUCCESS as i64 || unsafe { (*params).ifindex } != ingress {
+        return Ok(xdp_action::XDP_PASS);
     }
-
-    if rc == BPF_FIB_LKUP_RET_NO_NEIGH as i64 {
+    if !lower_hop_count(ctx, l3_offset, family)? {
         return Ok(xdp_action::XDP_PASS);
     }
 
-    let mut tmp_mac = [0u8; 6];
+    let ethhdr_mut: *mut EthHdr = unsafe { ptr_at_mut(ctx, 0)? };
+    let p = ethhdr_mut as *mut u8;
     unsafe {
-        copy_mac_asm!(tmp_mac.as_mut_ptr(), p); // tmp = dst
-        copy_mac_asm!(p, p.add(6)); // dst = src
-        copy_mac_asm!(p.add(6), tmp_mac.as_ptr()); // src = tmp
+        copy_mac_asm!(p, (*params).__bindgen_anon_6.__bindgen_anon_2.dmac.as_ptr());
+        copy_mac_asm!(
+            p.add(6),
+            (*params).__bindgen_anon_6.__bindgen_anon_2.smac.as_ptr()
+        );
     }
     Ok(xdp_action::XDP_TX)
+}
+
+/// Lower the IPv4 TTL (with its header checksum) or the IPv6 hop limit by
+/// one, as forwarding does. `false` when no hop is left: the packet is
+/// then not forwarded here.
+#[inline(always)]
+fn lower_hop_count(ctx: &XdpContext, l3_offset: usize, family: u8) -> Result<bool, ()> {
+    if family == FIB_AF_INET6 {
+        // Hop limit: the eighth byte of the IPv6 header, under no checksum.
+        let hop: *mut u8 = unsafe { ptr_at_mut(ctx, l3_offset + 7)? };
+        let left = unsafe { *hop };
+        if left <= 1 {
+            return Ok(false);
+        }
+        unsafe { *hop = left - 1 };
+        return Ok(true);
+    }
+    let ipv4hdr: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, l3_offset)? };
+    let ttl = unsafe { (*ipv4hdr).ttl };
+    if ttl <= 1 {
+        return Ok(false);
+    }
+    // TTL and protocol share one checksummed word, TTL in its high byte.
+    let proto = u16::from(unsafe { core::ptr::read((ipv4hdr as *const u8).add(9)) });
+    let old_word = (u16::from(ttl) << 8) | proto;
+    let new_word = (u16::from(ttl - 1) << 8) | proto;
+    unsafe {
+        (*ipv4hdr).ttl = ttl - 1;
+        let field = u16::from_be_bytes((*ipv4hdr).check);
+        let sum = csum_replace16(u32::from(!field), old_word, new_word);
+        (*ipv4hdr).check = csum_fold(sum).to_be_bytes();
+    }
+    Ok(true)
 }
 
 /// Reinterpret 16 header bytes as four words with their wire byte order
@@ -1265,12 +1275,11 @@ fn select_backend(
 
     let start_idx = match svc.algorithm {
         LB_ALG_ROUND_ROBIN => next_rr(traced, svc_index)? as usize,
-        // Prefer NIC RSS hash when available (hardware-computed,
-        // better distribution, zero CPU cost). Fall back to
-        // software FNV-1a when the driver lacks RSS metadata.
-        LB_ALG_IP_HASH => unsafe { xdp_rx_hash(ctx_raw.cast_const()) }
-            .map(|(h, _)| h as usize)
-            .unwrap_or_else(|| fnv1a(src_ip) as usize),
+        // The source address alone: the NIC's RSS hash covers the ports
+        // too (a client's every connection would land elsewhere) and its
+        // key differs from one card to the next, so two nodes would not
+        // agree on a client's backend.
+        LB_ALG_IP_HASH => fnv1a(src_ip) as usize,
         LB_ALG_WEIGHTED => {
             let id = select_weighted(svc, count)?;
             return service_backend(svc, id).map(|be| (id, be));
