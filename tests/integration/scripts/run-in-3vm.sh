@@ -14,9 +14,11 @@
 # Usage:
 #   ./run-in-3vm.sh                        # Run the transit suites
 #   ./run-in-3vm.sh --suite 28             # Run a single suite by number
+#   ./run-in-3vm.sh --suite perf/16        # A timed suite under tests/perf/ needing this lane
 #   ./run-in-3vm.sh --transit-only         # Same as the default, kept explicit
 #   ./run-in-3vm.sh --all                  # Every suite on disk, lane faults included
 #   ./run-in-3vm.sh --profile nightly      # Only suites with suite_profiles==nightly
+#   ./run-in-3vm.sh --suite 22 --filter "country"   # Only the matching tests of a suite
 #   ./run-in-3vm.sh --skip-provision       # Skip vagrant up
 #
 set -euo pipefail
@@ -39,6 +41,9 @@ TRANSIT_ONLY=false
 ALL_SUITES=false
 SKIP_PROVISION=false
 PROFILE=""
+# Run only the tests whose name matches (bats --filter): a rerun after a fix
+# replays the failed tests, not the whole suite.
+FILTER=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -47,6 +52,7 @@ while [ $# -gt 0 ]; do
         --all)            ALL_SUITES=true; shift ;;
         --skip-provision) SKIP_PROVISION=true; shift ;;
         --profile)        PROFILE="$2"; shift 2 ;;
+        --filter)         FILTER="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
@@ -214,7 +220,11 @@ build_suite_args() {
 
     if [ -n "$SUITE" ]; then
         local match
-        match="$(ls "${SUITE_DIR}/${SUITE}"*.bats 2>/dev/null | head -1)" || true
+        # perf/<n> names a timed suite under tests/perf/ that needs this lane.
+        case "$SUITE" in
+            perf/*) match="$(ls "${INTEGRATION_DIR}/../perf/${SUITE#perf/}"*.bats 2>/dev/null | head -1)" || true ;;
+            *) match="$(ls "${SUITE_DIR}/${SUITE}"*.bats 2>/dev/null | head -1)" || true ;;
+        esac
         if [ -z "$match" ]; then
             echo "ERROR: No suite matching '${SUITE}' in ${SUITE_DIR}" >&2
             exit 1
@@ -276,7 +286,10 @@ fi
 REMOTE_SUITES=""
 for s in $SUITES; do
     bn="$(basename "$s")"
-    REMOTE_SUITES="${REMOTE_SUITES} suites/${bn}"
+    case "$s" in
+        */perf/*) REMOTE_SUITES="${REMOTE_SUITES} ../perf/${bn}" ;;
+        *) REMOTE_SUITES="${REMOTE_SUITES} suites/${bn}" ;;
+    esac
 done
 
 # ── Heal attacker -> agent SSH trust ───────────────────────────────
@@ -342,8 +355,15 @@ echo "  Agent control address: ${AGENT_CTL_IP:-192.168.56.10 (eth0 not resolved)
 # (a timeout, a closed terminal) leaves its bats running on the attacker, and
 # the next run would meet it exactly that way, so the lock is taken there, not
 # here: it is held for as long as that bats lives, wherever it was started from.
+# A suite's own tunables (a timed suite's sides, its window) cross to the
+# attacker as they were set here, quoted so a value with a space stays one.
+PASSTHROUGH=""
+while IFS='=' read -r name _; do
+    PASSTHROUGH+="export ${name}=$(printf '%q' "${!name}") && "
+done < <(env | grep -E '^(BASELINE|LB_WRK|PERF)_[A-Z0-9_]*=' || true)
+
 VAGRANT_3VM=1 vagrant ssh attacker -c \
-    "cd /home/vagrant/ebpfsentinel/tests/integration && \
+    "cd /home/vagrant/ebpfsentinel/tests/integration && ${PASSTHROUGH}\
      export EBPF_3VM_MODE=true && \
      export EBPFSENTINEL_LANE_CLAIMS='transit-3vm' && \
      export EBPF_2VM_MODE=true && \
@@ -357,7 +377,7 @@ VAGRANT_3VM=1 vagrant ssh attacker -c \
      export EBPFSENTINEL_STRICT_SKIPS=${EBPFSENTINEL_STRICT_SKIPS:-1} && \
      exec 9>/tmp/ebpfsentinel-lane.lock && \
      { flock -n 9 || { echo 'another lane run still drives the agent from this VM:' >&2; pgrep -af bats >&2; exit 1; }; } && \
-     bats --timing ${REMOTE_SUITES}"
+     bats --timing ${FILTER:+--filter $(printf %q "$FILTER")} ${REMOTE_SUITES}"
 
 echo ""
 echo "=== 3-VM test run complete ==="
