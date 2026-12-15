@@ -1,0 +1,116 @@
+//! At most one event a second per flow and verdict.
+//!
+//! A program emitting an event per dropped packet hands userspace one record
+//! per packet of a flood, and userspace turns each into an audit entry and an
+//! alert that its deduplication then throws away: the work is per packet,
+//! the information per flow. The gate keeps the first event of a flow and
+//! verdict, then one a second while the flow lasts. The packet counters are
+//! not gated: they stay exact, and say how many packets each event stands
+//! for.
+//!
+//! The map is per CPU, so a flow spread over several queues is reported once
+//! a second per CPU, with no shared state between them. A flow evicted from
+//! the LRU is reported again on its next packet, which is what a flood of
+//! more distinct flows than the map holds costs; the ring buffer's
+//! backpressure still bounds it.
+
+use aya_ebpf::{
+    btf_maps::{LruPerCpuHashMap, PerCpuArray},
+    helpers::bpf_ktime_get_boot_ns,
+};
+
+/// Flows tracked per CPU.
+pub const EVENT_GATE_ENTRIES: usize = 4096;
+
+/// Shortest time between two events of one flow and verdict.
+pub const EVENT_GATE_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// A flow and the verdict reported for it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EventGateKey {
+    pub src_addr: [u32; 4],
+    pub dst_addr: [u32; 4],
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub protocol: u8,
+    pub action: u8,
+    pub _pad: [u8; 2],
+    /// What else tells two reports of one flow apart: the rule that matched,
+    /// the attack kind, the feed. Zero where the verdict says it all.
+    pub detail: u32,
+}
+
+/// The key being checked and the time it is checked at. It lives in a
+/// per-CPU map rather than on the stack: the programs calling the gate sit
+/// near the verifier's 512-byte stack limit.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EventGateSlot {
+    pub key: EventGateKey,
+    pub now_ns: u64,
+}
+
+/// The gate's map, one per program: the last time each flow was reported.
+pub type EventGate = LruPerCpuHashMap<EventGateKey, u64, EVENT_GATE_ENTRIES>;
+
+/// The per-CPU scratch slot the caller fills before asking the gate.
+pub type EventGateScratch = PerCpuArray<EventGateSlot, 1>;
+
+/// Whether the event the slot describes is due; records it when it is.
+#[inline(always)]
+pub fn event_due(gate: &EventGate, slot: &EventGateSlot) -> bool {
+    if let Some(last) = gate.get_ptr_mut(&slot.key) {
+        // SAFETY: the pointer comes from a successful lookup in a per-CPU
+        // map, so it addresses this CPU's slot, which nothing else writes
+        // while this program runs on it.
+        unsafe {
+            if slot.now_ns.wrapping_sub(*last) < EVENT_GATE_INTERVAL_NS {
+                return false;
+            }
+            *last = slot.now_ns;
+        }
+        return true;
+    }
+    // A full map evicts its least recently used flow, so an insert only
+    // fails on an allocation failure, and the event then goes out anyway.
+    let _ = gate.insert(&slot.key, &slot.now_ns, 0);
+    true
+}
+
+/// Whether an event for this flow, verdict and detail is due, the key
+/// written into the program's scratch slot rather than built on the stack.
+/// Without a slot (never, for a one-entry array) the event goes out.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn flow_event_due(
+    gate: &EventGate,
+    scratch: &EventGateScratch,
+    src_addr: &[u32; 4],
+    dst_addr: &[u32; 4],
+    src_port: u16,
+    dst_port: u16,
+    protocol: u8,
+    action: u8,
+    detail: u32,
+) -> bool {
+    let Some(slot) = scratch.get_ptr_mut(0) else {
+        return true;
+    };
+    // SAFETY: the pointer is this CPU's entry of a per-CPU array, which
+    // nothing else writes while this program runs on it.
+    unsafe {
+        (*slot).key = EventGateKey {
+            src_addr: *src_addr,
+            dst_addr: *dst_addr,
+            src_port,
+            dst_port,
+            protocol,
+            action,
+            _pad: [0; 2],
+            detail,
+        };
+        (*slot).now_ns = bpf_ktime_get_boot_ns();
+        event_due(gate, &*slot)
+    }
+}

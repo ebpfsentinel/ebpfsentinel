@@ -34,6 +34,7 @@ use ebpf_common::host_refuse::{
     HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue,
     fs_type_key,
 };
+use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
 use ebpf_helpers::increment_metric;
 
 ebpf_helpers::pidns_view!();
@@ -1036,10 +1037,44 @@ struct Report<'a> {
     refused: bool,
 }
 
+/// When each task, object and rule was last reported
+/// (`ebpf_helpers::gate`).
+#[btf_map]
+static HOST_REFUSE_EVENT_GATE: EventGate = EventGate::new();
+
+/// The key the gate is asked about, off the stack.
+#[btf_map]
+static HOST_REFUSE_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
+
 /// Write one record, counting the loss when the ring is full. The decision
 /// is taken whatever happens here.
 #[inline(always)]
 fn report(r: &Report<'_>) {
+    // A refused act retried in a loop is one record a second per task,
+    // object and rule; the counters stay exact.
+    if !flow_event_due(
+        &HOST_REFUSE_EVENT_GATE,
+        &HOST_REFUSE_EVENT_GATE_SLOT,
+        &[
+            r.act.object as u32,
+            (r.act.object >> 32) as u32,
+            r.act.object_dev,
+            r.tgid,
+        ],
+        &[
+            r.cgroup_id as u32,
+            (r.cgroup_id >> 32) as u32,
+            r.uid,
+            r.slot,
+        ],
+        r.act.family,
+        u16::from(r.refused),
+        r.act.protocol,
+        r.act.hook,
+        r.act.detail,
+    ) {
+        return;
+    }
     let Some(mut entry) = HOST_REFUSE_EVENTS.reserve(0) else {
         increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_EVENT_LOST);
         return;

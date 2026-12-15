@@ -29,6 +29,7 @@ use ebpf_common::{
         MaglevLookup, lb_fnv1a_u32, lb_service_index,
     },
 };
+use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due};
 use ebpf_helpers::kfuncs::{xdp_rx_hash, xdp_rx_timestamp};
 use ebpf_helpers::net::{
     ETH_P_IP, ETH_P_IPV6, IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4,
@@ -169,6 +170,16 @@ static FIB_PARAMS: PerCpuArray<BpfFibLookupParams, 1> = PerCpuArray::new();
 /// before backpressure refuses new ones (sizing in `ebpf_helpers::ringbuf`).
 #[btf_map]
 static EVENTS: RingBuf<PacketEvent, { 256 * 4096 }> = RingBuf::new();
+
+/// When each flow and verdict was last reported, so a forwarded flow is one
+/// event a second rather than one per packet (`ebpf_helpers::gate`); the
+/// forwarded packet and byte counters stay exact.
+#[btf_map]
+static LB_EVENT_GATE: EventGate = EventGate::new();
+
+/// The key the gate is asked about, off the stack.
+#[btf_map]
+static LB_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
 
 // ── Entry Point ─────────────────────────────────────────────────────
 
@@ -881,6 +892,9 @@ fn forward_to_backend(
 
     if rc == BPF_FIB_LKUP_RET_SUCCESS as i64 {
         let egress = unsafe { (*params).ifindex };
+        if egress != ingress {
+            return Ok(xdp_action::XDP_PASS);
+        }
         unsafe {
             copy_mac_asm!(p, (*params).__bindgen_anon_6.__bindgen_anon_2.dmac.as_ptr());
             copy_mac_asm!(
@@ -1503,6 +1517,26 @@ fn emit_event(
     vlan_id: u16,
 ) {
     if is_traced(ctx_raw) {
+        return;
+    }
+    let Some(slot) = LB_EVENT_GATE_SLOT.get_ptr_mut(0) else {
+        return;
+    };
+    let due = unsafe {
+        (*slot).key = EventGateKey {
+            src_addr: *src_addr,
+            dst_addr: *dst_addr,
+            src_port,
+            dst_port,
+            protocol,
+            action,
+            _pad: [0; 2],
+            detail: 0,
+        };
+        (*slot).now_ns = bpf_ktime_get_boot_ns();
+        event_due(&LB_EVENT_GATE, &*slot)
+    };
+    if !due {
         return;
     }
     if ringbuf_has_backpressure() {

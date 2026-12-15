@@ -48,6 +48,7 @@ use ebpf_common::{
         zone_pair_key,
     },
 };
+use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due};
 use ebpf_helpers::kfuncs::{
     BpfCtOpts, CtTuple, kill_flow_via_xdp_ct, with_xdp_ct_lookup, xdp_frame_size, xdp_rx_hash,
     xdp_rx_timestamp, xdp_rx_vlan_tag,
@@ -243,6 +244,15 @@ static FW_SHADOW_COUNT: Array<u32, 2> = Array::new();
 #[btf_map]
 static FW_SHADOW_STATS: PerCpuArray<ShadowRuleStats, { SHADOW_STAT_SLOTS as usize }> =
     PerCpuArray::new();
+
+/// When each flow and verdict was last reported, so a flood of one flow is
+/// one event a second rather than one per packet (`ebpf_helpers::gate`).
+#[btf_map]
+static FW_EVENT_GATE: EventGate = EventGate::new();
+
+/// The key the gate is asked about, off the stack.
+#[btf_map]
+static FW_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
 
 /// Flows each shadow rule has seen, so a flow is counted once.
 #[btf_map]
@@ -3040,7 +3050,8 @@ fn increment_metric(ctx_raw: *mut core::ffi::c_void, index: u32) {
 
 /// Emit a `PacketEvent` to the EVENTS RingBuf. Reads packet metadata
 /// from the `PKT_CTX` per-CPU scratch buffer (must be populated before
-/// calling). Skips emission under backpressure (>75% full). If the
+/// calling). At most one a second per flow and verdict (the packet
+/// counters stay exact). Skips emission under backpressure (>75% full). If the
 /// buffer is full, increment the events_dropped metric.
 ///
 /// Uses the kernel 6.3+ `bpf_xdp_metadata_rx_hash` and
@@ -3054,14 +3065,34 @@ fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8) {
     if traced(ctx_raw) {
         return;
     }
-    if ringbuf_has_backpressure() {
-        increment_metric(ctx_raw, METRIC_EVENTS_DROPPED);
-        return;
-    }
     let pkt = match PKT_CTX.get_ptr(0) {
         Some(p) => p,
         None => return,
     };
+    let Some(slot) = FW_EVENT_GATE_SLOT.get_ptr_mut(0) else {
+        return;
+    };
+    let due = unsafe {
+        (*slot).key = EventGateKey {
+            src_addr: (*pkt).src_addr,
+            dst_addr: (*pkt).dst_addr,
+            src_port: (*pkt).src_port,
+            dst_port: (*pkt).dst_port,
+            protocol: (*pkt).protocol,
+            action,
+            _pad: [0; 2],
+            detail: 0,
+        };
+        (*slot).now_ns = bpf_ktime_get_boot_ns();
+        event_due(&FW_EVENT_GATE, &*slot)
+    };
+    if !due {
+        return;
+    }
+    if ringbuf_has_backpressure() {
+        increment_metric(ctx_raw, METRIC_EVENTS_DROPPED);
+        return;
+    }
 
     // Validates the dynptr kfunc path from XDP context and provides
     // the full frame size including multi-buffer fragments.

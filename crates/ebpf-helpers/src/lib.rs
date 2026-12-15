@@ -16,6 +16,7 @@
 //!   live traffic is and writes nothing.
 //! - [`ringbuf`] -- Backpressure constants and `ringbuf_has_backpressure!`
 //!   macro.
+//! - [`gate`] -- At most one event a second per flow and verdict.
 
 #![no_std]
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
@@ -23,6 +24,7 @@
 pub mod asm;
 pub mod checksum;
 pub mod event;
+pub mod gate;
 pub mod kfuncs;
 pub mod metrics;
 pub mod net;

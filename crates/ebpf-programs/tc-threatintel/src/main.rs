@@ -23,6 +23,7 @@ use ebpf_common::{
         ThreatIntelValue,
     },
 };
+use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
 use ebpf_helpers::net::{
     IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
     u32_from_be_bytes,
@@ -200,6 +201,16 @@ static THREATINTEL_METRICS: PerCpuArray<u64, 5> = PerCpuArray::new();
 /// before backpressure refuses new ones (sizing in `ebpf_helpers::ringbuf`).
 #[btf_map]
 static EVENTS: RingBuf<PacketEvent, { 256 * 4096 }> = RingBuf::new();
+
+/// When each flow was last reported per feed and verdict: a flow to a listed
+/// address is one event a second rather than one per packet; the matched
+/// counter stays exact.
+#[btf_map]
+static TI_EVENT_GATE: EventGate = EventGate::new();
+
+/// The key the gate is asked about, off the stack.
+#[btf_map]
+static TI_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
 
 /// Feature enable/disable flags (shared across programs).
 ///
@@ -449,7 +460,19 @@ fn apply_threatintel_action(
         u32::from(matched.action),
     );
     increment_metric(traced, THREATINTEL_METRIC_MATCHED);
-    if !traced {
+    if !traced
+        && flow_event_due(
+            &TI_EVENT_GATE,
+            &TI_EVENT_GATE_SLOT,
+            src_addr,
+            dst_addr,
+            src_port,
+            dst_port,
+            protocol,
+            matched.action,
+            matched.feed_id as u32,
+        )
+    {
         (|| {
             emit_packet_event!(EVENTS, THREATINTEL_METRICS, THREATINTEL_METRIC_EVENTS_DROPPED,
                 src_addr, dst_addr, src_port, dst_port, protocol,

@@ -52,6 +52,7 @@ use ebpf_common::{
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
+use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due, flow_event_due};
 use ebpf_helpers::kfuncs::{xdp_rx_hash, xdp_rx_timestamp};
 use ebpf_helpers::net::{
     ETH_P_IP, ETH_P_IPV6, IPV6_HDR_LEN, Ipv6Hdr, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP,
@@ -162,6 +163,15 @@ static RATELIMIT_METRICS: PerCpuArray<u64, { RATELIMIT_METRIC_COUNT as usize }> 
 /// before backpressure refuses new ones (sizing in `ebpf_helpers::ringbuf`).
 #[btf_map]
 static EVENTS: RingBuf<PacketEvent, { 256 * 4096 }> = RingBuf::new();
+
+/// When each flow and verdict was last reported, so a flood of one flow is
+/// one event a second rather than one per packet (`ebpf_helpers::gate`).
+#[btf_map]
+static RL_EVENT_GATE: EventGate = EventGate::new();
+
+/// The key the gate is asked about, off the stack.
+#[btf_map]
+static RL_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
 
 // ── Country-Tier LPM Maps ──────────────────────────────────────────
 
@@ -2005,8 +2015,9 @@ fn validate_syncookie_ack_v6(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> 
 
 // ── DDoS Event Emission ────────────────────────────────────────────
 
-/// Emit a DDoS-specific event to the EVENTS RingBuf.
-/// Sampled during floods to avoid overwhelming the ring buffer.
+/// Emit a DDoS-specific event to the EVENTS RingBuf, at most once a second
+/// per flow, attack kind and verdict: a flood is reported by its sources,
+/// not by its packets, and the DDoS counters stay exact.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn emit_ddos_event(
@@ -2023,6 +2034,19 @@ fn emit_ddos_event(
 ) {
     let traced = trace::xdp(ctx);
     if traced {
+        return;
+    }
+    if !flow_event_due(
+        &RL_EVENT_GATE,
+        &RL_EVENT_GATE_SLOT,
+        src_addr,
+        dst_addr,
+        src_port,
+        dst_port,
+        protocol,
+        action,
+        u32::from(event_type),
+    ) {
         return;
     }
     if ringbuf_has_backpressure() {
@@ -2384,7 +2408,8 @@ fn increment_metric(traced: bool, index: u32) {
     increment_metric!(RATELIMIT_METRICS, index);
 }
 
-/// Emit a rate-limit `PacketEvent` via the EVENTS `RingBuf`. Skips
+/// Emit a rate-limit `PacketEvent` via the EVENTS `RingBuf`, at most one a
+/// second per flow and verdict (the counters stay exact). Skips
 /// emission under backpressure (>75% full); increments the dropped
 /// metric when the ring is saturated. At 104 B per event the 4 MiB
 /// ring holds ~40k drops, outperforming a same-size arena.
@@ -2407,6 +2432,26 @@ fn emit_ratelimit_event(
 ) {
     let traced = trace::xdp(ctx);
     if traced {
+        return;
+    }
+    let Some(slot) = RL_EVENT_GATE_SLOT.get_ptr_mut(0) else {
+        return;
+    };
+    let due = unsafe {
+        (*slot).key = EventGateKey {
+            src_addr: *src_addr,
+            dst_addr: *dst_addr,
+            src_port,
+            dst_port,
+            protocol,
+            action,
+            _pad: [0; 2],
+            detail: 0,
+        };
+        (*slot).now_ns = bpf_ktime_get_boot_ns();
+        event_due(&RL_EVENT_GATE, &*slot)
+    };
+    if !due {
         return;
     }
     if ringbuf_has_backpressure() {

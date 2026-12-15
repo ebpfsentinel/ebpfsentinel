@@ -48,6 +48,7 @@ use ebpf_common::{
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
+use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
 use ebpf_helpers::kfuncs::{BpfCtOpts, CtTuple, kill_flow_via_skb_ct, skb_packet_size};
 use ebpf_helpers::net::{
     IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
@@ -94,6 +95,15 @@ static IDS_METRICS: PerCpuArray<u64, { IDS_METRIC_COUNT as usize }> = PerCpuArra
 /// the ring would hold about 365 of them (sizing in `ebpf_helpers::ringbuf`).
 #[btf_map]
 static EVENTS: RingBuf<PacketEvent, { 1024 * 4096 }> = RingBuf::new();
+
+/// When each flow was last reported per rule and verdict
+/// (`ebpf_helpers::gate`).
+#[btf_map]
+static IDS_EVENT_GATE: EventGate = EventGate::new();
+
+/// The key the gate is asked about, off the stack.
+#[btf_map]
+static IDS_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
 
 /// Kernel-side IDS sampling configuration (single entry).
 /// Mode + rate_threshold control event emission probability.
@@ -1674,6 +1684,21 @@ fn l7_edge_judge(
 /// function keeps the boundary in the source and takes it out of the object.
 #[inline(always)]
 fn emit_ids_event(ctx: &TcContext, flow: &FlowMeta, protocol: u8, action: u8, rule_id: u32) {
+    // A rule keyed on a port and protocol matches every packet of a flow to
+    // it: one event a second per flow and rule, the matched counter exact.
+    if !flow_event_due(
+        &IDS_EVENT_GATE,
+        &IDS_EVENT_GATE_SLOT,
+        &flow.src_addr,
+        &flow.dst_addr,
+        flow.src_port,
+        flow.dst_port,
+        protocol,
+        action,
+        rule_id,
+    ) {
+        return;
+    }
     let cgroup_id = unsafe { resolve_skb_cgroup_id(ctx) };
     let src_addr = &flow.src_addr;
     let dst_addr = &flow.dst_addr;

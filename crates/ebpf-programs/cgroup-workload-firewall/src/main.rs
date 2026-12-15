@@ -104,6 +104,7 @@ use ebpf_common::workload_policy::{
     WorkloadDenialEvent, WorkloadDnsEvent, WorkloadExeKey, WorkloadFqdnKey, WorkloadLineageBits,
     WorkloadLineageConfig, WorkloadPeerKey, WorkloadRuleEntry,
 };
+use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
 use ebpf_helpers::kfuncs::{BpfDynptr, bpf_cgroup_read_xattr, cgroup};
 use ebpf_helpers::raw_skb;
 use ebpf_helpers::{increment_metric, opaque_usize};
@@ -761,12 +762,41 @@ fn hook_metric(hook: u8) -> u32 {
     }
 }
 
+/// When each task, destination and rule was last reported
+/// (`ebpf_helpers::gate`).
+#[btf_map]
+static WORKLOAD_EVENT_GATE: EventGate = EventGate::new();
+
+/// The key the gate is asked about, off the stack.
+#[btf_map]
+static WORKLOAD_EVENT_GATE_SLOT: EventGateScratch = EventGateScratch::new();
+
 /// Write down one refusal, or count the record that did not fit.
 ///
 /// The slot is what travels rather than the rule's name: a hook has no string
 /// to send and userspace published the slots in the order it holds the rules,
 /// so the translation is exact and costs the kernel nothing.
 fn report(index: usize, op: &Operation<'_>, enforced: bool, task: &Task) {
+    // A datagram socket is decided at every send: one record a second per
+    // task, destination and rule, the per-rule counters exact.
+    if !flow_event_due(
+        &WORKLOAD_EVENT_GATE,
+        &WORKLOAD_EVENT_GATE_SLOT,
+        &[
+            op.cgroup as u32,
+            (op.cgroup >> 32) as u32,
+            task.tgid,
+            u32::from(op.hook),
+        ],
+        op.addr,
+        0,
+        op.port,
+        op.protocol,
+        u8::from(enforced),
+        index as u32,
+    ) {
+        return;
+    }
     let Some(mut entry) = WORKLOAD_EVENTS.reserve(0) else {
         increment_metric!(WORKLOAD_METRICS, WORKLOAD_METRIC_EVENT_LOST);
         return;
