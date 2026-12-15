@@ -4,17 +4,18 @@
 use aya_ebpf::helpers::generated::{bpf_skb_cgroup_id, bpf_skb_load_bytes};
 use aya_ebpf::{
     bindings::TC_ACT_OK,
-    btf_maps::{PerCpuArray, RingBuf},
+    btf_maps::{Array, LruHashMap, PerCpuArray, RingBuf},
     helpers::bpf_ktime_get_boot_ns,
     macros::{btf_map, classifier},
     programs::TcContext,
 };
 use core::mem;
 use ebpf_common::dns::{
-    DNS_DIRECTION_QUERY, DNS_DIRECTION_RESPONSE, DNS_MAX_PAYLOAD, DNS_METRIC_COUNT,
-    DNS_METRIC_ERRORS, DNS_METRIC_EVENTS_DROPPED, DNS_METRIC_EVENTS_EMITTED,
-    DNS_METRIC_PACKETS_INSPECTED, DNS_METRIC_TOTAL_SEEN, DNS_RING_BYTES, DNS_SMALL_PAYLOAD,
-    DnsEvent, DnsEventBuf, DnsEventSmall, dns_ring_refusal,
+    DNS_DIRECTION_QUERY, DNS_DIRECTION_RESPONSE, DNS_FLAG_ANSWERS_SEEN_QUERY, DNS_MAX_PAYLOAD,
+    DNS_METRIC_COUNT, DNS_METRIC_ERRORS, DNS_METRIC_EVENTS_DROPPED, DNS_METRIC_EVENTS_EMITTED,
+    DNS_METRIC_PACKETS_INSPECTED, DNS_METRIC_TOTAL_SEEN, DNS_PENDING_MAX, DNS_PENDING_SIDE_CLIENT,
+    DNS_PENDING_SIDE_SERVER, DNS_PENDING_WINDOW_NS, DNS_RING_BYTES, DNS_SMALL_PAYLOAD, DnsEvent,
+    DnsEventBuf, DnsEventSmall, DnsPendingKey, dns_ring_refusal,
 };
 use ebpf_common::event::FLAG_TCP;
 use ebpf_helpers::frag;
@@ -62,6 +63,20 @@ static DNS_EVENTS: RingBuf<DnsEventBuf, { DNS_RING_BYTES as usize }> = RingBuf::
 /// 2=errors, 3=events_dropped, 4=total_seen, 5=queries_shed.
 #[btf_map]
 static DNS_METRICS: PerCpuArray<u64, { DNS_METRIC_COUNT as usize }> = PerCpuArray::new();
+
+/// Queries awaiting their answer, two keys each, to the time they were seen.
+/// Shared by every CPU: the answer may arrive on another one than its query.
+#[btf_map]
+static DNS_PENDING: LruHashMap<DnsPendingKey, u64, { DNS_PENDING_MAX as usize }> =
+    LruHashMap::new();
+
+/// 1 once userspace has this program on both sides of every interface it
+/// watches, so the queries of the node are seen leaving: a response then
+/// carries `DNS_FLAG_ANSWERS_SEEN_QUERY` only when it answers one. At 0, the
+/// value at load, every response carries it, since a query nobody could see
+/// leave must not cost its answer.
+#[btf_map]
+static DNS_QUERY_GATE: Array<u32, 1> = Array::new();
 
 // ── Entry point ─────────────────────────────────────────────────────
 
@@ -170,13 +185,22 @@ fn process_dns_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
 
     let src_addr = [src_ip, 0, 0, 0];
     let dst_addr = [dst_ip, 0, 0, 0];
+    let answer = track_exchange(
+        ctx,
+        direction,
+        &src_addr,
+        &dst_addr,
+        [src_port, dst_port],
+        tcp_flag,
+        dns_offset,
+    );
 
     emit_dns_event(
         ctx,
         &src_addr,
         &dst_addr,
         [src_port, dst_port],
-        flags | tcp_flag,
+        flags | tcp_flag | answer,
         vlan_id,
         direction,
         dns_offset,
@@ -225,13 +249,22 @@ fn process_dns_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
     };
 
     increment_metric(DNS_METRIC_PACKETS_INSPECTED);
+    let answer = track_exchange(
+        ctx,
+        direction,
+        &src_addr,
+        &dst_addr,
+        [src_port, dst_port],
+        tcp_flag,
+        dns_offset,
+    );
 
     emit_dns_event(
         ctx,
         &src_addr,
         &dst_addr,
         [src_port, dst_port],
-        flags | tcp_flag,
+        flags | tcp_flag | answer,
         vlan_id,
         direction,
         dns_offset,
@@ -248,6 +281,98 @@ fn process_dns_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
 #[inline(always)]
 fn increment_metric(index: u32) {
     increment_metric!(DNS_METRICS, index);
+}
+
+/// Record a query on its two sides, or say whether a response answers one:
+/// the flag to add to the event, `DNS_FLAG_ANSWERS_SEEN_QUERY` or 0.
+///
+/// A query is recorded before the ring is asked for room, so a query shed
+/// under a burst still lets its answer through. A response is not taken off
+/// the table: a router sees one answer on two interfaces, and a forger who
+/// can read the id off the wire wins the race against the real answer anyway.
+#[inline(never)]
+fn track_exchange(
+    ctx: &TcContext,
+    direction: u8,
+    src_addr: &[u32; 4],
+    dst_addr: &[u32; 4],
+    ports: [u16; 2],
+    transport: u8,
+    dns_offset: usize,
+) -> u8 {
+    let mut id = [0u8; 2];
+    // SAFETY: `raw_skb` is the live context of this invocation and `id` is a
+    // two-byte buffer on this frame, the length asked for.
+    let read = unsafe {
+        bpf_skb_load_bytes(
+            raw_skb(ctx) as *const _,
+            dns_offset as u32,
+            id.as_mut_ptr() as *mut _,
+            2,
+        )
+    };
+    if read != 0 {
+        return 0;
+    }
+    let id = u16::from_ne_bytes(id);
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    if direction == DNS_DIRECTION_QUERY {
+        let server = DnsPendingKey {
+            addr: *dst_addr,
+            port: 0,
+            id,
+            side: DNS_PENDING_SIDE_SERVER,
+            transport,
+            _pad: [0; 2],
+        };
+        let client = DnsPendingKey {
+            addr: *src_addr,
+            port: ports[0],
+            id,
+            side: DNS_PENDING_SIDE_CLIENT,
+            transport,
+            _pad: [0; 2],
+        };
+        let _ = DNS_PENDING.insert(&server, &now, 0);
+        let _ = DNS_PENDING.insert(&client, &now, 0);
+        return 0;
+    }
+    let gated = DNS_QUERY_GATE.get(0).is_some_and(|gate| *gate != 0);
+    if !gated {
+        return DNS_FLAG_ANSWERS_SEEN_QUERY;
+    }
+    let server = DnsPendingKey {
+        addr: *src_addr,
+        port: 0,
+        id,
+        side: DNS_PENDING_SIDE_SERVER,
+        transport,
+        _pad: [0; 2],
+    };
+    let client = DnsPendingKey {
+        addr: *dst_addr,
+        port: ports[1],
+        id,
+        side: DNS_PENDING_SIDE_CLIENT,
+        transport,
+        _pad: [0; 2],
+    };
+    if asked_within_window(&server, now) || asked_within_window(&client, now) {
+        DNS_FLAG_ANSWERS_SEEN_QUERY
+    } else {
+        0
+    }
+}
+
+/// Whether `key` names a query seen at most `DNS_PENDING_WINDOW_NS` before `now`.
+#[inline(always)]
+fn asked_within_window(key: &DnsPendingKey, now: u64) -> bool {
+    let Some(seen) = DNS_PENDING.get_ptr(key) else {
+        return false;
+    };
+    // SAFETY: a value pointer the map lookup returned, read once at once;
+    // a concurrent update rewrites the eight bytes whole on 64-bit targets.
+    now.saturating_sub(unsafe { *seen }) <= DNS_PENDING_WINDOW_NS
 }
 
 /// Header fields shared by both event tiers, gathered once so the two

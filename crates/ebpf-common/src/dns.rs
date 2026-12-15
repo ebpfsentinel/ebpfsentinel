@@ -31,6 +31,51 @@ pub const DNS_METRIC_QUERIES_SHED: u32 = 5;
 /// Total number of DNS metric slots (one past the last index).
 pub const DNS_METRIC_COUNT: u32 = 6;
 
+/// Event flag: a response answers a query this program saw leave, under the
+/// same id, within `DNS_PENDING_WINDOW_NS`, or the gate is open
+/// (`DNS_QUERY_GATE` at 0) and every response is taken as one. Userspace
+/// feeds the domain-to-address cache only from responses carrying it, so a
+/// datagram forged from port 53 to a host that asked nothing does not decide
+/// where a domain rule points. Clear of the shared `FLAG_*` bits.
+pub const DNS_FLAG_ANSWERS_SEEN_QUERY: u8 = 0x80;
+
+/// How long a query waits for its answer: past it a response is no longer
+/// taken as answering it. A stub resolver gives up on a server well before.
+pub const DNS_PENDING_WINDOW_NS: u64 = 10_000_000_000;
+
+/// Queries awaiting their answer, two entries each (one per side, see
+/// [`DnsPendingKey`]). A node asking more than half this within the window
+/// evicts its oldest, whose answers then go unflagged.
+pub const DNS_PENDING_MAX: u32 = 16_384;
+
+/// `DnsPendingKey::side` of the entry naming the server the query went to.
+pub const DNS_PENDING_SIDE_SERVER: u8 = 0;
+/// `DnsPendingKey::side` of the entry naming the client that asked, and its port.
+pub const DNS_PENDING_SIDE_CLIENT: u8 = 1;
+
+/// One side of a query awaiting its answer. A query leaves two: the server
+/// it went to (`port` 0) and the client with its port. A response is taken as
+/// an answer when either matches, so the agent's own address translation,
+/// which may run between the query and this program on one side and not on
+/// the other, rewrites one side at most and the other still finds it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DnsPendingKey {
+    pub addr: [u32; 4],
+    /// The client's port for the client side, 0 for the server side.
+    pub port: u16,
+    /// DNS transaction id, as it is on the wire.
+    pub id: u16,
+    /// `DNS_PENDING_SIDE_SERVER` or `DNS_PENDING_SIDE_CLIENT`.
+    pub side: u8,
+    /// `FLAG_TCP` when the exchange runs over TCP, else 0.
+    pub transport: u8,
+    pub _pad: [u8; 2],
+}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for DnsPendingKey {}
+
 /// Size of the `DNS_EVENTS` ring, in bytes.
 pub const DNS_RING_BYTES: u64 = 64 * 4096;
 
@@ -141,6 +186,18 @@ impl DnsEvent {
 mod tests {
     use super::*;
     use core::mem;
+
+    #[test]
+    fn a_pending_query_key_has_no_hidden_padding() {
+        assert_eq!(mem::size_of::<DnsPendingKey>(), 24);
+    }
+
+    #[test]
+    fn the_answer_flag_is_clear_of_the_shared_flags() {
+        use crate::event::{FLAG_FRAGMENT, FLAG_IPV6, FLAG_TCP, FLAG_VLAN};
+        let shared = FLAG_IPV6 | FLAG_VLAN | FLAG_TCP | FLAG_FRAGMENT;
+        assert_eq!(DNS_FLAG_ANSWERS_SEEN_QUERY & shared, 0);
+    }
 
     #[test]
     fn test_dns_event_size() {
