@@ -375,6 +375,11 @@ _wait_metric_grows() {
 
 @test "a SYN flood under a block policy cuts its source country off" {
     require_root
+    # On a VM lane the flood comes from the host driving the agent, whose
+    # country the block cuts off with everything else it sends, readings
+    # included: only the local lane floods from an address of its own.
+    [ "${EBPF_2VM_MODE:-false}" != "true" ] && [ "${EBPF_3VM_MODE:-false}" != "true" ] \
+        || env_skip "the country block cuts off the host that drives a VM lane; it is read on the local lane"
     require_tool hping3
 
     local policy='{"id":"ddos-test-syn-country","attack_type":"syn_flood","detection_threshold_pps":100,"mitigation_action":"block","auto_block_duration_secs":60,"enabled":true}'
