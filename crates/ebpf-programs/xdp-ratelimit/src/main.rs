@@ -77,6 +77,14 @@ use network_types::{eth::EthHdr, ip::Ipv4Hdr};
 const ICMP_ECHO_REQUEST: u8 = 8;
 /// ICMPv6 Echo Request type.
 const ICMPV6_ECHO_REQUEST: u8 = 128;
+
+/// ICMPv6 the link itself runs on: multicast listener queries and reports
+/// (130 to 132, 143) and neighbour discovery (133 to 137). No limit applies to
+/// them, since starving them cuts the link for every host behind it.
+#[inline(always)]
+fn icmpv6_link_control(icmp_type: u8) -> bool {
+    matches!(icmp_type, 130..=137 | 143)
+}
 /// ICMP header size (type + code + checksum + id + seq).
 const ICMP_HDR_LEN: usize = 8;
 
@@ -817,10 +825,14 @@ fn process_ratelimit_v4(
     // ── DDoS: ICMP flood protection ────────────────────────────────
     // With the protection off, ICMP is a packet like any other and the
     // source's rate-limit rule below counts it.
+    // The protection limits echo requests; every other type falls through to
+    // that rule as well.
     if l4 == PROTO_ICMP
         && let Some(cfg) = icmp_protection()
+        && let Some(action) =
+            process_icmp_v4(ctx, cfg, l4_offset, src_ip, dst_ip, &src, flags, vlan_id)?
     {
-        return process_icmp_v4(ctx, cfg, l4_offset, src_ip, dst_ip, &src, flags, vlan_id);
+        return Ok(action);
     }
 
     // ── DDoS: SYN cookie ACK validation + SYN flood detection ─────
@@ -981,19 +993,22 @@ fn process_ratelimit_v6(
     };
 
     // ── DDoS: ICMPv6 flood protection ──────────────────────────────
-    // With the protection off, an echo request is counted by the source's
-    // rate-limit rule below; every other ICMPv6 type (neighbour discovery
-    // among them) is passed, since starving it cuts the link.
+    // Neighbour discovery and multicast listener messages are passed, since
+    // starving them cuts the link. The protection limits echo requests; with
+    // it off, or for any other type, the source's rate-limit rule below counts
+    // the packet.
     if l4 == PROTO_ICMPV6 {
-        if let Some(cfg) = icmp_protection() {
-            return process_icmp_v6(
-                ctx, cfg, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id,
-            );
-        }
         let icmphdr: *const IcmpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-        if unsafe { (*icmphdr).icmp_type } != ICMPV6_ECHO_REQUEST {
+        if icmpv6_link_control(unsafe { (*icmphdr).icmp_type }) {
             increment_metric(traced, METRIC_PASSED);
             return Ok(xdp_action::XDP_PASS);
+        }
+        if let Some(cfg) = icmp_protection()
+            && let Some(action) = process_icmp_v6(
+                ctx, cfg, l4_offset, &src_addr, &dst_addr, &src, flags, vlan_id,
+            )?
+        {
+            return Ok(action);
         }
     }
 
@@ -1523,16 +1538,15 @@ fn process_icmp_v4(
     src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
-) -> Result<u32, ()> {
+) -> Result<Option<u32>, ()> {
     let traced = trace::xdp(ctx);
 
     let icmphdr: *const IcmpHdr = unsafe { ptr_at(ctx, l4_offset)? };
     let icmp_type = unsafe { (*icmphdr).icmp_type };
 
-    // Only rate limit echo requests - pass other ICMP types through
+    // Echo requests only: every other type is left to the source's rate limit.
     if icmp_type != ICMP_ECHO_REQUEST {
-        increment_metric(traced, METRIC_PASSED);
-        return Ok(xdp_action::XDP_PASS);
+        return Ok(None);
     }
 
     // Check payload size - drop oversized ICMP echo
@@ -1556,14 +1570,14 @@ fn process_icmp_v4(
             vlan_id,
         );
         increment_ddos_metric(traced, DDOS_METRIC_OVERSIZED_ICMP);
-        return Ok(xdp_action::XDP_DROP);
+        return Ok(Some(xdp_action::XDP_DROP));
     }
 
     // Per-source rate limiting for ICMP echo
     let now = unsafe { bpf_ktime_get_coarse_ns() };
     if icmp_rate_check(traced, src, cfg.max_pps as u64, now) {
         increment_ddos_metric(traced, DDOS_METRIC_ICMP_PASSED);
-        Ok(xdp_action::XDP_PASS)
+        Ok(Some(xdp_action::XDP_PASS))
     } else {
         let src_addr = [src_ip, 0, 0, 0];
         let dst_addr = [dst_ip, 0, 0, 0];
@@ -1580,7 +1594,7 @@ fn process_icmp_v4(
             vlan_id,
         );
         increment_ddos_metric(traced, DDOS_METRIC_ICMP_DROPPED);
-        Ok(xdp_action::XDP_DROP)
+        Ok(Some(xdp_action::XDP_DROP))
     }
 }
 
@@ -1596,16 +1610,15 @@ fn process_icmp_v6(
     src: &RateLimitKeyV6,
     flags: u8,
     vlan_id: u16,
-) -> Result<u32, ()> {
+) -> Result<Option<u32>, ()> {
     let traced = trace::xdp(ctx);
 
     let icmphdr: *const IcmpHdr = unsafe { ptr_at(ctx, l4_offset)? };
     let icmp_type = unsafe { (*icmphdr).icmp_type };
 
-    // Only rate limit ICMPv6 echo requests (type 128)
+    // Echo requests only: every other type is left to the source's rate limit.
     if icmp_type != ICMPV6_ECHO_REQUEST {
-        increment_metric(traced, METRIC_PASSED);
-        return Ok(xdp_action::XDP_PASS);
+        return Ok(None);
     }
 
     // Oversized payload check
@@ -1627,13 +1640,13 @@ fn process_icmp_v6(
             vlan_id,
         );
         increment_ddos_metric(traced, DDOS_METRIC_OVERSIZED_ICMP);
-        return Ok(xdp_action::XDP_DROP);
+        return Ok(Some(xdp_action::XDP_DROP));
     }
 
     let now = unsafe { bpf_ktime_get_coarse_ns() };
     if icmp_rate_check(traced, src, cfg.max_pps as u64, now) {
         increment_ddos_metric(traced, DDOS_METRIC_ICMP_PASSED);
-        Ok(xdp_action::XDP_PASS)
+        Ok(Some(xdp_action::XDP_PASS))
     } else {
         emit_ddos_event(
             ctx,
@@ -1648,7 +1661,7 @@ fn process_icmp_v6(
             vlan_id,
         );
         increment_ddos_metric(traced, DDOS_METRIC_ICMP_DROPPED);
-        Ok(xdp_action::XDP_DROP)
+        Ok(Some(xdp_action::XDP_DROP))
     }
 }
 
