@@ -20,6 +20,8 @@
 //!   fragment for the fragments after it.
 //! - [`gate`] -- At most one event a second per flow and verdict.
 //! - [`atomic`] -- Locked add, exchange, or and and on a shared map word.
+//! - [`tenant`] -- The tenant a packet belongs to and the interface groups
+//!   a rule names.
 
 #![no_std]
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
@@ -38,6 +40,7 @@ pub mod pktmeta;
 pub mod reject;
 pub mod ringbuf;
 pub mod tc;
+pub mod tenant;
 pub mod trace;
 pub mod xdp;
 

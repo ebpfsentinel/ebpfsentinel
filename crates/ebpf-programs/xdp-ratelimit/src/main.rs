@@ -54,7 +54,6 @@ use ebpf_common::{
         RateLimitBucketUnion, RateLimitConfig, RateLimitKey, RateLimitKeyV6, RateLimitTierValue,
         RateLimitValue, SLIDING_WINDOW_NUM_SLOTS, SlidingWindowValue,
     },
-    tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
 use ebpf_helpers::frag::{self, FRAG_LATER};
 use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due, flow_event_due};
@@ -65,6 +64,10 @@ use ebpf_helpers::net::{
 };
 use ebpf_helpers::parse_vlan_tags;
 use ebpf_helpers::ringbuf::{avail_data, submit_flags};
+use ebpf_helpers::tenant::{
+    InterfaceGroups, TenantIfindexMap, TenantSubnetV4, TenantSubnetV6, TenantVlanMap,
+    group_matches, interface_groups,
+};
 use ebpf_helpers::trace::{self, NO_RULE, reason, stage};
 use ebpf_helpers::xdp::{L4_OFFSET_MASK, ipv6_chain, ptr_at};
 use ebpf_helpers::{increment_metric, ringbuf_has_backpressure};
@@ -582,28 +585,26 @@ fn feature_empty(gates: u32, bit: u32) -> bool {
 
 /// Per-interface group membership bitmask. Key = ifindex (u32), Value = group bitmask (u32).
 #[btf_map]
-static INTERFACE_GROUPS: HashMap<u32, u32, 64> = HashMap::new();
+static INTERFACE_GROUPS: InterfaceGroups = InterfaceGroups::new();
 
 /// Tenant resolution: VLAN ID -> tenant_id.
 #[btf_map]
-static TENANT_VLAN_MAP: HashMap<u32, u32, 1024> = HashMap::new();
+static TENANT_VLAN_MAP: TenantVlanMap = TenantVlanMap::new();
 
 /// Tenant resolution: ifindex -> `tenant_id`.
 ///
 /// Distinct from `INTERFACE_GROUPS`, whose value is a group bitmask: an
 /// interface in group 2 is not the property of tenant 2.
 #[btf_map]
-static TENANT_IFINDEX_MAP: HashMap<u32, u32, 1024> = HashMap::new();
+static TENANT_IFINDEX_MAP: TenantIfindexMap = TenantIfindexMap::new();
 
 /// LPM trie for subnet-based tenant resolution (IPv4).
 #[btf_map]
-static TENANT_SUBNET_V4: LpmTrie<[u8; 4], u32, { MAX_TENANT_SUBNET_LPM_ENTRIES as usize }> =
-    LpmTrie::new();
+static TENANT_SUBNET_V4: TenantSubnetV4 = TenantSubnetV4::new();
 
 /// LPM trie for subnet-based tenant resolution (IPv6).
 #[btf_map]
-static TENANT_SUBNET_V6: LpmTrie<[u8; 16], u32, { MAX_TENANT_SUBNET_V6_LPM_ENTRIES as usize }> =
-    LpmTrie::new();
+static TENANT_SUBNET_V6: TenantSubnetV6 = TenantSubnetV6::new();
 
 /// Increment a DDoS-specific per-CPU metric counter.
 #[inline(always)]
@@ -623,24 +624,14 @@ fn get_iface_groups(ctx: &XdpContext, gates: u32) -> u32 {
         return 0;
     }
     let ifindex = ctx.ingress_ifindex() as u32;
-    match unsafe { INTERFACE_GROUPS.get(&ifindex) } {
-        Some(&groups) => groups,
-        None => 0,
-    }
+    interface_groups(&INTERFACE_GROUPS, ifindex)
 }
 
-/// Check if a rule's `group_mask` matches the interface's group membership.
-#[inline(always)]
-fn group_matches(rule_group_mask: u32, iface_groups: u32) -> bool {
-    let mask = rule_group_mask & 0x7FFF_FFFF;
-    if mask == 0 {
-        return true;
-    }
-    let hit = (mask & iface_groups) != 0;
-    let invert = (rule_group_mask & 0x8000_0000) != 0;
-    hit != invert
-}
-
+// The two resolvers below repeat `ebpf_helpers::tenant::tenant_v4` and
+// `tenant_v6` on purpose. This program verifies at about 790k of the 1M
+// instruction budget, and the shared helper, the same logic inlined from
+// another crate, is laid out so the verifier prunes fewer states: the v4
+// call alone took it to 970k, both together past the limit.
 /// Resolve the tenant ID for the current packet.
 /// Priority: VLAN-based > interface-based > subnet (LPM) > default (0).
 #[inline(always)]

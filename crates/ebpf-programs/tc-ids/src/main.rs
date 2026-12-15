@@ -11,7 +11,7 @@ use aya_ebpf::{
     bindings::TC_ACT_OK,
     bindings::TC_ACT_SHOT,
     bindings::{__sk_buff, BPF_F_INGRESS, BPF_F_RECOMPUTE_CSUM},
-    btf_maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
+    btf_maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     helpers::{bpf_get_prandom_u32, bpf_get_smp_processor_id, bpf_ktime_get_boot_ns, bpf_loop},
     macros::{btf_map, classifier},
     programs::TcContext,
@@ -45,20 +45,23 @@ use ebpf_common::{
         L7_EDGE_OPEN_MAX_ENTRIES, edge_finish, edge_start, edge_step, reason_stat, scan_rule,
         verdict_stat, walk_finish, walk_start,
     },
-    tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
 use ebpf_helpers::frag;
 use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
 use ebpf_helpers::kfuncs::{BpfCtOpts, CtTuple, kill_flow_via_skb_ct, skb_packet_size};
 use ebpf_helpers::net::{
     IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
-    u32_from_be_bytes, u32x4_to_bytes,
+    u32_from_be_bytes,
 };
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
 use ebpf_helpers::reject::{REJECT_RATELIMIT_ENTRIES, RejectBucket, reject_allowed, reject_key};
 use ebpf_helpers::ringbuf::{avail_data, backpressure_threshold, submit_flags};
 use ebpf_helpers::tc::{ptr_at, skip_ipv6_ext_headers};
+use ebpf_helpers::tenant::{
+    InterfaceGroups, TenantIfindexMap, TenantSubnetV4, TenantSubnetV6, TenantVlanMap,
+    group_matches, interface_groups, tenant_v4, tenant_v6,
+};
 use ebpf_helpers::trace::{self, reason, stage};
 use ebpf_helpers::{emit_packet_event, increment_metric, opaque_usize};
 use network_types::{
@@ -152,7 +155,7 @@ fn feature_empty(gates: u32, bit: u32) -> bool {
 
 /// Per-interface group membership bitmask. Key = ifindex (u32), Value = group bitmask (u32).
 #[btf_map]
-static INTERFACE_GROUPS: HashMap<u32, u32, 64> = HashMap::new();
+static INTERFACE_GROUPS: InterfaceGroups = InterfaceGroups::new();
 
 /// Workload link -> cgroup v2 id of the container behind it.
 ///
@@ -175,24 +178,22 @@ static IDS_WORKLOAD_SCOPE: HashMap<
 
 /// Tenant resolution: VLAN ID -> tenant_id.
 #[btf_map]
-static TENANT_VLAN_MAP: HashMap<u32, u32, 1024> = HashMap::new();
+static TENANT_VLAN_MAP: TenantVlanMap = TenantVlanMap::new();
 
 /// Tenant resolution: ifindex -> `tenant_id`.
 ///
 /// Distinct from `INTERFACE_GROUPS`, whose value is a group bitmask: an
 /// interface in group 2 is not the property of tenant 2.
 #[btf_map]
-static TENANT_IFINDEX_MAP: HashMap<u32, u32, 1024> = HashMap::new();
+static TENANT_IFINDEX_MAP: TenantIfindexMap = TenantIfindexMap::new();
 
 /// LPM trie for subnet-based tenant resolution (IPv4).
 #[btf_map]
-static TENANT_SUBNET_V4: LpmTrie<[u8; 4], u32, { MAX_TENANT_SUBNET_LPM_ENTRIES as usize }> =
-    LpmTrie::new();
+static TENANT_SUBNET_V4: TenantSubnetV4 = TenantSubnetV4::new();
 
 /// LPM trie for subnet-based tenant resolution (IPv6).
 #[btf_map]
-static TENANT_SUBNET_V6: LpmTrie<[u8; 16], u32, { MAX_TENANT_SUBNET_V6_LPM_ENTRIES as usize }> =
-    LpmTrie::new();
+static TENANT_SUBNET_V6: TenantSubnetV6 = TenantSubnetV6::new();
 
 /// Cgroup-based tenant resolution: cgroup v2 id → tenant_id.
 /// Populated by userspace from the container resolver. Used as the
@@ -513,22 +514,7 @@ fn get_iface_groups(ctx: &TcContext, gates: u32) -> u32 {
         return 0;
     }
     let ifindex = unsafe { (*raw_skb(ctx)).ifindex };
-    match unsafe { INTERFACE_GROUPS.get(&ifindex) } {
-        Some(&groups) => groups,
-        None => 0,
-    }
-}
-
-/// Check if a rule's `group_mask` matches the interface's group membership.
-#[inline(always)]
-fn group_matches(rule_group_mask: u32, iface_groups: u32) -> bool {
-    let mask = rule_group_mask & 0x7FFF_FFFF;
-    if mask == 0 {
-        return true;
-    }
-    let hit = (mask & iface_groups) != 0;
-    let invert = (rule_group_mask & 0x8000_0000) != 0;
-    hit != invert
+    interface_groups(&INTERFACE_GROUPS, ifindex)
 }
 
 /// Resolve the tenant ID for the current packet.
@@ -547,25 +533,18 @@ unsafe fn resolve_tenant_id(
     if feature_empty(gates, FW_EMPTY_TENANTS) {
         return 0;
     }
+    let tid = tenant_v4(
+        &TENANT_VLAN_MAP,
+        &TENANT_IFINDEX_MAP,
+        &TENANT_SUBNET_V4,
+        ifindex,
+        vlan_id,
+        src_ip,
+    );
+    if tid != 0 {
+        return tid;
+    }
     unsafe {
-        // Priority 1: VLAN-based (if packet has VLAN tag)
-        if vlan_id != 0 {
-            let vlan_key = vlan_id as u32;
-            if let Some(&tid) = TENANT_VLAN_MAP.get(&vlan_key) {
-                return tid;
-            }
-        }
-        // Priority 2: Interface-based
-        if let Some(&tid) = TENANT_IFINDEX_MAP.get(&ifindex) {
-            return tid;
-        }
-        // Priority 3: Subnet-based (LPM trie on src_ip)
-        if src_ip != 0 {
-            let key = Key::new(32, src_ip.to_be_bytes());
-            if let Some(&tid) = TENANT_SUBNET_V4.get(&key) {
-                return tid;
-            }
-        }
         // Priority 4: Cgroup-based, from the socket the skb carries. Never
         // the current task's cgroup: a classifier also runs in softirq,
         // where the current task is whichever one the interrupt landed on.
@@ -595,24 +574,18 @@ unsafe fn resolve_tenant_id_v6(
     if feature_empty(gates, FW_EMPTY_TENANTS) {
         return 0;
     }
+    let tid = tenant_v6(
+        &TENANT_VLAN_MAP,
+        &TENANT_IFINDEX_MAP,
+        &TENANT_SUBNET_V6,
+        ifindex,
+        vlan_id,
+        src_addr,
+    );
+    if tid != 0 {
+        return tid;
+    }
     unsafe {
-        // Priority 1: VLAN-based (if packet has VLAN tag)
-        if vlan_id != 0 {
-            let vlan_key = vlan_id as u32;
-            if let Some(&tid) = TENANT_VLAN_MAP.get(&vlan_key) {
-                return tid;
-            }
-        }
-        // Priority 2: Interface-based
-        if let Some(&tid) = TENANT_IFINDEX_MAP.get(&ifindex) {
-            return tid;
-        }
-        // Priority 3: Subnet-based (LPM trie on IPv6 src_addr)
-        let addr_bytes = u32x4_to_bytes(src_addr);
-        let key = Key::new(128, addr_bytes);
-        if let Some(&tid) = TENANT_SUBNET_V6.get(&key) {
-            return tid;
-        }
         // Priority 4: Cgroup-based, from the socket the skb carries (see
         // the IPv4 resolver for why never the current task's).
         let cgroup_id = bpf_skb_cgroup_id(raw_skb(ctx) as *mut _);

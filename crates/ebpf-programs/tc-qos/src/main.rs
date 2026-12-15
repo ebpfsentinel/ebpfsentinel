@@ -7,9 +7,7 @@ use aya_ebpf::{
     EbpfContext,
     bindings::TC_ACT_OK,
     bindings::TC_ACT_SHOT,
-    btf_maps::{
-        Array, HashMap, LpmTrie, LruPerCpuHashMap, PerCpuArray, PerCpuHashMap, lpm_trie::Key,
-    },
+    btf_maps::{Array, HashMap, LruPerCpuHashMap, PerCpuArray, PerCpuHashMap},
     cty::c_void,
     helpers::{
         bpf_get_prandom_u32, bpf_ktime_get_boot_ns, bpf_ktime_get_ns, bpf_l3_csum_replace,
@@ -34,17 +32,20 @@ use ebpf_common::{
         qos_charge_shared, qos_direction_matches, qos_dscp_to_set, qos_pace, qos_pipe_horizon_ns,
         qos_spacing_ns, qos_tos_with_dscp,
     },
-    tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
 use ebpf_helpers::frag;
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::net::{
     IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
-    u32_from_be_bytes, u32x4_to_bytes,
+    u32_from_be_bytes,
 };
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
 use ebpf_helpers::tc::{ptr_at, skip_ipv6_ext_headers};
+use ebpf_helpers::tenant::{
+    InterfaceGroups, TenantIfindexMap, TenantSubnetV4, TenantSubnetV6, TenantVlanMap,
+    group_matches, interface_groups, tenant_v4, tenant_v6,
+};
 use ebpf_helpers::trace::{self, reason, stage};
 use network_types::{
     ip::{IpProto, Ipv4Hdr},
@@ -233,28 +234,26 @@ static QOS_EDT_INTERFACES: HashMap<u32, u8, { MAX_QOS_EDT_INTERFACES as usize }>
 
 /// Per-interface group membership bitmask. Key = ifindex (u32), Value = group bitmask (u32).
 #[btf_map]
-static INTERFACE_GROUPS: HashMap<u32, u32, 64> = HashMap::new();
+static INTERFACE_GROUPS: InterfaceGroups = InterfaceGroups::new();
 
 /// Tenant resolution: VLAN ID -> tenant_id.
 #[btf_map]
-static TENANT_VLAN_MAP: HashMap<u32, u32, 1024> = HashMap::new();
+static TENANT_VLAN_MAP: TenantVlanMap = TenantVlanMap::new();
 
 /// Tenant resolution: ifindex -> `tenant_id`.
 ///
 /// Distinct from `INTERFACE_GROUPS`, whose value is a group bitmask: an
 /// interface in group 2 is not the property of tenant 2.
 #[btf_map]
-static TENANT_IFINDEX_MAP: HashMap<u32, u32, 1024> = HashMap::new();
+static TENANT_IFINDEX_MAP: TenantIfindexMap = TenantIfindexMap::new();
 
 /// LPM trie for subnet-based tenant resolution (IPv4).
 #[btf_map]
-static TENANT_SUBNET_V4: LpmTrie<[u8; 4], u32, { MAX_TENANT_SUBNET_LPM_ENTRIES as usize }> =
-    LpmTrie::new();
+static TENANT_SUBNET_V4: TenantSubnetV4 = TenantSubnetV4::new();
 
 /// LPM trie for subnet-based tenant resolution (IPv6).
 #[btf_map]
-static TENANT_SUBNET_V6: LpmTrie<[u8; 16], u32, { MAX_TENANT_SUBNET_V6_LPM_ENTRIES as usize }> =
-    LpmTrie::new();
+static TENANT_SUBNET_V6: TenantSubnetV6 = TenantSubnetV6::new();
 
 // ── Helper wrappers ─────────────────────────────────────────────────
 
@@ -271,77 +270,35 @@ fn increment_qos_metric(traced: bool, index: u32) {
 #[inline(always)]
 fn get_iface_groups(ctx: &TcContext) -> u32 {
     let ifindex = unsafe { (*raw_skb(ctx)).ifindex };
-    match unsafe { INTERFACE_GROUPS.get(&ifindex) } {
-        Some(&groups) => groups,
-        None => 0,
-    }
-}
-
-/// Check if a rule's `group_mask` matches the interface's group membership.
-#[inline(always)]
-fn group_matches(rule_group_mask: u32, iface_groups: u32) -> bool {
-    let mask = rule_group_mask & 0x7FFF_FFFF;
-    if mask == 0 {
-        return true;
-    }
-    let hit = (mask & iface_groups) != 0;
-    let invert = (rule_group_mask & 0x8000_0000) != 0;
-    hit != invert
+    interface_groups(&INTERFACE_GROUPS, ifindex)
 }
 
 /// Resolve the tenant ID for the current packet.
 /// Priority: VLAN-based > interface-based > subnet (LPM) > default (0).
 #[inline(always)]
 unsafe fn resolve_tenant_id(ifindex: u32, vlan_id: u16, src_ip: u32) -> u32 {
-    unsafe {
-        // Priority 1: VLAN-based (if packet has VLAN tag)
-        if vlan_id != 0 {
-            let vlan_key = vlan_id as u32;
-            if let Some(&tid) = TENANT_VLAN_MAP.get(&vlan_key) {
-                return tid;
-            }
-        }
-        // Priority 2: Interface-based
-        if let Some(&tid) = TENANT_IFINDEX_MAP.get(&ifindex) {
-            return tid;
-        }
-        // Priority 3: Subnet-based (LPM trie on src_ip)
-        if src_ip != 0 {
-            let key = Key::new(32, src_ip.to_be_bytes());
-            if let Some(&tid) = TENANT_SUBNET_V4.get(&key) {
-                return tid;
-            }
-        }
-        // Default tenant
-        0
-    }
+    tenant_v4(
+        &TENANT_VLAN_MAP,
+        &TENANT_IFINDEX_MAP,
+        &TENANT_SUBNET_V4,
+        ifindex,
+        vlan_id,
+        src_ip,
+    )
 }
 
 /// Resolve the tenant ID for an IPv6 packet.
 /// Priority: VLAN-based > interface-based > subnet V6 (LPM) > default (0).
 #[inline(always)]
 unsafe fn resolve_tenant_id_v6(ifindex: u32, vlan_id: u16, src_addr: &[u32; 4]) -> u32 {
-    unsafe {
-        // Priority 1: VLAN-based (if packet has VLAN tag)
-        if vlan_id != 0 {
-            let vlan_key = vlan_id as u32;
-            if let Some(&tid) = TENANT_VLAN_MAP.get(&vlan_key) {
-                return tid;
-            }
-        }
-        // Priority 2: Interface-based
-        if let Some(&tid) = TENANT_IFINDEX_MAP.get(&ifindex) {
-            return tid;
-        }
-        // Priority 3: Subnet-based (LPM trie on IPv6 src_addr)
-        let addr_bytes = u32x4_to_bytes(src_addr);
-        let key = Key::new(128, addr_bytes);
-        if let Some(&tid) = TENANT_SUBNET_V6.get(&key) {
-            return tid;
-        }
-        // Default tenant
-        0
-    }
+    tenant_v6(
+        &TENANT_VLAN_MAP,
+        &TENANT_IFINDEX_MAP,
+        &TENANT_SUBNET_V6,
+        ifindex,
+        vlan_id,
+        src_addr,
+    )
 }
 
 // ── Entry point ─────────────────────────────────────────────────────
