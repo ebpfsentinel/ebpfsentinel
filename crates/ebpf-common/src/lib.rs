@@ -14,6 +14,7 @@ pub mod drop_reason;
 pub mod event;
 pub mod exec_digest;
 pub mod exec_network;
+pub mod executable;
 pub mod firewall;
 pub mod frag;
 pub mod host_refuse;
