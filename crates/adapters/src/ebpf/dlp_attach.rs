@@ -967,6 +967,12 @@ impl DlpUprobeAttacher {
     /// A zero offset means the caller did not find that symbol, and its probes
     /// are skipped rather than attached at the start of the file.
     ///
+    /// `ex` carries the `SSL_write_ex` and `SSL_read_ex` offsets, as
+    /// `(write, read)`, of an OpenSSL linked into the binary: an application
+    /// written against OpenSSL 3 may call only those, and a probe on
+    /// `SSL_write` alone would see none of its traffic. `(0, 0)` for a library
+    /// that has no such calls.
+    ///
     /// Returns whether this call created the attachment. A caller that runs on
     /// a timer counts attaches, and an inode already probed must not be counted
     /// again on every cycle.
@@ -980,6 +986,7 @@ impl DlpUprobeAttacher {
         path: &str,
         write: (&str, u64),
         read: (&str, u64),
+        ex: (u64, u64),
         scope: &TargetScope<'_>,
     ) -> anyhow::Result<bool> {
         let (attach_path, key) = self.resolve_scope(path, scope, "TLS library")?;
@@ -996,7 +1003,7 @@ impl DlpUprobeAttacher {
             ino: key.1,
             ssl_write_offset: write.1,
             ssl_read_offset: read.1,
-            ssl_ex_offsets: (0, 0),
+            ssl_ex_offsets: ex,
             preresolved: true,
             symbol_names: Some((write.0.to_owned(), read.0.to_owned())),
         };
@@ -1064,11 +1071,12 @@ impl DlpUprobeAttacher {
             });
         }
         // The `_ex` calls are OpenSSL's: a library with its own symbol names
-        // has no such call. The agent resolves them on a library it reads
+        // has no such call, unless the caller resolved them in an OpenSSL
+        // linked into a binary. The agent resolves them on a library it reads
         // itself; on a neighbour's library the warden's offsets stand, a `0`
         // meaning the call is not exported. A library without them keeps the
         // rest.
-        if t.symbol_names.is_none() {
+        if t.symbol_names.is_none() || (t.preresolved && t.ssl_ex_offsets != (0, 0)) {
             // Entry and return sit on one symbol: it is resolved once.
             let mut last: Option<(&str, Option<u64>)> = None;
             for (i, (program, symbol, retprobe)) in SSL_EX_UPROBES.iter().enumerate() {
@@ -1751,6 +1759,39 @@ mod tests {
     }
 
     #[test]
+    fn an_openssl_linked_into_a_binary_is_probed_on_its_ex_calls_too() {
+        // An application written against OpenSSL 3 may call only the `_ex`
+        // pair; the caller that read the binary hands their offsets in.
+        let t = UprobeTarget {
+            attach_path: PathBuf::from("/proc/9/root/app/server"),
+            lib: "server".to_owned(),
+            dev: 4,
+            ino: 89,
+            ssl_write_offset: 0x3000,
+            ssl_read_offset: 0x4000,
+            ssl_ex_offsets: (0x5000, 0x6000),
+            preresolved: true,
+            symbol_names: Some(("SSL_write".to_owned(), "SSL_read".to_owned())),
+        };
+
+        let planned = DlpUprobeAttacher::plan_probes(&t, "/proc/9/root/app/server").unwrap();
+
+        assert_eq!(planned.len(), SSL_UPROBES.len() + SSL_EX_UPROBES.len());
+        assert!(
+            planned
+                .iter()
+                .filter(|p| p.symbol == "SSL_write_ex")
+                .all(|p| p.offset == 0x5000)
+        );
+        assert!(
+            planned
+                .iter()
+                .filter(|p| p.symbol == "SSL_read_ex")
+                .all(|p| p.offset == 0x6000)
+        );
+    }
+
+    #[test]
     fn a_plan_with_its_own_symbol_names_reports_them_instead_of_the_openssl_ones() {
         // A GnuTLS probe sits on `gnutls_record_send`. Reporting `SSL_write`
         // would describe a probe on a symbol that library does not export, and
@@ -1801,6 +1842,7 @@ mod tests {
                 missing.to_str().unwrap(),
                 ("gnutls_record_send", 0x10),
                 ("gnutls_record_recv", 0x20),
+                (0, 0),
                 &TargetScope::local(),
             )
             .unwrap_err();
