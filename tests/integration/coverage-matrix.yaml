@@ -267,6 +267,8 @@ suite_profiles:
   "179": nightly
   "180": datapath
   "181": nightly
+  "182": nightly
+  "183": datapath
   # 10, 134, 159, 160 and 181 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
@@ -1012,6 +1014,14 @@ coverage:
     kernel_min: "6.18"
     profile: pr
     notes: "DNS intel; DoH/DoT detection via ClientHello SNI + dst_port 853 in 45; AAAA query parser-readiness asserted in 55"
+
+  - kind: domain_module
+    feature: error_code
+    suites: ["16", "148", "183"]
+    topology: none
+    kernel_min: "6.18"
+    profile: pr
+    notes: "Every refusal names a stable code and its page: 16 reads the code and type of the problem document a refused request answers, 148 the code and page the CLI prints, 183 the attach code a program the kernel refused carries in the eBPF status, kernel-features and the log"
 
   - kind: domain_module
     feature: hidden
