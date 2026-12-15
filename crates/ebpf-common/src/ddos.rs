@@ -230,12 +230,16 @@ pub struct DdosConnTrackValue {
 /// Per-source count of SYNs whose handshake has neither completed nor
 /// closed, as one CPU saw them (`HALF_OPEN_COUNTERS`, a per-CPU map).
 ///
+/// A handshake is counted on the CPU that saw its SYN and given back on the
+/// CPU that sees it complete or close, so one CPU's share goes below zero
+/// when the two differ. The source's count is the sum over every CPU.
+///
 /// Size: 16 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HalfOpenCounter {
-    /// Handshakes outstanding.
-    pub count: u64,
+    /// This CPU's share of the handshakes outstanding.
+    pub count: i64,
     /// When the count was last aged.
     pub aged_ns: u64,
 }
@@ -250,9 +254,15 @@ pub const HALF_OPEN_HALF_LIFE_NS: u64 = 10_000_000_000;
 /// halved once per [`HALF_OPEN_HALF_LIFE_NS`].
 #[inline(always)]
 #[must_use]
-pub fn half_open_aged(count: u64, elapsed_ns: u64) -> u64 {
+pub fn half_open_aged(count: i64, elapsed_ns: u64) -> i64 {
     let halvings = elapsed_ns / HALF_OPEN_HALF_LIFE_NS;
-    if halvings >= 64 { 0 } else { count >> halvings }
+    if halvings >= 63 {
+        return 0;
+    }
+    // A share below zero halves towards zero as a positive one does.
+    let magnitude = count.unsigned_abs() >> halvings;
+    let magnitude = i64::try_from(magnitude).unwrap_or(i64::MAX);
+    if count < 0 { -magnitude } else { magnitude }
 }
 
 /// Connection state: SYN received, awaiting ACK.
@@ -480,8 +490,15 @@ mod tests {
 
     #[test]
     fn a_long_idle_source_has_no_half_open_left() {
-        assert_eq!(half_open_aged(u64::MAX, 64 * HALF_OPEN_HALF_LIFE_NS), 0);
-        assert_eq!(half_open_aged(u64::MAX, u64::MAX), 0);
+        assert_eq!(half_open_aged(i64::MAX, 63 * HALF_OPEN_HALF_LIFE_NS), 0);
+        assert_eq!(half_open_aged(i64::MIN, u64::MAX), 0);
+    }
+
+    #[test]
+    fn a_share_below_zero_halves_towards_zero() {
+        assert_eq!(half_open_aged(-100, HALF_OPEN_HALF_LIFE_NS), -50);
+        assert_eq!(half_open_aged(-1, HALF_OPEN_HALF_LIFE_NS), 0);
+        assert_eq!(half_open_aged(i64::MIN, 0), -i64::MAX);
     }
 
     #[test]

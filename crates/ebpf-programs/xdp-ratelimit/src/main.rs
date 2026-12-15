@@ -7,7 +7,10 @@ use aya_ebpf::{
         Array, HashMap, LpmTrie, LruPerCpuHashMap, PerCpuArray, ProgramArray, RingBuf,
         lpm_trie::Key,
     },
-    helpers::{bpf_check_mtu, bpf_get_smp_processor_id, bpf_ktime_get_boot_ns},
+    helpers::{
+        bpf_check_mtu, bpf_get_smp_processor_id, bpf_ktime_get_boot_ns, bpf_loop,
+        bpf_map_lookup_percpu_elem,
+    },
     macros::{btf_map, xdp},
     programs::XdpContext,
 };
@@ -20,6 +23,7 @@ use aya_ebpf::bindings::{iphdr, ipv6hdr, tcphdr};
 use aya_ebpf::helpers::generated::{
     bpf_ktime_get_coarse_ns, bpf_tcp_raw_check_syncookie_ipv4, bpf_tcp_raw_check_syncookie_ipv6,
 };
+use core::ffi::c_void;
 use ebpf_common::{
     ddos::{
         AmpBucketKey, AmpProtectConfig, AmpProtectKey, CONN_ESTABLISHED, CONN_NEW,
@@ -286,6 +290,203 @@ static FLOOD_COUNTERS: LruPerCpuHashMap<
     FixedWindowValue,
     { MAX_DDOS_TRACKED_SOURCES as usize },
 > = LruPerCpuHashMap::new();
+
+// ── Counting a source over every CPU ────────────────────────────────
+//
+// Every tracker above is per CPU: a CPU counts the packets it sees, with no
+// lock and no shared write. A source whose packets the NIC spreads over
+// several queues is counted a share per CPU, so a ceiling read on one share
+// alone lets through up to that ceiling on every CPU. The ceilings below are
+// read on the sum: a CPU reads the other CPUs' shares of the same key, never
+// writes them. Reading costs one lookup per CPU, so it is done only once this
+// CPU's share could matter: if the sum has reached a ceiling, at least one
+// share has reached the ceiling divided by the CPU count, and the CPU holding
+// it is the one that reads.
+
+/// How many CPUs the kernel reports, learned the first time a read of the
+/// other CPUs ran off the last one; zero until then.
+#[btf_map]
+static RL_NCPU: Array<u32, 1> = Array::new();
+
+/// Upper bound of a read over the CPUs; the read stops at the last one.
+const MAX_CPU_SCAN: u32 = 8192;
+
+/// What one read over the CPUs carries: the key, the clock, the sum so far,
+/// and where the CPUs ended.
+#[repr(C)]
+struct CpuScan<K> {
+    key: K,
+    now: u64,
+    total: i64,
+    cpus: u32,
+    found: u32,
+}
+
+/// The CPU count, once learned.
+#[inline(always)]
+fn cpu_count() -> u64 {
+    RL_NCPU.get(0).map_or(0, |n| u64::from(*n))
+}
+
+/// Keep the CPU count a read found, the largest seen.
+#[inline(always)]
+fn remember_cpus(traced: bool, cpus: u32) {
+    if traced || cpus == 0 {
+        return;
+    }
+    if let Some(slot) = RL_NCPU.get_ptr_mut(0)
+        && unsafe { *slot } < cpus
+    {
+        unsafe { *slot = cpus };
+    }
+}
+
+/// Whether this CPU's `share` could be the one that has reached `ceiling`.
+#[inline(always)]
+fn worth_reading_other_cpus(share: u64, ceiling: u64) -> bool {
+    let cpus = cpu_count();
+    // A division, not a product: a checked 64-bit product lowers to a
+    // 128-bit multiply the target has no instruction for.
+    cpus == 0 || share >= ceiling / cpus
+}
+
+/// One CPU's share of a fixed one-second window (`count`, `window_start`):
+/// counted when its window is the current one.
+macro_rules! window_reader {
+    ($name:ident, $map:ident, $key:ty) => {
+        #[inline(never)]
+        unsafe extern "C" fn $name(index: u32, ctx: *mut c_void) -> i64 {
+            let scan = unsafe { &mut *(ctx as *mut CpuScan<$key>) };
+            let slot = unsafe {
+                bpf_map_lookup_percpu_elem(
+                    core::ptr::from_ref(&$map).cast_mut().cast(),
+                    core::ptr::from_ref(&scan.key).cast(),
+                    index,
+                )
+            };
+            if slot.is_null() {
+                scan.cpus = index;
+                return 1;
+            }
+            let window = unsafe { &*(slot as *const [u64; 2]) };
+            if scan.now.saturating_sub(window[1]) < NS_PER_SEC {
+                let share = i64::try_from(window[0]).unwrap_or(i64::MAX);
+                scan.total = scan.total.saturating_add(share);
+            }
+            0
+        }
+    };
+}
+
+window_reader!(read_syn_share, SYN_RATE_TRACKER, RateLimitKeyV6);
+window_reader!(read_icmp_share, ICMP_RATE_BUCKETS, RateLimitKeyV6);
+window_reader!(read_amp_share, AMP_RATE_BUCKETS, AmpBucketKey);
+window_reader!(read_flood_share, FLOOD_COUNTERS, FloodCounterKey);
+
+/// One CPU's share of a source's half-open handshakes, aged.
+#[inline(never)]
+unsafe extern "C" fn read_half_open_share(index: u32, ctx: *mut c_void) -> i64 {
+    let scan = unsafe { &mut *(ctx as *mut CpuScan<RateLimitKeyV6>) };
+    let slot = unsafe {
+        bpf_map_lookup_percpu_elem(
+            core::ptr::from_ref(&HALF_OPEN_COUNTERS).cast_mut().cast(),
+            core::ptr::from_ref(&scan.key).cast(),
+            index,
+        )
+    };
+    if slot.is_null() {
+        scan.cpus = index;
+        return 1;
+    }
+    let counter = unsafe { &*(slot as *const HalfOpenCounter) };
+    let share = half_open_aged(counter.count, scan.now.saturating_sub(counter.aged_ns));
+    scan.total = scan.total.saturating_add(share);
+    0
+}
+
+/// Whether any CPU has seen this connection's handshake complete.
+#[inline(never)]
+unsafe extern "C" fn read_established(index: u32, ctx: *mut c_void) -> i64 {
+    let scan = unsafe { &mut *(ctx as *mut CpuScan<DdosConnTrackKey>) };
+    let slot = unsafe {
+        bpf_map_lookup_percpu_elem(
+            core::ptr::from_ref(&CONN_TABLE).cast_mut().cast(),
+            core::ptr::from_ref(&scan.key).cast(),
+            index,
+        )
+    };
+    if slot.is_null() {
+        scan.cpus = index;
+        return 1;
+    }
+    if unsafe { (*(slot as *const DdosConnTrackValue)).state } == CONN_ESTABLISHED {
+        scan.found = 1;
+        return 1;
+    }
+    0
+}
+
+/// Run `reader` over every CPU for `key` and return what it gathered.
+#[inline(always)]
+fn read_cpus<K: Copy>(
+    traced: bool,
+    reader: unsafe extern "C" fn(u32, *mut c_void) -> i64,
+    key: &K,
+    now: u64,
+) -> CpuScan<K> {
+    let mut scan = CpuScan {
+        key: *key,
+        now,
+        total: 0,
+        cpus: 0,
+        found: 0,
+    };
+    unsafe {
+        bpf_loop(
+            MAX_CPU_SCAN,
+            reader as *mut c_void,
+            core::ptr::from_mut(&mut scan).cast(),
+            0,
+        );
+    }
+    remember_cpus(traced, scan.cpus);
+    scan
+}
+
+/// The packets of `key` counted in the current window over every CPU.
+#[inline(always)]
+fn window_total<K: Copy>(
+    traced: bool,
+    reader: unsafe extern "C" fn(u32, *mut c_void) -> i64,
+    key: &K,
+    now: u64,
+) -> u64 {
+    u64::try_from(read_cpus(traced, reader, key, now).total).unwrap_or(0)
+}
+
+/// Whether `src`'s half-open handshakes, summed over every CPU, have reached
+/// `threshold`; `share` is this CPU's.
+#[inline(never)]
+fn half_open_over(
+    traced: bool,
+    src: &RateLimitKeyV6,
+    share: i64,
+    threshold: u32,
+    now: u64,
+) -> bool {
+    let ceiling = u64::from(threshold);
+    let share = u64::try_from(share).unwrap_or(0);
+    share > 0
+        && worth_reading_other_cpus(share, ceiling)
+        && u64::try_from(read_cpus(traced, read_half_open_share, src, now).total).unwrap_or(0)
+            >= ceiling
+}
+
+/// Whether a CPU other than this one saw the connection established.
+#[inline(never)]
+fn established_elsewhere(traced: bool, key: &DdosConnTrackKey) -> bool {
+    read_cpus(traced, read_established, key, 0).found != 0
+}
 
 // ── Metric indices ──────────────────────────────────────────────────
 
@@ -1241,7 +1442,7 @@ fn tcp_header_len(tcphdr: *const TcpHdr) -> u8 {
 
 /// Check if the SYN rate for a source exceeds the configured threshold.
 /// Uses a fixed 1-second window per source IP.
-#[inline(always)]
+#[inline(never)]
 fn syn_rate_exceeds_threshold(
     traced: bool,
     key: &RateLimitKeyV6,
@@ -1262,7 +1463,18 @@ fn syn_rate_exceeds_threshold(
             false
         } else {
             state.count += 1;
-            state.count >= threshold_pps
+            if state.count >= threshold_pps {
+                return true;
+            }
+            if !worth_reading_other_cpus(state.count, threshold_pps)
+                || window_total(traced, read_syn_share, key, now) < threshold_pps
+            {
+                return false;
+            }
+            // Over the threshold on the sum: this share says so on its own
+            // for the rest of the window, here and to the other CPUs.
+            state.count = threshold_pps;
+            true
         }
     } else {
         let new_state = SynRateState {
@@ -1425,7 +1637,7 @@ fn process_icmp_v6(
 }
 
 /// Fixed-window rate check for ICMP. Returns `true` if under limit.
-#[inline(always)]
+#[inline(never)]
 fn icmp_rate_check(traced: bool, key: &RateLimitKeyV6, max_pps: u64, now: u64) -> bool {
     if let Some(bucket) = ICMP_RATE_BUCKETS.get_ptr_mut(key) {
         let mut bucket_shadow = unsafe { *bucket };
@@ -1438,7 +1650,13 @@ fn icmp_rate_check(traced: bool, key: &RateLimitKeyV6, max_pps: u64, now: u64) -
             bucket.pkt_count = 1;
             bucket.window_start = now;
             true
-        } else if bucket.pkt_count >= max_pps {
+        } else if bucket.pkt_count >= max_pps
+            || (worth_reading_other_cpus(bucket.pkt_count + 1, max_pps)
+                && window_total(traced, read_icmp_share, key, now) >= max_pps)
+        {
+            // Full on the sum: this share says so on its own for the rest of
+            // the window, here and to the other CPUs.
+            bucket.pkt_count = max_pps;
             false
         } else {
             bucket.pkt_count += 1;
@@ -1577,7 +1795,7 @@ fn amp_bucket_key(src: &RateLimitKeyV6, src_port: u16) -> AmpBucketKey {
 }
 
 /// Fixed-window rate check for amplification. Returns `true` if under limit.
-#[inline(always)]
+#[inline(never)]
 fn amp_rate_check(traced: bool, key: &AmpBucketKey, max_pps: u64, now: u64) -> bool {
     if let Some(bucket) = AMP_RATE_BUCKETS.get_ptr_mut(key) {
         let mut bucket_shadow = unsafe { *bucket };
@@ -1590,7 +1808,13 @@ fn amp_rate_check(traced: bool, key: &AmpBucketKey, max_pps: u64, now: u64) -> b
             bucket.pkt_count = 1;
             bucket.window_start = now;
             true
-        } else if bucket.pkt_count >= max_pps {
+        } else if bucket.pkt_count >= max_pps
+            || (worth_reading_other_cpus(bucket.pkt_count + 1, max_pps)
+                && window_total(traced, read_amp_share, key, now) >= max_pps)
+        {
+            // Full on the sum: this share says so on its own for the rest of
+            // the window, here and to the other CPUs.
+            bucket.pkt_count = max_pps;
             false
         } else {
             bucket.pkt_count += 1;
@@ -1774,7 +1998,7 @@ fn process_conntrack_tcp(
                 counter.count = half_open_aged(counter.count, elapsed);
                 counter.aged_ns = now;
             }
-            if counter.count >= cfg.half_open_threshold as u64 {
+            if half_open_over(traced, src, counter.count, cfg.half_open_threshold, now) {
                 // Too many half-open connections from this source
                 emit_ddos_event(
                     ctx,
@@ -1841,7 +2065,12 @@ fn process_conntrack_tcp(
             entry.last_seen_ns = now;
             if entry.state == CONN_NEW {
                 entry.state = CONN_ESTABLISHED;
-                release_half_open(traced, src);
+                // A share still new here may be one this CPU never wrote:
+                // the handshake is given back once, by the first CPU to see
+                // it complete.
+                if !established_elsewhere(traced, &key) {
+                    release_half_open(traced, src);
+                }
             }
             true
         } else {
@@ -1861,7 +2090,9 @@ fn process_conntrack_tcp(
                 if entry.state == CONN_NEW {
                     entry.state = CONN_ESTABLISHED;
                     // The original SYN sender is this packet's destination.
-                    release_half_open(traced, &peer_of(src, dst));
+                    if !established_elsewhere(traced, &rev_key) {
+                        release_half_open(traced, &peer_of(src, dst));
+                    }
                 }
             } else {
                 // ACK to non-existent connection - potential ACK flood
@@ -1919,12 +2150,14 @@ fn peer_of(src: &RateLimitKeyV6, dst: &[u32; 4]) -> RateLimitKeyV6 {
 }
 
 /// Give `syn_sender` back one half-open handshake: it completed or closed.
-#[inline(always)]
+#[inline(never)]
 fn release_half_open(traced: bool, syn_sender: &RateLimitKeyV6) {
     if traced {
         return;
     }
     if let Some(counter) = HALF_OPEN_COUNTERS.get_ptr_mut(syn_sender) {
+        // The SYN may have been counted on another CPU: this share goes
+        // below zero and the sum stays right.
         let counter = unsafe { &mut *counter };
         counter.count = counter.count.saturating_sub(1);
     }
@@ -1949,7 +2182,7 @@ fn close_tracked(traced: bool, src: &RateLimitKeyV6, dst: &[u32; 4], src_port: u
         dst_port,
     };
     if let Some(entry) = CONN_TABLE.get_ptr(&key) {
-        if unsafe { (*entry).state } == CONN_NEW {
+        if unsafe { (*entry).state } == CONN_NEW && !established_elsewhere(traced, &key) {
             release_half_open(traced, src);
         }
         let _ = CONN_TABLE.remove(&key);
@@ -1963,6 +2196,7 @@ fn close_tracked(traced: bool, src: &RateLimitKeyV6, dst: &[u32; 4], src_port: u
     };
     if let Some(entry) = CONN_TABLE.get_ptr(&rev_key)
         && unsafe { (*entry).state } == CONN_NEW
+        && !established_elsewhere(traced, &rev_key)
     {
         release_half_open(traced, &peer_of(src, dst));
         let _ = CONN_TABLE.remove(&rev_key);
@@ -1971,7 +2205,7 @@ fn close_tracked(traced: bool, src: &RateLimitKeyV6, dst: &[u32; 4], src_port: u
 
 /// Check if a flood rate threshold is exceeded for a given source and flood type.
 /// Uses fixed 1-second window. Returns `true` if rate exceeds threshold (should drop).
-#[inline(always)]
+#[inline(never)]
 fn check_flood_rate(
     traced: bool,
     src: &RateLimitKeyV6,
@@ -2002,8 +2236,14 @@ fn check_flood_rate(
             bucket.pkt_count = 1;
             bucket.window_start = now;
             false
-        } else if bucket.pkt_count >= threshold {
-            true // Threshold exceeded
+        } else if bucket.pkt_count >= threshold
+            || (worth_reading_other_cpus(bucket.pkt_count + 1, threshold)
+                && window_total(traced, read_flood_share, &key, now) >= threshold)
+        {
+            // Exceeded on the sum: this share says so on its own for the rest
+            // of the window, here and to the other CPUs.
+            bucket.pkt_count = threshold;
+            true
         } else {
             bucket.pkt_count += 1;
             false
