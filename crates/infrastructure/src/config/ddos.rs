@@ -42,7 +42,8 @@ pub struct DdosConfig {
     /// ICMP rate, amplification rate, half-open counts and RST/FIN/ACK flood
     /// counters), in sources tracked at once. Each table is per CPU, so it
     /// costs this many slots on every online CPU and evicts the least
-    /// recently seen source when full. Applies at the next agent start.
+    /// recently seen source when full. A table whose guard is off at start
+    /// is created with 1,024 slots instead. Applies at the next agent start.
     #[serde(default = "default_max_tracked_sources")]
     pub max_tracked_sources: u32,
 }

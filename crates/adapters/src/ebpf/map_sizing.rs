@@ -122,8 +122,22 @@ impl MapSizing {
     pub fn from_config(config: &AgentConfig) -> Self {
         let threatintel = config.threatintel.capacity();
         let buckets = config.ratelimit.max_buckets;
-        let sources = config.ddos.max_tracked_sources;
-        let conn_table = config.ddos.connection_tracking.capacity();
+        // Each DDoS guard is the only writer of its tables, and the
+        // datapath reads them only behind the guard's own switch, which the
+        // agent writes off unless both `ddos.enabled` and the guard are on.
+        // The tables are per-CPU LRUs the kernel allocates whole, so a guard
+        // left off would otherwise lock every slot on every CPU for nothing.
+        let ddos = &config.ddos;
+        let guarded = |guard: bool, n: u32| {
+            if ddos.enabled && guard {
+                n
+            } else {
+                IDLE_TABLE_ENTRIES
+            }
+        };
+        let sources = ddos.max_tracked_sources;
+        let tracking = ddos.connection_tracking.enabled;
+        let conn_table = guarded(tracking, ddos.connection_tracking.capacity());
         // The per-source state counters are written inside one branch of the
         // firewall's connection-limit check, which is entered only when one of
         // these two limits is set. Both default to zero, so the table is full
@@ -207,7 +221,16 @@ impl MapSizing {
                 let n = match *field {
                     "threatintel.max_entries" => threatintel,
                     "ratelimit.max_buckets" => buckets,
-                    "ddos.max_tracked_sources" => sources,
+                    "ddos.max_tracked_sources" => match *name {
+                        "SYN_RATE_TRACKER" => guarded(ddos.syn_protection.enabled, sources),
+                        "ICMP_RATE_BUCKETS" => guarded(ddos.icmp_protection.enabled, sources),
+                        "AMP_RATE_BUCKETS" => {
+                            guarded(ddos.amplification_protection.enabled, sources)
+                        }
+                        // The half-open counts and the flood counters are
+                        // written by the connection tracking guard.
+                        _ => guarded(tracking, sources),
+                    },
                     "ddos.connection_tracking.max_entries" => conn_table,
                     "conntrack.max_src_states" => src_counters,
                     "firewall.rules[].max_states" => limit_holds,
@@ -344,9 +367,62 @@ mod tests {
         assert_eq!(p.get("THREATINTEL_IOCS_A"), Some(4_096));
         assert_eq!(p.get("THREATINTEL_NETS_V6_B"), Some(4_096));
         assert_eq!(p.get("RL_BUCKETS"), Some(65_536));
-        assert_eq!(p.get("SYN_RATE_TRACKER"), Some(16_384));
-        assert_eq!(p.get("FLOOD_COUNTERS"), Some(16_384));
+    }
+
+    fn ddos_on() -> AgentConfig {
+        let mut config = default_config();
+        config.ddos.enabled = true;
+        config.ddos.syn_protection.enabled = true;
+        config.ddos.icmp_protection.enabled = true;
+        config.ddos.amplification_protection.enabled = true;
+        config.ddos.connection_tracking.enabled = true;
+        config
+    }
+
+    #[test]
+    fn every_ddos_guard_on_takes_the_configured_capacities() {
+        let p = MapSizing::from_config(&ddos_on());
+        for name in [
+            "SYN_RATE_TRACKER",
+            "ICMP_RATE_BUCKETS",
+            "AMP_RATE_BUCKETS",
+            "HALF_OPEN_COUNTERS",
+            "FLOOD_COUNTERS",
+        ] {
+            assert_eq!(p.get(name), Some(16_384), "{name}");
+        }
         assert_eq!(p.get("CONN_TABLE"), Some(65_536));
+    }
+
+    #[test]
+    fn a_ddos_guard_left_off_is_sized_down_alone() {
+        let mut config = ddos_on();
+        config.ddos.icmp_protection.enabled = false;
+        config.ddos.connection_tracking.enabled = false;
+        let p = MapSizing::from_config(&config);
+        assert_eq!(p.get("SYN_RATE_TRACKER"), Some(16_384));
+        assert_eq!(p.get("AMP_RATE_BUCKETS"), Some(16_384));
+        assert_eq!(p.get("ICMP_RATE_BUCKETS"), Some(IDLE_TABLE_ENTRIES));
+        assert_eq!(p.get("HALF_OPEN_COUNTERS"), Some(IDLE_TABLE_ENTRIES));
+        assert_eq!(p.get("FLOOD_COUNTERS"), Some(IDLE_TABLE_ENTRIES));
+        assert_eq!(p.get("CONN_TABLE"), Some(IDLE_TABLE_ENTRIES));
+    }
+
+    #[test]
+    fn ddos_off_sizes_every_guard_table_down() {
+        let mut config = ddos_on();
+        config.ddos.enabled = false;
+        let p = MapSizing::from_config(&config);
+        for name in [
+            "SYN_RATE_TRACKER",
+            "ICMP_RATE_BUCKETS",
+            "AMP_RATE_BUCKETS",
+            "HALF_OPEN_COUNTERS",
+            "FLOOD_COUNTERS",
+            "CONN_TABLE",
+        ] {
+            assert_eq!(p.get(name), Some(IDLE_TABLE_ENTRIES), "{name}");
+        }
     }
 
     #[test]
@@ -472,7 +548,7 @@ mod tests {
 
     #[test]
     fn the_plan_moves_with_the_configuration() {
-        let mut config = default_config();
+        let mut config = ddos_on();
         config.ratelimit.max_buckets = 2_048;
         config.ddos.max_tracked_sources = 4_096;
         config.ddos.connection_tracking.max_entries = Some(8_192);
@@ -588,7 +664,7 @@ mod tests {
 
     #[test]
     fn no_plan_asks_the_kernel_for_an_empty_or_oversized_table() {
-        let mut config = default_config();
+        let mut config = ddos_on();
         config.ratelimit.max_buckets = 0;
         config.ddos.max_tracked_sources = u32::MAX;
         config.attribution.enabled = true;
@@ -657,7 +733,7 @@ mod tests {
     #[test]
     fn describe_is_one_line_in_name_order() {
         let d = plan().describe();
-        assert!(d.starts_with("AMP_RATE_BUCKETS=16384 "));
+        assert!(d.starts_with("AMP_RATE_BUCKETS=1024 "));
         assert!(!d.contains('\n'));
     }
 }
