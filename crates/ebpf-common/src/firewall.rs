@@ -158,6 +158,12 @@ pub struct PacketCtx {
     pub l3_offset: u16,
     /// Byte offset of L4 header from start of packet (for reject).
     pub l4_offset: u16,
+    /// Where the packet sits in its datagram: `frag::FRAG_NONE`,
+    /// `FRAG_FIRST` or `FRAG_LATER`.
+    pub frag: u8,
+    pub _pad: u8,
+    /// The identification its fragments share; zero when not a fragment.
+    pub frag_id: u32,
 }
 
 /// Maximum LPM Trie entries per map (4 maps: src/dst × v4/v6).

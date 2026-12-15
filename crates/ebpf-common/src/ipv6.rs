@@ -77,8 +77,50 @@ pub const fn ipv6_ext_header_len(hdr_type: u8, hdr_ext_len: u8) -> usize {
     }
 }
 
+/// What the walk found past the IPv6 header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6Chain {
+    /// The upper-layer protocol, or on a later fragment the protocol its
+    /// Fragment header names, whose header is in the first fragment only.
+    pub proto: u8,
+    /// Offset just past the last header walked.
+    pub l4_off: usize,
+    /// Whether the packet is whole, the first fragment of a datagram or a
+    /// later one, as [`crate::frag::FragKind`] values.
+    pub frag: u8,
+    /// The Fragment header's identification, 0 on a whole packet.
+    pub frag_id: u32,
+}
+
 /// Walk the IPv6 extension header chain, returning the upper-layer protocol
 /// and the offset just past the last extension header.
+///
+/// A later fragment, one whose Fragment header carries a non-zero offset,
+/// comes back as [`IPV6_EXT_FRAGMENT`] at the offset past that header: what
+/// follows is the middle of a datagram, not a transport header, and a caller
+/// that knows nothing of fragments then finds no ports to read rather than
+/// reading payload bytes as ports and flags. [`walk_ipv6_chain`] says which
+/// fragment it is.
+///
+/// # Safety
+///
+/// As [`walk_ipv6_chain`].
+#[inline(always)]
+#[must_use]
+pub unsafe fn walk_ipv6_ext_headers(
+    start: usize,
+    end: usize,
+    start_offset: usize,
+    next_hdr: u8,
+) -> Option<(u8, usize)> {
+    let chain = unsafe { walk_ipv6_chain(start, end, start_offset, next_hdr) }?;
+    if chain.frag == crate::frag::FRAG_LATER {
+        return Some((IPV6_EXT_FRAGMENT, chain.l4_off));
+    }
+    Some((chain.proto, chain.l4_off))
+}
+
+/// Walk the IPv6 extension header chain and say what it found.
 ///
 /// `start` and `end` are the packet window as the datapath holds it, and
 /// `start_offset` is where the chain begins inside it. Advancement is by a
@@ -93,6 +135,11 @@ pub const fn ipv6_ext_header_len(hdr_type: u8, hdr_ext_len: u8) -> usize {
 /// measuring the following one is how a Fragment header carrying a non-zero
 /// reserved byte moves the walk off the offset the host stack lands on.
 ///
+/// The walk stops at a Fragment header whose offset is not zero: the headers
+/// after it belong to the fragmentable part, which only the first fragment
+/// begins. A Fragment header with offset zero and no more fragments to come
+/// (an atomic fragment, RFC 6946) is a whole packet.
+///
 /// ESP (50) is terminal and is returned rather than consumed, since everything
 /// after it is encrypted.
 ///
@@ -102,13 +149,15 @@ pub const fn ipv6_ext_header_len(hdr_type: u8, hdr_ext_len: u8) -> usize {
 /// with `start <= end`.
 #[inline(always)]
 #[must_use]
-pub unsafe fn walk_ipv6_ext_headers(
+pub unsafe fn walk_ipv6_chain(
     start: usize,
     end: usize,
     start_offset: usize,
     mut next_hdr: u8,
-) -> Option<(u8, usize)> {
+) -> Option<Ipv6Chain> {
     let mut pos = start + start_offset;
+    let mut frag = crate::frag::FRAG_NONE;
+    let mut frag_id = 0u32;
 
     let mut i = 0u32;
     while i < IPV6_EXT_MAX_HEADERS {
@@ -123,18 +172,45 @@ pub unsafe fn walk_ipv6_ext_headers(
         let this_hdr = next_hdr;
         next_hdr = unsafe { *hdr_ptr };
         let hdr_ext_len = unsafe { *hdr_ptr.add(1) };
+        if this_hdr == IPV6_EXT_FRAGMENT {
+            if pos + 8 > end {
+                return None;
+            }
+            let word = u16::from_be_bytes(unsafe { [*hdr_ptr.add(2), *hdr_ptr.add(3)] });
+            frag = crate::frag::ipv6_fragment(word);
+            frag_id = u32::from_be_bytes(unsafe {
+                [
+                    *hdr_ptr.add(4),
+                    *hdr_ptr.add(5),
+                    *hdr_ptr.add(6),
+                    *hdr_ptr.add(7),
+                ]
+            });
+        }
         pos += ipv6_ext_header_len(this_hdr, hdr_ext_len);
         if pos > end {
             return None;
         }
         i += 1;
+        if frag == crate::frag::FRAG_LATER {
+            break;
+        }
     }
 
     let final_offset = pos - start;
     if final_offset > IPV6_EXT_MAX_OFFSET {
         return None;
     }
-    Some((next_hdr, final_offset))
+    Some(Ipv6Chain {
+        proto: next_hdr,
+        l4_off: final_offset,
+        frag,
+        frag_id: if frag == crate::frag::FRAG_NONE {
+            0
+        } else {
+            frag_id
+        },
+    })
 }
 
 #[cfg(test)]
@@ -352,6 +428,69 @@ mod tests {
             walk(&packet, 0, IPV6_EXT_DESTINATION),
             Some((IPV6_EXT_DESTINATION, advanced))
         );
+    }
+
+    /// A Fragment header in front of `next`, with the given offset word and
+    /// identification.
+    fn frag_hdr(next: u8, offset_word: u16, id: u32) -> Vec<u8> {
+        let mut v = vec![next, 0];
+        v.extend_from_slice(&offset_word.to_be_bytes());
+        v.extend_from_slice(&id.to_be_bytes());
+        v
+    }
+
+    fn chain(packet: &[u8], first_hdr: u8) -> Option<Ipv6Chain> {
+        let start = packet.as_ptr() as usize;
+        let end = start + packet.len();
+        unsafe { walk_ipv6_chain(start, end, 0, first_hdr) }
+    }
+
+    #[test]
+    fn a_first_fragment_walks_on_to_its_transport_header() {
+        let mut packet = frag_hdr(TCP, crate::frag::IPV6_MF, 0xDEAD_BEEF);
+        packet.extend_from_slice(&[0u8; 20]);
+        let c = chain(&packet, IPV6_EXT_FRAGMENT).unwrap();
+        assert_eq!(c.proto, TCP);
+        assert_eq!(c.l4_off, 8);
+        assert_eq!(c.frag, crate::frag::FRAG_FIRST);
+        assert_eq!(c.frag_id, 0xDEAD_BEEF);
+        assert_eq!(walk(&packet, 0, IPV6_EXT_FRAGMENT), Some((TCP, 8)));
+    }
+
+    #[test]
+    fn a_later_fragment_has_no_transport_header_to_read() {
+        // Offset 1 (eight bytes in): the bytes after the Fragment header are
+        // payload, which a caller must not read as ports. A Destination
+        // Options header shaped like one is not walked either: it belongs to
+        // the fragmentable part.
+        let mut packet = frag_hdr(IPV6_EXT_DESTINATION, 1 << 3, 7);
+        packet.extend_from_slice(&ext(TCP, 0, 8));
+        packet.extend_from_slice(&[0u8; 20]);
+        let c = chain(&packet, IPV6_EXT_FRAGMENT).unwrap();
+        assert_eq!(c.frag, crate::frag::FRAG_LATER);
+        assert_eq!(c.proto, IPV6_EXT_DESTINATION);
+        assert_eq!(c.l4_off, 8);
+        assert_eq!(c.frag_id, 7);
+        assert_eq!(
+            walk(&packet, 0, IPV6_EXT_FRAGMENT),
+            Some((IPV6_EXT_FRAGMENT, 8))
+        );
+    }
+
+    #[test]
+    fn an_atomic_fragment_is_a_whole_packet() {
+        let mut packet = frag_hdr(TCP, 0, 9);
+        packet.extend_from_slice(&[0u8; 20]);
+        let c = chain(&packet, IPV6_EXT_FRAGMENT).unwrap();
+        assert_eq!(c.frag, crate::frag::FRAG_NONE);
+        assert_eq!(c.frag_id, 0);
+        assert_eq!(c.proto, TCP);
+    }
+
+    #[test]
+    fn a_fragment_header_cut_short_is_refused() {
+        let packet = vec![TCP, 0, 0, 1, 0];
+        assert_eq!(chain(&packet, IPV6_EXT_FRAGMENT), None);
     }
 
     #[test]

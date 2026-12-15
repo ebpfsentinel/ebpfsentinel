@@ -51,6 +51,10 @@ pub const FLAG_IPV6: u8 = 0x01;
 pub const FLAG_VLAN: u8 = 0x02;
 /// Flag bit: DNS event captured over TCP (payload has 2-byte length prefix).
 pub const FLAG_TCP: u8 = 0x04;
+/// Flag bit: the packet is a fragment after the first of its datagram, so it
+/// carries no transport header; its ports are the ones the first fragment
+/// carried, or zero when that one was not seen.
+pub const FLAG_FRAGMENT: u8 = 0x08;
 
 /// `action` of an L7 record: the segment was captured and goes on to the
 /// service, which is what every L7 record carried before the kernel could
