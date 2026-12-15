@@ -223,7 +223,8 @@ pub struct HairpinConfig {
 ///
 /// Stored in the hairpin conntrack table so that return traffic from the
 /// internal server can be un-SNATed (restore original client src) and
-/// un-DNATed (restore external dst) before forwarding back to the client.
+/// un-DNATed (restore the external address and port the client spoke to)
+/// before forwarding back to the client.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HairpinCtValue {
@@ -233,7 +234,10 @@ pub struct HairpinCtValue {
     pub orig_dst_ip: u32,
     /// Original source port.
     pub orig_src_port: u16,
-    pub _pad: u16,
+    /// Original destination port before DNAT. A rule that changes the port
+    /// leaves the server answering from the translated one, and the client
+    /// only accepts a reply from the port it sent to.
+    pub orig_dst_port: u16,
 }
 
 /// Maximum hairpin conntrack entries.
@@ -453,7 +457,7 @@ mod tests {
         assert_eq!(mem::offset_of!(HairpinCtValue, orig_src_ip), 0);
         assert_eq!(mem::offset_of!(HairpinCtValue, orig_dst_ip), 4);
         assert_eq!(mem::offset_of!(HairpinCtValue, orig_src_port), 8);
-        assert_eq!(mem::offset_of!(HairpinCtValue, _pad), 10);
+        assert_eq!(mem::offset_of!(HairpinCtValue, orig_dst_port), 10);
     }
 
     #[test]

@@ -443,3 +443,82 @@ c.close()
     dropped_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
     [ "${dropped_after:-0}" = "${dropped_before:-0}" ]
 }
+
+# ── Hairpin datapath ─────────────────────────────────────────────
+#
+# The client and the server both sit in the test namespace, so the host
+# reflects the flow back out of the interface it came in on. The packets the
+# translation hands the host carry the host's own address as their source,
+# which the stack accepts only with accept_local, and forwards only with
+# ip_forward; reverse-path filtering would refuse them for the same reason.
+
+NAT_HAIRPIN_APPLIED_LABELS='{interface="NAT_METRICS",action="hairpin_applied"}'
+
+@test "hairpin rule with a port change returns the reply from the address and port the client sent to" {
+    require_root
+    _require_local_client
+    require_tool python3
+
+    local iface="$EBPF_VETH_HOST"
+    local saved_forward saved_local saved_rp_all saved_rp_dev
+    saved_forward="$(sysctl -n net.ipv4.ip_forward)"
+    saved_local="$(sysctl -n "net.ipv4.conf.${iface}.accept_local")"
+    saved_rp_all="$(sysctl -n net.ipv4.conf.all.rp_filter)"
+    saved_rp_dev="$(sysctl -n "net.ipv4.conf.${iface}.rp_filter")"
+    sysctl -qw net.ipv4.ip_forward=1
+    sysctl -qw "net.ipv4.conf.${iface}.accept_local=1"
+    sysctl -qw net.ipv4.conf.all.rp_filter=0
+    sysctl -qw "net.ipv4.conf.${iface}.rp_filter=0"
+
+    local marker="hairpin-udp-$$"
+    local before dropped_before
+    before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_HAIRPIN_APPLIED_LABELS")" || true
+    dropped_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
+
+    # Prints what the server saw as its peer and what the client accepted.
+    local seen
+    seen="$(ip netns exec "$EBPF_TEST_NS" python3 -c '
+import socket, sys
+marker, host, ns_ip = sys.argv[1], sys.argv[2], sys.argv[3]
+srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+srv.bind((ns_ip, 18098))
+srv.settimeout(2)
+cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+cli.settimeout(2)
+for _ in range(3):
+    cli.sendto(marker.encode(), (host, 18097))
+    try:
+        data, peer = srv.recvfrom(2048)
+    except socket.timeout:
+        continue
+    srv.sendto(data, peer)
+    try:
+        echo, back = cli.recvfrom(2048)
+    except socket.timeout:
+        print("server-peer=%s:%d client-got=nothing" % peer)
+        break
+    print("server-peer=%s:%d client-got=%s:%d %s" % (peer + back + (echo.decode(),)))
+    break
+' "$marker" "$EBPF_HOST_IP" "$EBPF_NS_IP")" || true
+
+    sysctl -qw "net.ipv4.ip_forward=${saved_forward}"
+    sysctl -qw "net.ipv4.conf.${iface}.accept_local=${saved_local}"
+    sysctl -qw "net.ipv4.conf.all.rp_filter=${saved_rp_all}"
+    sysctl -qw "net.ipv4.conf.${iface}.rp_filter=${saved_rp_dev}"
+
+    echo "seen: ${seen}" >&2
+    if [ -z "$seen" ]; then
+        dump_ebpf_counters NAT_METRICS >&2
+    fi
+    # The server sees the hairpin address, not the client's own.
+    [[ "$seen" == "server-peer=${EBPF_HOST_IP}:"* ]]
+    # The client gets the echo from the address and port it sent to.
+    [[ "$seen" == *"client-got=${EBPF_HOST_IP}:18097 ${marker}" ]]
+
+    local after
+    after="$(wait_for_metric ebpfsentinel_packets_total "$(( ${before:-0} + 2 ))" 30 "$NAT_HAIRPIN_APPLIED_LABELS")"
+    [ -n "$after" ]
+    local dropped_after
+    dropped_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
+    [ "${dropped_after:-0}" = "${dropped_before:-0}" ]
+}

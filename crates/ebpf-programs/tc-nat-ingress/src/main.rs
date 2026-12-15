@@ -650,6 +650,11 @@ fn process_dnat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
             src_ip,
             hp_val.orig_dst_ip,
         )?;
+        // A port-changing rule leaves the server answering from the
+        // translated port; the client accepts only the one it sent to.
+        if hp_val.orig_dst_port != src_port {
+            rewrite_src_port(ctx, l4_offset, protocol, src_port, hp_val.orig_dst_port)?;
+        }
         increment_metric(ctx, NAT_METRIC_HAIRPIN_APPLIED);
         trace::tc_record(
             ctx,
@@ -767,7 +772,7 @@ fn process_dnat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
                         orig_src_ip: src_ip,
                         orig_dst_ip: dst_ip, // pre-DNAT destination (external IP)
                         orig_src_port: src_port,
-                        _pad: 0,
+                        orig_dst_port: dst_port, // pre-DNAT destination port
                     };
                     if !trace::tc(ctx) {
                         let _ = NAT_HAIRPIN_CT.insert(&post_key, &hp_val, 0);
@@ -1233,6 +1238,34 @@ fn rewrite_dst_port(
     old_port: u16,
     new_port: u16,
 ) -> Result<(), RewriteFailed> {
+    // Destination port offset within L4 header (TCP and UDP both at offset 2).
+    rewrite_port(ctx, l4_offset, 2, protocol, old_port, new_port)
+}
+
+/// Rewrite the source port and update L4 checksum.
+#[inline(always)]
+fn rewrite_src_port(
+    ctx: &TcContext,
+    l4_offset: usize,
+    protocol: u8,
+    old_port: u16,
+    new_port: u16,
+) -> Result<(), RewriteFailed> {
+    // Source port is at offset 0 within both TCP and UDP headers.
+    rewrite_port(ctx, l4_offset, 0, protocol, old_port, new_port)
+}
+
+/// Rewrite the port `field_off` bytes into the L4 header and update the L4
+/// checksum.
+#[inline(always)]
+fn rewrite_port(
+    ctx: &TcContext,
+    l4_offset: usize,
+    field_off: usize,
+    protocol: u8,
+    old_port: u16,
+    new_port: u16,
+) -> Result<(), RewriteFailed> {
     // The packet is about to change under the programs behind this one;
     // drop the parse left in the control block so they read the rewritten
     // headers rather than the arriving ones.
@@ -1241,8 +1274,7 @@ fn rewrite_dst_port(
         return Ok(());
     }
 
-    // Destination port offset within L4 header (TCP and UDP both at offset 2).
-    let port_off = (l4_offset + 2) as u32;
+    let port_off = (l4_offset + field_off) as u32;
     let new_be = new_port.to_be_bytes();
     let ret = unsafe {
         bpf_skb_store_bytes(

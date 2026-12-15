@@ -59,6 +59,21 @@ nat:
       match_dst: "10.200.0.1/32"
       match_dst_port: 18095
       match_protocol: tcp
+    # Reflected back into the client's own subnet with a port change: the
+    # client and the server share the test namespace, so the server's reply
+    # comes back through the hairpin and must leave from the address and port
+    # the client sent to.
+    - id: nat-hairpin-udp
+      type: dnat
+      translated_addr: "10.200.0.2"
+      translated_port: 18098
+      match_dst: "10.200.0.1/32"
+      match_dst_port: 18097
+      match_protocol: udp
+  hairpin:
+    enabled: true
+    internal_subnet: "10.200.0.0/24"
+    hairpin_snat_ip: "10.200.0.1"
 
 l7:
   enabled: false
