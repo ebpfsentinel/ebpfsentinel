@@ -22,6 +22,8 @@
 #     expected writer writes, and a file beside the held one is not held.
 #   * The refusal under a system path names it as one, and the counters
 #     count the expected writer's writes as expected.
+#   * An executable that unmaps itself and names the expected writer as its
+#     executable through prctl is refused the replacement, and counted.
 #   * With the agent stopped, the same run writes every file: the refusal
 #     fails open.
 #   * Killed with SIGKILL while a writer is working, the agent leaves the
@@ -279,6 +281,26 @@ _expected_write() {
     local expected
     expected="$(wait_for_metric ebpfsentinel_packets_total 1 30 '{interface="WRITE_REFUSAL_METRICS",action="expected"}')"
     [ "${expected%.*}" -ge 2 ]
+}
+
+@test "an unexpected executable cannot take the expected writer's identity through prctl" {
+    require_tool gcc
+    local poc="${BATS_TEST_TMPDIR}/exe-replace"
+    gcc -O2 -fno-stack-protector -fcf-protection=none -fno-pic -no-pie \
+        -o "$poc" "${PROJECT_ROOT}/tests/integration/scripts/exe-replace.c"
+    # It unmaps itself and names the expected writer as its executable: the
+    # replacement is refused before it could write as that writer.
+    run "$poc" "${DATA_DIR}/bin/expected-writer" 127.0.0.1 9
+    case "$status" in
+        101 | 113) ;;
+        *)
+            echo "# the replacement was not refused: exit ${status}" >&3
+            false
+            ;;
+    esac
+    local replaced
+    replaced="$(wait_for_metric ebpfsentinel_packets_total 1 30 '{interface="WRITE_REFUSAL_METRICS",action="executable_replaced"}')"
+    [ "${replaced%.*}" -ge 1 ]
 }
 
 @test "with the agent stopped the same run writes every file: the refusal fails open" {

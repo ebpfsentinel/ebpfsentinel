@@ -18,6 +18,9 @@
 #   * A socket connected or listening before the exec that hands it to the
 #     executable a rule names is decided on its use: the send is the
 #     connect to the peer's port, the accept the bind of the local port.
+#   * While a rule in enforce names an executable, a task that unmaps
+#     itself and names a ruled copy as its executable through prctl is
+#     refused the replacement, and counted.
 #   * The agent itself is never refused: a rule refusing every connect to
 #     the OTLP sink refuses the suite's connect while the agent's own,
 #     exporting an alert, reaches the sink.
@@ -473,6 +476,30 @@ _promote() {
     # copy the bind rule names: the accept is the bind of the port.
     [ "$(_inherited listening)" = "EPERM" ]
     _wait_count hr-bind refused $((before + 1))
+}
+
+@test "in enforce no task may name a ruled executable as its own through prctl" {
+    _requires_bpf_lsm
+    require_tool gcc
+    [ "$(api_get /api/v1/host-rules | jq -r '.rules[] | select(.id == "hr-connect") | .mode')" = "enforce" ] \
+        || _promote
+
+    local poc="${BATS_TEST_TMPDIR}/exe-replace"
+    gcc -O2 -fno-stack-protector -fcf-protection=none -fno-pic -no-pie \
+        -o "$poc" "${PROJECT_ROOT}/tests/integration/scripts/exe-replace.c"
+    # It unmaps itself and names the copy the connect rule names as its
+    # executable: refused while a rule in enforce names an executable.
+    run "$poc" "${DATA_DIR}/hr-py" 127.0.0.1 "${OTLP_PORT}"
+    case "$status" in
+        101 | 113) ;;
+        *)
+            echo "# the replacement was not refused: exit ${status}" >&3
+            false
+            ;;
+    esac
+    local replaced
+    replaced="$(wait_for_metric ebpfsentinel_packets_total 1 30 '{interface="HOST_REFUSE_METRICS",action="executable_replaced"}')"
+    [ "${replaced%.*}" -ge 1 ]
 }
 
 @test "the agent's own connect is never refused" {

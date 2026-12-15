@@ -19,10 +19,12 @@
 #     down across exec would be, neither sends nor receives, and a listening
 #     socket opened before it, as a service manager opens one for socket
 #     activation, accepts nothing.
+#   * An unlisted executable that unmaps itself and names a listed one as
+#     its executable through prctl is refused the replacement.
 #   * With the agent stopped, the refusal is gone: the call goes through.
 #
 # Requires: root, kernel >= 6.18, the BPF LSM active at boot, jq, python3,
-# curl.
+# curl, gcc.
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -312,6 +314,27 @@ PY
         "accept refused EPERM" | "accept refused EACCES") ;;
         *)
             echo "# the accept went through: ${out}" >&3
+            false
+            ;;
+    esac
+}
+
+@test "in enforce an unlisted executable cannot take a listed one's identity" {
+    _require_bpf_lsm
+    require_tool gcc
+    local poc="${BATS_TEST_TMPDIR}/exe-replace"
+    # Plain code at a fixed address: the payload is copied out of the
+    # binary and run after the binary is unmapped.
+    gcc -O2 -fno-stack-protector -fcf-protection=none -fno-pic -no-pie \
+        -o "$poc" "${PROJECT_ROOT}/tests/integration/scripts/exe-replace.c"
+    _start enforce
+    # It unmaps itself, names curl as its executable, then connects: the
+    # replacement is refused, so it is never judged as curl.
+    run "$poc" "$CURL_BIN" "$EBPF_NS_IP" 9
+    case "$status" in
+        101 | 113) ;;
+        *)
+            echo "# the replacement was not refused: exit ${status}" >&3
             false
             ;;
     esac
