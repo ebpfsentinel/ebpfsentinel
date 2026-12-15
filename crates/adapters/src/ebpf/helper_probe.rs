@@ -82,9 +82,10 @@ helpers! {
     BPF_FUNC_skb_set_tstamp => "bpf_skb_set_tstamp",
     BPF_FUNC_xdp_adjust_tail => "bpf_xdp_adjust_tail",
     BPF_FUNC_xdp_get_buff_len => "bpf_xdp_get_buff_len",
+    BPF_FUNC_xdp_load_bytes => "bpf_xdp_load_bytes",
     BPF_FUNC_tail_call => "bpf_tail_call",
-    BPF_FUNC_redirect => "bpf_redirect",
     BPF_FUNC_redirect_map => "bpf_redirect_map",
+    BPF_FUNC_redirect_neigh => "bpf_redirect_neigh",
     BPF_FUNC_ringbuf_reserve => "bpf_ringbuf_reserve",
     BPF_FUNC_ringbuf_submit => "bpf_ringbuf_submit",
     BPF_FUNC_ringbuf_discard => "bpf_ringbuf_discard",
@@ -229,9 +230,10 @@ const HELPER_UNIVERSE: &[Helper] = &[
     BPF_FUNC_skb_set_tstamp,
     BPF_FUNC_xdp_adjust_tail,
     BPF_FUNC_xdp_get_buff_len,
+    BPF_FUNC_xdp_load_bytes,
     BPF_FUNC_tail_call,
-    BPF_FUNC_redirect,
     BPF_FUNC_redirect_map,
+    BPF_FUNC_redirect_neigh,
     BPF_FUNC_ringbuf_reserve,
     BPF_FUNC_ringbuf_submit,
     BPF_FUNC_ringbuf_discard,
@@ -296,6 +298,7 @@ pub const REQUIREMENTS: &[ObjectRequirements] = &[
             BPF_FUNC_tcp_raw_gen_syncookie_ipv6,
             BPF_FUNC_xdp_adjust_tail,
             BPF_FUNC_xdp_get_buff_len,
+            BPF_FUNC_xdp_load_bytes,
         ],
         false,
     ),
@@ -308,11 +311,17 @@ pub const REQUIREMENTS: &[ObjectRequirements] = &[
             BPF_FUNC_get_smp_processor_id,
             BPF_FUNC_ktime_get_boot_ns,
             BPF_FUNC_loop,
-            BPF_FUNC_redirect,
             BPF_FUNC_redirect_map,
             BPF_FUNC_xdp_get_buff_len,
         ],
         true,
+    ),
+    // The same object's classifier, which forwards after GRO what the XDP
+    // program rewrote and left to the host.
+    tc(
+        "xdp-loadbalancer",
+        &[BPF_FUNC_fib_lookup, BPF_FUNC_redirect_neigh],
+        false,
     ),
     xdp("xdp-vip-announcer", &[], false),
     xdp("xdp-pass", &[], false),
@@ -1002,7 +1011,13 @@ mod tests {
                 req.object
             );
 
-            let declared: HashSet<&str> = req.helpers().map(|h| h.name).collect();
+            // An object holding several programs (an XDP program and a
+            // classifier) has one entry per program type; its sources are
+            // shared, so they are checked against the entries together.
+            let siblings = || REQUIREMENTS.iter().filter(|r| r.object == req.object);
+            let declared: HashSet<&str> = siblings()
+                .flat_map(|r| r.helpers().map(|h| h.name))
+                .collect();
             let mut called = HashSet::new();
             for src in &sources {
                 called.extend(calls_in(src));
@@ -1011,7 +1026,8 @@ mod tests {
 
             let emits = sources.iter().any(|src| src.contains("RingBuf"));
             assert_eq!(
-                req.uses_ringbuf, emits,
+                siblings().any(|r| r.uses_ringbuf),
+                emits,
                 "{} ring-buffer flag disagrees with its sources",
                 req.object
             );
