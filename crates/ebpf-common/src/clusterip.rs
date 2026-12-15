@@ -15,7 +15,10 @@
 //!   slot that is missing, a reverse record that could not be written.
 //! - A translated socket is recorded under its cookie, so `getpeername()`
 //!   and the source address of a datagram read back on a connected UDP
-//!   socket answer with the cluster address the task asked for.
+//!   socket answer with the cluster address the task asked for. A datagram
+//!   sent with an address on an unconnected socket is recorded under the
+//!   cookie and the backend it went to, because such a socket may talk to
+//!   several Services at once and each reply must come back as its own.
 //! - Session affinity is kept per network namespace, which is per pod, the
 //!   same client a `ClientIP` affinity names, and a remembered backend is
 //!   used only while it is still one of the Service's ready backends.
@@ -30,7 +33,8 @@ pub const CLUSTERIP_PROTO_TCP: u8 = 6;
 /// Protocol number of UDP, as a [`ClusterIpKey`] carries it.
 pub const CLUSTERIP_PROTO_UDP: u8 = 17;
 
-/// Metric index: connections whose cluster address was resolved to a backend.
+/// Metric index: connections, and datagrams sent with an address, whose
+/// cluster address was resolved to a backend.
 pub const CLUSTERIP_METRIC_TRANSLATED: u32 = 0;
 /// Metric index: connections to a cluster address the table holds that were
 /// left to kube-proxy, because no backend could be read or the reverse record
@@ -60,6 +64,9 @@ pub const CLUSTERIP_MAX_AFFINITY: u32 = 65_536;
 /// How many translated sockets are remembered for the reverse answer. LRU:
 /// a cookie is never reused, so an entry for a closed socket only ages out.
 pub const CLUSTERIP_MAX_REVERSE: u32 = 262_144;
+/// How many unconnected sockets and backends are remembered for the reverse
+/// answer to a datagram. LRU, for the same reason as the socket records.
+pub const CLUSTERIP_MAX_DATAGRAM: u32 = 65_536;
 /// How many ancestors of the task's cgroup are tested after its own, which
 /// is how a selection naming a pod's cgroup covers every container under it.
 pub const CLUSTERIP_ANCESTOR_LEVELS: u32 = 8;
@@ -177,6 +184,22 @@ pub struct ClusterIpReverse {
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for ClusterIpReverse {}
 
+/// An unconnected socket and the backend one of its datagrams was sent to,
+/// the key the source of a reply is looked up by. The value is the cluster
+/// address the datagram was addressed to, as a [`ClusterIpBackend`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClusterIpDatagramKey {
+    /// Socket cookie.
+    pub cookie: u64,
+    /// The backend the datagram was sent to.
+    pub backend: ClusterIpBackend,
+    pub _pad: u32,
+}
+
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for ClusterIpDatagramKey {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +214,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<ClusterIpAffinityKey>(), 16);
         assert_eq!(core::mem::size_of::<ClusterIpAffinity>(), 32);
         assert_eq!(core::mem::size_of::<ClusterIpReverse>(), 40);
+        assert_eq!(core::mem::size_of::<ClusterIpDatagramKey>(), 32);
+        assert_eq!(core::mem::offset_of!(ClusterIpDatagramKey, backend), 8);
     }
 }

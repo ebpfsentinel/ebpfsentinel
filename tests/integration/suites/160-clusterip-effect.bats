@@ -14,6 +14,11 @@
 #     counts the translation.
 #   * A bystander pod dialling the same address reaches nothing, and the
 #     agent counts no translation for it.
+#   * An opted-in pod resolving a name through a UDP Service with musl's
+#     resolver, which sends with sendto() on a socket it never connects and
+#     drops a reply whose source is not the nameserver it wrote to, gets its
+#     answer: the datagram was translated at sendmsg and the reply's source
+#     put back at recvmsg. A bystander with the same resolver gets none.
 #
 # The cluster is a minikube node of its own profile on the bridge CNI, as in
 # 159-networkpolicy-from-the-chart. Requires: minikube, kubectl, helm,
@@ -28,6 +33,12 @@ RELEASE="clusterip"
 SERVICE_PORT=80
 BACKEND_PORT=8080
 AGNHOST_IMAGE="registry.k8s.io/e2e-test-images/agnhost:2.53"
+# musl's resolver is the one that never connects its UDP socket.
+MUSL_IMAGE="alpine:3.21"
+DNS_SERVICE_PORT=53
+DNS_BACKEND_PORT=5353
+PROBE_NAME="probe.clusterip.test"
+PROBE_ADDRESS="10.1.2.3"
 AGENT_IMAGE="${AGENT_IMAGE:-ebpfsentinel:latest}"
 WARDEN_IMAGE="${WARDEN_IMAGE:-ebpfsentinel-warden:latest}"
 
@@ -85,6 +96,13 @@ reaches_service() {
     k -n "$APPS" exec "$1" -- /agnhost connect "$(service_address)" --timeout=3s
 }
 
+# resolves_probe POD - the name the DNS Service's backend answers for,
+# looked up with musl's getaddrinfo through the pod's only nameserver, the
+# DNS Service's cluster address.
+resolves_probe() {
+    k -n "$APPS" exec "$1" -- timeout 10 getent hosts "$PROBE_NAME"
+}
+
 setup_file() {
     for tool in minikube kubectl helm docker jq; do
         command -v "$tool" &>/dev/null || soft_skip "${tool} not installed"
@@ -120,9 +138,11 @@ setup_file() {
         || env_skip "minikube cluster could not start on this host"
 
     docker image inspect "$AGNHOST_IMAGE" &>/dev/null || docker pull "$AGNHOST_IMAGE"
+    docker image inspect "$MUSL_IMAGE" &>/dev/null || docker pull "$MUSL_IMAGE"
     minikube -p "$PROFILE" image load "$AGENT_IMAGE"
     minikube -p "$PROFILE" image load "$WARDEN_IMAGE"
     minikube -p "$PROFILE" image load "$AGNHOST_IMAGE"
+    minikube -p "$PROFILE" image load "$MUSL_IMAGE"
 
     helm install "$RELEASE" "${PROJECT_ROOT}/charts/ebpfsentinel" \
         --kube-context "$PROFILE" \
@@ -192,6 +212,87 @@ spec:
       args: [pause]
 YAML
     k -n "$APPS" wait --for=condition=Ready pod/server pod/client pod/bystander --timeout=180s
+
+    # The DNS backend is the node's own CoreDNS image, already on it, serving
+    # one name from a hosts block on an unprivileged port the Service port
+    # differs from.
+    local coredns_image
+    coredns_image="$(k -n kube-system get deployment coredns \
+        -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    [ -n "$coredns_image" ] || env_skip "no CoreDNS image on the node to serve the UDP Service"
+    k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: probe-dns
+  namespace: ${APPS}
+data:
+  Corefile: |
+    .:${DNS_BACKEND_PORT} {
+        hosts {
+            ${PROBE_ADDRESS} ${PROBE_NAME}
+        }
+    }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dns-server
+  namespace: ${APPS}
+  labels: {app: dns-server}
+spec:
+  containers:
+    - name: coredns
+      image: ${coredns_image}
+      imagePullPolicy: IfNotPresent
+      args: [-conf, /etc/coredns/Corefile]
+      ports: [{containerPort: ${DNS_BACKEND_PORT}, protocol: UDP}]
+      volumeMounts: [{name: corefile, mountPath: /etc/coredns}]
+  volumes:
+    - name: corefile
+      configMap: {name: probe-dns}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dns
+  namespace: ${APPS}
+  labels:
+    service.kubernetes.io/service-proxy-name: ebpfsentinel-integration
+spec:
+  selector: {app: dns-server}
+  ports:
+    - {port: ${DNS_SERVICE_PORT}, targetPort: ${DNS_BACKEND_PORT}, protocol: UDP}
+YAML
+    local dns_address
+    dns_address="$(k -n "$APPS" get service dns -o jsonpath='{.spec.clusterIP}')"
+    # Both resolver pods name the DNS Service as their only nameserver, so a
+    # lookup that is not translated has nowhere else to go.
+    local pod label
+    for pod in dns-client:client dns-bystander:bystander; do
+        label="${pod#*:}"
+        pod="${pod%%:*}"
+        k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod}
+  namespace: ${APPS}
+  labels: {app: ${label}}
+spec:
+  dnsPolicy: None
+  dnsConfig:
+    nameservers: [${dns_address}]
+    options: [{name: timeout, value: "2"}, {name: attempts, value: "1"}]
+  containers:
+    - name: resolver
+      image: ${MUSL_IMAGE}
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+YAML
+    done
+    k -n "$APPS" wait --for=condition=Ready pod/dns-server pod/dns-client pod/dns-bystander \
+        --timeout=180s
 }
 
 teardown_file() {
@@ -260,4 +361,38 @@ teardown_file() {
     after="$(translated)"
     echo "translated ${before} -> ${after}" >&3
     [ "$after" -eq "$before" ]
+}
+
+@test "an opted-in resolver that never connects gets its answer through a UDP Service" {
+    local before after streak=0
+    before="$(translated)"
+    # As for the TCP Service, the first lookups may come before the agent
+    # read the DNS Service; three answers in a row are the agent's.
+    for _ in $(seq 1 30); do
+        if resolves_probe dns-client 2>/dev/null | grep -q "^${PROBE_ADDRESS}[[:space:]]"; then
+            streak=$((streak + 1))
+            [ "$streak" -ge 3 ] && break
+        else
+            streak=0
+        fi
+        sleep 1
+    done
+    [ "$streak" -ge 3 ]
+
+    after="$before"
+    for _ in $(seq 1 15); do
+        after="$(translated)"
+        [ "$after" -gt "$before" ] && break
+        sleep 2
+    done
+    echo "translated ${before} -> ${after}" >&3
+    [ "$after" -gt "$before" ]
+}
+
+@test "a resolver that did not opt in gets no answer from the same UDP Service" {
+    # The opted-in resolver answers first, so the Service is known to the
+    # agent and the bystander's silence is the selection's doing.
+    resolves_probe dns-client | grep -q "^${PROBE_ADDRESS}[[:space:]]"
+    run resolves_probe dns-bystander
+    [ "$status" -ne 0 ]
 }

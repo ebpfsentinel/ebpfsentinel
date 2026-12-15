@@ -1,10 +1,11 @@
 //! Resolving a Service's cluster address at `connect()` for the workloads an
 //! operator opted in.
 //!
-//! Six programs on a cgroup: `connect4`/`connect6` send a selected task's
+//! Eight programs on a cgroup: `connect4`/`connect6` send a selected task's
 //! connection to a cluster address straight to one of its backends,
-//! `getpeername4`/`getpeername6` and `recvmsg4`/`recvmsg6` answer with the
-//! cluster address afterwards. The reverse hooks attach first, so no socket
+//! `sendmsg4`/`sendmsg6` do the same for a datagram sent with an address on
+//! an unconnected UDP socket, `getpeername4`/`getpeername6` and
+//! `recvmsg4`/`recvmsg6` answer with the cluster address afterwards. The reverse hooks attach first, so no socket
 //! is ever translated before its peer can be read back as the address the
 //! task asked for.
 //!
@@ -38,6 +39,10 @@ use crate::ebpf::map_store::MapStore;
 pub const BPF_CGROUP_INET4_CONNECT: u32 = 10;
 /// `BPF_CGROUP_INET6_CONNECT` from `enum bpf_attach_type`.
 pub const BPF_CGROUP_INET6_CONNECT: u32 = 11;
+/// `BPF_CGROUP_UDP4_SENDMSG` from `enum bpf_attach_type`.
+pub const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
+/// `BPF_CGROUP_UDP6_SENDMSG` from `enum bpf_attach_type`.
+pub const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
 /// `BPF_CGROUP_UDP4_RECVMSG` from `enum bpf_attach_type`.
 pub const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
 /// `BPF_CGROUP_UDP6_RECVMSG` from `enum bpf_attach_type`.
@@ -57,6 +62,8 @@ pub const CLUSTERIP_HOOKS: &[(&str, u32)] = &[
     ("clusterip_recvmsg6", BPF_CGROUP_UDP6_RECVMSG),
     ("clusterip_connect4", BPF_CGROUP_INET4_CONNECT),
     ("clusterip_connect6", BPF_CGROUP_INET6_CONNECT),
+    ("clusterip_sendmsg4", BPF_CGROUP_UDP4_SENDMSG),
+    ("clusterip_sendmsg6", BPF_CGROUP_UDP6_SENDMSG),
 ];
 
 /// What the agent can say about the cluster address hooks.
@@ -495,7 +502,7 @@ mod tests {
     fn every_reverse_hook_attaches_before_the_first_translation() {
         let first_connect = CLUSTERIP_HOOKS
             .iter()
-            .position(|(name, _)| name.contains("connect"))
+            .position(|(name, _)| name.contains("connect") || name.contains("sendmsg"))
             .unwrap_or(0);
         assert!(
             CLUSTERIP_HOOKS[..first_connect]
@@ -507,6 +514,16 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CLUSTERIP_HOOKS.len());
+    }
+
+    #[test]
+    fn a_datagram_sent_with_an_address_is_translated_on_both_families() {
+        // A resolver that never calls connect() reaches a DNS Service through
+        // sendmsg alone: without these two hooks its queries go to the
+        // cluster address and are left to kube-proxy.
+        assert!(CLUSTERIP_HOOKS.contains(&("clusterip_sendmsg4", 14)));
+        assert!(CLUSTERIP_HOOKS.contains(&("clusterip_sendmsg6", 15)));
+        assert_eq!(CLUSTERIP_HOOKS.len(), 8);
     }
 
     #[test]

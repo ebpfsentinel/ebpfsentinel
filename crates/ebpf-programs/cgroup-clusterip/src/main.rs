@@ -1,12 +1,15 @@
 //! Resolving a Service's cluster address at `connect()` for the workloads
 //! that opted in.
 //!
-//! Six programs. `connect4`/`connect6` fire while the destination is still
+//! Eight programs. `connect4`/`connect6` fire while the destination is still
 //! an argument of the system call: for a task whose cgroup, or one of its
 //! ancestors, is selected and a destination that is a cluster address the
 //! table holds, they pick one of the Service's ready backends, record the
 //! pair against the socket's cookie and rewrite the destination to the
-//! backend. `getpeername4`/`getpeername6` and `recvmsg4`/`recvmsg6` read the
+//! backend. `sendmsg4`/`sendmsg6` do the same for a datagram sent with an
+//! address on an unconnected UDP socket, the way a resolver that never calls
+//! `connect()` reaches a DNS Service, and record the backend beside the
+//! cookie. `getpeername4`/`getpeername6` and `recvmsg4`/`recvmsg6` read the
 //! record back and answer with the cluster address, so the task sees the
 //! address it asked for.
 //!
@@ -24,11 +27,12 @@ use aya_ebpf::{
 };
 use ebpf_common::clusterip::{
     CLUSTERIP_ANCESTOR_LEVELS, CLUSTERIP_FAMILY_IPV4, CLUSTERIP_FAMILY_IPV6,
-    CLUSTERIP_MAX_AFFINITY, CLUSTERIP_MAX_BACKENDS, CLUSTERIP_MAX_CGROUPS, CLUSTERIP_MAX_REVERSE,
-    CLUSTERIP_MAX_SERVICES, CLUSTERIP_METRIC_AFFINITY_HIT, CLUSTERIP_METRIC_COUNT,
-    CLUSTERIP_METRIC_LEFT, CLUSTERIP_METRIC_REVERSED, CLUSTERIP_METRIC_TRANSLATED,
-    ClusterIpAffinity, ClusterIpAffinityKey, ClusterIpBackend, ClusterIpKey, ClusterIpReady,
-    ClusterIpReverse, ClusterIpService, ClusterIpSlot,
+    CLUSTERIP_MAX_AFFINITY, CLUSTERIP_MAX_BACKENDS, CLUSTERIP_MAX_CGROUPS, CLUSTERIP_MAX_DATAGRAM,
+    CLUSTERIP_MAX_REVERSE, CLUSTERIP_MAX_SERVICES, CLUSTERIP_METRIC_AFFINITY_HIT,
+    CLUSTERIP_METRIC_COUNT, CLUSTERIP_METRIC_LEFT, CLUSTERIP_METRIC_REVERSED,
+    CLUSTERIP_METRIC_TRANSLATED, ClusterIpAffinity, ClusterIpAffinityKey, ClusterIpBackend,
+    ClusterIpDatagramKey, ClusterIpKey, ClusterIpReady, ClusterIpReverse, ClusterIpService,
+    ClusterIpSlot,
 };
 use ebpf_helpers::increment_metric;
 
@@ -73,6 +77,17 @@ static CLUSTERIP_AFFINITY: LruHashMap<
 static CLUSTERIP_REVERSE: LruHashMap<u64, ClusterIpReverse, { CLUSTERIP_MAX_REVERSE as usize }> =
     LruHashMap::new();
 
+/// Unconnected socket cookie and the backend a datagram went to -> the
+/// cluster address it was sent to. Keyed by the backend as well because one
+/// such socket may send to several Services, and each reply is answered
+/// with the address its own request named.
+#[btf_map]
+static CLUSTERIP_DATAGRAMS: LruHashMap<
+    ClusterIpDatagramKey,
+    ClusterIpBackend,
+    { CLUSTERIP_MAX_DATAGRAM as usize },
+> = LruHashMap::new();
+
 /// Per-CPU counters, read by the agent and exported as metrics.
 #[btf_map]
 static CLUSTERIP_METRICS: PerCpuArray<u64, { CLUSTERIP_METRIC_COUNT as usize }> =
@@ -93,7 +108,7 @@ const NS_PER_SEC: u64 = 1_000_000_000;
 /// A task asking for an IPv4 connection.
 #[cgroup_sock_addr(connect4)]
 pub fn clusterip_connect4(ctx: SockAddrContext) -> i32 {
-    resolve(&ctx, AF_INET);
+    resolve(&ctx, AF_INET, false);
     ALLOW
 }
 
@@ -101,7 +116,24 @@ pub fn clusterip_connect4(ctx: SockAddrContext) -> i32 {
 /// socket.
 #[cgroup_sock_addr(connect6)]
 pub fn clusterip_connect6(ctx: SockAddrContext) -> i32 {
-    resolve(&ctx, AF_INET6);
+    resolve(&ctx, AF_INET6, false);
+    ALLOW
+}
+
+/// A datagram sent with an IPv4 address of its own, the way a socket that is
+/// never connected sends. The kernel runs this hook only for a datagram that
+/// names its destination: one sent without an address on a connected socket
+/// goes where `connect4` already sent it.
+#[cgroup_sock_addr(sendmsg4)]
+pub fn clusterip_sendmsg4(ctx: SockAddrContext) -> i32 {
+    resolve(&ctx, AF_INET, true);
+    ALLOW
+}
+
+/// A datagram sent with an IPv6 address of its own.
+#[cgroup_sock_addr(sendmsg6)]
+pub fn clusterip_sendmsg6(ctx: SockAddrContext) -> i32 {
+    resolve(&ctx, AF_INET6, true);
     ALLOW
 }
 
@@ -122,21 +154,28 @@ pub fn clusterip_getpeername6(ctx: SockAddrContext) -> i32 {
 /// A datagram read on an IPv4 UDP socket, its source about to be returned.
 #[cgroup_sock_addr(recvmsg4)]
 pub fn clusterip_recvmsg4(ctx: SockAddrContext) -> i32 {
-    reverse(&ctx, AF_INET);
+    if !reverse_datagram(&ctx, AF_INET) {
+        reverse(&ctx, AF_INET);
+    }
     ALLOW
 }
 
 /// A datagram read on an IPv6 UDP socket, its source about to be returned.
 #[cgroup_sock_addr(recvmsg6)]
 pub fn clusterip_recvmsg6(ctx: SockAddrContext) -> i32 {
-    reverse(&ctx, AF_INET6);
+    if !reverse_datagram(&ctx, AF_INET6) {
+        reverse(&ctx, AF_INET6);
+    }
     ALLOW
 }
 
 // ── Resolving ───────────────────────────────────────────────────────
 
+/// Translate the destination in the hook's address. `datagram` is set by the
+/// `sendmsg` hooks, whose reverse record is kept per backend rather than per
+/// socket.
 #[inline(always)]
-fn resolve(ctx: &SockAddrContext, hook_family: u32) {
+fn resolve(ctx: &SockAddrContext, hook_family: u32, datagram: bool) {
     let protocol = unsafe { (*ctx.sock_addr).protocol };
     if protocol != IPPROTO_TCP && protocol != IPPROTO_UDP {
         return;
@@ -179,18 +218,23 @@ fn resolve(ctx: &SockAddrContext, hook_family: u32) {
     }
 
     let cookie = unsafe { generated::bpf_get_socket_cookie(ctx.sock_addr.cast()) };
-    let record = ClusterIpReverse {
-        cluster: ClusterIpBackend {
-            addr,
-            port,
-            family,
-            _pad: 0,
-        },
-        backend,
+    let cluster = ClusterIpBackend {
+        addr,
+        port,
+        family,
+        _pad: 0,
     };
-    if cookie == 0 || CLUSTERIP_REVERSE.insert(&cookie, &record, 0).is_err() {
+    let recorded = cookie != 0
+        && if datagram {
+            record_datagram(cookie, &backend, &cluster)
+        } else {
+            let record = ClusterIpReverse { cluster, backend };
+            CLUSTERIP_REVERSE.insert(&cookie, &record, 0).is_ok()
+        };
+    if !recorded {
         // Without the record the task would read the backend back from
-        // getpeername, so the connection goes the way it was written.
+        // getpeername or as the source of a reply, so the connection or the
+        // datagram goes the way it was written.
         increment_metric!(CLUSTERIP_METRICS, CLUSTERIP_METRIC_LEFT);
         return;
     }
@@ -208,6 +252,29 @@ fn resolve(ctx: &SockAddrContext, hook_family: u32) {
         increment_metric!(CLUSTERIP_METRICS, CLUSTERIP_METRIC_AFFINITY_HIT);
     }
     increment_metric!(CLUSTERIP_METRICS, CLUSTERIP_METRIC_TRANSLATED);
+}
+
+/// Remember that `cookie` sent a datagram for `cluster` to `backend`. A
+/// resolver sends query after query to the same Service, so the entry is
+/// left alone when it already says the same: the LRU is written once per
+/// backend rather than once per datagram.
+#[inline(always)]
+fn record_datagram(cookie: u64, backend: &ClusterIpBackend, cluster: &ClusterIpBackend) -> bool {
+    let key = ClusterIpDatagramKey {
+        cookie,
+        backend: *backend,
+        _pad: 0,
+    };
+    if let Some(existing) = CLUSTERIP_DATAGRAMS.get_ptr(&key) {
+        let existing = unsafe { *existing };
+        if existing.addr == cluster.addr
+            && existing.port == cluster.port
+            && existing.family == cluster.family
+        {
+            return true;
+        }
+    }
+    CLUSTERIP_DATAGRAMS.insert(&key, cluster, 0).is_ok()
 }
 
 /// The backend for this connection: the one an affinity remembers while it
@@ -284,6 +351,37 @@ fn reverse(ctx: &SockAddrContext, hook_family: u32) {
     }
     write_address(ctx, hook_family, mapped, &record.cluster);
     increment_metric!(CLUSTERIP_METRICS, CLUSTERIP_METRIC_REVERSED);
+}
+
+/// The source of a datagram read on a socket that sent with an address:
+/// a reply from a backend one of its datagrams went to reads as the cluster
+/// address that datagram was sent to. Anything else is left as it came, and
+/// falls through to the per-socket record.
+#[inline(always)]
+fn reverse_datagram(ctx: &SockAddrContext, hook_family: u32) -> bool {
+    let cookie = unsafe { generated::bpf_get_socket_cookie(ctx.sock_addr.cast()) };
+    if cookie == 0 {
+        return false;
+    }
+    let (addr, family, mapped) = address_of(ctx, hook_family);
+    let port = u16::from_be(unsafe { (*ctx.sock_addr).user_port } as u16);
+    let key = ClusterIpDatagramKey {
+        cookie,
+        backend: ClusterIpBackend {
+            addr,
+            port,
+            family,
+            _pad: 0,
+        },
+        _pad: 0,
+    };
+    let Some(cluster_ptr) = CLUSTERIP_DATAGRAMS.get_ptr(&key) else {
+        return false;
+    };
+    let cluster = unsafe { *cluster_ptr };
+    write_address(ctx, hook_family, mapped, &cluster);
+    increment_metric!(CLUSTERIP_METRICS, CLUSTERIP_METRIC_REVERSED);
+    true
 }
 
 // ── Addresses ───────────────────────────────────────────────────────
