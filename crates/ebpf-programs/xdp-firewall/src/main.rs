@@ -474,14 +474,16 @@ static LIMIT_HOLD_SCRATCH: PerCpuArray<LimitHoldKey, 1> = PerCpuArray::new();
 
 // ── Metric indices ──────────────────────────────────────────────────
 
-const METRIC_PASSED: u32 = 0;
-const METRIC_DROPPED: u32 = 1;
-const METRIC_ERRORS: u32 = 2;
-const METRIC_EVENTS_DROPPED: u32 = 3;
-const METRIC_TOTAL_SEEN: u32 = 4;
-const METRIC_REJECTED: u32 = 5;
-const METRIC_MTU_EXCEEDED: u32 = 6;
-const METRIC_FRAGS_PULLED: u32 = 8;
+// The indices are the agent's: one definition, so a slot this program does
+// not touch (the reject program's throttles) is still named in one place.
+const METRIC_PASSED: u32 = ebpf_common::firewall::FIREWALL_METRIC_PASSED;
+const METRIC_DROPPED: u32 = ebpf_common::firewall::FIREWALL_METRIC_DROPPED;
+const METRIC_ERRORS: u32 = ebpf_common::firewall::FIREWALL_METRIC_ERRORS;
+const METRIC_EVENTS_DROPPED: u32 = ebpf_common::firewall::FIREWALL_METRIC_EVENTS_DROPPED;
+const METRIC_TOTAL_SEEN: u32 = ebpf_common::firewall::FIREWALL_METRIC_TOTAL_SEEN;
+const METRIC_REJECTED: u32 = ebpf_common::firewall::FIREWALL_METRIC_REJECTED;
+const METRIC_MTU_EXCEEDED: u32 = ebpf_common::firewall::FIREWALL_METRIC_MTU_EXCEEDED;
+const METRIC_FRAGS_PULLED: u32 = ebpf_common::firewall::FIREWALL_METRIC_FRAGS_PULLED;
 
 /// Returns `true` if the EVENTS RingBuf has backpressure (>75% full).
 #[inline(always)]
@@ -3391,9 +3393,16 @@ fn apply_action(
             increment_metric(ctx_raw, METRIC_PASSED);
             Ok(xdp_action::XDP_PASS)
         }
-        ACTION_PASS | _ => {
+        ACTION_PASS => {
             increment_metric(ctx_raw, METRIC_PASSED);
             Ok(xdp_action::XDP_PASS)
+        }
+        // An action this build does not know is a rule written by another
+        // agent version or a damaged entry. Passing it would turn a deny the
+        // operator wrote into an allow; it is dropped and counted as an error.
+        _ => {
+            increment_metric(ctx_raw, METRIC_ERRORS);
+            Ok(xdp_action::XDP_DROP)
         }
     }
 }
