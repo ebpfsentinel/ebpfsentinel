@@ -1134,7 +1134,9 @@ fn process_ratelimit_v6(
 /// resolves tenant 0, so this collapses to the original `src_ip → 0` chain.
 /// Returns `None` when no rule applies, after counting the packet as passed:
 /// a source without a rule is the common case, not an error.
-#[inline(always)]
+///
+/// `#[inline(never)]` keeps its four candidate keys out of the entry frame.
+#[inline(never)]
 fn lookup_config(traced: bool, key: &RateLimitKey) -> Option<&'static RateLimitConfig> {
     let config = match unsafe { RATELIMIT_CONFIG.get(key) } {
         Some(cfg) => cfg,
@@ -1189,7 +1191,9 @@ fn lookup_config(traced: bool, key: &RateLimitKey) -> Option<&'static RateLimitC
 /// never matched by an IPv6 source.
 /// Returns `None` when no rule applies, after counting the packet as passed:
 /// a source without a rule is the common case, not an error.
-#[inline(always)]
+///
+/// `#[inline(never)]` keeps its four candidate keys out of the entry frame.
+#[inline(never)]
 fn lookup_config_v6(traced: bool, key: &RateLimitKeyV6) -> Option<&'static RateLimitConfig> {
     let tenant_default = RateLimitKey {
         tenant_id: key.tenant_id,
