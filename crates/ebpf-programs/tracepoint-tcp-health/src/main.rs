@@ -13,7 +13,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    btf_maps::{Array, HashMap, LruHashMap, PerCpuArray, PerCpuHashMap},
+    btf_maps::{Array, LruHashMap, LruPerCpuHashMap, PerCpuArray},
     helpers::{bpf_ktime_get_ns, bpf_probe_read_kernel, generated},
     macros::{btf_map, raw_tracepoint, sock_ops},
     programs::{RawTracePointContext, SockOpsContext},
@@ -57,22 +57,30 @@ static TCP_HEALTH_CONFIG: Array<TcpHealthConfig, 1> = Array::new();
 
 /// Counts per edge, summed over the CPUs by userspace.
 ///
-/// A plain hash rather than an LRU: an eviction would make a counter go
-/// backwards, which a reader takes for a restart. A full map is counted.
+/// An LRU: a reset sent to every spoofed source of a scan makes an edge of
+/// each, and a plain hash would fill with them for the agent's lifetime and
+/// refuse every real edge after. The least recently counted edge goes
+/// instead; userspace reads an edge gone from the table as evicted and one
+/// whose counts went down as started again, so nothing is counted twice.
+/// An entry can also be evicted while a CPU adds to it, and that one event
+/// then lands on the edge that took the slot, which only a table under
+/// churn sees.
 #[btf_map]
-static TCP_EDGES: PerCpuHashMap<TcpEdgeKey, TcpEdgeCounts, { TCP_HEALTH_MAX_KEYS as usize }> =
-    PerCpuHashMap::new();
+static TCP_EDGES: LruPerCpuHashMap<TcpEdgeKey, TcpEdgeCounts, { TCP_HEALTH_MAX_KEYS as usize }> =
+    LruPerCpuHashMap::new();
 
 /// Round-trip time samples per edge, shared by every CPU and added to
-/// atomically. Keyed like `TCP_EDGES` and never evicted, for the same reason.
+/// atomically. Keyed like `TCP_EDGES` and an LRU for the same reason; it
+/// evicts on its own, and userspace takes each table's restarts apart.
 #[btf_map]
-static TCP_RTT: HashMap<TcpEdgeKey, TcpEdgeRtt, { TCP_HEALTH_MAX_KEYS as usize }> = HashMap::new();
+static TCP_RTT: LruHashMap<TcpEdgeKey, TcpEdgeRtt, { TCP_HEALTH_MAX_KEYS as usize }> =
+    LruHashMap::new();
 
 /// Timed writes per edge, one histogram per stage, shared by every CPU and
-/// added to atomically. Keyed like `TCP_EDGES` and never evicted.
+/// added to atomically. Keyed like `TCP_EDGES` and an LRU like it.
 #[btf_map]
-static TCP_SEND: HashMap<TcpEdgeKey, TcpEdgeSend, { TCP_HEALTH_MAX_KEYS as usize }> =
-    HashMap::new();
+static TCP_SEND: LruHashMap<TcpEdgeKey, TcpEdgeSend, { TCP_HEALTH_MAX_KEYS as usize }> =
+    LruHashMap::new();
 
 /// One zeroed histogram set, never written: what a new edge in `TCP_SEND`
 /// is inserted from, since 432 bytes do not fit on the program's stack.

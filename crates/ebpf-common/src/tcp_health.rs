@@ -42,14 +42,16 @@
 /// How many distinct edges the counter map holds.
 ///
 /// One per local workload, peer address and service port that saw a
-/// connection, a reset or a retransmission since the agent started. An edge
-/// that finds the map full is counted in `TCP_HEALTH_METRIC_KEYS_FULL`, never
-/// folded into another one.
+/// connection, a reset or a retransmission. The tables are LRUs, so a scan
+/// or a spoofed flood that makes an edge of every source pushes out the
+/// least recently counted edges rather than locking real ones out; an edge
+/// whose insert still fails (every slot held by another CPU's insert) is
+/// counted in `TCP_HEALTH_METRIC_KEYS_FULL`, never folded into another one.
 pub const TCP_HEALTH_MAX_KEYS: u32 = 8_192;
 
 /// Metric index: events counted under their edge.
 pub const TCP_HEALTH_METRIC_COUNTED: u32 = 0;
-/// Metric index: events whose edge found the counter map full.
+/// Metric index: events whose edge found no slot, not even by eviction.
 pub const TCP_HEALTH_METRIC_KEYS_FULL: u32 = 1;
 /// Metric index: events seen before userspace wrote the configuration.
 pub const TCP_HEALTH_METRIC_UNCONFIGURED: u32 = 2;

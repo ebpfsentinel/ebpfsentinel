@@ -349,8 +349,8 @@ impl TcpHealthPort for TcpHealthCounter {
                 sends.remove(&key).as_ref(),
             ));
         }
-        // An edge sampled for its round-trip time or timed for its writes
-        // after the counter map was full still carries its samples.
+        // Each table evicts on its own, so an edge may hold samples or timed
+        // writes after the counter table let it go, and still carries them.
         for (key, rtt) in &rtts {
             raw.push(raw_edge(key, &[], Some(rtt), sends.remove(key).as_ref()));
         }

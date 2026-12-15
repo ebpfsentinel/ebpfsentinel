@@ -8,7 +8,7 @@
 //! what was added between them, so a counter fed from it follows the
 //! kernel's own counts rather than the poll cadence.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 pub mod reset_scan;
@@ -161,31 +161,55 @@ impl TcpCounts {
         self.send.add(&other.send);
     }
 
-    /// What these counts added over `before`. The kernel side never evicts
-    /// an edge, so a count only goes down when the counter itself was loaded
-    /// again, and every count is then new.
+    /// What these counts added over `before`.
+    ///
+    /// The kernel keeps the event counts, the round-trip samples and the
+    /// timed writes in three tables, each evicting its least recently used
+    /// edge on its own when full, besides all three starting over when the
+    /// object is loaded again. A group that went down was therefore started
+    /// again from zero, and every count of that group is new, while the
+    /// other two groups still add only what moved.
     #[must_use]
     pub fn since(&self, before: &Self) -> Self {
-        let went_back = self.retransmits < before.retransmits
+        let events_went_back = self.retransmits < before.retransmits
             || self.resets_sent < before.resets_sent
             || self.resets_received < before.resets_received
             || self.opened < before.opened
             || self.closed < before.closed
-            || self.failed < before.failed
-            || self.rtt.went_back_from(&before.rtt)
-            || self.send.went_back_from(&before.send);
-        if went_back {
-            return *self;
-        }
+            || self.failed < before.failed;
+        let events = if events_went_back {
+            Self {
+                retransmits: self.retransmits,
+                resets_sent: self.resets_sent,
+                resets_received: self.resets_received,
+                opened: self.opened,
+                closed: self.closed,
+                failed: self.failed,
+                ..Self::default()
+            }
+        } else {
+            Self {
+                retransmits: self.retransmits - before.retransmits,
+                resets_sent: self.resets_sent - before.resets_sent,
+                resets_received: self.resets_received - before.resets_received,
+                opened: self.opened - before.opened,
+                closed: self.closed - before.closed,
+                failed: self.failed - before.failed,
+                ..Self::default()
+            }
+        };
         Self {
-            retransmits: self.retransmits - before.retransmits,
-            resets_sent: self.resets_sent - before.resets_sent,
-            resets_received: self.resets_received - before.resets_received,
-            opened: self.opened - before.opened,
-            closed: self.closed - before.closed,
-            failed: self.failed - before.failed,
-            rtt: self.rtt.minus(&before.rtt),
-            send: self.send.minus(&before.send),
+            rtt: if self.rtt.went_back_from(&before.rtt) {
+                self.rtt
+            } else {
+                self.rtt.minus(&before.rtt)
+            },
+            send: if self.send.went_back_from(&before.send) {
+                self.send
+            } else {
+                self.send.minus(&before.send)
+            },
+            ..events
         }
     }
 }
@@ -385,7 +409,13 @@ pub struct TcpEdgeDeltas {
 impl TcpEdgeDeltas {
     /// The increments `edges` and `uncounted` carry over the previous
     /// reading.
+    ///
+    /// An edge the reading no longer holds was evicted by the kernel and is
+    /// forgotten here too, so what is kept stays as bounded as the kernel's
+    /// tables and an edge that comes back counts from zero.
     pub fn advance(&mut self, edges: &[RawTcpEdge], uncounted: u64) -> TcpIncrements {
+        let present: HashSet<TcpEdgeId> = edges.iter().map(|edge| edge.id).collect();
+        self.last.retain(|id, _| present.contains(id));
         let mut moved = Vec::new();
         for edge in edges {
             let before = self.last.insert(edge.id, edge.counts).unwrap_or_default();
@@ -473,7 +503,8 @@ mod tests {
         let totals = deltas.totals_of(7);
         assert_eq!(totals.len(), 1);
         assert_eq!(totals[0].counts.retransmits, 6);
-        assert_eq!(deltas.totals_of(9).len(), 1);
+        // The second reading no longer held the other workload's edge.
+        assert!(deltas.totals_of(9).is_empty());
         assert!(deltas.totals_of(1).is_empty());
     }
 
@@ -558,6 +589,88 @@ mod tests {
         );
         assert_eq!(after.edges[0].counts.failed, 1);
         assert_eq!(after.uncounted, 1);
+    }
+
+    #[test]
+    fn an_edge_evicted_between_two_readings_counts_from_zero_when_it_returns() {
+        let mut deltas = TcpEdgeDeltas::default();
+        let busy = TcpCounts {
+            opened: 4,
+            retransmits: 2,
+            ..TcpCounts::default()
+        };
+        deltas.advance(&[edge(443, &busy)], 0);
+        // A flood of other edges pushed it out of the kernel's table.
+        let gone = deltas.advance(&[edge(80, &TcpCounts::default())], 0);
+        assert!(gone.edges.is_empty());
+        assert!(deltas.totals_of(7).iter().all(|e| e.id.port != 443));
+        // Back with more than it had: everything it holds is new.
+        let back = TcpCounts {
+            opened: 5,
+            ..TcpCounts::default()
+        };
+        let returned = deltas.advance(&[edge(443, &back)], 0);
+        assert_eq!(returned.edges.len(), 1);
+        assert_eq!(returned.edges[0].counts, back);
+    }
+
+    #[test]
+    fn each_table_restarts_on_its_own() {
+        let samples = |bucket: usize, count: u64, sum_us: u64| {
+            let mut buckets = [0; RTT_BUCKETS];
+            buckets[bucket] = count;
+            TcpRtt {
+                buckets,
+                sum_us,
+                count,
+            }
+        };
+        let rtt = samples(2, 3, 600);
+        let mut deltas = TcpEdgeDeltas::default();
+        deltas.advance(
+            &[edge(
+                443,
+                &TcpCounts {
+                    opened: 10,
+                    rtt,
+                    ..TcpCounts::default()
+                },
+            )],
+            0,
+        );
+        // The round-trip entry was evicted and recreated with one sample,
+        // while the event counts kept adding.
+        let fresh = samples(1, 1, 50);
+        let after = deltas.advance(
+            &[edge(
+                443,
+                &TcpCounts {
+                    opened: 12,
+                    rtt: fresh,
+                    ..TcpCounts::default()
+                },
+            )],
+            0,
+        );
+        assert_eq!(after.edges[0].counts.opened, 2);
+        assert_eq!(after.edges[0].counts.rtt, fresh);
+
+        // And the other way round: events restarted, samples kept adding.
+        let more = samples(1, 2, 90);
+        let later = deltas.advance(
+            &[edge(
+                443,
+                &TcpCounts {
+                    opened: 1,
+                    rtt: more,
+                    ..TcpCounts::default()
+                },
+            )],
+            0,
+        );
+        assert_eq!(later.edges[0].counts.opened, 1);
+        assert_eq!(later.edges[0].counts.rtt.count, 1);
+        assert_eq!(later.edges[0].counts.rtt.sum_us, 40);
     }
 
     #[test]

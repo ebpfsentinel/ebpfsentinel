@@ -18,6 +18,9 @@
 #   * A sweep of closed ports drawing more resets than the line raises
 #     one reset scan alert naming the prober.
 #   * A SYN nobody answers is sent again and counted as a retransmit.
+#   * SYNs from more spoofed sources than the edge table holds push out the
+#     oldest edges instead of filling it: a connection made after them is
+#     still counted, and no event is left uncounted.
 #   * No event was lost to a full table, an unwritten layout or an
 #     unreadable socket.
 
@@ -188,6 +191,45 @@ _listen() {
 
     run _wait_sum ebpfsentinel_tcp_retransmits_total 'role="client"' 1
     [ "$status" -eq 0 ] || { echo "client retransmits: ${output}, want at least 1" >&2; return 1; }
+}
+
+@test "a spoofed SYN flood wider than the edge table does not lock real edges out" {
+    wait_for_ebpf_program "tracepoint-tcp-health" 30 || { echo "the TCP health counter did not attach" >&2; return 1; }
+
+    local before
+    before="$(_sum ebpfsentinel_tcp_connections_total 'role="client".*outcome="opened"')"
+
+    # Every spoofed source draws a reset with no socket behind it, and each
+    # reset is an edge of its own: 9000 sources are more than the 8192 the
+    # table holds. The namespace must answer them whatever route they claim.
+    ip netns exec "$EBPF_TEST_NS" sysctl -qw net.ipv4.conf.all.rp_filter=0
+    ip netns exec "$EBPF_TEST_NS" sysctl -qw "net.ipv4.conf.${EBPF_VETH_NS}.rp_filter=0"
+    python3 - "$EBPF_NS_IP" 7115 <<'PY'
+import socket, struct, sys
+dst, port = socket.inet_aton(sys.argv[1]), int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+def checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    total = (total >> 16) + (total & 0xFFFF)
+    total += total >> 16
+    return ~total & 0xFFFF
+for n in range(9000):
+    src = socket.inet_aton("10.%d.%d.%d" % (100 + n // 62500, (n // 250) % 250, 1 + n % 250))
+    tcp = struct.pack("!HHIIBBHHH", 40000 + n % 20000, port, n, 0, 5 << 4, 0x02, 64240, 0, 0)
+    pseudo = src + dst + struct.pack("!BBH", 0, socket.IPPROTO_TCP, len(tcp))
+    tcp = tcp[:16] + struct.pack("!H", checksum(pseudo + tcp)) + tcp[18:]
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), n & 0xFFFF, 0, 64,
+                     socket.IPPROTO_TCP, 0, src, dst)
+    s.sendto(ip + tcp, (sys.argv[1], 0))
+PY
+
+    # A real connection after the flood still finds room for its edge.
+    _listen 7114
+    echo x | ncat -w 2 "${EBPF_NS_IP}" 7114 >/dev/null 2>&1 || true
+    run _wait_sum ebpfsentinel_tcp_connections_total 'role="client".*outcome="opened"' $((before + 1))
+    [ "$status" -eq 0 ] || { echo "client connections opened after the flood: ${output}, want at least $((before + 1))" >&2; return 1; }
 }
 
 @test "the hooks lost no event to a full table or an unwritten layout" {
