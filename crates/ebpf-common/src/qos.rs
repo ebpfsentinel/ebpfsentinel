@@ -202,9 +202,12 @@ pub struct QosQueueConfig {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct QosQueueState {
-    /// Current token count (bytes) of the queue's share.
+    /// Current token count (bytes) of the queue's share. Read as signed by
+    /// the shaper: a charge another CPU is giving back can hold it below
+    /// zero for the few instructions in between.
     pub tokens: u64,
-    /// Last token refill timestamp from `bpf_ktime_get_boot_ns()`.
+    /// Time the credit was refilled up to, from `bpf_ktime_get_boot_ns()`:
+    /// the refill time minus the fraction of a byte it did not pay for.
     pub last_refill_ns: u64,
 }
 
@@ -287,8 +290,9 @@ pub const fn qos_tos_with_dscp(tos: u8, dscp: u8) -> u8 {
 ///
 /// The bucket belongs to the pipe, not to the flow: a pipe declaring 100 Mbps
 /// caps the traffic reaching it at 100 Mbps in total, however many flows are
-/// classified into it. The entry is shared by every CPU, so concurrent
-/// accounting on a multi-queue NIC is approximate at the packet level.
+/// classified into it. The entry is shared by every CPU and charged through
+/// [`qos_charge_shared`], whose atomic adds and exchanges keep every byte
+/// accounted however many CPUs of a multi-queue NIC charge it at once.
 ///
 /// Size: 16 bytes (aligned to 8 bytes due to u64 fields).
 #[repr(C)]
@@ -301,7 +305,8 @@ pub struct QosPipeState {
     /// owes, at most one burst, and lends nothing until the debt is repaid,
     /// so the shares and the ceiling hold together.
     pub tokens: i64,
-    /// Last token refill timestamp from `bpf_ktime_get_boot_ns()`.
+    /// Time the credit was refilled up to, from `bpf_ktime_get_boot_ns()`:
+    /// the refill time minus the fraction of a byte it did not pay for.
     pub last_refill_ns: u64,
 }
 
@@ -569,14 +574,199 @@ pub enum QosCharge {
     Drop,
 }
 
-/// Refill a bucket by the time elapsed at `ns_per_byte`, capped at `burst`.
-#[inline(always)]
-fn qos_refill(elapsed_ns: u64, ns_per_byte: u64, burst: u64) -> u64 {
-    if ns_per_byte == 0 {
-        return burst;
+/// One 64-bit word of a bucket shared by every CPU, read and written only
+/// through two atomic instructions the BPF target runs on a map value
+/// without a lock: an exchange and an add. The bucket arithmetic below is
+/// built from these two alone, so no CPU ever writes back a value it read
+/// before another CPU changed it.
+pub trait QosWord {
+    /// Store `value` and answer the value it replaced.
+    fn exchange(&self, value: u64) -> u64;
+    /// Add `delta`, a negative one as its two's complement, and answer the
+    /// value before the add.
+    fn fetch_add(&self, delta: u64) -> u64;
+}
+
+/// The plain word a single caller owns: a trace's copy of the buckets, a
+/// test, a benchmark.
+impl QosWord for core::cell::Cell<u64> {
+    #[inline(always)]
+    fn exchange(&self, value: u64) -> u64 {
+        self.replace(value)
     }
-    let earned = elapsed_ns / ns_per_byte;
-    if earned > burst { burst } else { earned }
+
+    #[inline(always)]
+    fn fetch_add(&self, delta: u64) -> u64 {
+        let was = self.get();
+        self.set(was.wrapping_add(delta));
+        was
+    }
+}
+
+/// The two words of one token bucket: its credit and the time it was
+/// refilled up to. The credit is read as signed whatever the struct field
+/// says, because a CPU takes its charge before it knows the credit was
+/// there and gives it back after, so another CPU may see the word briefly
+/// below zero.
+pub struct QosBucketWords<'a, W: QosWord> {
+    /// [`QosPipeState::tokens`] or [`QosQueueState::tokens`].
+    pub tokens: &'a W,
+    /// The bucket's `last_refill_ns`.
+    pub stamp: &'a W,
+}
+
+/// What [`qos_charge_shared`] decided, and the credit left in the bucket
+/// the packet was paid from, as that CPU saw it right after its charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QosCharged {
+    /// The verdict.
+    pub verdict: QosCharge,
+    /// Credit left in the queue's share after a [`QosCharge::Share`], in
+    /// the pipe after a [`QosCharge::Borrow`], in the pipe as it stood for a
+    /// [`QosCharge::Drop`].
+    pub left: i64,
+}
+
+impl QosCharged {
+    /// Whether the credit the packet was paid from ran below a quarter of
+    /// its burst, the point the shaper marks ECN Congestion Experienced so
+    /// TCP slows before the bucket drops it. A packet within its share is
+    /// judged on its share: the pipe running dry because another queue
+    /// borrowed it says nothing about this queue's pace.
+    #[must_use]
+    pub const fn running_low(&self, pipe_cfg: &QosPipeConfig, queue_cfg: &QosQueueConfig) -> bool {
+        match self.verdict {
+            QosCharge::Share => self.left < as_credit(queue_cfg.burst_bytes / 4),
+            QosCharge::Borrow => self.left < as_credit(pipe_cfg.burst_bytes / 4),
+            QosCharge::Drop => false,
+        }
+    }
+}
+
+/// A byte count as signed credit, held to `i64::MAX`.
+#[inline(always)]
+const fn as_credit(bytes: u64) -> i64 {
+    if bytes > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        bytes as i64
+    }
+}
+
+/// Refill a bucket for the time since its stamp at `ns_per_byte`, capped at
+/// `burst`, safe against every other CPU refilling and charging it at once.
+///
+/// The stamp is moved to `now_ns` by an exchange, so the time between the
+/// old stamp and `now_ns` is claimed by exactly one CPU. What that time does
+/// not pay for in whole bytes is handed back to the stamp, so a refill every
+/// few nanoseconds still earns the rate instead of losing the fraction each
+/// time. A CPU whose clock read is older than the stamp it replaced puts the
+/// difference back, so time is never claimed twice. The credit is added,
+/// then whatever went past the burst is taken back, never more than this
+/// CPU added.
+#[inline(always)]
+fn qos_refill_shared<W: QosWord>(
+    bucket: &QosBucketWords<'_, W>,
+    now_ns: u64,
+    ns_per_byte: u64,
+    burst: u64,
+) {
+    let prev = bucket.stamp.exchange(now_ns);
+    if prev > now_ns {
+        bucket.stamp.fetch_add(prev - now_ns);
+        return;
+    }
+    let elapsed = now_ns - prev;
+    let earned = if ns_per_byte == 0 {
+        burst
+    } else {
+        let earned = elapsed / ns_per_byte;
+        if earned < burst {
+            let fraction = elapsed % ns_per_byte;
+            if fraction != 0 {
+                bucket.stamp.fetch_add(fraction.wrapping_neg());
+            }
+            earned
+        } else {
+            // A full bucket forfeits the time beyond it, fraction included.
+            burst
+        }
+    };
+    if earned == 0 {
+        return;
+    }
+    let earned = as_credit(earned);
+    let before = bucket.tokens.fetch_add(earned as u64) as i64;
+    let after = before.saturating_add(earned);
+    let burst = as_credit(burst);
+    if after > burst {
+        let excess = after - burst;
+        let back = if excess < earned { excess } else { earned };
+        bucket.tokens.fetch_add((back as u64).wrapping_neg());
+    }
+}
+
+/// Charge one packet of `len` bytes to its queue and its pipe at `now_ns`,
+/// on buckets every CPU charges at once.
+///
+/// The arithmetic is [`qos_charge`]'s, made of exchanges and adds so it
+/// holds without a lock: a charge is taken first and given back when the
+/// credit was not there, so two CPUs never both spend the same last bytes.
+/// A third CPU looking while a charge is on its way back may find less
+/// credit than there is and drop a packet it could have passed; it never
+/// passes one the bucket could not pay for.
+#[inline(always)]
+pub fn qos_charge_shared<W: QosWord>(
+    pipe: &QosBucketWords<'_, W>,
+    pipe_cfg: &QosPipeConfig,
+    queue: &QosBucketWords<'_, W>,
+    queue_cfg: &QosQueueConfig,
+    now_ns: u64,
+    len: u64,
+) -> QosCharged {
+    let pipe_burst = as_credit(pipe_cfg.burst_bytes);
+    qos_refill_shared(pipe, now_ns, pipe_cfg.ns_per_byte, pipe_cfg.burst_bytes);
+    let cost = as_credit(len);
+    let take = (cost as u64).wrapping_neg();
+
+    if queue_cfg.ns_per_byte != 0 {
+        qos_refill_shared(queue, now_ns, queue_cfg.ns_per_byte, queue_cfg.burst_bytes);
+        let had = queue.tokens.fetch_add(take) as i64;
+        if had >= cost {
+            // Within its share: the pipe is charged too and may owe, at
+            // most one burst. What would go past that is given back.
+            let pipe_had = pipe.tokens.fetch_add(take) as i64;
+            let owed = pipe_had.saturating_sub(cost);
+            let floor = -pipe_burst;
+            if owed < floor {
+                let over = floor.saturating_sub(owed);
+                let back = if over < cost { over } else { cost };
+                pipe.tokens.fetch_add(back as u64);
+            }
+            return QosCharged {
+                verdict: QosCharge::Share,
+                left: had - cost,
+            };
+        }
+        queue.tokens.fetch_add(cost as u64);
+    } else {
+        // No share of its own, so nothing to refill; the stamp still moves
+        // so a share given later starts from now.
+        queue.stamp.exchange(now_ns);
+    }
+
+    let pipe_had = pipe.tokens.fetch_add(take) as i64;
+    if pipe_had >= cost {
+        return QosCharged {
+            verdict: QosCharge::Borrow,
+            left: pipe_had - cost,
+        };
+    }
+    pipe.tokens.fetch_add(cost as u64);
+    QosCharged {
+        verdict: QosCharge::Drop,
+        left: pipe_had,
+    }
 }
 
 /// Charge one packet of `len` bytes to its queue and its pipe at `now_ns`.
@@ -592,8 +782,9 @@ fn qos_refill(elapsed_ns: u64, ns_per_byte: u64, burst: u64) -> u64 {
 ///
 /// A queue whose `ns_per_byte` is zero owns no share, so every packet of it
 /// borrows. Both states are refilled and stamped whatever the verdict, so a
-/// dropped packet leaves no credit behind. The caller writes the states back,
-/// or does not, for a trace.
+/// dropped packet leaves no credit behind. This is [`qos_charge_shared`] on
+/// states the caller owns alone, which it writes back, or does not, for a
+/// trace.
 #[inline(always)]
 pub fn qos_charge(
     pipe: &mut QosPipeState,
@@ -602,69 +793,32 @@ pub fn qos_charge(
     queue_cfg: &QosQueueConfig,
     now_ns: u64,
     len: u64,
-) -> QosCharge {
-    let pipe_burst = if pipe_cfg.burst_bytes > i64::MAX as u64 {
-        i64::MAX
-    } else {
-        pipe_cfg.burst_bytes as i64
-    };
-    let earned = qos_refill(
-        now_ns.saturating_sub(pipe.last_refill_ns),
-        pipe_cfg.ns_per_byte,
-        pipe_cfg.burst_bytes,
+) -> QosCharged {
+    use core::cell::Cell;
+
+    let pipe_tokens = Cell::new(pipe.tokens as u64);
+    let pipe_stamp = Cell::new(pipe.last_refill_ns);
+    let queue_tokens = Cell::new(queue.tokens);
+    let queue_stamp = Cell::new(queue.last_refill_ns);
+    let charged = qos_charge_shared(
+        &QosBucketWords {
+            tokens: &pipe_tokens,
+            stamp: &pipe_stamp,
+        },
+        pipe_cfg,
+        &QosBucketWords {
+            tokens: &queue_tokens,
+            stamp: &queue_stamp,
+        },
+        queue_cfg,
+        now_ns,
+        len,
     );
-    let earned = if earned > i64::MAX as u64 {
-        i64::MAX
-    } else {
-        earned as i64
-    };
-    let pipe_tokens = pipe.tokens.saturating_add(earned);
-    let pipe_tokens = if pipe_tokens > pipe_burst {
-        pipe_burst
-    } else {
-        pipe_tokens
-    };
-    pipe.last_refill_ns = now_ns;
-
-    let queue_tokens = if queue_cfg.ns_per_byte == 0 {
-        0
-    } else {
-        let earned = qos_refill(
-            now_ns.saturating_sub(queue.last_refill_ns),
-            queue_cfg.ns_per_byte,
-            queue_cfg.burst_bytes,
-        );
-        let tokens = queue.tokens.saturating_add(earned);
-        if tokens > queue_cfg.burst_bytes {
-            queue_cfg.burst_bytes
-        } else {
-            tokens
-        }
-    };
-    queue.last_refill_ns = now_ns;
-
-    let cost = if len > i64::MAX as u64 {
-        i64::MAX
-    } else {
-        len as i64
-    };
-    if queue_cfg.ns_per_byte != 0 && queue_tokens >= len {
-        queue.tokens = queue_tokens - len;
-        let owed = pipe_tokens.saturating_sub(cost);
-        pipe.tokens = if owed < -pipe_burst {
-            -pipe_burst
-        } else {
-            owed
-        };
-        return QosCharge::Share;
-    }
-    queue.tokens = queue_tokens;
-    if pipe_tokens >= cost {
-        pipe.tokens = pipe_tokens - cost;
-        return QosCharge::Borrow;
-    }
-    pipe.tokens = pipe_tokens;
-    QosCharge::Drop
+    pipe.tokens = pipe_tokens.get() as i64;
+    pipe.last_refill_ns = pipe_stamp.get();
+    queue.tokens = queue_tokens.get();
+    queue.last_refill_ns = queue_stamp.get();
+    charged
 }
 
 // SAFETY: both are #[repr(C)], Copy, 'static and made of u64 fields only, so
@@ -799,7 +953,8 @@ mod tests {
                 &queues[q],
                 next[q],
                 PACKET,
-            );
+            )
+            .verdict;
             if verdict != QosCharge::Drop {
                 passed[q] += PACKET;
             }
@@ -859,7 +1014,7 @@ mod tests {
             tokens: BURST,
             last_refill_ns: 1_000,
         };
-        let verdict = qos_charge(&mut pipe, &pipe_cfg, &mut state, &queue, 1_000, PACKET);
+        let verdict = qos_charge(&mut pipe, &pipe_cfg, &mut state, &queue, 1_000, PACKET).verdict;
         assert_eq!(verdict, QosCharge::Share);
         assert_eq!(pipe.tokens, -(BURST as i64));
         let verdict = qos_charge(
@@ -869,7 +1024,8 @@ mod tests {
             &queue,
             1_000,
             PACKET,
-        );
+        )
+        .verdict;
         assert_eq!(verdict, QosCharge::Drop, "a pipe in debt lends nothing");
     }
 
@@ -877,6 +1033,195 @@ mod tests {
         QosQueueState {
             tokens,
             last_refill_ns: 1_000,
+        }
+    }
+
+    /// A queue that owns no share, so a charge of it reads the pipe alone.
+    fn no_share() -> QosQueueConfig {
+        QosQueueConfig {
+            ns_per_byte: 0,
+            burst_bytes: 0,
+            weight: 1,
+            pipe_id: 0,
+            enabled: 1,
+            ps_per_byte: 0,
+        }
+    }
+
+    #[test]
+    fn a_refill_keeps_the_fraction_of_a_byte_it_did_not_pay_for() {
+        // 800 ns a byte, refilled every 1200 ns: each refill pays one byte
+        // and leaves 400 ns, which the next one must still count.
+        let pipe_cfg = pipe_cfg();
+        let mut pipe = QosPipeState {
+            tokens: 0,
+            last_refill_ns: 1_000,
+        };
+        let mut queue = queue_state(0);
+        for k in 1..=100u64 {
+            let charged = qos_charge(
+                &mut pipe,
+                &pipe_cfg,
+                &mut queue,
+                &no_share(),
+                1_000 + 1_200 * k,
+                0,
+            );
+            assert_eq!(charged.verdict, QosCharge::Borrow);
+        }
+        assert_eq!(pipe.tokens, 150, "120 us at 800 ns a byte");
+        assert_eq!(pipe.last_refill_ns, 1_000 + 120_000);
+    }
+
+    #[test]
+    fn a_full_bucket_forfeits_the_time_beyond_it() {
+        let pipe_cfg = pipe_cfg();
+        let mut pipe = QosPipeState {
+            tokens: BURST as i64 - 1,
+            last_refill_ns: 1_000,
+        };
+        let mut queue = queue_state(0);
+        qos_charge(
+            &mut pipe,
+            &pipe_cfg,
+            &mut queue,
+            &no_share(),
+            1_000_000_000,
+            0,
+        );
+        assert_eq!(pipe.tokens, BURST as i64);
+        assert_eq!(pipe.last_refill_ns, 1_000_000_000);
+    }
+
+    #[test]
+    fn a_clock_read_older_than_the_stamp_claims_no_time() {
+        let pipe_cfg = pipe_cfg();
+        let mut pipe = QosPipeState {
+            tokens: 0,
+            last_refill_ns: 2_000,
+        };
+        let mut queue = queue_state(0);
+        qos_charge(&mut pipe, &pipe_cfg, &mut queue, &no_share(), 1_000, 0);
+        assert_eq!(pipe.tokens, 0);
+        assert_eq!(pipe.last_refill_ns, 2_000, "the later stamp stands");
+        qos_charge(&mut pipe, &pipe_cfg, &mut queue, &no_share(), 2_800, 0);
+        assert_eq!(pipe.tokens, 1, "800 ns after the later stamp, one byte");
+    }
+
+    #[test]
+    fn a_dropped_packet_leaves_both_balances_as_they_were() {
+        let pipe_cfg = pipe_cfg();
+        let queue_cfg = queue_cfg(1, 4);
+        let mut pipe = QosPipeState {
+            tokens: 100,
+            last_refill_ns: 1_000,
+        };
+        let mut queue = queue_state(50);
+        let charged = qos_charge(&mut pipe, &pipe_cfg, &mut queue, &queue_cfg, 1_000, PACKET);
+        assert_eq!(charged.verdict, QosCharge::Drop);
+        assert_eq!(pipe.tokens, 100);
+        assert_eq!(queue.tokens, 50);
+    }
+
+    #[test]
+    fn the_credit_left_is_the_bucket_the_packet_was_paid_from() {
+        let pipe_cfg = pipe_cfg();
+        let queue_cfg = queue_cfg(1, 4);
+        let mut pipe = QosPipeState {
+            tokens: 10_000,
+            last_refill_ns: 1_000,
+        };
+        let mut queue = queue_state(2_000);
+        let charged = qos_charge(&mut pipe, &pipe_cfg, &mut queue, &queue_cfg, 1_000, PACKET);
+        assert_eq!(charged.verdict, QosCharge::Share);
+        assert_eq!(charged.left, 500);
+        assert!(
+            charged.running_low(&pipe_cfg, &queue_cfg),
+            "500 is under a quarter of the share's burst"
+        );
+        let charged = qos_charge(&mut pipe, &pipe_cfg, &mut queue, &queue_cfg, 1_000, PACKET);
+        assert_eq!(charged.verdict, QosCharge::Borrow);
+        assert_eq!(charged.left, 10_000 - 2 * PACKET as i64);
+        assert!(
+            charged.running_low(&pipe_cfg, &queue_cfg),
+            "7000 is under a quarter of 64000"
+        );
+    }
+
+    /// The word every CPU charges, as the kernel's atomic instructions do.
+    impl QosWord for std::sync::atomic::AtomicU64 {
+        fn exchange(&self, value: u64) -> u64 {
+            self.swap(value, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fetch_add(&self, delta: u64) -> u64 {
+            std::sync::atomic::AtomicU64::fetch_add(
+                self,
+                delta,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+        }
+    }
+
+    /// Rounds of each race: one under Miri, which runs threads slowly.
+    const RACE_ROUNDS: usize = if cfg!(miri) { 1 } else { 20 };
+
+    /// Eight threads charge one bucket at once at a frozen clock, so no
+    /// refill comes in: answer how many packets passed, and the two
+    /// balances left.
+    fn race(pipe_tokens: i64, queue_tokens: u64, queue_cfg: QosQueueConfig) -> (u64, i64, i64) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let pipe_cfg = pipe_cfg();
+        let pipe_words = [AtomicU64::new(pipe_tokens as u64), AtomicU64::new(1_000)];
+        let queue_words = [AtomicU64::new(queue_tokens), AtomicU64::new(1_000)];
+        let passed = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let pipe = QosBucketWords {
+                        tokens: &pipe_words[0],
+                        stamp: &pipe_words[1],
+                    };
+                    let queue = QosBucketWords {
+                        tokens: &queue_words[0],
+                        stamp: &queue_words[1],
+                    };
+                    for _ in 0..50 {
+                        let charged =
+                            qos_charge_shared(&pipe, &pipe_cfg, &queue, &queue_cfg, 1_000, PACKET);
+                        if charged.verdict != QosCharge::Drop {
+                            passed.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        (
+            passed.load(Ordering::SeqCst),
+            pipe_words[0].load(Ordering::SeqCst) as i64,
+            queue_words[0].load(Ordering::SeqCst) as i64,
+        )
+    }
+
+    #[test]
+    fn cpus_borrowing_at_once_pass_exactly_the_credit_the_pipe_holds() {
+        for _ in 0..RACE_ROUNDS {
+            let (passed, pipe, _) = race(10 * PACKET as i64, 0, no_share());
+            assert_eq!(passed, 10);
+            assert_eq!(pipe, 0);
+        }
+    }
+
+    #[test]
+    fn cpus_spending_one_share_at_once_pass_exactly_that_share() {
+        // The pipe holds nothing to lend, so only the share passes, and the
+        // pipe owes exactly what the share sent.
+        for _ in 0..RACE_ROUNDS {
+            let (passed, pipe, queue) = race(0, 5 * PACKET, queue_cfg(1, 4));
+            assert_eq!(passed, 5);
+            assert_eq!(queue, 0);
+            assert_eq!(pipe, -5 * PACKET as i64);
         }
     }
 

@@ -28,10 +28,11 @@ use ebpf_common::{
         QOS_MODE_SHAPE, QOS_SCOPE_MASK, QOS_SCOPE_SHAPES_EMPTY, QOS_SCOPE_STRIDE,
         QOS_SHAPE_CATCHALL, QOS_SHAPE_DPORT, QOS_SHAPE_DSCP, QOS_SHAPE_FULL, QOS_SHAPE_HOSTS,
         QOS_SHAPE_HOSTS_DPORT, QOS_SHAPE_NO_DSCP, QOS_SHAPE_PORTS, QOS_SHAPE_PROTO,
-        QOS_SHAPE_SPORT, QosCgroupCounters, QosCgroupShape, QosCharge, QosClassifierKey,
-        QosClassifierValue, QosFlowState, QosPace, QosPipeConfig, QosPipeState, QosQueueConfig,
-        QosQueueState, VLAN_ANY, qos_charge, qos_direction_matches, qos_dscp_to_set, qos_pace,
-        qos_pipe_horizon_ns, qos_spacing_ns, qos_tos_with_dscp,
+        QOS_SHAPE_SPORT, QosBucketWords, QosCgroupCounters, QosCgroupShape, QosCharge,
+        QosClassifierKey, QosClassifierValue, QosFlowState, QosPace, QosPipeConfig, QosPipeState,
+        QosQueueConfig, QosQueueState, QosWord, VLAN_ANY, qos_charge, qos_charge_shared,
+        qos_direction_matches, qos_dscp_to_set, qos_pace, qos_pipe_horizon_ns, qos_spacing_ns,
+        qos_tos_with_dscp,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -123,7 +124,7 @@ fn shape_empty(scope: u32, shape: u32) -> bool {
 /// Shared across CPUs on purpose: a pipe's rate is a cap on everything
 /// classified into it, so the credit has to be drawn from one place. A
 /// per-CPU bucket would hand each core the full rate and multiply the cap by
-/// the core count.
+/// the core count. Its words move only through [`MapWord`].
 #[btf_map]
 static QOS_PIPE_STATE: Array<QosPipeState, 64> = Array::new();
 
@@ -131,6 +132,26 @@ static QOS_PIPE_STATE: Array<QosPipeState, 64> = Array::new();
 /// queue_id (0-255). Shared across CPUs for the same reason as the pipe's.
 #[btf_map]
 static QOS_QUEUE_STATE: Array<QosQueueState, 256> = Array::new();
+
+/// One word of a bucket in `QOS_PIPE_STATE` or `QOS_QUEUE_STATE`, moved only
+/// by the BPF atomic instructions, so the shaper's arithmetic holds while
+/// every CPU charges the same bucket.
+struct MapWord(*mut u64);
+
+impl QosWord for MapWord {
+    #[inline(always)]
+    fn exchange(&self, value: u64) -> u64 {
+        // SAFETY: a MapWord is only built on a field of a value an array
+        // map lookup returned, which stays live for the program's run.
+        unsafe { ebpf_helpers::atomic::exchange(self.0, value) }
+    }
+
+    #[inline(always)]
+    fn fetch_add(&self, delta: u64) -> u64 {
+        // SAFETY: as for exchange.
+        unsafe { ebpf_helpers::atomic::fetch_add(self.0, delta) }
+    }
+}
 
 /// Next free departure slot of each queue of a shaped pipe, on the
 /// monotonic clock. Index = queue_id (0-255). Shared across CPUs for the same
@@ -1136,36 +1157,61 @@ fn apply_qos(
             QOS_QUEUE_STATE.get_ptr_mut(queue_id),
         ) {
             (Some(pipe_ptr), Some(queue_ptr)) => {
-                let pipe_state = unsafe { &mut *pipe_ptr };
-                let queue_state = unsafe { &mut *queue_ptr };
-                let mut pipe_now = *pipe_state;
-                let mut queue_now = *queue_state;
-                let verdict = qos_charge(
-                    &mut pipe_now,
-                    pipe_cfg,
-                    &mut queue_now,
-                    queue_cfg,
-                    now_ns,
-                    pkt_len,
-                );
-                if !traced {
-                    *pipe_state = pipe_now;
-                    *queue_state = queue_now;
-                }
-                // ECN Congestion Experienced when the credit the packet was
-                // paid from runs below a quarter of its burst, so TCP slows
-                // before the bucket drops it. A packet within its share is
-                // judged on its share: the pipe running dry because another
-                // queue borrowed it says nothing about this queue's pace.
-                let low = match verdict {
-                    QosCharge::Share => queue_now.tokens < queue_cfg.burst_bytes / 4,
-                    QosCharge::Borrow => pipe_now.tokens < (pipe_cfg.burst_bytes / 4) as i64,
-                    QosCharge::Drop => false,
+                let charged = if traced {
+                    // A trace charges a copy, so it reads both buckets as
+                    // they stand and leaves them so.
+                    // SAFETY: both pointers come from a successful lookup
+                    // in an array map, so they point at live values.
+                    let mut pipe_now = unsafe { *pipe_ptr };
+                    // SAFETY: as above.
+                    let mut queue_now = unsafe { *queue_ptr };
+                    qos_charge(
+                        &mut pipe_now,
+                        pipe_cfg,
+                        &mut queue_now,
+                        queue_cfg,
+                        now_ns,
+                        pkt_len,
+                    )
+                } else {
+                    // Every CPU the NIC spreads the pipe's flows over charges
+                    // these two buckets at once, so each word moves only by
+                    // an atomic add or exchange: a load and a store from two
+                    // CPUs would lose one charge, and the pipe would pass
+                    // more than its rate.
+                    // SAFETY: both pointers come from a successful lookup in
+                    // an array map, so each names a live value whose four
+                    // u64 and i64 fields are 8-byte aligned words of it. The
+                    // i64 credit is read as its two's complement u64.
+                    let (pipe_tokens, pipe_stamp, queue_tokens, queue_stamp) = unsafe {
+                        (
+                            MapWord((&raw mut (*pipe_ptr).tokens).cast::<u64>()),
+                            MapWord(&raw mut (*pipe_ptr).last_refill_ns),
+                            MapWord(&raw mut (*queue_ptr).tokens),
+                            MapWord(&raw mut (*queue_ptr).last_refill_ns),
+                        )
+                    };
+                    qos_charge_shared(
+                        &QosBucketWords {
+                            tokens: &pipe_tokens,
+                            stamp: &pipe_stamp,
+                        },
+                        pipe_cfg,
+                        &QosBucketWords {
+                            tokens: &queue_tokens,
+                            stamp: &queue_stamp,
+                        },
+                        queue_cfg,
+                        now_ns,
+                        pkt_len,
+                    )
                 };
-                if low && !traced {
+                if charged.running_low(pipe_cfg, queue_cfg) && !traced {
+                    // SAFETY: the context of a TC classifier is a live
+                    // __sk_buff.
                     unsafe { bpf_skb_ecn_set_ce(raw_skb(ctx)) };
                 }
-                verdict == QosCharge::Drop
+                charged.verdict == QosCharge::Drop
             }
             // Both arrays are sized for every id a config can hold, so this
             // is unreachable; passing is the safe reading of "no bucket".

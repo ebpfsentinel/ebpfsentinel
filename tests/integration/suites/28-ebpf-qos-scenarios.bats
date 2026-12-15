@@ -428,6 +428,57 @@ teardown_file() {
     }
 }
 
+# One pipe's credit is drawn by every CPU that carries one of its flows. Eight
+# parallel streams, each sent by its own iperf3 thread, reach the ingress hook
+# from as many CPUs at once; a bucket updated by a plain load and store would
+# lose charges between them and let the sum run past the rate.
+@test "QoS pipe holds its rate when parallel streams charge it from several CPUs" {
+    require_root
+    require_tool iperf3
+
+    if [ "$(nproc)" -lt 2 ]; then
+        echo "this host has one CPU, the parallel charge cannot be exercised" >&2
+        return 1
+    fi
+
+    api_post /api/v1/qos/classifiers \
+        '{"id":"cls-parallel-5204","queue_id":"queue-test-1","priority":10,"match_rule":{"dst_port":5204,"protocol":6}}' >/dev/null 2>&1 || true
+    sleep 1
+
+    iperf3 -s -p 5204 -D --logfile /tmp/iperf3-qos-parallel-$$.log 2>/dev/null || true
+    sleep 1
+
+    local result
+    result="$(iperf3_from_ns "$EBPF_HOST_IP" 5 "" -p 5204 -P 8 -b 50M 2>/dev/null)" || true
+
+    pkill -f "iperf3 -s -p 5204" 2>/dev/null || true
+    rm -f /tmp/iperf3-qos-parallel-$$.log
+    api_delete /api/v1/qos/classifiers/cls-parallel-5204 >/dev/null 2>&1 || true
+
+    if [ -z "$result" ]; then
+        soft_skip "iperf3 did not produce output"
+    fi
+
+    local bps
+    bps="$(echo "$result" | jq -r \
+        '.end.sum_received.bits_per_second // .end.sum.bits_per_second' 2>/dev/null)" || true
+    if [ -z "$bps" ] || [ "$bps" = "null" ]; then
+        soft_skip "iperf3 JSON output not parseable"
+    fi
+
+    # 400 Mbps offered into a 10 Mbps pipe: the sum of the eight streams is
+    # held to the cap plus the burst, whichever CPUs charged it.
+    local max_bps=15728640   # 15 * 1024 * 1024
+    local bps_int
+    bps_int="$(echo "$bps" | cut -d. -f1)"
+    [ "$bps_int" -le "$max_bps" ] || {
+        echo "eight parallel streams above the pipe cap: ${bps_int} bps (ceiling ${max_bps})" >&2
+        echo "qos counters:" >&2
+        dump_ebpf_counters QOS_METRICS >&2
+        return 1
+    }
+}
+
 # ── Classifier priority ordering ────────────────────────────────
 
 @test "QoS classifier priority ordering" {
