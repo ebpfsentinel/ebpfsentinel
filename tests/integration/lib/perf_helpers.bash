@@ -385,3 +385,174 @@ calc_latency_increase_us() {
 
     echo "$((with_agent - baseline))"
 }
+
+# ── Against what buyers already run ────────────────────────────────
+#
+# A comparison reads one metric on both sides, outside the thing measured:
+# XDP and netfilter both run in softirq, which no process's utime or stime
+# sees, so CPU is the node's own, from /proc/stat. In two-machine mode the
+# node measured is the agent VM, read over ssh; on one machine it is this one.
+
+# _node_exec <command>
+# Run a shell command on the measured node.
+_node_exec() {
+    if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
+        _agent_ssh_sudo "$1"
+    else
+        sudo sh -c "$1"
+    fi
+}
+
+# _node_cpu_ticks
+# Echo "user nice system idle iowait irq softirq steal" summed over every CPU.
+_node_cpu_ticks() {
+    _node_exec "awk '\$1 == \"cpu\" {print \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9; exit}' /proc/stat"
+}
+
+# node_cpu_begin
+# Start a CPU window on the measured node; node_cpu_end closes it.
+node_cpu_begin() {
+    NODE_CPU_T0="$(_node_cpu_ticks)"
+    NODE_CPU_W0="$(date +%s.%N)"
+}
+
+# node_cpu_end
+# Close the window node_cpu_begin opened and echo JSON: the cores kept busy
+# over it in total, user, system and softirq (one core fully busy = 1.0).
+node_cpu_end() {
+    local t1 w1 hz ncpu
+    t1="$(_node_cpu_ticks)"
+    w1="$(date +%s.%N)"
+    hz="$(_node_exec 'getconf CLK_TCK')"
+    ncpu="$(_node_exec 'nproc')"
+    awk -v a="$NODE_CPU_T0" -v b="$t1" -v w0="$NODE_CPU_W0" -v w1="$w1" -v hz="$hz" -v n="$ncpu" 'BEGIN {
+        split(a, x, " "); split(b, y, " ")
+        for (i = 1; i <= 8; i++) d[i] = y[i] - x[i]
+        wall = (w1 - w0) * hz
+        if (wall <= 0) wall = 1
+        user = (d[1] + d[2]) / wall; sys = d[3] / wall; soft = d[7] / wall; irq = d[6] / wall
+        printf "{\"cores_busy\": %.4f, \"user\": %.4f, \"system\": %.4f, \"softirq\": %.4f, \"irq\": %.4f, \"cpus\": %d, \"window_s\": %.2f}\n",
+            user + sys + soft + irq, user, sys, soft, irq, n, w1 - w0
+    }'
+}
+
+# measure_node_cpu <window_s>
+# The node's CPU over a window of <window_s> seconds, as node_cpu_end prints it.
+measure_node_cpu() {
+    local window="${1:?usage: measure_node_cpu <window_s>}"
+    node_cpu_begin
+    sleep "$window"
+    node_cpu_end
+}
+
+# node_cpu_minus <loaded_json> <idle_json>
+# The cores a load kept busy above the same window with nothing loaded.
+node_cpu_minus() {
+    jq -cn --argjson l "$1" --argjson i "$2" '{
+        cores_busy: (($l.cores_busy - $i.cores_busy) * 10000 | round / 10000),
+        softirq: (($l.softirq - $i.softirq) * 10000 | round / 10000),
+        system: (($l.system - $i.system) * 10000 | round / 10000),
+        user: (($l.user - $i.user) * 10000 | round / 10000)
+    }'
+}
+
+# measure_node_memory [cgroup]
+# Echo JSON with what one side holds on the measured node: the daemon's cgroup
+# memory.current when <cgroup> names one (a path under /sys/fs/cgroup, or a
+# systemd unit name), the slab of nf_conntrack, nf_tables and ip_vs_conn, and
+# the bytes_memlock of every BPF map loaded. Read before and after a side is
+# loaded; the difference is what that side costs.
+measure_node_memory() {
+    local cgroup="${1:-}"
+    local cg_bytes=0 path
+    if [ -n "$cgroup" ]; then
+        case "$cgroup" in
+            /*) path="$cgroup" ;;
+            *) path="$(_node_exec "systemctl show -p ControlGroup --value '${cgroup}' 2>/dev/null")"
+               [ -n "$path" ] && path="/sys/fs/cgroup${path}" ;;
+        esac
+        [ -n "${path:-}" ] && cg_bytes="$(_node_exec "cat '${path}/memory.current' 2>/dev/null || echo 0")"
+    fi
+    local slab
+    slab="$(_node_exec "awk '\$1 ~ /^(nf_conntrack|nf_tables|nft_|ip_vs_conn)/ {b += \$3 * \$4} END {print b + 0}' /proc/slabinfo 2>/dev/null || echo 0")"
+    local maps
+    maps="$(_node_exec "bpftool map list -j 2>/dev/null" | jq '[.[] | .bytes_memlock // 0] | add // 0' 2>/dev/null)"
+    jq -cn --argjson cg "${cg_bytes:-0}" --argjson slab "${slab:-0}" --argjson maps "${maps:-0}" \
+        '{cgroup_bytes: $cg, netfilter_slab_bytes: $slab, bpf_map_bytes: $maps, total_bytes: ($cg + $slab + $maps)}'
+}
+
+# probe_verdicts <dst_ip> <port>...
+# From the sending side, ask each TCP port once and echo one "<port>:pass" or
+# "<port>:drop" per line: an answer (SYN-ACK or RST) is a pass, silence for a
+# second is a drop. The node answers a closed port with a reset, so a probe
+# needs nothing listening.
+probe_verdicts() {
+    local dst="${1:?usage: probe_verdicts <dst_ip> <port>...}"
+    shift
+    local port rc
+    for port in "$@"; do
+        timeout 1 bash -c "exec 3<>/dev/tcp/${dst}/${port}" 2>/dev/null
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+            echo "${port}:drop"
+        else
+            echo "${port}:pass"
+        fi
+    done
+}
+
+# assert_same_verdicts <label> <agent_verdicts> <baseline_verdicts>
+# Fail unless both sides decided every probe the same, the proof a timing
+# needs before it means anything. The verdicts are probe_verdicts's output.
+assert_same_verdicts() {
+    local label="${1:?usage: assert_same_verdicts <label> <agent> <baseline>}"
+    local agent="$2" baseline="$3"
+    if [ -z "$agent" ] || [ -z "$baseline" ]; then
+        echo "${label}: no verdicts to compare" >&2
+        return 1
+    fi
+    if [ "$(printf '%s\n' "$agent" | sort)" != "$(printf '%s\n' "$baseline" | sort)" ]; then
+        echo "${label}: the agent and the baseline decided differently" >&2
+        diff <(printf '%s\n' "$agent" | sort) <(printf '%s\n' "$baseline" | sort) >&2 || true
+        return 1
+    fi
+}
+
+# node_rx_packets [iface]
+# Packets the measured node's interface has received (default eth1).
+node_rx_packets() {
+    local iface="${1:-eth1}"
+    _node_exec "cat /sys/class/net/${iface}/statistics/rx_packets"
+}
+
+# measure_lane_ceiling <pkt_size> <duration_s> [threads]
+# With nothing loaded on the node, send flat out and echo JSON: the packets
+# per second pktgen sent and the node's interface received. Every grid cell
+# above it is driven to the most the machine sends and recorded beside it.
+measure_lane_ceiling() {
+    local size="${1:?usage: measure_lane_ceiling <pkt_size> <duration_s> [threads]}"
+    local duration="${2:?duration required}"
+    local threads="${3:-}"
+    local rx0 rx1 sent
+    rx0="$(node_rx_packets)"
+    sent="$(pktgen_run_paced "$duration" "$size" "${PKTGEN_DPORT_DEFAULT}" 0 "$threads")"
+    rx1="$(node_rx_packets)"
+    jq -cn --argjson size "$size" --argjson sent "${sent:-0}" \
+        --argjson rx "$(( (rx1 - rx0) / duration ))" \
+        '{pkt_size: $size, sent_pps: $sent, received_pps: $rx}'
+}
+
+# grid_pps <share_pct> <frame_bytes>
+# The packets per second <share_pct> percent of 1 Gbps carries in frames of
+# <frame_bytes> (1518 or 64), counting the 20 bytes of preamble and gap.
+grid_pps() {
+    local share="${1:?usage: grid_pps <share_pct> <frame_bytes>}"
+    local frame="${2:?frame bytes required}"
+    echo $(( 1000000000 * share / 100 / ((frame + 20) * 8) ))
+}
+
+# median3 <a> <b> <c>
+# The median of three numbers.
+median3() {
+    printf '%s\n' "$@" | sort -g | sed -n 2p
+}

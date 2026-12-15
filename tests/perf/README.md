@@ -387,6 +387,28 @@ attacker VM (192.168.56.0/24), balancer on the agent VM, backends on the
 192.168.57.0/24 segment. That lane has one backend VM, so the two backends are
 two addresses on it.
 
+### The helpers the comparison suites share
+
+In `../integration/lib/`:
+
+- `pktgen_run_paced <duration> <size> <dport> <pps> [threads]` (pktgen
+  helpers) offers a cell's rate from several pktgen threads, one transmit
+  queue each, paced by pktgen's own `ratep`, and echoes the rate sent; `0`
+  sends flat out.
+- `measure_lane_ceiling <size> <duration>` sends flat out with nothing loaded
+  and records what pktgen sent and what the node's `eth1` received.
+- `node_cpu_begin` / `node_cpu_end` and `measure_node_cpu <window>` read the
+  node's `/proc/stat` (the agent VM over ssh in two-machine mode) and print
+  the cores kept busy in total, user, system and softirq; `node_cpu_minus`
+  subtracts the idle window.
+- `measure_node_memory [cgroup]` prints a daemon's `memory.current`, the
+  netfilter and IPVS slab and the BPF maps' `bytes_memlock`, read before and
+  after a side is loaded.
+- `probe_verdicts <dst> <port>...` and `assert_same_verdicts` prove both
+  sides decided every probe alike before any timing counts.
+- `grid_pps <share> <frame>` and `median3` give a cell's rate and the median
+  of its three windows.
+
 ### What we expect, written before measuring
 
 Written on 2026-12-09, so the result cannot be read as chosen after the fact:

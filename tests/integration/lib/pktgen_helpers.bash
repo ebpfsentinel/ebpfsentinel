@@ -220,3 +220,117 @@ pktgen_realised_pps() {
     pps="${pps//pps/}"
     echo "${pps:-0}"
 }
+
+# ── Paced, several threads ────────────────────────────────────────────
+#
+# One pktgen thread on vmxnet3 tops out near 84 kpps of 64-byte frames, so a
+# grid cell above that needs several. Each thread drives its own transmit
+# queue (`<iface>@<n>` is pktgen's name for a second device on the same
+# interface) and is paced with `ratep`, the rate in packets per second pktgen
+# holds itself, so the offered load is the cell's and not the most the sender
+# manages.
+
+# pktgen_threads_available
+# Echo how many pktgen threads this host offers (one per CPU).
+pktgen_threads_available() {
+    sudo sh -c "ls -d ${PKTGEN_PROCROOT}/kpktgend_* 2>/dev/null" | wc -l
+}
+
+# pktgen_configure_paced <iface> <dst_ip> <dst_mac> <pkt_size> <dport> <total_pps> <threads>
+# Wire <threads> pktgen threads onto <iface>, each sending <total_pps>/<threads>
+# packets per second (0 = as fast as it can) to <dst_ip>:<dport>.
+pktgen_configure_paced() {
+    local iface="${1:?usage: pktgen_configure_paced <iface> <dst_ip> <dst_mac> <pkt_size> <dport> <total_pps> <threads>}"
+    local dst_ip="${2:?dst_ip required}"
+    local dst_mac="${3:?dst_mac required}"
+    local pkt_size="${4:-$PKTGEN_PKT_SIZE_DEFAULT}"
+    local dport="${5:-$PKTGEN_DPORT_DEFAULT}"
+    local total_pps="${6:-0}"
+    local threads="${7:-1}"
+    local per_thread=0 t dev
+    if [ "$total_pps" -gt 0 ]; then
+        per_thread=$(( (total_pps + threads - 1) / threads ))
+    fi
+
+    pktgen_stop_all
+    PKTGEN_PACED_DEVICES=()
+    for ((t = 0; t < threads; t++)); do
+        dev="${iface}@${t}"
+        [ "$t" -eq 0 ] && dev="$iface"
+        _pg "kpktgend_${t}" "rem_device_all"
+        _pg "kpktgend_${t}" "add_device ${dev}"
+        _pg "${dev}" "count 0"
+        _pg "${dev}" "clone_skb 1000"
+        _pg "${dev}" "pkt_size ${pkt_size}"
+        _pg "${dev}" "queue_map_min ${t}"
+        _pg "${dev}" "queue_map_max ${t}"
+        if [ "$per_thread" -gt 0 ]; then
+            _pg "${dev}" "ratep ${per_thread}"
+        else
+            _pg "${dev}" "delay 0"
+        fi
+        _pg "${dev}" "dst ${dst_ip}"
+        _pg "${dev}" "dst_mac ${dst_mac}"
+        _pg "${dev}" "udp_src_min 1024"
+        _pg "${dev}" "udp_src_max 65535"
+        _pg "${dev}" "udp_dst_min ${dport}"
+        _pg "${dev}" "udp_dst_max ${dport}"
+        _pg "${dev}" "flag IPSRC_RND"
+        PKTGEN_PACED_DEVICES+=("$dev")
+    done
+}
+
+# pktgen_stop_all
+# Stop pktgen and empty every thread, whatever an earlier run left behind.
+pktgen_stop_all() {
+    [ -e "${PKTGEN_PROCROOT}/pgctrl" ] || return 0
+    _pg pgctrl "stop" 2>/dev/null || true
+    local kt
+    for kt in $(sudo sh -c "ls ${PKTGEN_PROCROOT} 2>/dev/null" | grep '^kpktgend_'); do
+        _pg "$kt" "rem_device_all" 2>/dev/null || true
+    done
+}
+
+# pktgen_run_paced <duration_s> <pkt_size> <dport> <total_pps> [threads]
+# Offer <total_pps> (0 = flat out) for <duration_s> from <threads> threads
+# (default: every thread the host has, at most 4) and echo the packets per
+# second actually sent, summed over the threads. The destination is
+# AGENT_VM_IP, or PKTGEN_DST_IP when a suite targets another address.
+pktgen_run_paced() {
+    local duration="${1:?usage: pktgen_run_paced <duration_s> <pkt_size> <dport> <total_pps> [threads]}"
+    local pkt_size="${2:-$PKTGEN_PKT_SIZE_DEFAULT}"
+    local dport="${3:-$PKTGEN_DPORT_DEFAULT}"
+    local total_pps="${4:-0}"
+    local threads="${5:-}"
+
+    require_pktgen
+    if [ -z "$threads" ]; then
+        threads="$(pktgen_threads_available)"
+        [ "$threads" -gt 4 ] && threads=4
+        [ "$threads" -ge 1 ] || threads=1
+    fi
+
+    local iface="$PKTGEN_IFACE"
+    local dst_ip="${PKTGEN_DST_IP:-${AGENT_VM_IP:-${AGENT_HOST:-127.0.0.1}}}"
+    _pktgen_validate_target "$dst_ip"
+    local dst_mac
+    dst_mac="$(_pktgen_resolve_dst_mac "$dst_ip" "$iface")"
+    [ -n "$dst_mac" ] || soft_skip "could not resolve MAC for ${dst_ip} on ${iface}"
+
+    pktgen_configure_paced "$iface" "$dst_ip" "$dst_mac" "$pkt_size" "$dport" "$total_pps" "$threads"
+
+    ( sleep "$duration"; _pg pgctrl "stop" 2>/dev/null || true ) &
+    local stopper=$!
+    _pg pgctrl "start"
+    wait "$stopper" 2>/dev/null || true
+    sleep 0.2
+
+    local sum=0 dev pps
+    for dev in "${PKTGEN_PACED_DEVICES[@]}"; do
+        pps="$(sudo cat "${PKTGEN_PROCROOT}/${dev}" 2>/dev/null \
+            | awk '$1 ~ /^[0-9]+pps$/ {gsub("pps","",$1); print $1; exit}')"
+        sum=$(( sum + ${pps:-0} ))
+    done
+    pktgen_stop_all
+    echo "$sum"
+}
