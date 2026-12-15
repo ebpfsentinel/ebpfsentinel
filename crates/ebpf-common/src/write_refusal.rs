@@ -106,8 +106,12 @@ pub const WRITE_REFUSAL_METRIC_EXPECTED: u32 = 7;
 /// Metric index: writes counted against the process that forked the writer
 /// rather than against the writer itself.
 pub const WRITE_REFUSAL_METRIC_INHERITED: u32 = 8;
+/// Metric index: replacements of a task's executable through `prctl` by a
+/// task that is not an expected writer, refused in enforce and counted in
+/// shadow. The replacement would have it judged as one.
+pub const WRITE_REFUSAL_METRIC_EXECUTABLE_REPLACED: u32 = 9;
 /// How many counters the metrics array holds.
-pub const WRITE_REFUSAL_METRIC_COUNT: u32 = 9;
+pub const WRITE_REFUSAL_METRIC_COUNT: u32 = 10;
 
 /// One watched directory, as the kernel names it. `dev` is the kernel's own
 /// encoding, see [`crate::exec_network::kernel_dev`].

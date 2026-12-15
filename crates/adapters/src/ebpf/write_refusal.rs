@@ -34,6 +34,8 @@ pub const WRITE_REFUSAL_OBJECT: &str = "lsm-write-refusal";
 pub const WRITE_REFUSAL_OPEN_PROGRAM: &str = "write_refusal_file_open";
 /// The program deciding a truncation by path.
 pub const WRITE_REFUSAL_TRUNCATE_PROGRAM: &str = "write_refusal_path_truncate";
+/// The program refusing a replacement of the executable through `prctl`.
+pub const WRITE_REFUSAL_PRCTL_PROGRAM: &str = "write_refusal_task_prctl";
 /// The program recording, at each fork, whose count the child shares.
 pub const WRITE_REFUSAL_FORK_PROGRAM: &str = "write_refusal_fork";
 /// The raw tracepoint the fork program sits on.
@@ -43,7 +45,7 @@ pub const WRITE_REFUSAL_FORK_TRACEPOINT: &str = "sched_process_fork";
 /// kernel-features endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteRefusalStatus {
-    /// Both hooks are attached and deciding.
+    /// The three hooks are attached and deciding.
     pub attached: bool,
     /// The kernel refuses the write past the threshold rather than counting
     /// it.
@@ -519,8 +521,12 @@ impl WriteRefusalAttacher {
                 None
             }
         };
-        let mut links = Vec::with_capacity(2);
-        for program in [WRITE_REFUSAL_OPEN_PROGRAM, WRITE_REFUSAL_TRUNCATE_PROGRAM] {
+        let mut links = Vec::with_capacity(3);
+        for program in [
+            WRITE_REFUSAL_OPEN_PROGRAM,
+            WRITE_REFUSAL_TRUNCATE_PROGRAM,
+            WRITE_REFUSAL_PRCTL_PROGRAM,
+        ] {
             let prog_fd: RawFd = loader
                 .program_fd(program)
                 .ok_or_else(|| format!("program `{program}` is not in the loaded object"))?;
@@ -530,15 +536,15 @@ impl WriteRefusalAttacher {
         self.fork = fork;
         info!(
             follows_forks = self.follows_forks(),
-            "write refusal attached on file_open and path_truncate"
+            "write refusal attached on file_open, path_truncate and task_prctl"
         );
         Ok(())
     }
 
-    /// Whether both links are held.
+    /// Whether the three links are held.
     #[must_use]
     pub fn attached(&self) -> bool {
-        self.links.len() == 2
+        self.links.len() == 3
     }
 
     /// Whether a process forked since the attach counts with the process

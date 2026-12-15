@@ -10,12 +10,14 @@ use aya_ebpf::{
     macros::{btf_map, lsm, raw_tracepoint},
     programs::{LsmContext, RawTracePointContext},
 };
+use ebpf_common::executable::replaces_executable;
 use ebpf_common::write_refusal::{
     WRITE_REFUSAL_BY_CGROUP, WRITE_REFUSAL_CONFIG_SLOT, WRITE_REFUSAL_EVENTS_RINGBUF_BYTES,
     WRITE_REFUSAL_FMODE_WRITE, WRITE_REFUSAL_HOOK_OPEN, WRITE_REFUSAL_HOOK_TRUNCATE,
     WRITE_REFUSAL_MAX_DEPTH, WRITE_REFUSAL_MAX_DIRECTORIES, WRITE_REFUSAL_MAX_EXPECTED_WRITERS,
     WRITE_REFUSAL_MAX_LINEAGE, WRITE_REFUSAL_MAX_WRITERS, WRITE_REFUSAL_METRIC_CHECKED,
-    WRITE_REFUSAL_METRIC_COUNT, WRITE_REFUSAL_METRIC_EVENT_LOST, WRITE_REFUSAL_METRIC_EXPECTED,
+    WRITE_REFUSAL_METRIC_COUNT, WRITE_REFUSAL_METRIC_EVENT_LOST,
+    WRITE_REFUSAL_METRIC_EXECUTABLE_REPLACED, WRITE_REFUSAL_METRIC_EXPECTED,
     WRITE_REFUSAL_METRIC_INHERITED, WRITE_REFUSAL_METRIC_REFUSED, WRITE_REFUSAL_METRIC_TABLE_FULL,
     WRITE_REFUSAL_METRIC_UNRESOLVED, WRITE_REFUSAL_METRIC_WATCHED,
     WRITE_REFUSAL_METRIC_WOULD_REFUSE, WRITE_REFUSAL_MODE_ENFORCE, WRITE_REFUSAL_NAME_BYTES,
@@ -166,6 +168,52 @@ pub fn write_refusal_path_truncate(ctx: LsmContext) -> i32 {
     };
     let path: *const u8 = ctx.arg(0);
     decide(&config, path, WRITE_REFUSAL_HOOK_TRUNCATE)
+}
+
+/// `LSM_HOOK(int, -ENOSYS, task_prctl, int option, unsigned long arg2,
+/// unsigned long arg3, unsigned long arg4, unsigned long arg5)`
+///
+/// A task may replace the executable `mm->exe_file` names, which is what an
+/// expected writer is recognised by: refused for a task that is not one,
+/// since afterwards it would be. An expected writer, the kernel and the
+/// agent keep the call, and a task whose executable cannot be read is let
+/// through, as its write would be. The previous verdict is the sixth
+/// argument.
+#[lsm(hook = "task_prctl")]
+pub fn write_refusal_task_prctl(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(5);
+    if previous != 0 {
+        return previous;
+    }
+    let option: i32 = ctx.arg(0);
+    let arg2: u64 = ctx.arg(1);
+    if !replaces_executable(option, arg2) {
+        return 0;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    let tgid = (current_pid_tgid() >> 32) as u32;
+    if tgid == config.agent_tgid {
+        return 0;
+    }
+    match current_executable(&config) {
+        Executable::File(exe) => {
+            if unsafe { WRITE_REFUSAL_WRITERS.get(&exe) }.is_some() {
+                return 0;
+            }
+        }
+        Executable::Kernel | Executable::Unresolved => return 0,
+    }
+    increment_metric!(
+        WRITE_REFUSAL_METRICS,
+        WRITE_REFUSAL_METRIC_EXECUTABLE_REPLACED
+    );
+    if config.mode == WRITE_REFUSAL_MODE_ENFORCE {
+        WRITE_REFUSAL_REFUSAL
+    } else {
+        0
+    }
 }
 
 /// The slot, or `None` until userspace has written a complete one: an

@@ -324,7 +324,8 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
         // counter map for, let through (the map evicts its least recent
         // writer, so it stays at zero outside memory pressure); `event_lost`
         // a record the ring had no room for; `inherited` a write counted
-        // against the process that forked the writer;
+        // against the process that forked the writer; `executable_replaced`
+        // a task outside the expected writers replacing its executable;
         // `expected` a write under a system path by an executable expected
         // there, or by the kernel itself, let through.
         "WRITE_REFUSAL_METRICS" => &[
@@ -337,6 +338,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (6, "event_lost"),
             (7, "expected"),
             (8, "inherited"),
+            (9, "executable_replaced"),
         ],
         // Every act a host rule decided in the kernel was asked about, by a
         // task other than the agent and the warden, then what the rules
