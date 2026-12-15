@@ -116,18 +116,22 @@ pub struct NetpolEntry {
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for NetpolEntry {}
 
-/// A UDP exchange an ingress-isolated pod started, whose replies are let in.
+/// A UDP exchange or an echo request an ingress-isolated pod started, whose
+/// replies are let in.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NetpolReplyKey {
     pub cgroup_id: u64,
     /// The peer, network order, an IPv4 address in the first four bytes.
     pub addr: [u8; 16],
-    /// The peer's port, host order.
+    /// The peer's port for UDP, the echo identifier for ICMP, host order.
     pub port: u16,
     /// 0 for IPv4, 1 for IPv6.
     pub family: u8,
-    pub _pad: [u8; 5],
+    /// The transport protocol, so a port and an echo identifier of the same
+    /// value never open the way for each other.
+    pub protocol: u8,
+    pub _pad: [u8; 4],
 }
 
 #[cfg(feature = "userspace")]

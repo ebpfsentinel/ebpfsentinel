@@ -23,6 +23,7 @@ use super::entity::{ClusterView, Direction, NetworkPolicy, PodView};
 
 const TCP: u8 = 6;
 const UDP: u8 = 17;
+const SCTP: u8 = 132;
 
 /// One flow as the connection table recorded it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,9 +145,10 @@ fn judgements<'a>(
         };
         if let Some(pod) = by_ip.get(&to.to_canonical()) {
             known = true;
-            // Inbound ICMP and SCTP are not filtered, so nothing would
-            // refuse them there.
-            if matches!(flow.protocol, TCP | UDP) {
+            // The pod's kernel answers an echo request itself, before any
+            // socket and so before the ingress hook, which therefore never
+            // refuses one; the connection table holds no other ICMP flow.
+            if matches!(flow.protocol, TCP | UDP | SCTP) {
                 judgements.push((
                     index,
                     Judgement {
@@ -468,7 +470,18 @@ mod tests {
     }
 
     #[test]
-    fn the_node_is_open_and_inbound_icmp_is_not_filtered() {
+    fn an_sctp_association_into_an_isolated_pod_is_judged() {
+        let flow = ObservedFlow {
+            protocol: 132,
+            ..tcp("10.244.1.4", "10.244.1.3", 8080)
+        };
+        let report = replay(&cluster(), &[api_from_web_only("api")], &[flow]);
+        assert_eq!(report.newly_refused, 1);
+        assert_eq!(report.workloads[0].refused[0].protocol, 132);
+    }
+
+    #[test]
+    fn the_node_is_open_and_an_inbound_echo_is_answered_before_the_hook() {
         let flows = [
             tcp(NODE, "10.244.1.3", 8080),
             ObservedFlow {

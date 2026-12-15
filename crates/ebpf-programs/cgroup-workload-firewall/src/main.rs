@@ -72,6 +72,10 @@ use aya_ebpf::{
     macros::{btf_map, cgroup_skb, cgroup_sock_addr},
     programs::{SkBuffContext, SockAddrContext},
 };
+use ebpf_common::ipv6::{
+    IPV6_EXT_FRAGMENT, IPV6_EXT_MAX_HEADERS, IPV6_EXT_MAX_OFFSET, ipv6_ext_header_len,
+    is_ipv6_ext_header,
+};
 use ebpf_common::netpol::{
     NETPOL_DIR_EGRESS, NETPOL_DIR_INGRESS, NETPOL_FLAG_EGRESS_ISOLATED, NETPOL_FLAG_ENFORCE,
     NETPOL_FLAG_INGRESS_ISOLATED, NETPOL_KEY_LEN, NETPOL_MAX_CGROUPS, NETPOL_MAX_ENTRIES,
@@ -362,6 +366,22 @@ const ETH_P_IPV6: u16 = 0x86dd;
 const IPPROTO_UDP: u8 = 17;
 /// TCP.
 const IPPROTO_TCP: u8 = 6;
+/// SCTP, which a policy's ports may name.
+const IPPROTO_SCTP: u8 = 132;
+/// ICMP and ICMPv6, whose echo replies come back to a pod that pinged out.
+const IPPROTO_ICMP: u8 = 1;
+const IPPROTO_ICMPV6: u8 = 58;
+/// The echo request and reply types of ICMP, then of ICMPv6.
+const ICMP_ECHO_REQUEST: u8 = 8;
+const ICMP_ECHO_REPLY: u8 = 0;
+const ICMPV6_ECHO_REQUEST: u8 = 128;
+const ICMPV6_ECHO_REPLY: u8 = 129;
+/// The chunk type of an SCTP INIT, the one chunk that opens an association.
+const SCTP_INIT: u8 = 1;
+/// The protocol a packet is decided as when its headers cannot be walked to
+/// the transport: a reserved number no port range names, so only a rule
+/// opening every protocol to the peer lets it in.
+const PROTO_UNWALKED: u8 = 255;
 /// The SYN and ACK bits of a TCP header's flag byte.
 const TCP_SYN: u8 = 0x02;
 const TCP_ACK: u8 = 0x10;
@@ -371,6 +391,8 @@ const DNS_PORT: u16 = 53;
 const UDP_HEADER_LEN: usize = 8;
 /// A fixed IPv6 header.
 const IPV6_HEADER_LEN: usize = 40;
+/// The smallest IPv4 header.
+const IPV4_MIN_HEADER_LEN: usize = 20;
 
 // ── Programs ────────────────────────────────────────────────────────
 
@@ -1319,15 +1341,22 @@ fn address_bytes(words: &[u32; 4], v6: bool) -> [u8; 16] {
 /// The parts of a packet's headers the policy reads.
 struct Packet {
     v6: bool,
+    /// The transport protocol, past every IPv6 extension header, or
+    /// [`PROTO_UNWALKED`] when the chain could not be walked to it.
     protocol: u8,
     src: [u8; 16],
     dst: [u8; 16],
+    /// Where the transport header starts; meaningless for an unwalked packet.
     l4: usize,
 }
 
-/// Read the IP header, or `None` for a packet the policy does not look at: a
-/// family other than IP, a transport other than TCP or UDP, an IPv6 header
-/// followed by an extension header, or an IPv4 fragment past the first.
+/// Read the IP header of any IP packet, or `None` for a family other than IP.
+///
+/// Every transport is returned, not only TCP and UDP: a pod isolated by a
+/// policy is isolated for SCTP, ICMP and raw sockets as well, and a packet
+/// the policy did not look at would otherwise reach a socket no rule opened.
+/// The IPv6 extension headers are walked to the transport header, since the
+/// host stack delivers a packet carrying them to the same socket.
 fn packet(ctx: &SkBuffContext) -> Option<Packet> {
     let protocol = u16::from_be(ctx.skb.protocol() as u16);
     let mut src = [0u8; 16];
@@ -1339,38 +1368,93 @@ fn packet(ctx: &SkBuffContext) -> Option<Packet> {
         }
         let next = ctx.load::<u8>(9).ok()?;
         let fragment = ctx.load::<u16>(6).ok()?;
-        if u16::from_be(fragment) & 0x1fff != 0 {
-            return None;
-        }
         let s4 = ctx.load::<[u8; 4]>(12).ok()?;
         let d4 = ctx.load::<[u8; 4]>(16).ok()?;
         src[..4].copy_from_slice(&s4);
         dst[..4].copy_from_slice(&d4);
-        return transport(next).then_some(Packet {
+        let ihl = usize::from(first & 0x0f) * 4;
+        // A socket receives a datagram reassembled, so a fragment past the
+        // first reaching this hook, or a header shorter than its minimum, is
+        // nothing the transport fields can be read from.
+        let walked = u16::from_be(fragment) & 0x1fff == 0 && ihl >= IPV4_MIN_HEADER_LEN;
+        return Some(Packet {
             v6: false,
-            protocol: next,
+            protocol: if walked { next } else { PROTO_UNWALKED },
             src,
             dst,
-            l4: usize::from(first & 0x0f) * 4,
+            l4: ihl,
         });
     }
     if protocol == ETH_P_IPV6 {
         let next = ctx.load::<u8>(6).ok()?;
         src = ctx.load::<[u8; 16]>(8).ok()?;
         dst = ctx.load::<[u8; 16]>(24).ok()?;
-        return transport(next).then_some(Packet {
+        let (protocol, l4) = ipv6_transport(ctx, next).unwrap_or((PROTO_UNWALKED, 0));
+        return Some(Packet {
             v6: true,
-            protocol: next,
+            protocol,
             src,
             dst,
-            l4: IPV6_HEADER_LEN,
+            l4,
         });
     }
     None
 }
 
-fn transport(protocol: u8) -> bool {
-    protocol == IPPROTO_TCP || protocol == IPPROTO_UDP
+/// Walk the IPv6 extension headers from the fixed header to the transport
+/// header: its protocol and offset, or `None` for a chain longer than the
+/// walk follows, running past the packet, or stopping on a fragment past
+/// the first.
+fn ipv6_transport(ctx: &SkBuffContext, next: u8) -> Option<(u8, usize)> {
+    let mut protocol = next;
+    let mut offset = IPV6_HEADER_LEN;
+    let mut walked = 0u32;
+    while walked < IPV6_EXT_MAX_HEADERS {
+        if !is_ipv6_ext_header(protocol) {
+            return Some((protocol, offset));
+        }
+        let header = ctx.load::<[u8; 2]>(offset).ok()?;
+        if protocol == IPV6_EXT_FRAGMENT {
+            let fragment = ctx.load::<u16>(offset + 2).ok()?;
+            if u16::from_be(fragment) & 0xfff8 != 0 {
+                return None;
+            }
+        }
+        offset += ipv6_ext_header_len(protocol, header[1]);
+        if offset > IPV6_EXT_MAX_OFFSET {
+            return None;
+        }
+        protocol = header[0];
+        walked += 1;
+    }
+    (!is_ipv6_ext_header(protocol)).then_some((protocol, offset))
+}
+
+/// The echo request type of the packet's family.
+fn echo_request(v6: bool) -> (u8, u8) {
+    if v6 {
+        (IPPROTO_ICMPV6, ICMPV6_ECHO_REQUEST)
+    } else {
+        (IPPROTO_ICMP, ICMP_ECHO_REQUEST)
+    }
+}
+
+/// The echo reply type of the packet's family.
+fn echo_reply(v6: bool) -> (u8, u8) {
+    if v6 {
+        (IPPROTO_ICMPV6, ICMPV6_ECHO_REPLY)
+    } else {
+        (IPPROTO_ICMP, ICMP_ECHO_REPLY)
+    }
+}
+
+/// The identifier of an echo request or reply, which a ping socket is bound
+/// to as a UDP socket is to its port, or `None` for any other packet.
+fn echo_id(ctx: &SkBuffContext, packet: &Packet, kind: (u8, u8)) -> Option<u16> {
+    if packet.protocol != kind.0 || ctx.load::<u8>(packet.l4).ok()? != kind.1 {
+        return None;
+    }
+    ctx.load::<u16>(packet.l4 + 4).ok().map(u16::from_be)
 }
 
 /// Open the way back for a UDP datagram an ingress-isolated pod is sending.
@@ -1385,18 +1469,23 @@ fn remember_reply(ctx: &SkBuffContext) {
     let Some(packet) = packet(ctx) else {
         return;
     };
-    if packet.protocol != IPPROTO_UDP {
-        return;
-    }
-    let Ok(dport) = ctx.load::<u16>(packet.l4 + 2) else {
+    let port = if packet.protocol == IPPROTO_UDP {
+        let Ok(dport) = ctx.load::<u16>(packet.l4 + 2) else {
+            return;
+        };
+        u16::from_be(dport)
+    } else if let Some(id) = echo_id(ctx, &packet, echo_request(packet.v6)) {
+        id
+    } else {
         return;
     };
     let key = NetpolReplyKey {
         cgroup_id: cgroup,
         addr: packet.dst,
-        port: u16::from_be(dport),
+        port,
         family: u8::from(packet.v6),
-        _pad: [0; 5],
+        protocol: packet.protocol,
+        _pad: [0; 4],
     };
     let now = unsafe { bpf_ktime_get_boot_ns() };
     if let Some(expires) = unsafe { NETPOL_REPLIES.get(&key) }
@@ -1408,6 +1497,13 @@ fn remember_reply(ctx: &SkBuffContext) {
 }
 
 /// The policy's answer to a packet arriving at an ingress-isolated pod.
+///
+/// TCP is decided on the segment that opens a connection and SCTP on the
+/// chunk that opens an association, since every later one belongs to what
+/// was already let in. A UDP datagram or an echo reply answering what the pod
+/// sent comes back through the reply window. Every other packet is decided
+/// on its own: a protocol without ports, or one whose headers could not be
+/// walked, is let in only by a rule opening every protocol to its peer.
 fn admit(ctx: &SkBuffContext) -> i32 {
     let cgroup = unsafe { bpf_skb_cgroup_id(raw_skb(ctx)) };
     let Some(target) = netpol_target(cgroup, NETPOL_FLAG_INGRESS_ISOLATED) else {
@@ -1416,26 +1512,45 @@ fn admit(ctx: &SkBuffContext) -> i32 {
     let Some(packet) = packet(ctx) else {
         return SKB_PASS;
     };
-    let (Ok(sport), Ok(dport)) = (ctx.load::<u16>(packet.l4), ctx.load::<u16>(packet.l4 + 2))
-    else {
-        return SKB_PASS;
-    };
-    let peer_port = u16::from_be(sport);
-    let local_port = u16::from_be(dport);
-    if packet.protocol == IPPROTO_TCP {
-        let Ok(flags) = ctx.load::<u8>(packet.l4 + 13) else {
-            return SKB_PASS;
+    let mut local_port = 0u16;
+    let mut reply_port = None;
+    if packet.protocol == IPPROTO_TCP
+        || packet.protocol == IPPROTO_UDP
+        || packet.protocol == IPPROTO_SCTP
+    {
+        let (Ok(sport), Ok(dport)) = (ctx.load::<u16>(packet.l4), ctx.load::<u16>(packet.l4 + 2))
+        else {
+            return ingress_verdict(&target, &packet, PROTO_UNWALKED, 0);
         };
-        if flags & TCP_SYN == 0 || flags & TCP_ACK != 0 {
-            return SKB_PASS;
+        local_port = u16::from_be(dport);
+        if packet.protocol == IPPROTO_TCP {
+            let Ok(flags) = ctx.load::<u8>(packet.l4 + 13) else {
+                return ingress_verdict(&target, &packet, PROTO_UNWALKED, 0);
+            };
+            if flags & TCP_SYN == 0 || flags & TCP_ACK != 0 {
+                return SKB_PASS;
+            }
+        } else if packet.protocol == IPPROTO_SCTP {
+            let Ok(chunk) = ctx.load::<u8>(packet.l4 + 12) else {
+                return ingress_verdict(&target, &packet, PROTO_UNWALKED, 0);
+            };
+            if chunk != SCTP_INIT {
+                return SKB_PASS;
+            }
+        } else {
+            reply_port = Some(u16::from_be(sport));
         }
     } else {
+        reply_port = echo_id(ctx, &packet, echo_reply(packet.v6));
+    }
+    if let Some(port) = reply_port {
         let key = NetpolReplyKey {
             cgroup_id: cgroup,
             addr: packet.src,
-            port: peer_port,
+            port,
             family: u8::from(packet.v6),
-            _pad: [0; 5],
+            protocol: packet.protocol,
+            _pad: [0; 4],
         };
         if let Some(expires) = unsafe { NETPOL_REPLIES.get(&key) }
             && *expires > unsafe { bpf_ktime_get_boot_ns() }
@@ -1444,13 +1559,19 @@ fn admit(ctx: &SkBuffContext) -> i32 {
             return SKB_PASS;
         }
     }
+    ingress_verdict(&target, &packet, packet.protocol, local_port)
+}
+
+/// Whether the rules open `protocol` and `local_port` to the packet's source,
+/// dropping it when they do not and the policy enforces.
+fn ingress_verdict(target: &NetpolCgroup, packet: &Packet, protocol: u8, local_port: u16) -> i32 {
     increment_metric!(NETPOL_METRICS, NETPOL_METRIC_INGRESS_CHECKED);
     if netpol_open(
         target.slot,
         packet.v6,
         NETPOL_DIR_INGRESS,
         packet.src,
-        packet.protocol,
+        protocol,
         local_port,
     ) {
         return SKB_PASS;
