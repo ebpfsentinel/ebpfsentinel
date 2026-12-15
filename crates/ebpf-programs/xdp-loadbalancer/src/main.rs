@@ -2,16 +2,18 @@
 #![no_main]
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
-use aya_ebpf::bindings::{BPF_FIB_LKUP_RET_SUCCESS, bpf_fib_lookup as BpfFibLookupParams};
-use aya_ebpf::helpers::generated::{bpf_fib_lookup, bpf_loop};
+use aya_ebpf::bindings::{
+    BPF_FIB_LKUP_RET_SUCCESS, BPF_FIB_LOOKUP_SKIP_NEIGH, bpf_fib_lookup as BpfFibLookupParams,
+};
+use aya_ebpf::helpers::generated::{bpf_fib_lookup, bpf_loop, bpf_redirect_neigh};
 use aya_ebpf::{
     bindings::xdp_action,
     btf_maps::{DevMap, HashMap, LruHashMap, PerCpuArray, RingBuf},
     helpers::{
         bpf_check_mtu, bpf_get_prandom_u32, bpf_get_smp_processor_id, bpf_ktime_get_boot_ns,
     },
-    macros::{btf_map, xdp},
-    programs::XdpContext,
+    macros::{btf_map, classifier, xdp},
+    programs::{TcContext, XdpContext},
 };
 use ebpf_common::{
     event::{FLAG_IPV6, FLAG_VLAN, PacketEvent},
@@ -36,12 +38,13 @@ use ebpf_helpers::net::{
 };
 use ebpf_helpers::parse_vlan_tags;
 use ebpf_helpers::ringbuf::{avail_data, submit_flags};
+use ebpf_helpers::tc;
 use ebpf_helpers::trace::{self, NO_RULE, reason, stage};
 use ebpf_helpers::xdp::{
     L4_OFFSET_MASK, frame_len, ipv6_chain_unpack, ptr_at, ptr_at_mut, pull_past_first_buffer,
 };
 use ebpf_helpers::{
-    add_metric, copy_16b_asm, copy_mac_asm, opaque_usize, ringbuf_has_backpressure,
+    add_metric, copy_16b_asm, copy_mac_asm, opaque_usize, raw_skb, ringbuf_has_backpressure,
 };
 use network_types::{
     eth::EthHdr,
@@ -968,9 +971,13 @@ fn try_dsr_forward(
 ///   `XDP_TX`. A packet with no hop left goes to the stack, which answers
 ///   it with the ICMP time exceeded a router owes.
 /// - Next hop on another interface, a neighbour not yet resolved, or no
-///   route at all: `XDP_PASS`. The stack forwards the rewritten packet by
-///   its own table (lowering the TTL itself), resolves the neighbour for
-///   the next one, or answers that the backend is unreachable. A packet
+///   route at all: `XDP_PASS`, the TTL untouched. Once GRO has merged it,
+///   `tc_lb_forward` at the tail of the TCX ingress chain lowers the TTL
+///   and redirects it to the backend's interface, past the host's
+///   forwarding rules; where that classifier is not attached, or the
+///   neighbour is still unresolved, the stack forwards it by its own table,
+///   resolves the neighbour for the next one, or answers that the backend
+///   is unreachable. A packet
 ///   is never sent back to the router it came from, so two hops that each
 ///   route the backend through the other cannot loop it.
 ///
@@ -1042,19 +1049,34 @@ fn forward_to_backend(
 #[inline(always)]
 fn lower_hop_count(ctx: &XdpContext, l3_offset: usize, family: u8) -> Result<bool, ()> {
     if family == FIB_AF_INET6 {
-        // Hop limit: the eighth byte of the IPv6 header, under no checksum.
-        let hop: *mut u8 = unsafe { ptr_at_mut(ctx, l3_offset + 7)? };
-        let left = unsafe { *hop };
-        if left <= 1 {
-            return Ok(false);
-        }
-        unsafe { *hop = left - 1 };
-        return Ok(true);
+        let ipv6hdr: *mut Ipv6Hdr = unsafe { ptr_at_mut(ctx, l3_offset)? };
+        return Ok(lower_hop_limit(ipv6hdr as *mut u8));
     }
     let ipv4hdr: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, l3_offset)? };
+    Ok(lower_ttl(ipv4hdr))
+}
+
+/// Lower the hop limit of the bounds-checked IPv6 header at `ipv6hdr`.
+#[inline(always)]
+fn lower_hop_limit(ipv6hdr: *mut u8) -> bool {
+    // Hop limit: the eighth byte of the IPv6 header, under no checksum.
+    let hop = unsafe { ipv6hdr.add(7) };
+    let left = unsafe { *hop };
+    if left <= 1 {
+        return false;
+    }
+    unsafe { *hop = left - 1 };
+    true
+}
+
+/// Lower the TTL of the bounds-checked IPv4 header at `ipv4hdr`, its
+/// checksum with it. The header's ones-complement sum is unchanged, so a
+/// checksum the driver computed over the packet stays right.
+#[inline(always)]
+fn lower_ttl(ipv4hdr: *mut Ipv4Hdr) -> bool {
     let ttl = unsafe { (*ipv4hdr).ttl };
     if ttl <= 1 {
-        return Ok(false);
+        return false;
     }
     // TTL and protocol share one checksummed word, TTL in its high byte.
     let proto = u16::from(unsafe { core::ptr::read((ipv4hdr as *const u8).add(9)) });
@@ -1066,7 +1088,7 @@ fn lower_hop_count(ctx: &XdpContext, l3_offset: usize, family: u8) -> Result<boo
         let sum = csum_replace16(u32::from(!field), old_word, new_word);
         (*ipv4hdr).check = csum_fold(sum).to_be_bytes();
     }
-    Ok(true)
+    true
 }
 
 /// Reinterpret 16 header bytes as four words with their wire byte order
@@ -1730,6 +1752,191 @@ fn emit_event(
         (*ptr)._pad = 0;
         event.submit(submit_flags(avail_data(&EVENTS)));
     }
+}
+
+// ── Forwarding after GRO ────────────────────────────────────────────
+
+/// What a TCX program returns to let the next program on the hook run.
+const TCX_NEXT: i32 = -1;
+
+/// Ethernet header length: the tc hook sees the frame with any hardware
+/// VLAN tag already taken out of it.
+const ETH_HDR_LEN: usize = 14;
+
+/// Per-CPU scratch for the FIB lookup the classifier makes, apart from the
+/// one the XDP program fills.
+#[btf_map]
+static TC_FIB_PARAMS: PerCpuArray<BpfFibLookupParams, 1> = PerCpuArray::new();
+
+/// Send on the packets the XDP program rewrote and left to the host: a
+/// connection to a backend reached through another interface, or one whose
+/// next hop the XDP program could not resolve, and the replies put back in
+/// the service's name on their way to the client.
+///
+/// It runs on the interface's tc ingress hook, last in the agent's chain,
+/// after the host coalesced the packets of a connection into one. Sending
+/// that one aggregate with `bpf_redirect_neigh` lets the outgoing driver
+/// segment it at its own pace, where redirecting frame by frame from XDP
+/// overruns its transmit ring; it also forwards the packet as the XDP
+/// program does on its own interface, without the host's firewall chain
+/// for forwarded packets, which a host default of dropping them would
+/// otherwise turn into a dead service.
+///
+/// A packet is recognised by its own tuple, read backwards: a connection
+/// the XDP program sent to a backend has the reply it expects recorded in
+/// `LB_REVERSE`, and a reply it put back in the service's name answers a
+/// connection in `LB_FLOWS`. Anything else, a later fragment (which carries
+/// no ports), a packet with no hop left or one the routing table does not
+/// forward goes on to the next program and to the host unchanged.
+#[classifier]
+pub fn tc_lb_forward(ctx: TcContext) -> i32 {
+    try_tc_lb_forward(&ctx).unwrap_or(TCX_NEXT)
+}
+
+#[inline(always)]
+fn try_tc_lb_forward(ctx: &TcContext) -> Result<i32, ()> {
+    let ether_type: *const [u8; 2] = unsafe { tc::ptr_at(ctx, 12)? };
+    match u16::from_be_bytes(unsafe { *ether_type }) {
+        ETH_P_IP => tc_forward_v4(ctx),
+        ETH_P_IPV6 => tc_forward_v6(ctx),
+        _ => Ok(TCX_NEXT),
+    }
+}
+
+#[inline(always)]
+fn tc_forward_v4(ctx: &TcContext) -> Result<i32, ()> {
+    let ipv4hdr: *const Ipv4Hdr = unsafe { tc::ptr_at(ctx, ETH_HDR_LEN)? };
+    let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
+    let protocol = unsafe { core::ptr::read((ipv4hdr as *const u8).add(9)) };
+    if ihl < IPV4_MIN_HDR_LEN || (protocol != PROTO_TCP && protocol != PROTO_UDP) {
+        return Ok(TCX_NEXT);
+    }
+    if frag::ipv4_fragment(u16::from_be_bytes(unsafe { (*ipv4hdr).frags })) == FRAG_LATER {
+        return Ok(TCX_NEXT);
+    }
+    let src = [u32::from_ne_bytes(unsafe { (*ipv4hdr).src_addr }), 0, 0, 0];
+    let dst = [u32::from_ne_bytes(unsafe { (*ipv4hdr).dst_addr }), 0, 0, 0];
+    let l4hdr: *const TcpUdpHdr = unsafe { tc::ptr_at(ctx, ETH_HDR_LEN + ihl)? };
+    let (src_port, dst_port) = unsafe {
+        (
+            u16::from_be((*l4hdr).src_port),
+            u16::from_be((*l4hdr).dst_port),
+        )
+    };
+    if !balanced(src, dst, src_port, dst_port, protocol, LB_FAMILY_V4) {
+        return Ok(TCX_NEXT);
+    }
+    let Some(ifindex) = tc_route(ctx, FIB_AF_INET, src, dst, protocol) else {
+        return Ok(TCX_NEXT);
+    };
+    // Read again: the lookup is a helper call, after which the verifier
+    // holds no packet pointer taken before it.
+    let ipv4hdr: *const Ipv4Hdr = unsafe { tc::ptr_at(ctx, ETH_HDR_LEN)? };
+    if !lower_ttl(ipv4hdr as *mut Ipv4Hdr) {
+        return Ok(TCX_NEXT);
+    }
+    Ok(unsafe { bpf_redirect_neigh(ifindex, core::ptr::null_mut(), 0, 0) } as i32)
+}
+
+#[inline(always)]
+fn tc_forward_v6(ctx: &TcContext) -> Result<i32, ()> {
+    let ipv6hdr: *const Ipv6Hdr = unsafe { tc::ptr_at(ctx, ETH_HDR_LEN)? };
+    let next_hdr = unsafe { (*ipv6hdr).next_hdr };
+    let chain = tc::ipv6_chain(ctx, ETH_HDR_LEN + IPV6_HDR_LEN, next_hdr).ok_or(())?;
+    if chain.frag == FRAG_LATER || (chain.proto != PROTO_TCP && chain.proto != PROTO_UDP) {
+        return Ok(TCX_NEXT);
+    }
+    let src = ipv6_addr_to_u32x4(unsafe { &(*ipv6hdr).src_addr });
+    let dst = ipv6_addr_to_u32x4(unsafe { &(*ipv6hdr).dst_addr });
+    let l4hdr: *const TcpUdpHdr = unsafe { tc::ptr_at(ctx, chain.l4_off & L4_OFFSET_MASK)? };
+    let (src_port, dst_port) = unsafe {
+        (
+            u16::from_be((*l4hdr).src_port),
+            u16::from_be((*l4hdr).dst_port),
+        )
+    };
+    if !balanced(src, dst, src_port, dst_port, chain.proto, LB_FAMILY_V6) {
+        return Ok(TCX_NEXT);
+    }
+    let fib_src = wire_words(unsafe { &(*ipv6hdr).src_addr });
+    let fib_dst = wire_words(unsafe { &(*ipv6hdr).dst_addr });
+    let Some(ifindex) = tc_route(ctx, FIB_AF_INET6, fib_src, fib_dst, chain.proto) else {
+        return Ok(TCX_NEXT);
+    };
+    let ipv6hdr: *const Ipv6Hdr = unsafe { tc::ptr_at(ctx, ETH_HDR_LEN)? };
+    if !lower_hop_limit(ipv6hdr as *mut u8) {
+        return Ok(TCX_NEXT);
+    }
+    Ok(unsafe { bpf_redirect_neigh(ifindex, core::ptr::null_mut(), 0, 0) } as i32)
+}
+
+/// Whether the packet with this tuple is one the XDP program balanced: a
+/// connection rewritten towards its backend, whose reply `LB_REVERSE`
+/// holds, or a reply put back in the service's name, whose connection
+/// `LB_FLOWS` holds. Both tables are keyed the way the packet reads
+/// backwards.
+#[inline(always)]
+fn balanced(
+    src: [u32; 4],
+    dst: [u32; 4],
+    src_port: u16,
+    dst_port: u16,
+    protocol: u8,
+    family: u8,
+) -> bool {
+    let backwards = LbFlowKey {
+        src_addr: dst,
+        dst_addr: src,
+        src_port: dst_port,
+        dst_port: src_port,
+        protocol,
+        family,
+        _pad: [0; 2],
+    };
+    unsafe { LB_REVERSE.get(&backwards).is_some() || LB_FLOWS.get(&backwards).is_some() }
+}
+
+/// The interface the routing table forwards this packet by, or `None` when
+/// it does not forward it (a local address, no route, a packet too big for
+/// the way out). The neighbour is left to `bpf_redirect_neigh`, which
+/// resolves it when it is not yet known.
+#[inline(always)]
+fn tc_route(
+    ctx: &TcContext,
+    family: u8,
+    src: [u32; 4],
+    dst: [u32; 4],
+    protocol: u8,
+) -> Option<u32> {
+    let params = TC_FIB_PARAMS.get_ptr_mut(0)?;
+    unsafe {
+        (*params).family = family;
+        (*params).l4_protocol = protocol;
+        (*params).sport = 0;
+        (*params).dport = 0;
+        (*params).__bindgen_anon_1.tot_len = 0;
+        (*params).__bindgen_anon_2.flowinfo = 0;
+        if family == FIB_AF_INET6 {
+            (*params).__bindgen_anon_3.ipv6_src = src;
+            (*params).__bindgen_anon_4.ipv6_dst = dst;
+        } else {
+            (*params).__bindgen_anon_3.ipv4_src = src[0];
+            (*params).__bindgen_anon_4.ipv4_dst = dst[0];
+        }
+        (*params).ifindex = (*raw_skb(ctx)).ifindex;
+    }
+    let rc = unsafe {
+        bpf_fib_lookup(
+            raw_skb(ctx).cast::<core::ffi::c_void>(),
+            params,
+            core::mem::size_of::<BpfFibLookupParams>() as i32,
+            BPF_FIB_LOOKUP_SKIP_NEIGH,
+        )
+    };
+    if rc != BPF_FIB_LKUP_RET_SUCCESS as i64 {
+        return None;
+    }
+    Some(unsafe { (*params).ifindex })
 }
 
 #[cfg(not(test))]
