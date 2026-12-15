@@ -1346,6 +1346,51 @@ fn a_refused_request_is_answered_by_a_reset_each_way() {
     }
 }
 
+/// A SYN on the addresses and ports of a refused connection does not lift
+/// the refusal: the old connection may still be open at the server, so the
+/// SYN is shot like the rest of it and both directions stay refused.
+#[test]
+fn a_syn_on_a_refused_connection_is_shot_and_the_refusal_stands() {
+    let request = first_segment("curl-get.bin");
+    for v6 in [false, true] {
+        let Some((mut loaded, _)) = refuse(v6, &request, &admin_denied(), None) else {
+            return;
+        };
+        let fd = loaded
+            .program_fd_owned("tc_ids")
+            .expect("tc_ids entry program");
+        let syn = tcp_segment(v6, 80, TCP_SYN, 5000, &[]);
+        let outcome = match prog_test_run::run(borrow(&fd), &syn, 1) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                assert!(e.is_unavailable(), "tc_ids could not be run: {e}");
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        assert_eq!(outcome.retval, TC_ACT_SHOT, "v6 {v6}: the SYN is shot");
+        // The request that follows on the same tuple is shot too.
+        let again = tcp_segment(v6, 80, TCP_PSH_ACK, 5001, &request);
+        let outcome = prog_test_run::run(borrow(&fd), &again, 1).expect("ran before");
+        assert_eq!(
+            outcome.retval, TC_ACT_SHOT,
+            "v6 {v6}: the request after the SYN is shot"
+        );
+        let denied: HashMap<&MapData, L7FlowKey, L7FlowVerdict> = HashMap::try_from(
+            loaded
+                .ebpf_mut()
+                .map("L7_DENIED_FLOWS")
+                .expect("L7_DENIED_FLOWS"),
+        )
+        .expect("typed");
+        assert_eq!(
+            denied.iter().count(),
+            2,
+            "v6 {v6}: both directions still refused"
+        );
+    }
+}
+
 /// A source whose bucket is empty is refused without an answer: the segment
 /// is shot, nothing is sent back, and the withheld answer is counted.
 #[test]

@@ -202,7 +202,9 @@ static L7_PORTS: HashMap<u16, u8, { MAX_L7_PORTS as usize }> = HashMap::new();
 /// Connections an L7 rule refused, one entry per direction, written by the
 /// agent when a captured request matches a `deny` or `reject` rule. A packet
 /// of such a connection is shot here, in both directions, until the entry
-/// expires or a new connection opens on the same addresses and ports.
+/// expires. A SYN on the same addresses and ports is shot too rather than
+/// read as a new connection: nothing seen here proves the refused one is
+/// over (see `l7_flow_refused`).
 #[btf_map]
 static L7_DENIED_FLOWS: LruHashMap<
     L7FlowKey,
@@ -736,7 +738,7 @@ fn process_ids_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
     if let Some(tcphdr) = tcp_hdr_ptr
         && l7_port_configured(gates, src_port, dst_port)
     {
-        if let Some(rule_hash) = l7_flow_refused(&flow, opening_syn(tcphdr)) {
+        if let Some(rule_hash) = l7_flow_refused(&flow) {
             return Ok(drop_refused_l7_flow(ctx, &flow, rule_hash));
         }
         let tcp_data_off = (unsafe { (*tcphdr).doff() } as usize) * 4;
@@ -818,7 +820,7 @@ fn process_ids_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16, flags: u8) ->
     if let Some(tcphdr) = tcp_hdr_ptr
         && l7_port_configured(gates, src_port, dst_port)
     {
-        if let Some(rule_hash) = l7_flow_refused(&flow, opening_syn(tcphdr)) {
+        if let Some(rule_hash) = l7_flow_refused(&flow) {
             return Ok(drop_refused_l7_flow(ctx, &flow, rule_hash));
         }
         let tcp_data_off = (unsafe { (*tcphdr).doff() } as usize) * 4;
@@ -1062,12 +1064,19 @@ fn opening_syn(tcphdr: *const TcpHdr) -> bool {
 /// The rule hash of the refusal standing against this packet's connection,
 /// or `None` when the connection is not refused.
 ///
-/// An entry past its expiry is removed and lets the packet through. An
-/// opening SYN on a refused tuple is a new connection the old verdict does
-/// not cover: both directions are removed, so the handshake and the request
-/// that follows are judged on their own.
+/// An entry past its expiry is removed and lets the packet through, and
+/// only that lifts a refusal. A SYN on a refused tuple is shot like any
+/// other segment of it: the refused connection may still be open at the
+/// server, where its RST was withheld by the per-source throttle or lost on
+/// the way, and a server answers a SYN on an open connection with a
+/// challenge ACK and keeps it (RFC 5961). Lifting the refusal on a SYN, or
+/// on a FIN or RST the client sends, would let a client that sends one go
+/// on writing to the connection it was refused. The cost is that a client
+/// reusing the exact same source port towards the same service inside the
+/// refusal's lifetime is refused too; an ephemeral source port makes that
+/// rare, and the entry expires on its own.
 #[inline(always)]
-fn l7_flow_refused(flow: &FlowMeta, opening: bool) -> Option<u32> {
+fn l7_flow_refused(flow: &FlowMeta) -> Option<u32> {
     let key = L7_FLOW_SCRATCH.get_ptr_mut(0)?;
     // SAFETY: the per-CPU slot belongs to this program for the length of
     // this call; the classifier does not run re-entrantly on one CPU.
@@ -1080,15 +1089,6 @@ fn l7_flow_refused(flow: &FlowMeta, opening: bool) -> Option<u32> {
     key._padding = [0; 3];
     // SAFETY: the value is copied out before the map is touched again.
     let verdict = unsafe { L7_DENIED_FLOWS.get(key) }.copied()?;
-    if opening {
-        let _ = L7_DENIED_FLOWS.remove(key);
-        key.src_addr = flow.dst_addr;
-        key.dst_addr = flow.src_addr;
-        key.src_port = flow.dst_port;
-        key.dst_port = flow.src_port;
-        let _ = L7_DENIED_FLOWS.remove(key);
-        return None;
-    }
     // SAFETY: a helper with no argument and no side effect.
     if unsafe { bpf_ktime_get_boot_ns() } >= verdict.expires_boot_ns {
         let _ = L7_DENIED_FLOWS.remove(key);

@@ -16,6 +16,8 @@
 #   * a cleartext HTTP/2 preface is counted unread (not_http1_tls) and reaches
 #     the server;
 #   * an allowed request is answered;
+#   * a new connection reusing the addresses and ports of a refused one is
+#     still refused, its SYN shot;
 #   * the API and `l7 list` say which rules are enforced before the server.
 #
 # The responder runs beside the agent and writes its log there, so the suite
@@ -251,4 +253,57 @@ _logged() {
         return 1
     }
     _logged "PRI * HTTP/2.0"
+}
+
+# _exchange_from <source-port> <request> - one connection from a fixed
+# source port, so a second one can reuse the exact addresses and ports of a
+# refused one. Prints what _exchange prints.
+_exchange_from() {
+    wire_client timeout 12 python3 -c '
+import socket, sys
+host, port, sport = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.settimeout(4)
+try:
+    s.bind(("", sport))
+    s.connect((host, port))
+    s.sendall(sys.argv[4].encode())
+    print("answered" if s.recv(4096) else "closed")
+except ConnectionResetError:
+    print("reset")
+except socket.timeout:
+    print("silent")
+' "${EBPF_HOST_IP}" "$1" "$2" "$3" 2>/dev/null || echo "error"
+}
+
+@test "a new connection on the addresses and ports of a refused one stays refused" {
+    local sport=47123
+
+    local outcome
+    outcome="$(_exchange_from 8888 "${sport}" $'GET /admin HTTP/1.1\r\nHost: testhost\r\n\r\n')"
+    [ "${outcome}" = "reset" ] || {
+        echo "GET /admin from port ${sport} was not reset: ${outcome}" >&2
+        return 1
+    }
+
+    # The refused connection may still be open at the server, so its SYN is
+    # shot too: an allowed request on the same tuple never reaches the server.
+    outcome="$(_exchange_from 8888 "${sport}" $'GET /api/reused-tuple HTTP/1.1\r\nHost: testhost\r\n\r\n')"
+    [ "${outcome}" != "answered" ] || {
+        echo "a connection reusing a refused tuple was answered" >&2
+        return 1
+    }
+    if _logged "GET /api/reused-tuple"; then
+        echo "the server read a request sent on a refused tuple:" >&2
+        cat "${EBPFSENTINEL_REQUEST_LOG}" >&2
+        return 1
+    fi
+
+    # Another source port is a connection of its own and is answered.
+    outcome="$(_exchange 8888 $'GET /api/other-tuple HTTP/1.1\r\nHost: testhost\r\n\r\n')"
+    [ "${outcome}" = "answered" ] || {
+        echo "a request from another source port was not answered: ${outcome}" >&2
+        return 1
+    }
 }

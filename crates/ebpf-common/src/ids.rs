@@ -196,8 +196,10 @@ pub const L7_DENIED_FLOWS_MAX_ENTRIES: u32 = 32768;
 
 /// How long a refused connection stays refused once an L7 rule denied it,
 /// in nanoseconds (ten minutes). A connection still sending past this is
-/// judged again on its next captured request; a new connection on the same
-/// addresses and ports is judged afresh as soon as its SYN is seen.
+/// judged again on its next captured request. Only this expiry lifts a
+/// refusal: a SYN on the same addresses and ports is refused with the rest,
+/// since nothing the datapath sees proves the refused connection is closed
+/// at the server.
 pub const L7_DENIED_FLOW_TTL_NS: u64 = 600 * 1_000_000_000;
 
 /// Key of `L7_DENIED_FLOWS`: one direction of a TCP connection, as the
