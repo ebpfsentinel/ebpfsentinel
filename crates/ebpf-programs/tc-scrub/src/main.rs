@@ -21,6 +21,7 @@ use ebpf_common::scrub::{
     SCRUB_METRIC_TCP_TS_STRIPPED, SCRUB_METRIC_TOS_NORMALIZED, SCRUB_METRIC_TOTAL_SEEN,
     SCRUB_METRIC_TTL_FIXED, ScrubFlags,
 };
+use ebpf_helpers::frag;
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::net::{IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP};
 use ebpf_helpers::pktmeta;
@@ -35,6 +36,8 @@ use network_types::ip::Ipv4Hdr;
 /// IPv4 flags field offset within Ipv4Hdr (frag_off contains flags + fragment offset).
 /// DF = bit 14 (0x4000 in network byte order).
 const IP_DF: u16 = 0x4000; // Don't Fragment flag in host byte order
+const IP_MF: u16 = 0x2000; // More Fragments flag in host byte order
+const IP_OFFSET_MASK: u16 = 0x1FFF; // Fragment offset, in eight-byte units
 
 /// TCP option kind: MSS.
 const TCP_OPT_MSS: u8 = 2;
@@ -151,8 +154,16 @@ fn try_tc_scrub(ctx: &mut TcContext) -> Result<i32, ()> {
 #[inline(always)]
 fn scrub_ipv4(ctx: &mut TcContext, cfg: &ScrubFlags, l3_offset: usize) -> Result<(), ()> {
     let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_offset)? };
-    let protocol = unsafe { (*ipv4hdr).proto } as u8;
+    // A fragment after the first carries no transport header to scrub.
+    let protocol = if frag::ipv4_is_later(unsafe { (*ipv4hdr).frags }) {
+        frag::LATER_FRAGMENT_PROTO
+    } else {
+        (unsafe { (*ipv4hdr).proto }) as u8
+    };
     let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
+    if ihl < 20 {
+        return Ok(());
+    }
     let l4_offset = l3_offset + ihl;
 
     // Snapshot every mutable IPv4 header field up front. The scrub helpers below
@@ -274,7 +285,11 @@ fn scrub_ipv4_header_fields(
     } else {
         old_frag_off
     };
-    let new_id = if cfg.random_ip_id != 0 {
+    // A fragment keeps its identification: it is what ties the fragments
+    // of one datagram together, and an identifier drawn per packet would give
+    // each fragment its own, which no receiver reassembles.
+    let fragment = old_frag_off & (IP_MF | IP_OFFSET_MASK) != 0;
+    let new_id = if cfg.random_ip_id != 0 && !fragment {
         (unsafe { bpf_get_prandom_u32() } & 0xFFFF) as u16
     } else {
         old_id
