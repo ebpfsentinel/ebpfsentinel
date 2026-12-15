@@ -1,8 +1,10 @@
 # config-ebpf-network-executables.yaml - the executables allowed to open an
-# internet socket on this host.
+# internet socket on this host, or to use one.
 #
-# The list names curl, which the suite's own API calls go through; the agent
-# is always allowed its own sockets. __EXEC_MODE__ is observe or enforce,
+# The list names curl, which the suite's own API calls go through, and the
+# SSH server the suite is driven through: every use of a socket is decided,
+# so an unlisted sshd would lose the session running the suite. The agent is
+# always allowed its own sockets. __EXEC_MODE__ is observe or enforce,
 # written by the suite before each start.
 
 agent:
@@ -26,6 +28,8 @@ firewall:
     mode: __EXEC_MODE__
     executables:
       - __CURL__
+      - /usr/sbin/sshd
+      - /usr/lib/openssh/sshd-session
 
 ids:
   enabled: false

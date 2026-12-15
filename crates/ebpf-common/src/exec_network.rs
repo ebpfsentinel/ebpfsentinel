@@ -57,10 +57,14 @@ pub const EXEC_NET_EVENTS_RINGBUF_BYTES: u32 = 4 * 4096;
 pub const EXEC_NET_HOOK_CREATE: u8 = 0;
 /// `hook` on a record: the task was connecting one.
 pub const EXEC_NET_HOOK_CONNECT: u8 = 1;
-/// `hook` on a record: the task was sending to an address on one it never
-/// connected, which is how a datagram socket handed down by a parent reaches
-/// the network.
+/// `hook` on a record: the task was sending on a socket, connected or not,
+/// which is how a socket handed down by a parent reaches the network.
 pub const EXEC_NET_HOOK_SEND: u8 = 2;
+/// `hook` on a record: the task was receiving on a socket.
+pub const EXEC_NET_HOOK_RECEIVE: u8 = 3;
+/// `hook` on a record: the task was accepting on a listening socket, which
+/// is how a service started by socket activation takes its connections.
+pub const EXEC_NET_HOOK_ACCEPT: u8 = 4;
 
 /// `AF_INET`, one of the two families the hooks decide.
 pub const EXEC_NET_AF_INET: u16 = 2;

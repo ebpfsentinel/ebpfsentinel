@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
 # 91-network-executables.bats - only the executables in the list open an
-# internet socket on this host, decided in the kernel at socket_create,
-# socket_connect and socket_sendmsg.
+# internet socket on this host, or use one, decided in the kernel at
+# socket_create, socket_connect, socket_sendmsg, socket_recvmsg and
+# socket_accept.
 #
 # The suite asserts:
 #
@@ -14,6 +15,10 @@
 #     keep working.
 #   * In enforce, a datagram socket that existed before the list started
 #     sends nothing to an address from an executable outside it.
+#   * In enforce, a socket connected before the list started, as one handed
+#     down across exec would be, neither sends nor receives, and a listening
+#     socket opened before it, as a service manager opens one for socket
+#     activation, accepts nothing.
 #   * With the agent stopped, the refusal is gone: the call goes through.
 #
 # Requires: root, kernel >= 6.18, the BPF LSM active at boot, jq, python3,
@@ -213,6 +218,100 @@ PY
         "refused EPERM" | "refused EACCES") ;;
         *)
             echo "# the send went through: $(cat "$out")" >&3
+            false
+            ;;
+    esac
+}
+
+# _held <connected|listening> - a socket opened by the unlisted binary before
+# the agent starts, used once the list enforces. Prints the outcome of each
+# use, one per line.
+_held() {
+    local kind="$1" go="${BATS_TEST_TMPDIR}/go-$1" out="${BATS_TEST_TMPDIR}/out-$1"
+    mkfifo "$go"
+    "$PYTHON_BIN" - "$kind" "$EBPF_NS_IP" "$go" "$out" 3>&- <<'PY' &
+import errno, socket, sys
+kind, peer, go, out = sys.argv[1:5]
+if kind == "connected":
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.connect((peer, 9))
+else:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    s.listen(4)
+    with open(out + ".port", "w") as f:
+        f.write(str(s.getsockname()[1]))
+open(out + ".ready", "w").close()
+open(go).read()
+results = []
+def attempt(name, call):
+    try:
+        call()
+        results.append(name + " ok")
+    except BlockingIOError:
+        results.append(name + " ok")
+    except OSError as e:
+        results.append(name + " refused " + errno.errorcode.get(e.errno, str(e.errno)))
+if kind == "connected":
+    attempt("send", lambda: s.send(b"x"))
+    s.setblocking(False)
+    attempt("recv", lambda: s.recv(16))
+else:
+    s.settimeout(5)
+    attempt("accept", lambda: s.accept())
+with open(out, "w") as f:
+    f.write("\n".join(results))
+PY
+    HELD_PID=$!
+    local attempt=0
+    while [ ! -e "${out}.ready" ] && [ "$attempt" -lt 50 ]; do
+        sleep 0.1
+        attempt=$((attempt + 1))
+    done
+    [ -e "${out}.ready" ]
+}
+
+@test "in enforce a socket connected before the list neither sends nor receives" {
+    _require_bpf_lsm
+    _held connected
+    _start enforce
+    echo go > "${BATS_TEST_TMPDIR}/go-connected"
+    wait "$HELD_PID"
+    local out
+    out="$(cat "${BATS_TEST_TMPDIR}/out-connected")"
+    case "$out" in
+        *"send refused EPERM"* | *"send refused EACCES"*) ;;
+        *)
+            echo "# the connected send went through: ${out}" >&3
+            false
+            ;;
+    esac
+    case "$out" in
+        *"recv refused EPERM"* | *"recv refused EACCES"*) ;;
+        *)
+            echo "# the receive went through: ${out}" >&3
+            false
+            ;;
+    esac
+}
+
+@test "in enforce a listening socket opened before the list accepts nothing" {
+    _require_bpf_lsm
+    _held listening
+    _start enforce
+    local port
+    port="$(cat "${BATS_TEST_TMPDIR}/out-listening.port")"
+    echo go > "${BATS_TEST_TMPDIR}/go-listening"
+    # curl is listed: its connection is queued by the kernel, and the
+    # unlisted holder's accept is what the list decides.
+    "$CURL_BIN" -s -m 3 "http://127.0.0.1:${port}/" >/dev/null 2>&1 || true
+    wait "$HELD_PID"
+    local out
+    out="$(cat "${BATS_TEST_TMPDIR}/out-listening")"
+    case "$out" in
+        "accept refused EPERM" | "accept refused EACCES") ;;
+        *)
+            echo "# the accept went through: ${out}" >&3
             false
             ;;
     esac

@@ -3041,7 +3041,7 @@ mod tests {
     }
 
     #[test]
-    fn the_built_lsm_object_names_its_three_hooks() {
+    fn the_built_lsm_object_names_its_five_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/bpfel-unknown-none/release/lsm-exec-network"
@@ -3054,7 +3054,13 @@ mod tests {
         hooks.sort();
         assert_eq!(
             hooks,
-            vec!["socket_connect", "socket_create", "socket_sendmsg"]
+            vec![
+                "socket_accept",
+                "socket_connect",
+                "socket_create",
+                "socket_recvmsg",
+                "socket_sendmsg"
+            ]
         );
     }
 

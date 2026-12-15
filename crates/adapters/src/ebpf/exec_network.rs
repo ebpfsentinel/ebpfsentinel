@@ -1,13 +1,13 @@
 #![allow(unsafe_code)] // Required for eBPF RingBuf record parsing (read_unaligned)
 //! The allow-list of executables that reach the network: the maps it is
-//! written through, the three LSM links that decide it, and the ring its
+//! written through, the five LSM links that decide it, and the ring its
 //! refusals come back on.
 //!
 //! Order is what makes it safe. The executables and the offsets are written
-//! before either hook is attached, so the first call the kernel decides is
+//! before any hook is attached, so the first call the kernel decides is
 //! decided against the list as configured rather than against an empty set,
-//! and the three hooks are attached together or not at all: a node refusing
-//! `socket_create` and not `connect` would be an allow-list a parent process
+//! and the five hooks are attached together or not at all: a node refusing
+//! `socket_create` and not `sendmsg` would be an allow-list a parent process
 //! walks around by handing a socket down.
 //!
 //! The identity written is the `(device, inode)` the agent reads for each
@@ -48,12 +48,37 @@ pub const EXEC_NETWORK_CREATE_PROGRAM: &str = "exec_network_socket_create";
 pub const EXEC_NETWORK_CONNECT_PROGRAM: &str = "exec_network_socket_connect";
 /// The program deciding a send.
 pub const EXEC_NETWORK_SENDMSG_PROGRAM: &str = "exec_network_socket_sendmsg";
-/// The three programs, attached together or not at all.
-pub const EXEC_NETWORK_PROGRAMS: [&str; 3] = [
-    EXEC_NETWORK_CREATE_PROGRAM,
-    EXEC_NETWORK_CONNECT_PROGRAM,
-    EXEC_NETWORK_SENDMSG_PROGRAM,
+/// The program deciding a receive.
+pub const EXEC_NETWORK_RECVMSG_PROGRAM: &str = "exec_network_socket_recvmsg";
+/// The program deciding an accept.
+pub const EXEC_NETWORK_ACCEPT_PROGRAM: &str = "exec_network_socket_accept";
+/// The five programs, attached together or not at all, each with the kernel
+/// function behind its hook and the number of parameters it was written for:
+/// it reads the previous program's verdict from the argument after them, so
+/// a kernel whose hook takes another count is not attached to.
+pub const EXEC_NETWORK_PROGRAMS: [(&str, &str, u32); 5] = [
+    (EXEC_NETWORK_CREATE_PROGRAM, "bpf_lsm_socket_create", 4),
+    (EXEC_NETWORK_CONNECT_PROGRAM, "bpf_lsm_socket_connect", 3),
+    (EXEC_NETWORK_SENDMSG_PROGRAM, "bpf_lsm_socket_sendmsg", 3),
+    (EXEC_NETWORK_RECVMSG_PROGRAM, "bpf_lsm_socket_recvmsg", 4),
+    (EXEC_NETWORK_ACCEPT_PROGRAM, "bpf_lsm_socket_accept", 2),
 ];
+
+/// The reason the hooks cannot be attached on this kernel, `params` naming
+/// how many parameters a kernel function takes there.
+#[must_use]
+pub fn hook_mismatch(params: &mut dyn FnMut(&str) -> Option<u32>) -> Option<String> {
+    EXEC_NETWORK_PROGRAMS
+        .iter()
+        .find_map(|(program, function, expected)| match params(function) {
+            Some(found) if found == *expected => None,
+            Some(found) => Some(format!(
+                "`{function}` takes {found} parameters on this kernel and `{program}` was \
+                 written for {expected}"
+            )),
+            None => Some(format!("this kernel has no `{function}`")),
+        })
+}
 
 /// What the agent can say about the allow-list, for the start-up log and the
 /// kernel-features endpoint.
@@ -267,7 +292,7 @@ impl ExecNetworkMaps {
     }
 }
 
-/// Holds the three LSM links. Dropping it detaches them.
+/// Holds the five LSM links. Dropping it detaches them.
 #[derive(Default)]
 pub struct ExecNetworkAttacher {
     links: Vec<OwnedFd>,
@@ -283,10 +308,16 @@ impl ExecNetworkAttacher {
     ///
     /// # Errors
     ///
-    /// Returns the reason the kernel gave for the hook it refused.
+    /// Returns the hook this kernel declares with another parameter count,
+    /// or the reason the kernel gave for the hook it refused.
     pub fn attach(&mut self, loader: &EbpfLoader) -> Result<(), String> {
+        if let Some(reason) =
+            hook_mismatch(&mut |function| kfunc::vmlinux_func_param_count(function).ok().flatten())
+        {
+            return Err(reason);
+        }
         let mut links = Vec::with_capacity(EXEC_NETWORK_PROGRAMS.len());
-        for program in EXEC_NETWORK_PROGRAMS {
+        for (program, _, _) in EXEC_NETWORK_PROGRAMS {
             let prog_fd: RawFd = loader
                 .program_fd(program)
                 .ok_or_else(|| format!("program `{program}` is not in the loaded object"))?;
@@ -295,7 +326,10 @@ impl ExecNetworkAttacher {
             links.push(kfunc_attach::attach_lsm(program, prog_fd).map_err(|e| e.to_string())?);
         }
         self.links = links;
-        info!("network executables attached on socket_create, socket_connect and socket_sendmsg");
+        info!(
+            "network executables attached on socket_create, socket_connect, socket_sendmsg, \
+             socket_recvmsg and socket_accept"
+        );
         Ok(())
     }
 
@@ -411,6 +445,32 @@ pub fn parse(raw: &ExecNetEvent) -> Option<ExecNetworkRecord> {
 mod tests {
     use super::*;
     use ebpf_common::exec_network::{EXEC_NET_AF_INET, EXEC_NET_HOOK_CONNECT};
+
+    #[test]
+    fn a_hook_of_another_arity_keeps_all_five_off_and_says_which() {
+        let mut all_match = |function: &str| {
+            EXEC_NETWORK_PROGRAMS
+                .iter()
+                .find(|(_, f, _)| *f == function)
+                .map(|(_, _, n)| *n)
+        };
+        assert_eq!(hook_mismatch(&mut all_match), None);
+        let mut one_off = |function: &str| match function {
+            "bpf_lsm_socket_recvmsg" => Some(3),
+            other => all_match(other),
+        };
+        let reason = hook_mismatch(&mut one_off).expect("a mismatch");
+        assert!(
+            reason.contains("bpf_lsm_socket_recvmsg") && reason.contains('3'),
+            "{reason}"
+        );
+        let mut absent = |_: &str| None;
+        assert!(
+            hook_mismatch(&mut absent)
+                .expect("absent")
+                .contains("has no")
+        );
+    }
 
     #[test]
     fn the_stat_device_is_written_in_the_kernel_encoding_and_read_back() {

@@ -90,8 +90,12 @@ pub enum ExecNetworkHook {
     Create,
     /// The task was connecting one.
     Connect,
-    /// The task was sending a datagram to an address on one it never connected.
+    /// The task was sending on a socket.
     Send,
+    /// The task was receiving on a socket.
+    Receive,
+    /// The task was accepting a connection on a listening socket.
+    Accept,
 }
 
 impl ExecNetworkHook {
@@ -103,6 +107,8 @@ impl ExecNetworkHook {
             0 => Some(Self::Create),
             1 => Some(Self::Connect),
             2 => Some(Self::Send),
+            3 => Some(Self::Receive),
+            4 => Some(Self::Accept),
             _ => None,
         }
     }
@@ -113,7 +119,9 @@ impl ExecNetworkHook {
         match self {
             Self::Create => "creating an internet socket",
             Self::Connect => "connecting a socket",
-            Self::Send => "sending to an address",
+            Self::Send => "sending on a socket",
+            Self::Receive => "receiving on a socket",
+            Self::Accept => "accepting a connection",
         }
     }
 }
@@ -237,6 +245,14 @@ mod tests {
         assert_eq!(
             ExecNetworkHook::from_kernel(1),
             Some(ExecNetworkHook::Connect)
+        );
+        assert_eq!(
+            ExecNetworkHook::from_kernel(3),
+            Some(ExecNetworkHook::Receive)
+        );
+        assert_eq!(
+            ExecNetworkHook::from_kernel(4),
+            Some(ExecNetworkHook::Accept)
         );
         assert_eq!(ExecNetworkHook::from_kernel(7), None);
     }

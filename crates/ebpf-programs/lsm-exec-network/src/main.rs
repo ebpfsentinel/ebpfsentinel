@@ -1,13 +1,15 @@
 //! Only the executables in the set reach the network.
 //!
-//! Three LSM hooks, one decision. `socket_create` refuses an internet socket
+//! Five LSM hooks, one decision. `socket_create` refuses an internet socket
 //! to a task whose executable is outside the set, `socket_connect` refuses
-//! the connection, and `socket_sendmsg` refuses a send that names its own
-//! address, which is the one that matters for a datagram socket handed over
-//! by a parent that was allowed to create it and that never connects. A send
-//! on a connected socket is not decided: the list governs what a task opens,
-//! and a server's accepted connections and a socket handed over already
-//! connected stay its business.
+//! the connection, and `socket_sendmsg`, `socket_recvmsg` and
+//! `socket_accept` refuse every use of an internet socket the task did not
+//! open itself: one handed down by a parent across `exec`, one passed over a
+//! unix socket, or a listening socket a service manager opened before
+//! starting the service. The decision depends on the executable alone, so
+//! deciding every use costs one set lookup per call and closes the way
+//! around the first two hooks. A server is listed like any other program:
+//! its accepted connections are uses of its own sockets and pass.
 //!
 //! The executable is read in the kernel, from the task making the call, so a
 //! process that execs and connects at once is decided like any other: there
@@ -32,11 +34,12 @@ use aya_ebpf::{
 };
 use ebpf_common::exec_network::{
     EXEC_NET_AF_INET, EXEC_NET_AF_INET6, EXEC_NET_CONFIG_SLOT, EXEC_NET_EVENTS_RINGBUF_BYTES,
-    EXEC_NET_HOOK_CONNECT, EXEC_NET_HOOK_CREATE, EXEC_NET_HOOK_SEND, EXEC_NET_MAX_EXECUTABLES,
-    EXEC_NET_MAX_REPORTED, EXEC_NET_METRIC_ALLOWED, EXEC_NET_METRIC_CHECKED, EXEC_NET_METRIC_COUNT,
-    EXEC_NET_METRIC_EVENT_LOST, EXEC_NET_METRIC_REFUSED, EXEC_NET_METRIC_UNREADABLE,
-    EXEC_NET_METRIC_WOULD_REFUSE, EXEC_NET_MODE_ENFORCE, EXEC_NET_REFUSAL,
-    EXEC_NET_REPORT_INTERVAL_NS, ExecNetConfig, ExecNetEvent, ExecNetKey,
+    EXEC_NET_HOOK_ACCEPT, EXEC_NET_HOOK_CONNECT, EXEC_NET_HOOK_CREATE, EXEC_NET_HOOK_RECEIVE,
+    EXEC_NET_HOOK_SEND, EXEC_NET_MAX_EXECUTABLES, EXEC_NET_MAX_REPORTED, EXEC_NET_METRIC_ALLOWED,
+    EXEC_NET_METRIC_CHECKED, EXEC_NET_METRIC_COUNT, EXEC_NET_METRIC_EVENT_LOST,
+    EXEC_NET_METRIC_REFUSED, EXEC_NET_METRIC_UNREADABLE, EXEC_NET_METRIC_WOULD_REFUSE,
+    EXEC_NET_MODE_ENFORCE, EXEC_NET_REFUSAL, EXEC_NET_REPORT_INTERVAL_NS, ExecNetConfig,
+    ExecNetEvent, ExecNetKey,
 };
 use ebpf_helpers::increment_metric;
 
@@ -108,26 +111,44 @@ pub fn exec_network_socket_connect(ctx: LsmContext) -> i32 {
 }
 
 /// `LSM_HOOK(int, 0, socket_sendmsg, struct socket *sock, struct msghdr *msg, int size)`
-///
-/// Decided only when the send names an address (`msg->msg_name`, the kernel's
-/// copy, null on a connected send). The family is the socket's own, read
-/// through `sock->sk`. A socket with no file is one the kernel opened for
-/// itself and is never decided.
 #[lsm(hook = "socket_sendmsg")]
 pub fn exec_network_socket_sendmsg(ctx: LsmContext) -> i32 {
     let previous: i32 = ctx.arg(3);
     if previous != 0 {
         return previous;
     }
+    decide_use(ctx.arg(0), EXEC_NET_HOOK_SEND)
+}
+
+/// `LSM_HOOK(int, 0, socket_recvmsg, struct socket *sock, struct msghdr *msg, int size, int flags)`
+#[lsm(hook = "socket_recvmsg")]
+pub fn exec_network_socket_recvmsg(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(4);
+    if previous != 0 {
+        return previous;
+    }
+    decide_use(ctx.arg(0), EXEC_NET_HOOK_RECEIVE)
+}
+
+/// `LSM_HOOK(int, 0, socket_accept, struct socket *sock, struct socket *newsock)`
+#[lsm(hook = "socket_accept")]
+pub fn exec_network_socket_accept(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    decide_use(ctx.arg(0), EXEC_NET_HOOK_ACCEPT)
+}
+
+/// The decision on a use of an existing socket. The family is the socket's
+/// own, read through `sock->sk`. A socket with no file is one the kernel
+/// opened for itself and is never decided.
+#[inline(always)]
+fn decide_use(sock: *const u8, hook: u8) -> i32 {
     let config = match EXEC_NET_CONFIG.get(EXEC_NET_CONFIG_SLOT) {
         Some(c) if c.valid != 0 => *c,
         _ => return 0,
     };
-    let msg: *const u8 = ctx.arg(1);
-    if read_ptr(msg, 0).is_none() {
-        return 0;
-    }
-    let sock: *const u8 = ctx.arg(0);
     if read_ptr(sock, config.socket_file).is_none() {
         return 0;
     }
@@ -137,7 +158,7 @@ pub fn exec_network_socket_sendmsg(ctx: LsmContext) -> i32 {
     let Some(family) = read_value::<u16>(sk, config.sk_family) else {
         return 0;
     };
-    decide(family, EXEC_NET_HOOK_SEND)
+    decide(family, hook)
 }
 
 /// The decision the hooks share: zero to let the call through, the refusal
