@@ -3,7 +3,7 @@
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use aya_ebpf::bindings::{
-    BPF_FIB_LKUP_RET_SUCCESS, BPF_FIB_LOOKUP_DIRECT, bpf_fib_lookup as BpfFibLookupParams,
+    BPF_FIB_LKUP_RET_SUCCESS, BPF_FIB_LOOKUP_SKIP_NEIGH, bpf_fib_lookup as BpfFibLookupParams,
 };
 use aya_ebpf::helpers::generated::{bpf_fib_lookup, bpf_probe_read_kernel};
 use aya_ebpf::{
@@ -1045,8 +1045,12 @@ const FIB_AF_INET6: u8 = 10;
 ///
 /// At ingress the destination zone is unknown: it belongs to whichever
 /// interface the packet would leave by. `bpf_fib_lookup` answers exactly
-/// that. `BPF_FIB_LOOKUP_DIRECT` keeps the lookup to the FIB alone (no
-/// neighbour resolution), which is all that is needed to name the interface.
+/// that. The lookup goes through the policy rules, so a packet a routing
+/// policy sends out of another interface is judged against that interface's
+/// zone; `BPF_FIB_LOOKUP_DIRECT` would skip the rules and read the main
+/// table alone. `BPF_FIB_LOOKUP_SKIP_NEIGH` leaves the neighbour table out:
+/// the interface is the answer, and a next hop not yet resolved still names
+/// it rather than failing the lookup.
 /// Returns `None` whenever the route cannot be resolved - the caller then
 /// falls back to the zone's own posture rather than guessing.
 ///
@@ -1089,7 +1093,7 @@ fn egress_ifindex(
             ctx.ctx.cast::<core::ffi::c_void>(),
             params,
             core::mem::size_of::<BpfFibLookupParams>() as i32,
-            BPF_FIB_LOOKUP_DIRECT,
+            BPF_FIB_LOOKUP_SKIP_NEIGH,
         )
     };
 
