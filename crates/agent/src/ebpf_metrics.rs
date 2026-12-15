@@ -182,6 +182,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (2, "errors"),
             (3, "events_dropped"),
             (4, "total_seen"),
+            (5, "queries_shed"),
         ],
         "DLP_METRICS" => &[
             (0, "write_events"),
@@ -770,6 +771,20 @@ mod tests {
                 .find(|(idx, _)| *idx == ebpf_common::ids::IDS_METRIC_MIRROR_COPIES_PASSED)
                 .map(|(_, l)| *l),
             Some("mirror_copies_passed")
+        );
+    }
+
+    #[test]
+    fn a_shed_query_is_not_read_as_a_full_dns_ring() {
+        let labels = metric_labels("DNS_METRICS");
+        let label = |idx| labels.iter().find(|(i, _)| *i == idx).map(|(_, l)| *l);
+        assert_eq!(
+            label(ebpf_common::dns::DNS_METRIC_QUERIES_SHED),
+            Some("queries_shed")
+        );
+        assert_eq!(
+            label(ebpf_common::dns::DNS_METRIC_EVENTS_DROPPED),
+            Some("events_dropped")
         );
     }
 

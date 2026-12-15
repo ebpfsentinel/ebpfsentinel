@@ -25,8 +25,41 @@ pub const DNS_METRIC_ERRORS: u32 = 2;
 pub const DNS_METRIC_EVENTS_DROPPED: u32 = 3;
 /// Metric index: total packets seen (unconditional, first instruction).
 pub const DNS_METRIC_TOTAL_SEEN: u32 = 4;
+/// Metric index: queries left out of the ring because it had filled past
+/// the share queries may take, keeping the rest for responses.
+pub const DNS_METRIC_QUERIES_SHED: u32 = 5;
 /// Total number of DNS metric slots (one past the last index).
-pub const DNS_METRIC_COUNT: u32 = 5;
+pub const DNS_METRIC_COUNT: u32 = 6;
+
+/// Size of the `DNS_EVENTS` ring, in bytes.
+pub const DNS_RING_BYTES: u64 = 64 * 4096;
+
+/// Backlog past which a query is no longer put on the ring: half of it.
+/// Queries are most of DNS traffic and any host can send them, while a
+/// response feeds the domain-to-address cache domain rules enforce against,
+/// so a burst of queries is held to half the ring and the other quarter
+/// below the drop line stays for responses.
+pub const DNS_QUERY_BACKLOG_CEILING: u64 = DNS_RING_BYTES / 2;
+
+/// Backlog past which no record is put on the ring: three quarters of it,
+/// the line every other ring drops at.
+pub const DNS_BACKLOG_CEILING: u64 = DNS_RING_BYTES / 4 * 3;
+
+/// Whether a record of `direction` goes on the ring with `backlog` bytes
+/// unread. `None` admits it; otherwise the metric slot that counts it left
+/// out: `DNS_METRIC_QUERIES_SHED` for a query held back so responses keep
+/// room, `DNS_METRIC_EVENTS_DROPPED` once the ring is full for everyone.
+#[inline(always)]
+#[must_use]
+pub const fn dns_ring_refusal(direction: u8, backlog: u64) -> Option<u32> {
+    if backlog > DNS_BACKLOG_CEILING {
+        Some(DNS_METRIC_EVENTS_DROPPED)
+    } else if direction == DNS_DIRECTION_QUERY && backlog > DNS_QUERY_BACKLOG_CEILING {
+        Some(DNS_METRIC_QUERIES_SHED)
+    } else {
+        None
+    }
+}
 
 /// DNS event header emitted from the tc-dns eBPF program to userspace
 /// via the DNS_EVENTS RingBuf.
@@ -158,13 +191,47 @@ mod tests {
         assert_eq!(DNS_METRIC_ERRORS, 2);
         assert_eq!(DNS_METRIC_EVENTS_DROPPED, 3);
         assert_eq!(DNS_METRIC_TOTAL_SEEN, 4);
-        assert_eq!(DNS_METRIC_COUNT, 5);
+        assert_eq!(DNS_METRIC_QUERIES_SHED, 5);
+        assert_eq!(DNS_METRIC_COUNT, 6);
     }
 
     #[test]
     fn dns_metric_count_covers_all() {
         // DNS_METRIC_COUNT must be one past the last index
-        const _: () = assert!(DNS_METRIC_TOTAL_SEEN < DNS_METRIC_COUNT);
+        const _: () = assert!(DNS_METRIC_QUERIES_SHED + 1 == DNS_METRIC_COUNT);
+    }
+
+    #[test]
+    fn a_query_flood_leaves_room_for_responses() {
+        let half = DNS_QUERY_BACKLOG_CEILING;
+        assert_eq!(dns_ring_refusal(DNS_DIRECTION_QUERY, half), None);
+        assert_eq!(
+            dns_ring_refusal(DNS_DIRECTION_QUERY, half + 1),
+            Some(DNS_METRIC_QUERIES_SHED)
+        );
+        // Where queries are shed, a response still goes on the ring.
+        assert_eq!(dns_ring_refusal(DNS_DIRECTION_RESPONSE, half + 1), None);
+        assert_eq!(
+            dns_ring_refusal(DNS_DIRECTION_RESPONSE, DNS_BACKLOG_CEILING),
+            None
+        );
+    }
+
+    #[test]
+    fn a_full_ring_refuses_both_directions_as_a_drop() {
+        for direction in [DNS_DIRECTION_QUERY, DNS_DIRECTION_RESPONSE] {
+            assert_eq!(
+                dns_ring_refusal(direction, DNS_BACKLOG_CEILING + 1),
+                Some(DNS_METRIC_EVENTS_DROPPED)
+            );
+        }
+    }
+
+    #[test]
+    fn the_drop_line_is_the_one_every_other_ring_uses() {
+        // ebpf_helpers::ringbuf::backpressure_threshold: three quarters.
+        assert_eq!(DNS_BACKLOG_CEILING * 4, DNS_RING_BYTES * 3);
+        assert!(DNS_QUERY_BACKLOG_CEILING < DNS_BACKLOG_CEILING);
     }
 
     #[test]

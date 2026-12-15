@@ -11,9 +11,10 @@ use aya_ebpf::{
 };
 use core::mem;
 use ebpf_common::dns::{
-    DNS_DIRECTION_QUERY, DNS_DIRECTION_RESPONSE, DNS_MAX_PAYLOAD, DNS_METRIC_ERRORS,
-    DNS_METRIC_EVENTS_DROPPED, DNS_METRIC_EVENTS_EMITTED, DNS_METRIC_PACKETS_INSPECTED,
-    DNS_METRIC_TOTAL_SEEN, DNS_SMALL_PAYLOAD, DnsEvent, DnsEventBuf, DnsEventSmall,
+    DNS_DIRECTION_QUERY, DNS_DIRECTION_RESPONSE, DNS_MAX_PAYLOAD, DNS_METRIC_COUNT,
+    DNS_METRIC_ERRORS, DNS_METRIC_EVENTS_DROPPED, DNS_METRIC_EVENTS_EMITTED,
+    DNS_METRIC_PACKETS_INSPECTED, DNS_METRIC_TOTAL_SEEN, DNS_RING_BYTES, DNS_SMALL_PAYLOAD,
+    DnsEvent, DnsEventBuf, DnsEventSmall, dns_ring_refusal,
 };
 use ebpf_common::event::FLAG_TCP;
 use ebpf_helpers::frag;
@@ -23,6 +24,7 @@ use ebpf_helpers::net::{
 };
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
+use ebpf_helpers::ringbuf::avail_data;
 use ebpf_helpers::tc::{ptr_at, skip_ipv6_ext_headers};
 use ebpf_helpers::trace::{self, reason, stage};
 use ebpf_helpers::{increment_metric, opaque_usize};
@@ -39,7 +41,9 @@ const DNS_PORT: u16 = 53;
 // ── Maps ────────────────────────────────────────────────────────────
 
 /// Dedicated DNS kernel->userspace event ring buffer, 256 KiB: about 335
-/// full records before backpressure refuses new ones.
+/// full records before backpressure refuses new ones. Queries may fill only
+/// half of it, so a flood of them leaves room for the responses
+/// (`ebpf_common::dns::dns_ring_refusal`).
 /// Separate from the main EVENTS RingBuf to avoid DNS volume flooding
 /// security events and to allow independent polling cadence.
 ///
@@ -47,14 +51,17 @@ const DNS_PORT: u16 = 53;
 /// a threshold like the other rings: a response feeds the domain-to-address
 /// cache that domain rules enforce against, and the client connects within
 /// a round trip of reading it, so a record left waiting for a drain tick is
-/// a first connection the rule never saw.
+/// a first connection the rule never saw. Under load that is still one
+/// wakeup per batch: the default wakes the reader only when it had caught
+/// up, and a reader still draining a burst is not woken again for each
+/// record of it.
 #[btf_map]
-static DNS_EVENTS: RingBuf<DnsEventBuf, { 64 * 4096 }> = RingBuf::new();
+static DNS_EVENTS: RingBuf<DnsEventBuf, { DNS_RING_BYTES as usize }> = RingBuf::new();
 
 /// Per-CPU DNS counters. Index: 0=packets_inspected, 1=events_emitted,
-/// 2=errors, 3=events_dropped, 4=total_seen.
+/// 2=errors, 3=events_dropped, 4=total_seen, 5=queries_shed.
 #[btf_map]
-static DNS_METRICS: PerCpuArray<u64, 5> = PerCpuArray::new();
+static DNS_METRICS: PerCpuArray<u64, { DNS_METRIC_COUNT as usize }> = PerCpuArray::new();
 
 // ── Entry point ─────────────────────────────────────────────────────
 
@@ -243,12 +250,6 @@ fn increment_metric(index: u32) {
     increment_metric!(DNS_METRICS, index);
 }
 
-/// Returns `true` if the DNS_EVENTS RingBuf has backpressure (>75% full).
-#[inline(always)]
-fn dns_ringbuf_has_backpressure() -> bool {
-    ebpf_helpers::ringbuf_has_backpressure!(DNS_EVENTS)
-}
-
 /// Header fields shared by both event tiers, gathered once so the two
 /// reservation paths write the same header from the same values.
 struct DnsHeaderFields {
@@ -263,7 +264,8 @@ struct DnsHeaderFields {
 }
 
 /// Emit a DNS record to the DNS_EVENTS RingBuf. Skips emission under
-/// backpressure (>75% full). Copies the DnsEvent header and up to
+/// backpressure: a query past half the ring, any record past three
+/// quarters. Copies the DnsEvent header and up to
 /// DNS_MAX_PAYLOAD bytes of raw DNS payload from the packet.
 ///
 /// The reservation is tiered by captured length: a payload that fits in
@@ -290,8 +292,8 @@ fn emit_dns_event(
     direction: u8,
     dns_offset: usize,
 ) {
-    if dns_ringbuf_has_backpressure() {
-        increment_metric(DNS_METRIC_EVENTS_DROPPED);
+    if let Some(slot) = dns_ring_refusal(direction, avail_data(&DNS_EVENTS)) {
+        increment_metric(slot);
         return;
     }
     // Calculate DNS payload length using the full SKB length (ctx.len())

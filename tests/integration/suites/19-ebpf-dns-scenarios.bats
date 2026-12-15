@@ -356,6 +356,50 @@ _dns_observed_metric() {
     }
 }
 
+@test "a response is cached while a query flood crosses the DNS datapath" {
+    require_tool dnsperf
+    require_tool dig
+    require_tool python3
+
+    # Queries may take only half of the DNS ring, so a flood of them leaves
+    # the rest for the responses the domain cache is fed from.
+
+    local qfile="${DATA_DIR}/dnsperf-flood.txt"
+    printf '%s\n' "flood-a.example.test A" "flood-b.example.test AAAA" \
+        "flood-c.example.test TXT" > "${qfile}"
+
+    # No resolver answers on the agent's side: every query of the flood is a
+    # query record and nothing else.
+    ip netns exec "${EBPF_TEST_NS}" \
+        dnsperf -s "${EBPF_HOST_IP}" -p 53 -d "${qfile}" -l 8 -c 20 \
+        > "${DATA_DIR}/dnsperf-flood.log" 2>&1 3>&- &
+    local flood=$!
+    sleep 2
+
+    _start_stub_resolver 1 203.0.113.9
+    local domain="during-flood.example.test"
+    local i ips=""
+    for i in $(seq 1 10); do
+        dig +tries=1 +time=1 "@${EBPF_NS_IP}" "${domain}" A > /dev/null 2>&1 || true
+        ips="$(_cached_ips "${domain}")"
+        [ -n "${ips}" ] && break
+        sleep 0.3
+    done
+    _stop_stub_resolver
+    wait "${flood}" 2>/dev/null || true
+
+    [ -n "${ips}" ] || {
+        echo "no cache entry for ${domain} while queries flooded the ring" >&2
+        dump_ebpf_counters DNS_METRICS >&2
+        tail -n 20 "${DATA_DIR}/dnsperf-flood.log" >&2 || true
+        return 1
+    }
+    echo "${ips}" | grep -qx "203.0.113.9" || {
+        echo "cached IPs for ${domain} lack the answered address: ${ips}" >&2
+        return 1
+    }
+}
+
 @test "the cache counts its entries and the lookups it answered" {
     require_root
 

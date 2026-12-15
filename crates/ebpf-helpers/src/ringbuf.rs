@@ -22,7 +22,7 @@
 //! | tc-ids alerts, a refused request's 2 KiB payload | 1 MiB | 2,152 B | about 365 refused requests, 7,500 IDS matches |
 //! | tc-ids captures, L7 payload of 2 KiB | 4 MiB | 2,152 B | about 1,460, each connection direction held to a budget |
 //! | uprobe-dlp, 4 KiB excerpt | 4 MiB | 4,136 B | about 1,010, reserve fails only when full |
-//! | tc-dns | 256 KiB | 584 B | about 335 |
+//! | tc-dns | 256 KiB | 584 B | about 335, queries refused past half so responses keep room |
 //!
 //! The two 4 MiB rings are large because their records are: at 1 MiB,
 //! the tc-ids capture ring would hold about 365 L7 records, a few
