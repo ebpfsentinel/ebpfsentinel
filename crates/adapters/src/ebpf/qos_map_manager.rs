@@ -6,8 +6,8 @@ use domain::qos::entity::{QosClassifier, QosDirection, QosMode, QosPipe, QosQueu
 use ebpf_common::qos::{
     QOS_DIR_BOTH, QOS_DIR_EGRESS, QOS_DIR_INGRESS, QOS_DSCP_MASK, QOS_DSCP_SET, QOS_MODE_POLICE,
     QOS_MODE_SHAPE, QOS_SCOPE_STRIDE, QOS_SHAPE_NO_DSCP, QOS_SHAPES_ALL_EMPTY, QosClassifierKey,
-    QosClassifierValue, QosFlowState, QosPipeConfig, QosPipeState, QosQueueConfig, QosQueueState,
-    VLAN_ANY, qos_shape_of,
+    QosClassifierValue, QosFlowKey, QosFlowState, QosPipeConfig, QosPipeState, QosQueueConfig,
+    QosQueueState, VLAN_ANY, qos_shape_of,
 };
 use ports::secondary::qos_map_port::QosMapPort;
 use tracing::info;
@@ -39,7 +39,7 @@ pub struct QosMapManager {
 struct ShaperState {
     pipes: Array<MapData, QosPipeState>,
     queues: Array<MapData, QosQueueState>,
-    flows: Option<PerCpuHashMap<MapData, u32, QosFlowState>>,
+    flows: Option<PerCpuHashMap<MapData, QosFlowKey, QosFlowState>>,
 }
 
 impl ShaperState {
@@ -77,7 +77,7 @@ impl ShaperState {
             let _ = self.queues.set(i, &queue, 0);
         }
         if let Some(flows) = self.flows.as_mut() {
-            let keys: Vec<u32> = flows.keys().filter_map(Result::ok).collect();
+            let keys: Vec<QosFlowKey> = flows.keys().filter_map(Result::ok).collect();
             for key in &keys {
                 let _ = flows.remove(key);
             }

@@ -29,10 +29,10 @@ use ebpf_common::{
         QOS_SHAPE_CATCHALL, QOS_SHAPE_DPORT, QOS_SHAPE_DSCP, QOS_SHAPE_FULL, QOS_SHAPE_HOSTS,
         QOS_SHAPE_HOSTS_DPORT, QOS_SHAPE_NO_DSCP, QOS_SHAPE_PORTS, QOS_SHAPE_PROTO,
         QOS_SHAPE_SPORT, QosBucketWords, QosCgroupCounters, QosCgroupShape, QosCharge,
-        QosClassifierKey, QosClassifierValue, QosFlowState, QosPace, QosPipeConfig, QosPipeState,
-        QosQueueConfig, QosQueueState, QosWord, VLAN_ANY, qos_charge, qos_charge_shared,
-        qos_direction_matches, qos_dscp_to_set, qos_pace, qos_pipe_horizon_ns, qos_spacing_ns,
-        qos_tos_with_dscp,
+        QosClassifierKey, QosClassifierValue, QosFlowKey, QosFlowState, QosPace, QosPipeConfig,
+        QosPipeState, QosQueueConfig, QosQueueState, QosWord, VLAN_ANY, qos_charge,
+        qos_charge_shared, qos_direction_matches, qos_dscp_to_set, qos_pace, qos_pipe_horizon_ns,
+        qos_spacing_ns, qos_tos_with_dscp,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -168,10 +168,14 @@ static QOS_QUEUE_EDT: Array<u64, 256> = Array::new();
 #[btf_map]
 static QOS_DSCP_UNTRUSTED: HashMap<u32, u8, { MAX_QOS_DSCP_UNTRUSTED as usize }> = HashMap::new();
 
-/// Per-flow pacing state. Per-CPU LRU eliminates cross-CPU contention, and a
-/// flow's departure times only ever matter relative to its own past packets.
+/// Per-flow pacing state, keyed by the whole 5-tuple. Per-CPU LRU eliminates
+/// cross-CPU contention, and a flow's departure times only ever matter
+/// relative to its own past packets. A flow whose packets leave from two
+/// CPUs keeps one floor on each, which holds its order all the same: the
+/// departure computed below is the monotonic clock or the socket's own
+/// departure time, each non-decreasing for one flow, plus a constant delay.
 #[btf_map]
-static QOS_FLOW_STATE: LruPerCpuHashMap<u32, QosFlowState, 65536> = LruPerCpuHashMap::new();
+static QOS_FLOW_STATE: LruPerCpuHashMap<QosFlowKey, QosFlowState, 65536> = LruPerCpuHashMap::new();
 
 /// Per-CPU packet counters, the whole of what this program reports.
 ///
@@ -713,9 +717,12 @@ fn process_qos_v4(
         dscp
     };
 
+    let dst_addr = [dst_ip, 0, 0, 0];
+
     apply_qos(
         ctx,
         &src_addr,
+        &dst_addr,
         src_ip,
         dst_ip,
         src_port,
@@ -780,7 +787,8 @@ fn process_qos_v6(
         _ => (0u16, 0u16),
     };
 
-    // For IPv6 classifier lookup, XOR-fold to u32 for flow hashing
+    // The classifiers are keyed by 32-bit addresses, so an IPv6 one is
+    // folded for that lookup alone; pacing keys on the whole address.
     let src_ip_hash = src_addr[0] ^ src_addr[1] ^ src_addr[2] ^ src_addr[3];
     let dst_ip_hash = dst_addr[0] ^ dst_addr[1] ^ dst_addr[2] ^ dst_addr[3];
 
@@ -796,6 +804,7 @@ fn process_qos_v6(
     apply_qos(
         ctx,
         &src_addr,
+        &dst_addr,
         src_ip_hash,
         dst_ip_hash,
         src_port,
@@ -988,23 +997,6 @@ fn lookup(
     unsafe { QOS_CLASSIFIERS.get(&key) }.copied()
 }
 
-// ── Flow hashing ────────────────────────────────────────────────────
-
-/// Hash a 5-tuple to a u32 flow key for per-flow state.
-#[inline(always)]
-fn flow_hash(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8) -> u32 {
-    // Simple XOR+rotate hash for flow identification
-    let mut h = src_ip;
-    h ^= dst_ip.rotate_left(13);
-    h ^= (u32::from(src_port) << 16) | u32::from(dst_port);
-    h ^= u32::from(protocol).rotate_left(5);
-    // Finalize with a mix step
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x45d9_f3b);
-    h ^= h >> 16;
-    h
-}
-
 // ── Core QoS logic ──────────────────────────────────────────────────
 
 /// Apply `QoS` policy to a classified packet.
@@ -1013,6 +1005,7 @@ fn flow_hash(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u
 fn apply_qos(
     ctx: &TcContext,
     src_addr: &[u32; 4],
+    dst_addr: &[u32; 4],
     src_ip: u32,
     dst_ip: u32,
     src_port: u16,
@@ -1233,7 +1226,15 @@ fn apply_qos(
     // which is bpf_ktime_get_ns; the boot clock drifts from it after suspend.
     if pipe_cfg.delay_ns > 0 {
         let now_ns_edt = unsafe { bpf_ktime_get_ns() };
-        let fh_edt = flow_hash(src_ip, dst_ip, src_port, dst_port, protocol);
+        let flow = QosFlowKey {
+            src_addr: *src_addr,
+            dst_addr: *dst_addr,
+            src_port,
+            dst_port,
+            protocol,
+            is_ipv6: u8::from((flags & FLAG_IPV6) != 0),
+            _padding: [0; 2],
+        };
         // A departure time already set, by the sending socket or by the
         // cgroup's own rate, is a floor the delay is added onto rather than
         // a value to overwrite with an earlier one.
@@ -1245,7 +1246,7 @@ fn apply_qos(
         };
         let target = base.saturating_add(pipe_cfg.delay_ns);
 
-        let edt = match QOS_FLOW_STATE.get_ptr_mut(&fh_edt) {
+        let edt = match QOS_FLOW_STATE.get_ptr_mut(&flow) {
             Some(state_ptr) => {
                 let state = unsafe { &mut *state_ptr };
                 let departure = if state.last_edt_ns > target {
@@ -1266,7 +1267,7 @@ fn apply_qos(
                     _padding: [0; 6],
                 };
                 if !traced {
-                    let _ = QOS_FLOW_STATE.insert(&fh_edt, &new_state, 0);
+                    let _ = QOS_FLOW_STATE.insert(&flow, &new_state, 0);
                 }
                 target
             }

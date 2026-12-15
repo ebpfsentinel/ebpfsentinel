@@ -479,6 +479,57 @@ teardown_file() {
     }
 }
 
+# A delayed pipe paces each flow against its own previous departure. The
+# state is keyed by the whole 5-tuple: a key folded to 32 bits let two flows
+# collide and the slower one wait behind the other's departure time.
+@test "QoS pacing keeps one state per flow, keyed by the whole 5-tuple" {
+    require_root
+    require_tool iperf3
+    require_tool bpftool
+
+    local key_bytes
+    key_bytes="$(bpftool map show name QOS_FLOW_STATE -j 2>/dev/null | jq -r '.bytes_key' 2>/dev/null)" || true
+    [ "$key_bytes" = "40" ] || {
+        echo "QOS_FLOW_STATE key is ${key_bytes:-unreadable} bytes, the 5-tuple key is 40" >&2
+        return 1
+    }
+
+    api_post /api/v1/qos/pipes \
+        '{"id":"pipe-delay","rate_bps":1000000000,"burst_bytes":1048576,"delay_ms":5,"direction":"egress"}' >/dev/null 2>&1 || true
+    api_post /api/v1/qos/queues \
+        '{"id":"queue-delay","pipe_id":"pipe-delay","weight":1}' >/dev/null 2>&1 || true
+    api_post /api/v1/qos/classifiers \
+        '{"id":"cls-delay-5205","queue_id":"queue-delay","priority":10,"match_rule":{"src_port":5205,"protocol":6}}' >/dev/null 2>&1 || true
+    sleep 1
+
+    iperf3 -s -p 5205 -D --logfile /tmp/iperf3-qos-delay-$$.log 2>/dev/null || true
+    sleep 1
+
+    # Reversed, so the host sends from port 5205 and the egress hook paces
+    # four data connections, each its own flow.
+    local result
+    result="$(iperf3_from_ns "$EBPF_HOST_IP" 2 "" -p 5205 -R -P 4 -b 5M 2>/dev/null)" || true
+
+    local flows
+    flows="$(bpftool map dump name QOS_FLOW_STATE -j 2>/dev/null | jq 'length' 2>/dev/null)" || flows=0
+
+    pkill -f "iperf3 -s -p 5205" 2>/dev/null || true
+    rm -f /tmp/iperf3-qos-delay-$$.log
+    api_delete /api/v1/qos/classifiers/cls-delay-5205 >/dev/null 2>&1 || true
+    api_delete /api/v1/qos/queues/queue-delay >/dev/null 2>&1 || true
+    api_delete /api/v1/qos/pipes/pipe-delay >/dev/null 2>&1 || true
+
+    if [ -z "$result" ]; then
+        soft_skip "iperf3 did not produce output"
+    fi
+
+    [ "${flows:-0}" -ge 4 ] || {
+        echo "${flows:-0} paced flows for four connections" >&2
+        dump_ebpf_counters QOS_METRICS >&2
+        return 1
+    }
+}
+
 # ── Classifier priority ordering ────────────────────────────────
 
 @test "QoS classifier priority ordering" {

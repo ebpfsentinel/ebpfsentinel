@@ -330,6 +330,35 @@ pub struct QosFlowState {
     pub _padding: [u8; 6],
 }
 
+/// Key of the per-flow pacing state: the whole 5-tuple, so two flows never
+/// share a departure time.
+///
+/// A key folded to a hash lets two flows collide, and the one then waits
+/// behind the other's departure time: a slow flow pushed out by a fast one
+/// it shares nothing with. An IPv4 address sits in `src_addr[0]` and
+/// `dst_addr[0]` with the rest zero; `is_ipv6` keeps it apart from the IPv6
+/// address with the same first word.
+///
+/// Size: 40 bytes (aligned to 4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QosFlowKey {
+    /// Source address, as the program read it from the header.
+    pub src_addr: [u32; 4],
+    /// Destination address, as the program read it from the header.
+    pub dst_addr: [u32; 4],
+    /// Source port, 0 for a protocol without one.
+    pub src_port: u16,
+    /// Destination port, 0 for a protocol without one.
+    pub dst_port: u16,
+    /// IP protocol number.
+    pub protocol: u8,
+    /// 1 for an IPv6 packet, 0 for IPv4.
+    pub is_ipv6: u8,
+    /// Explicit padding, always zero so equal flows hash equal.
+    pub _padding: [u8; 2],
+}
+
 // SAFETY: All types are #[repr(C)], Copy, 'static, and contain only primitive types
 // with explicit padding. Safe for zero-copy eBPF map operations via aya.
 #[cfg(feature = "userspace")]
@@ -342,6 +371,8 @@ unsafe impl aya::Pod for QosClassifierKey {}
 unsafe impl aya::Pod for QosClassifierValue {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for QosFlowState {}
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for QosFlowKey {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for QosPipeState {}
 #[cfg(feature = "userspace")]
@@ -1283,6 +1314,16 @@ mod tests {
     }
 
     #[test]
+    fn qos_flow_key_size() {
+        assert_eq!(mem::size_of::<QosFlowKey>(), 40);
+    }
+
+    #[test]
+    fn qos_flow_key_alignment() {
+        assert_eq!(mem::align_of::<QosFlowKey>(), 4);
+    }
+
+    #[test]
     fn qos_pipe_state_size() {
         assert_eq!(mem::size_of::<QosPipeState>(), 16);
     }
@@ -1371,6 +1412,17 @@ mod tests {
         assert_eq!(mem::offset_of!(QosFlowState, pipe_id), 8);
         assert_eq!(mem::offset_of!(QosFlowState, queue_id), 9);
         assert_eq!(mem::offset_of!(QosFlowState, _padding), 10);
+    }
+
+    #[test]
+    fn qos_flow_key_field_offsets() {
+        assert_eq!(mem::offset_of!(QosFlowKey, src_addr), 0);
+        assert_eq!(mem::offset_of!(QosFlowKey, dst_addr), 16);
+        assert_eq!(mem::offset_of!(QosFlowKey, src_port), 32);
+        assert_eq!(mem::offset_of!(QosFlowKey, dst_port), 34);
+        assert_eq!(mem::offset_of!(QosFlowKey, protocol), 36);
+        assert_eq!(mem::offset_of!(QosFlowKey, is_ipv6), 37);
+        assert_eq!(mem::offset_of!(QosFlowKey, _padding), 38);
     }
 
     #[test]
