@@ -1,6 +1,6 @@
 //! Only the executables in the set reach the network.
 //!
-//! Five LSM hooks, one decision. `socket_create` refuses an internet socket
+//! Six LSM hooks, one decision. `socket_create` refuses an internet socket
 //! to a task whose executable is outside the set, `socket_connect` refuses
 //! the connection, and `socket_sendmsg`, `socket_recvmsg` and
 //! `socket_accept` refuse every use of an internet socket the task did not
@@ -8,7 +8,11 @@
 //! unix socket, or a listening socket a service manager opened before
 //! starting the service. The decision depends on the executable alone, so
 //! deciding every use costs one set lookup per call and closes the way
-//! around the first two hooks. A server is listed like any other program:
+//! around the first two hooks. `task_prctl` refuses the one call that
+//! changes the executable without an exec, `PR_SET_MM` replacing the
+//! executable file, to a task outside the set: it would otherwise name a
+//! listed program and be judged as that one (see
+//! `ebpf_common::executable`). A server is listed like any other program:
 //! its accepted connections are uses of its own sockets and pass.
 //!
 //! The executable is read in the kernel, from the task making the call, so a
@@ -35,12 +39,13 @@ use aya_ebpf::{
 use ebpf_common::exec_network::{
     EXEC_NET_AF_INET, EXEC_NET_AF_INET6, EXEC_NET_CONFIG_SLOT, EXEC_NET_EVENTS_RINGBUF_BYTES,
     EXEC_NET_HOOK_ACCEPT, EXEC_NET_HOOK_CONNECT, EXEC_NET_HOOK_CREATE, EXEC_NET_HOOK_RECEIVE,
-    EXEC_NET_HOOK_SEND, EXEC_NET_MAX_EXECUTABLES, EXEC_NET_MAX_REPORTED, EXEC_NET_METRIC_ALLOWED,
-    EXEC_NET_METRIC_CHECKED, EXEC_NET_METRIC_COUNT, EXEC_NET_METRIC_EVENT_LOST,
-    EXEC_NET_METRIC_REFUSED, EXEC_NET_METRIC_UNREADABLE, EXEC_NET_METRIC_WOULD_REFUSE,
-    EXEC_NET_MODE_ENFORCE, EXEC_NET_REFUSAL, EXEC_NET_REPORT_INTERVAL_NS, ExecNetConfig,
-    ExecNetEvent, ExecNetKey,
+    EXEC_NET_HOOK_REPLACE_EXECUTABLE, EXEC_NET_HOOK_SEND, EXEC_NET_MAX_EXECUTABLES,
+    EXEC_NET_MAX_REPORTED, EXEC_NET_METRIC_ALLOWED, EXEC_NET_METRIC_CHECKED, EXEC_NET_METRIC_COUNT,
+    EXEC_NET_METRIC_EVENT_LOST, EXEC_NET_METRIC_REFUSED, EXEC_NET_METRIC_UNREADABLE,
+    EXEC_NET_METRIC_WOULD_REFUSE, EXEC_NET_MODE_ENFORCE, EXEC_NET_REFUSAL,
+    EXEC_NET_REPORT_INTERVAL_NS, ExecNetConfig, ExecNetEvent, ExecNetKey,
 };
+use ebpf_common::executable::replaces_executable;
 use ebpf_helpers::increment_metric;
 
 ebpf_helpers::pidns_view!();
@@ -140,6 +145,25 @@ pub fn exec_network_socket_accept(ctx: LsmContext) -> i32 {
     decide_use(ctx.arg(0), EXEC_NET_HOOK_ACCEPT)
 }
 
+/// `LSM_HOOK(int, 0, task_prctl, int option, unsigned long arg2, unsigned long arg3,
+/// unsigned long arg4, unsigned long arg5)`
+///
+/// A task outside the set replacing its executable. The family on the
+/// record is zero: no socket is involved.
+#[lsm(hook = "task_prctl")]
+pub fn exec_network_task_prctl(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(5);
+    if previous != 0 {
+        return previous;
+    }
+    let option: i32 = ctx.arg(0);
+    let arg2: u64 = ctx.arg(1);
+    if !replaces_executable(option, arg2) {
+        return 0;
+    }
+    decide_executable(0, EXEC_NET_HOOK_REPLACE_EXECUTABLE)
+}
+
 /// The decision on a use of an existing socket. The family is the socket's
 /// own, read through `sock->sk`. A socket with no file is one the kernel
 /// opened for itself and is never decided.
@@ -168,6 +192,13 @@ fn decide(family: u16, hook: u8) -> i32 {
     if family != EXEC_NET_AF_INET && family != EXEC_NET_AF_INET6 {
         return 0;
     }
+    decide_executable(family, hook)
+}
+
+/// The decision on the executable alone: zero when the current task runs one
+/// in the set, the refusal otherwise.
+#[inline(always)]
+fn decide_executable(family: u16, hook: u8) -> i32 {
     let config = match EXEC_NET_CONFIG.get(EXEC_NET_CONFIG_SLOT) {
         Some(c) if c.valid != 0 => *c,
         _ => return 0,

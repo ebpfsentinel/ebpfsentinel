@@ -65,6 +65,9 @@ pub const EXEC_NET_HOOK_RECEIVE: u8 = 3;
 /// `hook` on a record: the task was accepting on a listening socket, which
 /// is how a service started by socket activation takes its connections.
 pub const EXEC_NET_HOOK_ACCEPT: u8 = 4;
+/// `hook` on a record: the task was replacing its executable through
+/// `prctl`, which would have it judged as another program from then on.
+pub const EXEC_NET_HOOK_REPLACE_EXECUTABLE: u8 = 5;
 
 /// `AF_INET`, one of the two families the hooks decide.
 pub const EXEC_NET_AF_INET: u16 = 2;

@@ -52,16 +52,19 @@ pub const EXEC_NETWORK_SENDMSG_PROGRAM: &str = "exec_network_socket_sendmsg";
 pub const EXEC_NETWORK_RECVMSG_PROGRAM: &str = "exec_network_socket_recvmsg";
 /// The program deciding an accept.
 pub const EXEC_NETWORK_ACCEPT_PROGRAM: &str = "exec_network_socket_accept";
-/// The five programs, attached together or not at all, each with the kernel
+/// The program refusing a replacement of the executable through `prctl`.
+pub const EXEC_NETWORK_PRCTL_PROGRAM: &str = "exec_network_task_prctl";
+/// The six programs, attached together or not at all, each with the kernel
 /// function behind its hook and the number of parameters it was written for:
 /// it reads the previous program's verdict from the argument after them, so
 /// a kernel whose hook takes another count is not attached to.
-pub const EXEC_NETWORK_PROGRAMS: [(&str, &str, u32); 5] = [
+pub const EXEC_NETWORK_PROGRAMS: [(&str, &str, u32); 6] = [
     (EXEC_NETWORK_CREATE_PROGRAM, "bpf_lsm_socket_create", 4),
     (EXEC_NETWORK_CONNECT_PROGRAM, "bpf_lsm_socket_connect", 3),
     (EXEC_NETWORK_SENDMSG_PROGRAM, "bpf_lsm_socket_sendmsg", 3),
     (EXEC_NETWORK_RECVMSG_PROGRAM, "bpf_lsm_socket_recvmsg", 4),
     (EXEC_NETWORK_ACCEPT_PROGRAM, "bpf_lsm_socket_accept", 2),
+    (EXEC_NETWORK_PRCTL_PROGRAM, "bpf_lsm_task_prctl", 5),
 ];
 
 /// The reason the hooks cannot be attached on this kernel, `params` naming
@@ -328,7 +331,7 @@ impl ExecNetworkAttacher {
         self.links = links;
         info!(
             "network executables attached on socket_create, socket_connect, socket_sendmsg, \
-             socket_recvmsg and socket_accept"
+             socket_recvmsg, socket_accept and task_prctl"
         );
         Ok(())
     }

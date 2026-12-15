@@ -96,6 +96,9 @@ pub enum ExecNetworkHook {
     Receive,
     /// The task was accepting a connection on a listening socket.
     Accept,
+    /// The task was replacing its executable through `prctl`, which would
+    /// have it judged as another program.
+    ReplaceExecutable,
 }
 
 impl ExecNetworkHook {
@@ -109,6 +112,7 @@ impl ExecNetworkHook {
             2 => Some(Self::Send),
             3 => Some(Self::Receive),
             4 => Some(Self::Accept),
+            5 => Some(Self::ReplaceExecutable),
             _ => None,
         }
     }
@@ -122,6 +126,7 @@ impl ExecNetworkHook {
             Self::Send => "sending on a socket",
             Self::Receive => "receiving on a socket",
             Self::Accept => "accepting a connection",
+            Self::ReplaceExecutable => "replacing its executable",
         }
     }
 }
@@ -253,6 +258,10 @@ mod tests {
         assert_eq!(
             ExecNetworkHook::from_kernel(4),
             Some(ExecNetworkHook::Accept)
+        );
+        assert_eq!(
+            ExecNetworkHook::from_kernel(5),
+            Some(ExecNetworkHook::ReplaceExecutable)
         );
         assert_eq!(ExecNetworkHook::from_kernel(7), None);
     }
