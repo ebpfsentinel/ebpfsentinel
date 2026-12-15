@@ -4,6 +4,8 @@
 //! counter) and checksum folds use 3 fixed iterations instead of a `while`
 //! loop. This prevents BPF verifier state explosion on kernel 6.17+.
 
+use ebpf_common::reject::ICMPV4_QUOTE_MAX;
+
 use crate::net::{PROTO_ICMPV6, PROTO_TCP};
 
 /// Fold a 32-bit checksum accumulator into 16 bits (3 fixed iterations).
@@ -123,15 +125,23 @@ pub unsafe fn compute_tcp_csum_v6_24(
     fold32(sum)
 }
 
-/// Compute ICMP checksum (36 bytes: 8 header + 28 original packet).
+/// Compute an ICMP error's checksum from its 8-byte header and the quote of
+/// the packet it answers, held apart in a buffer of the longest quote.
+///
+/// The quote is as long as the refused packet's IPv4 header plus eight bytes,
+/// always a multiple of four; the buffer is zeroed past it, and zero words
+/// add nothing to the sum, so summing the whole buffer gives the checksum of
+/// the message as sent.
 ///
 /// The checksum field must be zeroed before calling.
 ///
 /// # Safety
-/// `data` must point to at least 36 valid bytes.
+/// `hdr` must point to at least 8 valid bytes and `quote` to at least
+/// `ICMPV4_QUOTE_MAX` valid bytes.
 #[inline(always)]
-pub unsafe fn compute_icmp_csum(data: *const u8) -> u16 {
-    fold32(unsafe { sum_bytes(data, 36) })
+pub unsafe fn compute_icmp_csum_quote(hdr: *const u8, quote: *const u8) -> u16 {
+    let sum = unsafe { sum_bytes(hdr, 8) + sum_bytes(quote, ICMPV4_QUOTE_MAX) };
+    fold32(sum)
 }
 
 /// Compute ICMPv6 checksum with IPv6 pseudo-header (56 bytes: 8 header + 48 payload).

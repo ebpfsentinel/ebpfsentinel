@@ -1,4 +1,5 @@
-//! Which refused packets the XDP reject path may answer.
+//! Which refused packets the XDP reject path may answer, and how much of one
+//! an ICMP error quotes.
 //!
 //! A forged reply goes to whatever the refused packet names as its source, so
 //! a packet that does not name one host, or that is itself an answer, must
@@ -14,6 +15,14 @@
 
 /// The TCP RST flag, in the flags byte (offset 13 of the TCP header).
 pub const TCP_FLAG_RST: u8 = 0x04;
+
+/// Bytes of the refused packet's transport header an ICMP error quotes after
+/// its IP header (RFC 792).
+pub const ICMP_QUOTE_L4_LEN: usize = 8;
+/// The longest IPv4 header: an IHL of 15 words.
+pub const IPV4_MAX_HDR_LEN: usize = 60;
+/// The longest IPv4 quote: the longest header and the transport bytes.
+pub const ICMPV4_QUOTE_MAX: usize = IPV4_MAX_HDR_LEN + ICMP_QUOTE_L4_LEN;
 
 /// Whether an Ethernet address is a group (multicast or broadcast) address,
 /// from its first octet.
@@ -81,6 +90,19 @@ pub const fn icmpv6_is_error(icmp_type: u8) -> bool {
 #[must_use]
 pub const fn tcp_may_answer(flags: u8) -> bool {
     flags & TCP_FLAG_RST == 0
+}
+
+/// How many bytes of an IPv4 packet its ICMP error quotes: the header as long
+/// as its IHL says, options included, and the first eight bytes after it.
+/// `None` for an IHL below the five-word minimum.
+#[must_use]
+pub const fn ipv4_quote_len(version_ihl: u8) -> Option<usize> {
+    let ihl = (version_ihl & 0x0f) as usize * 4;
+    if ihl < 20 {
+        None
+    } else {
+        Some(ihl + ICMP_QUOTE_L4_LEN)
+    }
 }
 
 #[cfg(test)]
@@ -169,5 +191,14 @@ mod tests {
         assert!(tcp_may_answer(0x10), "ACK");
         assert!(!tcp_may_answer(0x04), "RST");
         assert!(!tcp_may_answer(0x14), "RST+ACK");
+    }
+
+    #[test]
+    fn the_quote_follows_the_header_length() {
+        assert_eq!(ipv4_quote_len(0x45), Some(28));
+        assert_eq!(ipv4_quote_len(0x46), Some(32));
+        assert_eq!(ipv4_quote_len(0x4f), Some(ICMPV4_QUOTE_MAX));
+        assert_eq!(ipv4_quote_len(0x44), None);
+        assert_eq!(ipv4_quote_len(0x40), None);
     }
 }

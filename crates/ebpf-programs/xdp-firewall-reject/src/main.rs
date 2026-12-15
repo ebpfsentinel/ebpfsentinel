@@ -16,6 +16,7 @@ use aya_ebpf::{
     bindings::xdp_action,
     btf_maps::{Array, LruHashMap, PerCpuArray},
     helpers::bpf_xdp_adjust_tail,
+    helpers::generated::{bpf_xdp_load_bytes, bpf_xdp_store_bytes},
     macros::{btf_map, xdp},
     programs::XdpContext,
 };
@@ -26,11 +27,11 @@ use ebpf_common::firewall::{
     FIREWALL_METRIC_REJECTED, PacketCtx,
 };
 use ebpf_common::reject::{
-    icmpv4_is_error, icmpv6_is_error, ipv4_may_answer, ipv6_may_answer, link_may_answer,
-    tcp_may_answer,
+    ICMPV4_QUOTE_MAX, icmpv4_is_error, icmpv6_is_error, ipv4_may_answer, ipv4_quote_len,
+    ipv6_may_answer, link_may_answer, tcp_may_answer,
 };
 use ebpf_helpers::checksum::{
-    compute_icmp_csum, compute_icmpv6_csum, compute_ipv4_csum, compute_tcp_csum_v4,
+    compute_icmp_csum_quote, compute_icmpv6_csum, compute_ipv4_csum, compute_tcp_csum_v4,
     compute_tcp_csum_v6,
 };
 use ebpf_helpers::net::{Ipv6Hdr, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP};
@@ -78,14 +79,21 @@ static REJECT_RATELIMIT: LruHashMap<u32, RejectBucket, REJECT_RATELIMIT_ENTRIES>
 #[btf_map]
 static REJECT_GLOBAL: Array<RejectGlobal, 1> = Array::new();
 
-/// Per-CPU scratch buffer for ICMP/ICMPv6 payload (original header bytes).
+/// Per-CPU scratch buffer for the quote an ICMP/ICMPv6 error carries.
 /// Stored in a map instead of the stack to stay under the 512-byte limit.
-/// Max 48 bytes needed (40 IPv6 + 8 L4).
+/// Sized for the longest IPv4 quote (60-byte header and 8 bytes); an IPv6
+/// quote takes 48 of it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ScratchBuf {
-    data: [u8; 48],
+    data: [u8; ICMPV4_QUOTE_MAX],
 }
+
+/// Ethernet header alone, with one VLAN tag, with two: every offset the
+/// firewall can hand over.
+const L3_UNTAGGED: usize = 14;
+const L3_ONE_TAG: usize = 18;
+const L3_TWO_TAGS: usize = 22;
 
 #[btf_map]
 static REJECT_SCRATCH: PerCpuArray<ScratchBuf, 1> = PerCpuArray::new();
@@ -161,19 +169,13 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(xdp_action::XDP_DROP);
     }
 
-    // The reject functions read headers at original offsets, then rebuild
-    // the packet at FIXED offsets (14 for L3, 14+20/40 for L4) to avoid
-    // variable-offset writes that the verifier rejects.
-    let result = if protocol == PROTO_TCP {
-        if is_ipv6 {
-            send_tcp_rst_v6(ctx, l3_off, l4_off)
-        } else {
-            send_tcp_rst_v4(ctx, l3_off, l4_off)
-        }
-    } else if is_ipv6 {
-        send_icmpv6_unreachable(ctx, l3_off, l4_off)
-    } else {
-        send_icmp_unreachable_v4(ctx, l3_off, l4_off)
+    // The parent's VLAN walk stops at two tags, so the network header sits
+    // at one of three offsets; anything else is not a frame it handed over.
+    let result = match l3_off {
+        L3_UNTAGGED => send_reply::<L3_UNTAGGED>(ctx, protocol, is_ipv6, l4_off),
+        L3_ONE_TAG => send_reply::<L3_ONE_TAG>(ctx, protocol, is_ipv6, l4_off),
+        L3_TWO_TAGS => send_reply::<L3_TWO_TAGS>(ctx, protocol, is_ipv6, l4_off),
+        _ => Err(()),
     };
 
     if result.is_ok() {
@@ -267,65 +269,154 @@ fn increment_metric(traced: bool, index: u32) {
     }
 }
 
-// ── TCP RST (IPv4) ──────────────────────────────────────────────────
+// ── Reply forging ───────────────────────────────────────────────────
+//
+// Each reply is rebuilt in place behind the frame's own link header, `L3`
+// bytes long: the MACs are swapped, and the VLAN tags and the type fields
+// stay as the refused packet carried them, so the reply leaves on the VLAN
+// the packet came in on. `L3` is a constant in each instance, so every write
+// lands at an offset the verifier can prove; `#[inline(never)]` gives each
+// instance its own stack frame, and only one runs per packet.
 
-/// Forge a TCP RST for an IPv4 packet and send via XDP_TX.
-///
-/// `#[inline(never)]` gives each reject variant its own stack frame so they
-/// don't accumulate (only one runs per packet). The combined stack stays
-/// under the 512-byte limit: entry(~24) + one reject function(~120-160).
-#[inline(never)]
-fn send_tcp_rst_v4(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> Result<u32, ()> {
-    // Step 1: Read incoming fields in ascending offset order.
-    // Use copy_mac_asm! for [u8; 6] to prevent LLVM memcpy outlining.
-    let ethhdr: *const EthHdr = unsafe { ptr_at(ctx, 0)? };
-    let mut in_src_mac = [0u8; 6];
-    let mut in_dst_mac = [0u8; 6];
+/// Read the frame's MACs as `(destination, source)`.
+#[inline(always)]
+fn read_macs(ctx: &XdpContext) -> Result<([u8; 6], [u8; 6]), ()> {
+    // SAFETY: `ptr_at` bounds-checks the Ethernet header against `data_end`.
+    let eth: *const EthHdr = unsafe { ptr_at(ctx, 0)? };
+    let mut dst = [0u8; 6];
+    let mut src = [0u8; 6];
+    // SAFETY: both MACs lie inside the checked header; `copy_mac_asm!`
+    // copies six bytes without an outlined memcpy.
     unsafe {
-        let p = ethhdr as *const u8;
-        copy_mac_asm!(in_dst_mac.as_mut_ptr(), p);
-        copy_mac_asm!(in_src_mac.as_mut_ptr(), p.add(6));
+        let p = eth as *const u8;
+        copy_mac_asm!(dst.as_mut_ptr(), p);
+        copy_mac_asm!(src.as_mut_ptr(), p.add(6));
     }
+    Ok((dst, src))
+}
 
-    let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_off)? };
-    let in_src_addr = unsafe { (*ipv4hdr).src_addr };
-    let in_dst_addr = unsafe { (*ipv4hdr).dst_addr };
+/// Send the frame back where it came from: the destination becomes the
+/// refused frame's source. The type field and the tags after it are left.
+#[inline(always)]
+fn write_reply_macs(ctx: &XdpContext, in_dst: &[u8; 6], in_src: &[u8; 6]) -> Result<(), ()> {
+    // SAFETY: `ptr_at_mut` bounds-checks the Ethernet header against
+    // `data_end`; both MACs lie inside it.
+    unsafe {
+        let p = ptr_at_mut::<EthHdr>(ctx, 0)? as *mut u8;
+        copy_mac_asm!(p, in_src.as_ptr());
+        copy_mac_asm!(p.add(6), in_dst.as_ptr());
+    }
+    Ok(())
+}
 
-    let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_off)? };
-    let in_src_port = unsafe { (*tcphdr).source };
-    let in_dst_port = unsafe { (*tcphdr).dest };
-    let in_seq = unsafe { (*tcphdr).seq };
-    let in_ack_seq = unsafe { (*tcphdr).ack_seq };
-    let in_flags: u8 = unsafe { *(tcphdr as *const u8).add(13) };
-
-    // Step 2: Truncate to fixed Eth(14) + IP(20) + TCP(20) = 54 bytes.
-    // VLAN tag (if any) is stripped - the response is a clean packet.
-    const RST4_LEN: usize = 14 + 20 + 20;
-    let current_len = frame_len(ctx);
-    let delta = RST4_LEN as i32 - current_len as i32;
+/// Bring the frame to exactly `len` bytes.
+#[inline(always)]
+fn resize(ctx: &XdpContext, len: usize) -> Result<(), ()> {
+    let delta = len as i32 - frame_len(ctx) as i32;
     if delta != 0 {
-        let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) };
-        if ret != 0 {
+        // SAFETY: the helper checks the new tail against the frame's room
+        // and fails without touching the frame.
+        if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
             return Err(());
         }
     }
+    // SAFETY: an empty compiler barrier.
     unsafe { barrier() };
+    Ok(())
+}
 
-    // Step 3: Re-derive pointers at CONSTANT offsets (verifier-provable).
-    let eth: *mut EthHdr = unsafe { ptr_at_mut(ctx, 0)? };
-    let ip: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, 14)? };
-    let tcp: *mut TcpHdr = unsafe { ptr_at_mut(ctx, 34)? };
-
-    // Step 4: Swap MACs + set ether_type (in case original had VLAN tags).
-    unsafe {
-        let p = eth as *mut u8;
-        copy_mac_asm!(p, in_src_mac.as_ptr()); // dst = original src
-        copy_mac_asm!(p.add(6), in_dst_mac.as_ptr()); // src = original dst
-        (*eth).ether_type = 0x0008u16; // ETH_P_IP in network byte order
+/// Dispatch to the reply for this protocol and family, behind `L3` bytes of
+/// link header.
+#[inline(always)]
+fn send_reply<const L3: usize>(
+    ctx: &XdpContext,
+    protocol: u8,
+    is_ipv6: bool,
+    l4_off: usize,
+) -> Result<u32, ()> {
+    if protocol == PROTO_TCP {
+        if is_ipv6 {
+            send_tcp_rst_v6::<L3>(ctx, l4_off)
+        } else {
+            send_tcp_rst_v4::<L3>(ctx, l4_off)
+        }
+    } else if is_ipv6 {
+        send_icmpv6_unreachable::<L3>(ctx)
+    } else {
+        send_icmp_unreachable_v4::<L3>(ctx)
     }
+}
 
-    // Step 5: Build IPv4 header (IHL=5, 20 bytes, no options).
+/// Fill the TCP header of a RST answering a segment that carried `in_flags`,
+/// `in_seq` and `in_ack_seq`, ports swapped. The checksum is left zero.
+///
+/// # Safety
+/// `tcp` must point to 20 writable bytes of the packet.
+#[inline(always)]
+unsafe fn fill_rst(
+    tcp: *mut TcpHdr,
+    in_src_port: [u8; 2],
+    in_dst_port: [u8; 2],
+    in_seq: [u8; 4],
+    in_ack_seq: [u8; 4],
+    in_flags: u8,
+) {
+    // SAFETY: the caller hands 20 writable bytes; byte 12 is the data
+    // offset and byte 13 the flags.
     unsafe {
+        (*tcp).source = in_dst_port;
+        (*tcp).dest = in_src_port;
+        if in_flags & 0x10 != 0 {
+            // RFC 9293 3.10.7.1: answer an ACK with a RST at its ack number.
+            (*tcp).seq = in_ack_seq;
+            (*tcp).ack_seq = [0, 0, 0, 0];
+            *(tcp as *mut u8).add(13) = 0x04; // RST
+        } else {
+            (*tcp).seq = [0, 0, 0, 0];
+            let seq_val =
+                u32::from_be_bytes(in_seq).wrapping_add(if in_flags & 0x02 != 0 { 1 } else { 0 });
+            (*tcp).ack_seq = seq_val.to_be_bytes();
+            *(tcp as *mut u8).add(13) = 0x14; // RST+ACK
+        }
+        *(tcp as *mut u8).add(12) = 0x50; // data offset = 5
+        (*tcp).window = [0, 0];
+        (*tcp).urg_ptr = [0, 0];
+        (*tcp).check = [0, 0];
+    }
+}
+
+// ── TCP RST (IPv4) ──────────────────────────────────────────────────
+
+/// Forge a TCP RST for an IPv4 segment and send it via XDP_TX.
+#[inline(never)]
+fn send_tcp_rst_v4<const L3: usize>(ctx: &XdpContext, l4_off: usize) -> Result<u32, ()> {
+    let (in_dst_mac, in_src_mac) = read_macs(ctx)?;
+    // SAFETY: `ptr_at` bounds-checks each header against `data_end`; the
+    // reads stay inside them.
+    let (in_src_addr, in_dst_addr, in_src_port, in_dst_port, in_seq, in_ack_seq, in_flags) = unsafe {
+        let ip: *const Ipv4Hdr = ptr_at(ctx, L3)?;
+        let tcp: *const TcpHdr = ptr_at(ctx, l4_off)?;
+        (
+            (*ip).src_addr,
+            (*ip).dst_addr,
+            (*tcp).source,
+            (*tcp).dest,
+            (*tcp).seq,
+            (*tcp).ack_seq,
+            *(tcp as *const u8).add(13),
+        )
+    };
+
+    // Link header, IPv4 without options, TCP without options.
+    resize(ctx, L3 + 20 + 20)?;
+    write_reply_macs(ctx, &in_dst_mac, &in_src_mac)?;
+
+    // SAFETY: `ptr_at_mut` bounds-checks both headers against the resized
+    // frame; every write stays inside them.
+    unsafe {
+        let ip: *mut Ipv4Hdr = ptr_at_mut(ctx, L3)?;
+        let tcp: *mut TcpHdr = ptr_at_mut(ctx, L3 + 20)?;
+
         (*ip).set_vihl(4, 20);
         (*ip).tos = 0;
         (*ip).set_tot_len(40); // 20 IP + 20 TCP
@@ -338,29 +429,8 @@ fn send_tcp_rst_v4(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> Result<u32
         (*ip).check = [0, 0];
         let csum = compute_ipv4_csum(ip as *const u8);
         (*ip).set_checksum(csum);
-    }
 
-    // Step 6: Build TCP RST.
-    let tcp_flags_ack = in_flags & 0x10;
-    let tcp_flags_syn = in_flags & 0x02;
-    unsafe {
-        (*tcp).source = in_dst_port;
-        (*tcp).dest = in_src_port;
-        if tcp_flags_ack != 0 {
-            (*tcp).seq = in_ack_seq;
-            (*tcp).ack_seq = [0, 0, 0, 0];
-            *(tcp as *mut u8).add(13) = 0x04; // RST
-        } else {
-            (*tcp).seq = [0, 0, 0, 0];
-            let seq_val =
-                u32::from_be_bytes(in_seq).wrapping_add(if tcp_flags_syn != 0 { 1 } else { 0 });
-            (*tcp).ack_seq = seq_val.to_be_bytes();
-            *(tcp as *mut u8).add(13) = 0x14; // RST+ACK
-        }
-        *(tcp as *mut u8).add(12) = 0x50; // data offset = 5
-        (*tcp).window = [0, 0];
-        (*tcp).urg_ptr = [0, 0];
-        (*tcp).check = [0, 0];
+        fill_rst(tcp, in_src_port, in_dst_port, in_seq, in_ack_seq, in_flags);
         let csum = compute_tcp_csum_v4(&in_dst_addr, &in_src_addr, tcp as *const u8);
         (*tcp).check = csum.to_be_bytes();
     }
@@ -370,83 +440,47 @@ fn send_tcp_rst_v4(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> Result<u32
 
 // ── TCP RST (IPv6) ──────────────────────────────────────────────────
 
+/// Forge a TCP RST for an IPv6 segment and send it via XDP_TX. Extension
+/// headers the segment carried are not repeated in the reply.
 #[inline(never)]
-fn send_tcp_rst_v6(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> Result<u32, ()> {
-    // Step 1: Read incoming fields (ascending offset).
-    let ethhdr: *const EthHdr = unsafe { ptr_at(ctx, 0)? };
-    let mut in_src_mac = [0u8; 6];
-    let mut in_dst_mac = [0u8; 6];
+fn send_tcp_rst_v6<const L3: usize>(ctx: &XdpContext, l4_off: usize) -> Result<u32, ()> {
+    let (in_dst_mac, in_src_mac) = read_macs(ctx)?;
+    // SAFETY: `ptr_at` bounds-checks each header against `data_end`; the
+    // reads stay inside them.
+    let (in_src_addr, in_dst_addr, in_src_port, in_dst_port, in_seq, in_ack_seq, in_flags) = unsafe {
+        let ip6: *const Ipv6Hdr = ptr_at(ctx, L3)?;
+        let tcp: *const TcpHdr = ptr_at(ctx, l4_off)?;
+        let src: [u8; 16] = (*ip6).src_addr;
+        let dst: [u8; 16] = (*ip6).dst_addr;
+        (
+            src,
+            dst,
+            (*tcp).source,
+            (*tcp).dest,
+            (*tcp).seq,
+            (*tcp).ack_seq,
+            *(tcp as *const u8).add(13),
+        )
+    };
+
+    // Link header, IPv6, TCP without options.
+    resize(ctx, L3 + 40 + 20)?;
+    write_reply_macs(ctx, &in_dst_mac, &in_src_mac)?;
+
+    // SAFETY: `ptr_at_mut` bounds-checks both headers against the resized
+    // frame; every write stays inside them.
     unsafe {
-        let p = ethhdr as *const u8;
-        copy_mac_asm!(in_dst_mac.as_mut_ptr(), p);
-        copy_mac_asm!(in_src_mac.as_mut_ptr(), p.add(6));
-    }
+        let ip6: *mut Ipv6Hdr = ptr_at_mut(ctx, L3)?;
+        let tcp: *mut TcpHdr = ptr_at_mut(ctx, L3 + 40)?;
 
-    let ipv6hdr: *const Ipv6Hdr = unsafe { ptr_at(ctx, l3_off)? };
-    let in_src_addr: [u8; 16] = unsafe { (*ipv6hdr).src_addr };
-    let in_dst_addr: [u8; 16] = unsafe { (*ipv6hdr).dst_addr };
-
-    let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_off)? };
-    let in_src_port = unsafe { (*tcphdr).source };
-    let in_dst_port = unsafe { (*tcphdr).dest };
-    let in_seq = unsafe { (*tcphdr).seq };
-    let in_ack_seq = unsafe { (*tcphdr).ack_seq };
-    let in_flags: u8 = unsafe { *(tcphdr as *const u8).add(13) };
-
-    // Step 2: Truncate to fixed Eth(14) + IPv6(40) + TCP(20) = 74 bytes.
-    const RST6_LEN: usize = 14 + 40 + 20;
-    let current_len = frame_len(ctx);
-    let delta = RST6_LEN as i32 - current_len as i32;
-    if delta != 0 {
-        let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) };
-        if ret != 0 {
-            return Err(());
-        }
-    }
-    unsafe { barrier() };
-
-    // Step 3: Re-derive pointers at CONSTANT offsets + swap MACs.
-    let eth: *mut EthHdr = unsafe { ptr_at_mut(ctx, 0)? };
-    unsafe {
-        let p = eth as *mut u8;
-        copy_mac_asm!(p, in_src_mac.as_ptr());
-        copy_mac_asm!(p.add(6), in_dst_mac.as_ptr());
-        (*eth).ether_type = 0xDD86u16; // ETH_P_IPV6 in network byte order
-    }
-    let ip6: *mut Ipv6Hdr = unsafe { ptr_at_mut(ctx, 14)? };
-    let tcp: *mut TcpHdr = unsafe { ptr_at_mut(ctx, 54)? };
-
-    // Step 4: Build IPv6 header.
-    unsafe {
         (*ip6)._vtcfl = (6u32 << 28).to_be();
         (*ip6)._payload_len = 20u16.to_be();
         (*ip6).next_hdr = PROTO_TCP;
         (*ip6).hop_limit = 64;
         (*ip6).src_addr = in_dst_addr; // swap
         (*ip6).dst_addr = in_src_addr;
-    }
 
-    // Step 5: Build TCP RST.
-    let tcp_flags_ack = in_flags & 0x10;
-    let tcp_flags_syn = in_flags & 0x02;
-    unsafe {
-        (*tcp).source = in_dst_port;
-        (*tcp).dest = in_src_port;
-        if tcp_flags_ack != 0 {
-            (*tcp).seq = in_ack_seq;
-            (*tcp).ack_seq = [0, 0, 0, 0];
-            *(tcp as *mut u8).add(13) = 0x04;
-        } else {
-            (*tcp).seq = [0, 0, 0, 0];
-            let seq_val =
-                u32::from_be_bytes(in_seq).wrapping_add(if tcp_flags_syn != 0 { 1 } else { 0 });
-            (*tcp).ack_seq = seq_val.to_be_bytes();
-            *(tcp as *mut u8).add(13) = 0x14;
-        }
-        *(tcp as *mut u8).add(12) = 0x50;
-        (*tcp).window = [0, 0];
-        (*tcp).urg_ptr = [0, 0];
-        (*tcp).check = [0, 0];
+        fill_rst(tcp, in_src_port, in_dst_port, in_seq, in_ack_seq, in_flags);
         let csum = compute_tcp_csum_v6(&in_dst_addr, &in_src_addr, tcp as *const u8);
         (*tcp).check = csum.to_be_bytes();
     }
@@ -456,72 +490,64 @@ fn send_tcp_rst_v6(ctx: &XdpContext, l3_off: usize, l4_off: usize) -> Result<u32
 
 // ── ICMP Destination Unreachable (IPv4) ─────────────────────────────
 
+/// Forge an ICMP port unreachable for an IPv4 packet and send it via
+/// XDP_TX. The quote is the packet's IP header as long as its IHL says,
+/// options included, and the eight bytes after it (RFC 792).
 #[inline(never)]
-fn send_icmp_unreachable_v4(ctx: &XdpContext, l3_off: usize, _l4_off: usize) -> Result<u32, ()> {
-    // Step 1: Save original IP header + first 8 bytes of L4 (28 bytes)
-    // into a PerCpuArray scratch buffer (not the stack) to stay under 512B.
-    let scratch = match REJECT_SCRATCH.get_ptr_mut(0) {
-        Some(p) => p,
-        None => return Err(()),
+fn send_icmp_unreachable_v4<const L3: usize>(ctx: &XdpContext) -> Result<u32, ()> {
+    let scratch = REJECT_SCRATCH.get_ptr_mut(0).ok_or(())?;
+    // SAFETY: `ptr_at` bounds-checks the IPv4 header against `data_end`.
+    let (version_ihl, orig_src, orig_dst) = unsafe {
+        let ip: *const Ipv4Hdr = ptr_at(ctx, L3)?;
+        (*(ip as *const u8), (*ip).src_addr, (*ip).dst_addr)
     };
-    let start = ctx.data();
-    let end = ctx.data_end();
-    let base = start + l3_off;
-    if base + 28 > end {
+    let quote_len = ipv4_quote_len(version_ihl).ok_or(())?;
+    // Restated where the length is used, so the verifier holds it between
+    // the shortest quote and the buffer it is copied into.
+    if quote_len < 28 || quote_len > ICMPV4_QUOTE_MAX {
         return Err(());
     }
-    let base_ptr = base as *const u8;
-    let mut i: usize = 0;
-    while i < 28 {
-        unsafe { (*scratch).data[i] = *base_ptr.add(i) };
-        i += 1;
-    }
 
-    // Read MACs and IP addresses (ascending offset).
-    let ethhdr: *const EthHdr = unsafe { ptr_at(ctx, 0)? };
-    let mut in_src_mac = [0u8; 6];
-    let mut in_dst_mac = [0u8; 6];
+    // The buffer is zeroed past the quote: the checksum sums it whole.
+    // SAFETY: `scratch` is this CPU's slot of a one-entry per-CPU array,
+    // live for the whole run; every index is below its length.
     unsafe {
-        let p = ethhdr as *const u8;
-        copy_mac_asm!(in_dst_mac.as_mut_ptr(), p);
-        copy_mac_asm!(in_src_mac.as_mut_ptr(), p.add(6));
-    }
-
-    let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_off)? };
-    let orig_src = unsafe { (*ipv4hdr).src_addr };
-    let orig_dst = unsafe { (*ipv4hdr).dst_addr };
-
-    // Step 2: Truncate to fixed Eth(14) + IP(20) + ICMP(8) + payload(28) = 70.
-    const ICMP4_LEN: usize = 14 + 20 + 8 + 28;
-    let current_len = frame_len(ctx);
-    let delta = ICMP4_LEN as i32 - current_len as i32;
-    if delta != 0 {
-        let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) };
-        if ret != 0 {
-            return Err(());
+        let mut i: usize = 0;
+        while i < ICMPV4_QUOTE_MAX {
+            (*scratch).data[i] = 0;
+            i += 1;
         }
     }
-    unsafe { barrier() };
-
-    // Step 3: Re-derive at CONSTANT offsets.
-    let eth: *mut EthHdr = unsafe { ptr_at_mut(ctx, 0)? };
-    let ip: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, 14)? };
-    let _end: *const u8 = unsafe { ptr_at(ctx, 14 + 20 + 35)? };
-    let icmp: *mut u8 = unsafe { ptr_at_mut(ctx, 34)? };
-
-    // Step 4: Swap MACs + set ether_type.
-    unsafe {
-        let p = eth as *mut u8;
-        copy_mac_asm!(p, in_src_mac.as_ptr());
-        copy_mac_asm!(p.add(6), in_dst_mac.as_ptr());
-        (*eth).ether_type = 0x0008u16; // ETH_P_IP
+    // SAFETY: the copy stays inside the scratch buffer (`quote_len` is at
+    // most its length); the helper fails if the packet is shorter.
+    if unsafe {
+        bpf_xdp_load_bytes(
+            ctx.ctx,
+            L3 as u32,
+            (*scratch).data.as_mut_ptr().cast(),
+            quote_len as u32,
+        )
+    } != 0
+    {
+        return Err(());
     }
 
-    // Step 5: Build IPv4 header.
+    let (in_dst_mac, in_src_mac) = read_macs(ctx)?;
+
+    // Link header, IPv4 without options, ICMP header, the quote.
+    resize(ctx, L3 + 20 + 8 + quote_len)?;
+    write_reply_macs(ctx, &in_dst_mac, &in_src_mac)?;
+
+    // SAFETY: `ptr_at_mut` bounds-checks the IPv4 header and the ICMP header
+    // against the resized frame; every write stays inside them, and the
+    // checksum reads the ICMP header and the whole scratch buffer.
     unsafe {
+        let ip: *mut Ipv4Hdr = ptr_at_mut(ctx, L3)?;
+        let icmp = ptr_at_mut::<[u8; 8]>(ctx, L3 + 20)? as *mut u8;
+
         (*ip).set_vihl(4, 20);
         (*ip).tos = 0;
-        (*ip).set_tot_len(56);
+        (*ip).set_tot_len((20 + 8 + quote_len) as u16);
         (*ip).set_id(0);
         (*ip).set_frags(0, 0);
         (*ip).ttl = 64;
@@ -531,10 +557,8 @@ fn send_icmp_unreachable_v4(ctx: &XdpContext, l3_off: usize, _l4_off: usize) -> 
         (*ip).check = [0, 0];
         let csum = compute_ipv4_csum(ip as *const u8);
         (*ip).set_checksum(csum);
-    }
 
-    // Step 6: Build ICMP header (Type 3 = Dest Unreachable, Code 3 = Port Unreachable).
-    unsafe {
+        // Type 3 = Destination Unreachable, Code 3 = Port Unreachable.
         *icmp = 3;
         *icmp.add(1) = 3;
         *icmp.add(2) = 0;
@@ -543,21 +567,25 @@ fn send_icmp_unreachable_v4(ctx: &XdpContext, l3_off: usize, _l4_off: usize) -> 
         *icmp.add(5) = 0;
         *icmp.add(6) = 0;
         *icmp.add(7) = 0;
-    }
-
-    // Step 7: Write saved 28 bytes as ICMP payload from scratch buffer.
-    let mut j: usize = 0;
-    while j < 28 {
-        unsafe { *icmp.add(8 + j) = (*scratch).data[j] };
-        j += 1;
-    }
-
-    // Step 8: Compute ICMP checksum over 36 bytes.
-    unsafe {
-        let csum = compute_icmp_csum(icmp);
-        let csum_be = csum.to_be_bytes();
+        let csum_be = compute_icmp_csum_quote(icmp, (*scratch).data.as_ptr()).to_be_bytes();
         *icmp.add(2) = csum_be[0];
         *icmp.add(3) = csum_be[1];
+    }
+
+    // The quote goes in last, at its own length: a write the verifier
+    // cannot bound by a constant is the helper's to check.
+    // SAFETY: the source stays inside the scratch buffer; the helper checks
+    // the destination against the frame and fails without writing past it.
+    if unsafe {
+        bpf_xdp_store_bytes(
+            ctx.ctx,
+            (L3 + 28) as u32,
+            (*scratch).data.as_mut_ptr().cast(),
+            quote_len as u32,
+        )
+    } != 0
+    {
+        return Err(());
     }
 
     Ok(xdp_action::XDP_TX)
@@ -565,79 +593,48 @@ fn send_icmp_unreachable_v4(ctx: &XdpContext, l3_off: usize, _l4_off: usize) -> 
 
 // ── ICMPv6 Destination Unreachable (IPv6) ───────────────────────────
 
+/// Forge an ICMPv6 port unreachable for an IPv6 packet and send it via
+/// XDP_TX, quoting its fixed header and the eight bytes after it.
 #[inline(never)]
-fn send_icmpv6_unreachable(ctx: &XdpContext, l3_off: usize, _l4_off: usize) -> Result<u32, ()> {
-    // Step 1: Save original IPv6 header (40) + first 8 bytes of L4 = 48 bytes
-    // into scratch buffer (not stack) to stay under 512B.
-    let scratch = match REJECT_SCRATCH.get_ptr_mut(0) {
-        Some(p) => p,
-        None => return Err(()),
-    };
-    let start = ctx.data();
-    let end = ctx.data_end();
-    let base = start + l3_off;
-    if base + 48 > end {
-        return Err(());
-    }
-    let base_ptr = base as *const u8;
-    let mut i: usize = 0;
-    while i < 48 {
-        unsafe { (*scratch).data[i] = *base_ptr.add(i) };
-        i += 1;
-    }
-
-    // Read MACs and IPv6 addresses (ascending offset).
-    let ethhdr: *const EthHdr = unsafe { ptr_at(ctx, 0)? };
-    let mut in_src_mac = [0u8; 6];
-    let mut in_dst_mac = [0u8; 6];
-    unsafe {
-        let p = ethhdr as *const u8;
-        copy_mac_asm!(in_dst_mac.as_mut_ptr(), p);
-        copy_mac_asm!(in_src_mac.as_mut_ptr(), p.add(6));
-    }
-
-    let ipv6hdr: *const Ipv6Hdr = unsafe { ptr_at(ctx, l3_off)? };
-    let orig_src: [u8; 16] = unsafe { (*ipv6hdr).src_addr };
-    let orig_dst: [u8; 16] = unsafe { (*ipv6hdr).dst_addr };
-
-    // Step 2: Truncate to fixed Eth(14) + IPv6(40) + ICMPv6(8) + payload(48) = 110.
-    const ICMP6_LEN: usize = 14 + 40 + 8 + 48;
-    let current_len = frame_len(ctx);
-    let delta = ICMP6_LEN as i32 - current_len as i32;
-    if delta != 0 {
-        let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) };
-        if ret != 0 {
-            return Err(());
+fn send_icmpv6_unreachable<const L3: usize>(ctx: &XdpContext) -> Result<u32, ()> {
+    // Save the IPv6 header (40) and the first 8 bytes after it into the
+    // scratch buffer, not the stack, to stay under 512 bytes.
+    let scratch = REJECT_SCRATCH.get_ptr_mut(0).ok_or(())?;
+    // SAFETY: `ptr_at` bounds-checks the 48 quoted bytes against `data_end`;
+    // `scratch` is this CPU's slot, longer than 48 bytes.
+    let (orig_src, orig_dst) = unsafe {
+        let quote = ptr_at::<[u8; 48]>(ctx, L3)? as *const u8;
+        let mut i: usize = 0;
+        while i < 48 {
+            (*scratch).data[i] = *quote.add(i);
+            i += 1;
         }
-    }
-    unsafe { barrier() };
+        let ip6 = quote as *const Ipv6Hdr;
+        let src: [u8; 16] = (*ip6).src_addr;
+        let dst: [u8; 16] = (*ip6).dst_addr;
+        (src, dst)
+    };
 
-    // Step 3: Re-derive at CONSTANT offsets.
-    let eth: *mut EthHdr = unsafe { ptr_at_mut(ctx, 0)? };
-    let ip6: *mut Ipv6Hdr = unsafe { ptr_at_mut(ctx, 14)? };
-    let _end: *const u8 = unsafe { ptr_at(ctx, 54 + 55)? };
-    let icmp6: *mut u8 = unsafe { ptr_at_mut(ctx, 54)? };
+    let (in_dst_mac, in_src_mac) = read_macs(ctx)?;
 
-    // Step 4: Swap MACs + set ether_type.
+    // Link header, IPv6, ICMPv6 header, the 48-byte quote.
+    resize(ctx, L3 + 40 + 8 + 48)?;
+    write_reply_macs(ctx, &in_dst_mac, &in_src_mac)?;
+
+    // SAFETY: `ptr_at_mut` bounds-checks the IPv6 header and the ICMPv6
+    // message against the resized frame; every write stays inside them.
     unsafe {
-        let p = eth as *mut u8;
-        copy_mac_asm!(p, in_src_mac.as_ptr());
-        copy_mac_asm!(p.add(6), in_dst_mac.as_ptr());
-        (*eth).ether_type = 0xDD86u16; // ETH_P_IPV6
-    }
+        let ip6: *mut Ipv6Hdr = ptr_at_mut(ctx, L3)?;
+        let icmp6 = ptr_at_mut::<[u8; 56]>(ctx, L3 + 40)? as *mut u8;
 
-    // Step 5: Build IPv6 header.
-    unsafe {
         (*ip6)._vtcfl = (6u32 << 28).to_be();
         (*ip6)._payload_len = 56u16.to_be(); // 8 ICMPv6 hdr + 48 payload
         (*ip6).next_hdr = PROTO_ICMPV6;
         (*ip6).hop_limit = 64;
         (*ip6).src_addr = orig_dst;
         (*ip6).dst_addr = orig_src;
-    }
 
-    // Step 6: Build ICMPv6 header (Type 1 = Dest Unreachable, Code 4 = Port Unreachable).
-    unsafe {
+        // Type 1 = Destination Unreachable, Code 4 = Port Unreachable.
         *icmp6 = 1;
         *icmp6.add(1) = 4;
         *icmp6.add(2) = 0;
@@ -646,19 +643,12 @@ fn send_icmpv6_unreachable(ctx: &XdpContext, l3_off: usize, _l4_off: usize) -> R
         *icmp6.add(5) = 0;
         *icmp6.add(6) = 0;
         *icmp6.add(7) = 0;
-    }
-
-    // Step 7: Write saved 48 bytes as ICMPv6 payload from scratch buffer.
-    let mut j: usize = 0;
-    while j < 48 {
-        unsafe { *icmp6.add(8 + j) = (*scratch).data[j] };
-        j += 1;
-    }
-
-    // Step 8: Compute ICMPv6 checksum (with pseudo-header).
-    unsafe {
-        let csum = compute_icmpv6_csum(&orig_dst, &orig_src, icmp6);
-        let csum_be = csum.to_be_bytes();
+        let mut j: usize = 0;
+        while j < 48 {
+            *icmp6.add(8 + j) = (*scratch).data[j];
+            j += 1;
+        }
+        let csum_be = compute_icmpv6_csum(&orig_dst, &orig_src, icmp6).to_be_bytes();
         *icmp6.add(2) = csum_be[0];
         *icmp6.add(3) = csum_be[1];
     }

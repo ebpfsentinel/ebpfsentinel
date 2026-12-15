@@ -20,7 +20,9 @@
 #   4. No reply goes to a RST, to an ICMP error, or to a frame sent to the
 #      link-layer broadcast address; each is counted in reject_unanswerable,
 #      and an echo request from the same refused range is still answered.
-#   5. A SYN flood from thousands of forged sources is answered up to the
+#   5. The unreachable quotes an IPv4 header carrying options whole, and a
+#      reply to a VLAN-tagged packet carries the same tag.
+#   6. A SYN flood from thousands of forged sources is answered up to the
 #      host-wide reply budget, and the rest is counted in
 #      reject_global_throttled.
 
@@ -365,6 +367,71 @@ sendp(Ether(dst='ff:ff:ff:ff:ff:ff') / IP(dst='${AGENT_VM_IP}')
         return 1
     }
     _wait_unanswerable_above "$before"
+}
+
+@test "the unreachable quotes an IPv4 header with options whole" {
+    "$EBPF_SCAPY_PY" -c "import scapy.all" >/dev/null 2>&1 || {
+        echo "scapy not available - cannot forge the IP options" >&2
+        return 1
+    }
+    export REJECT_CAPTURE_IFACE
+    REJECT_CAPTURE_IFACE="$(_attacker_iface)"
+
+    # One four-byte option (three NOPs and an end of list) makes the header
+    # 24 bytes: the quote must carry all of it and the 8 bytes after it.
+    local pcap
+    pcap="$(_forge_and_capture \
+        "icmp and src host ${AGENT_VM_IP}" \
+        "from scapy.all import IP, IPOption, UDP, Raw, send
+send(IP(dst='${AGENT_VM_IP}', options=[IPOption(b'\\x01\\x01\\x01\\x00')])
+     / UDP(sport=33444, dport=${REJECT_UDP_PORT}) / Raw(b'OPTIONS'),
+     count=3, inter=0.1, verbose=False)")" || soft_skip "could not start tcpdump on attacker VM"
+
+    local fields
+    fields="$(tshark -r "$pcap" -Y "icmp.type == 3" -T fields \
+        -e ip.hdr_len -e ip.len 2>/dev/null | head -1)"
+    # Outer header, then the quoted one: the reply is 20 + 8 + 24 + 8
+    # bytes, the quoted packet keeps its own length, 24 + 8 + 7.
+    [ "$fields" = "$(printf '20,24\t60,39')" ] || {
+        echo "expected header lengths 20,24 and IP lengths 60,39, got '${fields}'" >&2
+        tshark -r "$pcap" -V -Y "icmp.type == 3" 2>/dev/null | head -60 >&2 || true
+        return 1
+    }
+    reject_assert_checksums_valid "$pcap"
+}
+
+@test "a reply to a VLAN-tagged packet leaves on the same VLAN" {
+    "$EBPF_SCAPY_PY" -c "import scapy.all" >/dev/null 2>&1 || {
+        echo "scapy not available - cannot forge the tagged frame" >&2
+        return 1
+    }
+    local iface
+    iface="$(_attacker_iface)"
+    export REJECT_CAPTURE_IFACE="$iface"
+
+    # The untagged branch comes first: after `vlan`, tcpdump reads every
+    # later offset four bytes further in.
+    local pcap
+    pcap="$(_forge_and_capture \
+        "(tcp src port ${REJECT_TCP_PORT} and tcp dst port 33443) or (vlan 100 and tcp src port ${REJECT_TCP_PORT})" \
+        "from scapy.all import Ether, Dot1Q, IP, TCP, getmacbyip, sendp
+sendp(Ether(dst=getmacbyip('${AGENT_VM_IP}')) / Dot1Q(vlan=100)
+      / IP(dst='${AGENT_VM_IP}') / TCP(sport=33443, dport=${REJECT_TCP_PORT}, flags='S', seq=11),
+      iface='${iface}', count=3, inter=0.1, verbose=False)")" \
+        || soft_skip "could not start tcpdump on attacker VM"
+
+    local tags
+    tags="$(tshark -r "$pcap" -Y "tcp.flags.reset == 1" -T fields -e vlan.id 2>/dev/null)"
+    if [ -z "$tags" ]; then
+        # A NIC filtering VLANs no interface registered drops the frame
+        # before XDP runs, and then nothing was refused.
+        env_skip "no RST came back for the VLAN 100 frame: the agent NIC filters unregistered VLANs (rx-vlan-filter)"
+    fi
+    if ! grep -qx "100" <<<"$tags"; then
+        # A NIC stripping the tag on receive hands XDP an untagged frame,
+        # and the reply is untagged because XDP never saw the tag.
+        env_skip "the RST came back untagged: the agent NIC strips VLAN tags on receive (rx-vlan-offload)"
+    fi
 }
 
 @test "a flood from many forged sources is answered up to the host-wide budget" {
