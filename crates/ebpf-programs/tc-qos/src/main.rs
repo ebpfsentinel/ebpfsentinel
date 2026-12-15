@@ -39,7 +39,7 @@ use ebpf_helpers::frag;
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::net::{
     IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
-    u32_from_be_bytes,
+    u32_from_be_bytes, u32x4_to_bytes,
 };
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
@@ -305,7 +305,7 @@ unsafe fn resolve_tenant_id_v6(ifindex: u32, vlan_id: u16, src_addr: &[u32; 4]) 
             return tid;
         }
         // Priority 3: Subnet-based (LPM trie on IPv6 src_addr)
-        let addr_bytes: [u8; 16] = core::mem::transmute(*src_addr);
+        let addr_bytes = u32x4_to_bytes(src_addr);
         let key = Key::new(128, addr_bytes);
         if let Some(&tid) = TENANT_SUBNET_V6.get(&key) {
             return tid;

@@ -100,7 +100,8 @@ impl TenantSubnetMapManager {
     /// Set tenant subnet mappings for all registered IPv6 maps.
     ///
     /// `entries` is a slice of `(ipv6_addr, prefix_len, tenant_id)` tuples.
-    /// - `ipv6_addr`: IPv6 address
+    /// - `ipv6_addr`: IPv6 address, keyed by its octets in network order, the
+    ///   order the datapath rebuilds from the header words before its lookup
     /// - `prefix_len`: CIDR prefix length (e.g. 64 for /64)
     /// - `tenant_id`: numeric tenant identifier
     ///
