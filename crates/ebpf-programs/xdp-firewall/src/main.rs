@@ -3,7 +3,8 @@
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use aya_ebpf::bindings::{
-    BPF_FIB_LKUP_RET_SUCCESS, BPF_FIB_LOOKUP_SKIP_NEIGH, bpf_fib_lookup as BpfFibLookupParams,
+    BPF_FIB_LKUP_RET_SUCCESS, BPF_FIB_LOOKUP_SKIP_NEIGH, BPF_NOEXIST,
+    bpf_fib_lookup as BpfFibLookupParams,
 };
 use aya_ebpf::helpers::generated::{bpf_fib_lookup, bpf_probe_read_kernel};
 use aya_ebpf::{
@@ -433,9 +434,10 @@ static CT_SRC_COUNTERS: LruHashMap<
 static CT_CONFIG: Array<ConnTrackConfig, 1> = Array::new();
 
 /// Per-rule state counter, indexed by `rule_state_slot`: family, bank and
-/// array slot. Tracks how many open connections each rule admitted.
+/// array slot. Tracks how many open connections each rule admitted. A whole
+/// word, so every CPU admitting at once adds with one locked instruction.
 #[btf_map]
-static FW_RULE_STATE_COUNT: Array<u32, { RULE_STATE_SLOTS as usize }> = Array::new();
+static FW_RULE_STATE_COUNT: Array<u64, { RULE_STATE_SLOTS as usize }> = Array::new();
 
 /// Packets each rule decided, per CPU, by hit slot: the array slot of a rule
 /// the scan matched, or the fast-path slot its hash entry carries.
@@ -2280,6 +2282,30 @@ fn overload_still_stands(src_key: SrcCounterKey) -> bool {
     }
 }
 
+/// One connection in the first word of a [`SrcStateCounter`]: `conn_count`
+/// is its low half and `conn_rate` its high half on this little-endian
+/// target, so one locked add counts both.
+const SRC_ONE_CONN: u64 = 1 | (1 << 32);
+/// Takes one connection back from `conn_count`, the low half: the two's
+/// complement of one, which borrows nothing from `conn_rate` while the
+/// count it lowers is at least one.
+const SRC_ONE_CONN_BACK: u64 = u64::MAX;
+/// Keeps `conn_count` and clears `conn_rate`.
+const SRC_COUNT_ONLY: u64 = 0xFFFF_FFFF;
+
+/// The first word of a source counter: `conn_count` and `conn_rate`.
+#[inline(always)]
+fn src_counts(c: *mut SrcStateCounter) -> *mut u64 {
+    c.cast::<u64>()
+}
+
+/// The word holding a source counter's `flags` and its padding.
+#[inline(always)]
+fn src_flags(c: *mut SrcStateCounter) -> *mut u64 {
+    // SAFETY: `flags` starts the third aligned word of the 32-byte value.
+    unsafe { c.cast::<u8>().add(16).cast::<u64>() }
+}
+
 /// Check per-source connection limits and per-rule state limits.
 ///
 /// Returns `true` if the connection should be allowed, `false` if it
@@ -2287,6 +2313,13 @@ fn overload_still_stands(src_key: SrcCounterKey) -> bool {
 ///
 /// Only called for NEW connections (ct_state == CT_STATE_NEW or 0xFF)
 /// that matched an ALLOW rule.
+///
+/// Every CPU admitting a connection from one source, or under one rule, at
+/// the same instant writes the same shared value. Each count is moved with
+/// one locked instruction and judged on the value it held before, so two
+/// admissions never read the same count and the ceiling holds; one turned
+/// away gives its count back. A count may sit one above a ceiling for the
+/// instant between taking and giving back, which refuses rather than admits.
 ///
 /// A traced packet is measured against the same counters and writes none of
 /// them back: the answer is the one the next live packet would get.
@@ -2317,112 +2350,51 @@ fn check_connection_limits(
         None => false,
     };
 
-    // Check per-source limits.
+    // The source counter this admission added to, given back if the rule's
+    // ceiling turns it away.
+    let mut counted_src: Option<*mut SrcStateCounter> = None;
     if src_limited {
-        if let Some(counter) = unsafe { CT_SRC_COUNTERS.get(&src_key) } {
-            // Already overloaded and the mark still stands → DROP immediately.
-            // A mark that has run out is cleared on the way through, below,
-            // rather than here, so the source is measured again from the
-            // instant it stopped being refused.
-            let now = unsafe { bpf_ktime_get_boot_ns() };
-            if counter.is_overloaded(cfg.overload_ttl_secs, now) {
-                return false;
-            }
-            if held {
-                return true;
-            }
-            // Check concurrent connection limit.
-            if cfg.max_src_states > 0 && counter.conn_count >= cfg.max_src_states {
-                return false;
-            }
-            // Check connection rate limit.
-            if cfg.max_src_conn_rate > 0 {
-                let window_ns = (cfg.conn_rate_window_secs as u64) * 1_000_000_000;
-                let elapsed = now.saturating_sub(counter.window_start_ns);
-                // Within the current rate window.
-                if elapsed < window_ns && counter.conn_rate >= cfg.max_src_conn_rate {
-                    // Rate exceeded → mark as overloaded and add to blacklist.
-                    let overloaded = SrcStateCounter {
-                        conn_count: counter.conn_count,
-                        conn_rate: counter.conn_rate,
-                        window_start_ns: counter.window_start_ns,
-                        flags: counter.flags | SRC_COUNTER_FLAG_OVERLOADED,
-                        _pad: [0; 7],
-                        overloaded_at_ns: now,
-                    };
-                    // Insert may fail if map is full - acceptable: the overload
-                    // flag is best-effort. The packet is still dropped below.
-                    // No logging available in eBPF context.
-                    if traced {
-                        return false;
-                    }
-                    let _ = CT_SRC_COUNTERS.insert(&src_key, &overloaded, 0);
-                    // Add to the overload IP set for fast-path rejection.
-                    // That set is IPv4-only, so an IPv6 source is refused by
-                    // the overload flag on its own counter above rather than
-                    // by the fast path, and never by one word of its address
-                    // standing in for an IPv4 one.
-                    if let Some(v4) = src_key.mapped_v4() {
-                        let ipset_key = IpSetKeyV4 {
-                            set_id: OVERLOAD_SET_ID as u16,
-                            _pad: [0; 2],
-                            addr: v4,
-                        };
-                        let _ = FW_IPSET_V4.insert(&ipset_key, &1u8, 0);
-                    }
+        let now = unsafe { bpf_ktime_get_boot_ns() };
+        match CT_SRC_COUNTERS.get_ptr_mut(&src_key) {
+            Some(c) => {
+                // Already overloaded and the mark still stands → DROP.
+                if unsafe { (*c).is_overloaded(cfg.overload_ttl_secs, now) } {
                     return false;
                 }
-            }
-        }
-        // Increment counters (insert new entry if absent).
-        let now = unsafe { bpf_ktime_get_boot_ns() };
-        let new_counter = if let Some(existing) = unsafe { CT_SRC_COUNTERS.get(&src_key) } {
-            let window_ns = (cfg.conn_rate_window_secs as u64) * 1_000_000_000;
-            let elapsed = now.saturating_sub(existing.window_start_ns);
-            // Reaching here means the mark, if there is one, has run out: the
-            // branch above returned for one that still stands. Write it out of
-            // the counter so the source is measured from now rather than
-            // carrying a flag nothing reads.
-            let (flags, overloaded_at_ns) = if existing.flags & SRC_COUNTER_FLAG_OVERLOADED != 0 {
-                (existing.flags & !SRC_COUNTER_FLAG_OVERLOADED, 0)
-            } else {
-                (existing.flags, existing.overloaded_at_ns)
-            };
-            if elapsed >= window_ns {
-                // Rate window expired - reset rate counter.
-                SrcStateCounter {
-                    conn_count: existing.conn_count + 1,
-                    conn_rate: 1,
-                    window_start_ns: now,
-                    flags,
-                    _pad: [0; 7],
-                    overloaded_at_ns,
+                if held {
+                    return true;
                 }
-            } else {
-                SrcStateCounter {
-                    conn_count: existing.conn_count + 1,
-                    conn_rate: existing.conn_rate + 1,
-                    window_start_ns: existing.window_start_ns,
-                    flags,
-                    _pad: [0; 7],
-                    overloaded_at_ns,
+                match admit_source(cfg, c, src_key, now, traced) {
+                    Some(true) => counted_src = Some(c),
+                    Some(false) => {}
+                    None => return false,
                 }
             }
-        } else {
-            SrcStateCounter {
-                conn_count: 1,
-                conn_rate: 1,
-                window_start_ns: now,
-                flags: 0,
-                _pad: [0; 7],
-                overloaded_at_ns: 0,
+            None => {
+                if held {
+                    return true;
+                }
+                if !traced {
+                    let first = SrcStateCounter {
+                        conn_count: 1,
+                        conn_rate: 1,
+                        window_start_ns: now,
+                        flags: 0,
+                        _pad: [0; 7],
+                        overloaded_at_ns: 0,
+                    };
+                    // Another CPU may have created it since the lookup: the
+                    // connection is then added to the one it created.
+                    if CT_SRC_COUNTERS
+                        .insert(&src_key, &first, u64::from(BPF_NOEXIST))
+                        .is_err()
+                        && let Some(c) = CT_SRC_COUNTERS.get_ptr_mut(&src_key)
+                    {
+                        unsafe { ebpf_helpers::atomic::add(src_counts(c), SRC_ONE_CONN) };
+                    }
+                    counted_src = CT_SRC_COUNTERS.get_ptr_mut(&src_key);
+                }
             }
-        };
-        if held {
-            return true;
-        }
-        if !traced {
-            let _ = CT_SRC_COUNTERS.insert(&src_key, &new_counter, 0);
         }
     } else if held {
         return true;
@@ -2430,18 +2402,22 @@ fn check_connection_limits(
 
     // Check per-rule state limit.
     let mut counted_rule = LIMIT_HOLD_NO_RULE;
-    if rule_limited {
-        if let Some(count_ptr) = FW_RULE_STATE_COUNT.get_ptr_mut(rule_idx as u32) {
-            let current = unsafe { *count_ptr };
-            if current >= max_rule_states as u32 {
-                return false;
+    if rule_limited && let Some(count_ptr) = FW_RULE_STATE_COUNT.get_ptr_mut(rule_idx as u32) {
+        let ceiling = u64::from(max_rule_states);
+        let refused = if traced {
+            (unsafe { *count_ptr }) >= ceiling
+        } else if unsafe { ebpf_helpers::atomic::fetch_add(count_ptr, 1) } >= ceiling {
+            unsafe { ebpf_helpers::atomic::add(count_ptr, u64::MAX) };
+            true
+        } else {
+            counted_rule = rule_idx;
+            false
+        };
+        if refused {
+            if let Some(c) = counted_src {
+                unsafe { ebpf_helpers::atomic::add(src_counts(c), SRC_ONE_CONN_BACK) };
             }
-            if !traced {
-                unsafe {
-                    *count_ptr = current + 1;
-                }
-                counted_rule = rule_idx;
-            }
+            return false;
         }
     }
 
@@ -2456,6 +2432,77 @@ fn check_connection_limits(
     }
 
     true
+}
+
+/// Count a new connection against a source that already has a counter.
+/// `None` refuses it; `Some(true)` counted it, `Some(false)` admits it
+/// without counting (a traced packet, which writes nothing).
+#[inline(always)]
+fn admit_source(
+    cfg: &ConnTrackConfig,
+    c: *mut SrcStateCounter,
+    src_key: SrcCounterKey,
+    now: u64,
+    traced: bool,
+) -> Option<bool> {
+    let window_ns = u64::from(cfg.conn_rate_window_secs) * 1_000_000_000;
+    let start = unsafe { (*c).window_start_ns };
+    let window_over = now.saturating_sub(start) >= window_ns;
+
+    if traced {
+        let counter = unsafe { *c };
+        if cfg.max_src_states > 0 && counter.conn_count >= cfg.max_src_states {
+            return None;
+        }
+        if cfg.max_src_conn_rate > 0 && !window_over && counter.conn_rate >= cfg.max_src_conn_rate {
+            return None;
+        }
+        return Some(false);
+    }
+
+    // Reaching here means the mark, if there is one, has run out: clear it so
+    // the source is measured from now rather than carrying a flag nothing
+    // reads.
+    if unsafe { (*c).flags } & SRC_COUNTER_FLAG_OVERLOADED != 0 {
+        unsafe { ebpf_helpers::atomic::and(src_flags(c), !u64::from(SRC_COUNTER_FLAG_OVERLOADED)) };
+    }
+    // The first CPU to move the window on starts the new one's rate.
+    if window_over
+        && unsafe { ebpf_helpers::atomic::exchange(&raw mut (*c).window_start_ns, now) } == start
+    {
+        unsafe { ebpf_helpers::atomic::and(src_counts(c), SRC_COUNT_ONLY) };
+    }
+
+    let before = unsafe { ebpf_helpers::atomic::fetch_add(src_counts(c), SRC_ONE_CONN) };
+    let conn_count = before as u32;
+    let conn_rate = (before >> 32) as u32;
+    if cfg.max_src_states > 0 && conn_count >= cfg.max_src_states {
+        unsafe { ebpf_helpers::atomic::add(src_counts(c), SRC_ONE_CONN_BACK) };
+        return None;
+    }
+    if cfg.max_src_conn_rate > 0 && conn_rate >= cfg.max_src_conn_rate {
+        unsafe { ebpf_helpers::atomic::add(src_counts(c), SRC_ONE_CONN_BACK) };
+        // Rate exceeded → mark as overloaded. The time is written before the
+        // flag, so a reader that sees the flag dates it.
+        unsafe {
+            ebpf_helpers::atomic::exchange(&raw mut (*c).overloaded_at_ns, now);
+            ebpf_helpers::atomic::or(src_flags(c), u64::from(SRC_COUNTER_FLAG_OVERLOADED));
+        }
+        // Add to the overload IP set for fast-path rejection. That set is
+        // IPv4-only, so an IPv6 source is refused by the overload flag on its
+        // own counter above rather than by the fast path, and never by one
+        // word of its address standing in for an IPv4 one.
+        if let Some(v4) = src_key.mapped_v4() {
+            let ipset_key = IpSetKeyV4 {
+                set_id: OVERLOAD_SET_ID as u16,
+                _pad: [0; 2],
+                addr: v4,
+            };
+            let _ = FW_IPSET_V4.insert(&ipset_key, &1u8, 0);
+        }
+        return None;
+    }
+    Some(true)
 }
 
 /// The per-rule counter slot of a matched array rule, or -1 for no match.

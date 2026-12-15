@@ -289,7 +289,7 @@ pub fn next_source_counter(
 pub struct ConnectionLimitMaps {
     holds: HashMap<MapData, LimitHoldKey, LimitHold>,
     sources: HashMap<MapData, SrcCounterKey, SrcStateCounter>,
-    rules: Array<MapData, u32>,
+    rules: Array<MapData, u64>,
 }
 
 impl ConnectionLimitMaps {
@@ -304,6 +304,15 @@ impl ConnectionLimitMaps {
             sources,
             rules,
         })
+    }
+
+    /// One rule's count. The kernel adds to it with one locked instruction on
+    /// a whole word; a count never nears the `u16` ceiling it is held under,
+    /// so the narrowing saturates only on a value no admission wrote.
+    fn rule_count(&self, slot: u32) -> u32 {
+        self.rules
+            .get(&slot, 0)
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
     }
 
     /// Run one pass against a snapshot of the open connections.
@@ -323,7 +332,7 @@ impl ConnectionLimitMaps {
             .map(|(k, c)| (k.addr, c.conn_count))
             .collect();
         let rules_before: Vec<u32> = (0..RULE_STATE_SLOTS)
-            .map(|slot| self.rules.get(&slot, 0).unwrap_or(0))
+            .map(|slot| self.rule_count(slot))
             .collect();
         let holds: Vec<(LimitHoldKey, LimitHold)> =
             self.holds.iter().filter_map(Result::ok).collect();
@@ -369,7 +378,7 @@ impl ConnectionLimitMaps {
 
         let mut rules_written = 0usize;
         for slot in 0..RULE_STATE_SLOTS {
-            let current = self.rules.get(&slot, 0).unwrap_or(0);
+            let current = self.rule_count(slot);
             // A slot of the bank a reload left behind counts nothing.
             let want = if live.holds_slot(slot) {
                 let before = usize::try_from(slot)
@@ -386,7 +395,7 @@ impl ConnectionLimitMaps {
             } else {
                 0
             };
-            if current != want && self.rules.set(slot, &want, 0).is_ok() {
+            if current != want && self.rules.set(slot, &u64::from(want), 0).is_ok() {
                 rules_written += 1;
             }
         }
