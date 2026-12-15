@@ -16,18 +16,16 @@ use ebpf_common::conntrack::{
     CT_METRIC_KFUNC_STATE_RELATED, CT_METRIC_TOTAL_SEEN, ConnTrackConfig, IPS_CONFIRMED, IPS_DYING,
     IPS_EXPECTED, IPS_SEEN_REPLY, NfConnOffsets,
 };
-use ebpf_helpers::frag;
 use ebpf_helpers::kfuncs::{BpfCtOpts, CtTuple, with_skb_ct_lookup};
 use ebpf_helpers::net::{
-    IPV6_HDR_LEN, Ipv6Hdr, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4,
-    u16_from_be_bytes, u32_from_be_bytes,
+    Ipv6Hdr, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u32_from_be_bytes,
 };
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
-use ebpf_helpers::tc::{ptr_at, skip_ipv6_ext_headers};
+use ebpf_helpers::tc::ptr_at;
 use ebpf_helpers::trace::{self, reason, stage};
 use ebpf_helpers::{copy_16b_asm, increment_metric};
-use network_types::{ip::Ipv4Hdr, tcp::TcpHdr, udp::UdpHdr};
+use network_types::ip::Ipv4Hdr;
 
 // ── Maps ────────────────────────────────────────────────────────────
 
@@ -89,152 +87,94 @@ fn try_tc_conntrack(
     skb_raw: *mut core::ffi::c_void,
     traced: bool,
 ) -> Result<i32, ()> {
-    // The parse the chain already holds, or this program's own if it is
-    // first.
-    let meta = pktmeta::resolve(ctx)?;
+    let ct_config = match CT_CONFIG.get(0) {
+        Some(cfg) => cfg,
+        None => return Ok(TC_ACT_OK),
+    };
+    if ct_config.enabled == 0 {
+        trace::tc_record(ctx, stage::CONNTRACK, reason::DISABLED, 0, 0);
+        return Ok(TC_ACT_OK);
+    }
 
-    if meta.is_ipv4() {
-        process_conntrack_v4(ctx, skb_raw, meta.l3(), traced)
+    // The parse the chain already holds, or this program's own if it is
+    // first. Its protocol and ports are the tuple's: a fragment after the
+    // first already carries a number the table does not key.
+    let meta = pktmeta::resolve(ctx)?;
+    let icmp = if meta.is_ipv4() {
+        PROTO_ICMP
     } else if meta.is_ipv6() {
-        process_conntrack_v6(ctx, skb_raw, meta.l3(), traced)
+        PROTO_ICMPV6
     } else {
         trace::tc_record(ctx, stage::CONNTRACK, reason::MALFORMED, 0, 0);
-        Ok(TC_ACT_OK)
+        return Ok(TC_ACT_OK);
+    };
+    let Some((src_port, dst_port)) = flow_ports(ctx, &meta, icmp)? else {
+        return Ok(TC_ACT_OK);
+    };
+    let flow = FlowPorts {
+        proto: meta.proto,
+        src_port,
+        dst_port,
+    };
+
+    if meta.is_ipv4() {
+        process_conntrack_v4(ctx, skb_raw, meta.l3(), flow, traced)
+    } else {
+        process_conntrack_v6(ctx, skb_raw, meta.l3(), flow, traced)
     }
 }
 
-/// IPv4 conntrack: parse 5-tuple, probe kernel netfilter CT.
+/// The transport half of the kernel's tuple, decided once for both
+/// families.
+#[derive(Clone, Copy)]
+struct FlowPorts {
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+}
+
+/// IPv4 conntrack: probe kernel netfilter CT for the packet's tuple.
 ///
-/// The shadow CT_TABLE_V4/V6 maps are deleted - kernel netfilter is
-/// the sole connection tracking engine. This program now only:
-/// 1. Checks the enabled flag from CT_CONFIG
-/// 2. Parses the 5-tuple
-/// 3. Probes kernel CT via `bpf_skb_ct_lookup` for enrichment metrics
-/// 4. Reads `nf_conn->status` + `nf_conn->mark` via `bpf_probe_read_kernel`
-///
+/// Kernel netfilter is the sole connection tracking engine: this program
+/// only probes it through `bpf_skb_ct_lookup` for enrichment metrics and
+/// reads `nf_conn->status` + `nf_conn->mark` via `bpf_probe_read_kernel`.
 /// Kernel netfilter manages timeouts, state machine, and eviction.
 #[inline(always)]
 fn process_conntrack_v4(
     ctx: &TcContext,
     skb_raw: *mut core::ffi::c_void,
     l3_offset: usize,
+    flow: FlowPorts,
     traced: bool,
 ) -> Result<i32, ()> {
-    let ct_config = match CT_CONFIG.get(0) {
-        Some(cfg) => cfg,
-        None => return Ok(TC_ACT_OK),
-    };
-    if ct_config.enabled == 0 {
-        trace::tc_record(ctx, stage::CONNTRACK, reason::DISABLED, 0, 0);
-        return Ok(TC_ACT_OK);
-    }
-
     let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_offset)? };
     let src_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).src_addr });
     let dst_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).dst_addr });
-    // A fragment after the first carries no transport header.
-    let protocol = if frag::ipv4_is_later(unsafe { (*ipv4hdr).frags }) {
-        frag::LATER_FRAGMENT_PROTO
-    } else {
-        (unsafe { (*ipv4hdr).proto }) as u8
-    };
-    let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
-    if ihl < 20 {
-        return Ok(TC_ACT_OK);
-    }
-    let l4_offset = l3_offset + ihl;
-
-    let (src_port, dst_port) = match protocol {
-        PROTO_TCP => {
-            let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-            (
-                u16_from_be_bytes(unsafe { (*tcphdr).source }),
-                u16_from_be_bytes(unsafe { (*tcphdr).dest }),
-            )
-        }
-        PROTO_UDP => {
-            let udphdr: *const UdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-            (
-                u16_from_be_bytes(unsafe { (*udphdr).src }),
-                u16_from_be_bytes(unsafe { (*udphdr).dst }),
-            )
-        }
-        PROTO_ICMP => {
-            // One two-byte window rather than two one-byte reads: with the
-            // offset coming off the chain handoff the verifier sees a fully
-            // variable pointer, and a one-byte bound check compiles to
-            // `ptr >= end`, a form it grants no range from.
-            let icmp: *const [u8; 2] = unsafe { ptr_at(ctx, l4_offset)? };
-            let icmp = unsafe { *icmp };
-            (u16::from(icmp[0]), u16::from(icmp[1]))
-        }
-        _ => return Ok(TC_ACT_OK),
-    };
 
     let status = kfunc_ct_probe(
         skb_raw,
-        CtTuple::v4(src_ip, dst_ip, src_port, dst_port),
-        protocol,
+        CtTuple::v4(src_ip, dst_ip, flow.src_port, flow.dst_port),
+        flow.proto,
         traced,
     );
     record_state(ctx, status);
     Ok(TC_ACT_OK)
 }
 
-/// IPv6 conntrack: parse 5-tuple, probe kernel netfilter CT.
+/// IPv6 conntrack: probe kernel netfilter CT for the packet's tuple.
 #[inline(never)]
 fn process_conntrack_v6(
     ctx: &TcContext,
     skb_raw: *mut core::ffi::c_void,
     l3_offset: usize,
+    flow: FlowPorts,
     traced: bool,
 ) -> Result<i32, ()> {
-    let ct_config = match CT_CONFIG.get(0) {
-        Some(cfg) => cfg,
-        None => return Ok(TC_ACT_OK),
-    };
-    if ct_config.enabled == 0 {
-        trace::tc_record(ctx, stage::CONNTRACK, reason::DISABLED, 0, 0);
-        return Ok(TC_ACT_OK);
-    }
-
     let ipv6hdr: *const Ipv6Hdr = unsafe { ptr_at(ctx, l3_offset)? };
-    let raw_protocol = unsafe { (*ipv6hdr).next_hdr };
-    let (protocol, l4_offset) =
-        skip_ipv6_ext_headers(ctx, l3_offset + IPV6_HDR_LEN, raw_protocol).ok_or(())?;
-
-    let (src_port, dst_port) = match protocol {
-        PROTO_TCP => {
-            let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-            (
-                u16_from_be_bytes(unsafe { (*tcphdr).source }),
-                u16_from_be_bytes(unsafe { (*tcphdr).dest }),
-            )
-        }
-        PROTO_UDP => {
-            let udphdr: *const UdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-            (
-                u16_from_be_bytes(unsafe { (*udphdr).src }),
-                u16_from_be_bytes(unsafe { (*udphdr).dst }),
-            )
-        }
-        PROTO_ICMPV6 => {
-            // One two-byte window rather than two one-byte reads: with the
-            // offset coming off the chain handoff the verifier sees a fully
-            // variable pointer, and a one-byte bound check compiles to
-            // `ptr >= end`, a form it grants no range from.
-            let icmp: *const [u8; 2] = unsafe { ptr_at(ctx, l4_offset)? };
-            let icmp = unsafe { *icmp };
-            (u16::from(icmp[0]), u16::from(icmp[1]))
-        }
-        _ => return Ok(TC_ACT_OK),
-    };
-
-    let ipv6hdr2: *const Ipv6Hdr = unsafe { ptr_at(ctx, l3_offset)? };
     let mut src_bytes = core::mem::MaybeUninit::<[u8; 16]>::uninit();
     let mut dst_bytes = core::mem::MaybeUninit::<[u8; 16]>::uninit();
     unsafe {
-        let base = ipv6hdr2 as *const u8;
+        let base = ipv6hdr as *const u8;
         copy_16b_asm!(src_bytes.as_mut_ptr() as *mut u8, base.add(8));
         copy_16b_asm!(dst_bytes.as_mut_ptr() as *mut u8, base.add(24));
     }
@@ -245,12 +185,36 @@ fn process_conntrack_v6(
 
     let status = kfunc_ct_probe(
         skb_raw,
-        CtTuple::v6(src_addr, dst_addr, src_port, dst_port),
-        protocol,
+        CtTuple::v6(src_addr, dst_addr, flow.src_port, flow.dst_port),
+        flow.proto,
         traced,
     );
     record_state(ctx, status);
     Ok(TC_ACT_OK)
+}
+
+/// The two numbers the kernel's tuple takes after the addresses: the ports
+/// of TCP and UDP, which the chain's parse already holds, or the type and
+/// code of the family's ICMP. `None` is a protocol the table does not key.
+#[inline(always)]
+fn flow_ports(
+    ctx: &TcContext,
+    meta: &pktmeta::PktMeta,
+    icmp: u8,
+) -> Result<Option<(u16, u16)>, ()> {
+    if meta.proto == PROTO_TCP || meta.proto == PROTO_UDP {
+        return Ok(Some((meta.src_port, meta.dst_port)));
+    }
+    if meta.proto != icmp {
+        return Ok(None);
+    }
+    // One two-byte window rather than two one-byte reads: with the offset
+    // coming off the chain handoff the verifier sees a fully variable
+    // pointer, and a one-byte bound check compiles to `ptr >= end`, a form
+    // it grants no range from.
+    let window: *const [u8; 2] = unsafe { ptr_at(ctx, meta.l4())? };
+    let window = unsafe { *window };
+    Ok(Some((u16::from(window[0]), u16::from(window[1]))))
 }
 
 /// What the kernel's connection table says about a flow, as a traced packet

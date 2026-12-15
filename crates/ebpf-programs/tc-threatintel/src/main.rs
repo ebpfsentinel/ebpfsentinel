@@ -23,21 +23,13 @@ use ebpf_common::{
         ThreatIntelValue,
     },
 };
-use ebpf_helpers::frag;
 use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
-use ebpf_helpers::net::{
-    IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
-    u32_from_be_bytes,
-};
+use ebpf_helpers::net::{Ipv6Hdr, ipv6_addr_to_u32x4, u32_from_be_bytes};
 use ebpf_helpers::pktmeta;
-use ebpf_helpers::tc::{ptr_at, skip_ipv6_ext_headers};
+use ebpf_helpers::tc::ptr_at;
 use ebpf_helpers::trace::{self, reason, stage};
 use ebpf_helpers::{emit_packet_event, increment_metric};
-use network_types::{
-    ip::{IpProto, Ipv4Hdr},
-    tcp::TcpHdr,
-    udp::UdpHdr,
-};
+use network_types::ip::Ipv4Hdr;
 
 // ── The indicator tables ────────────────────────────────────────────
 //
@@ -307,13 +299,13 @@ fn try_tc_threatintel(ctx: &TcContext) -> Result<i32, ()> {
             trace::tc_record(ctx, stage::THREATINTEL, reason::DEFAULT, 0, 0);
             return Ok(TC_ACT_OK);
         }
-        process_threatintel_v4(ctx, slot_b, gates, meta.l3(), meta.vlan_id, pkt_flags)
+        process_threatintel_v4(ctx, slot_b, gates, &meta, pkt_flags)
     } else if meta.is_ipv6() {
         if v6_empty {
             trace::tc_record(ctx, stage::THREATINTEL, reason::DEFAULT, 0, 0);
             return Ok(TC_ACT_OK);
         }
-        process_threatintel_v6(ctx, slot_b, gates, meta.l3(), meta.vlan_id, pkt_flags)
+        process_threatintel_v6(ctx, slot_b, gates, &meta, pkt_flags)
     } else {
         trace::tc_record(ctx, stage::THREATINTEL, reason::MALFORMED, 0, 0);
         Ok(TC_ACT_OK)
@@ -326,42 +318,12 @@ fn process_threatintel_v4(
     ctx: &TcContext,
     slot_b: bool,
     gates: u32,
-    l3_offset: usize,
-    vlan_id: u16,
+    meta: &pktmeta::PktMeta,
     flags: u8,
 ) -> Result<i32, ()> {
-    let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, l3_offset)? };
+    let ipv4hdr: *const Ipv4Hdr = unsafe { ptr_at(ctx, meta.l3())? };
     let src_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).src_addr });
     let dst_ip = u32_from_be_bytes(unsafe { (*ipv4hdr).dst_addr });
-    // A fragment after the first carries no transport header.
-    let protocol = if frag::ipv4_is_later(unsafe { (*ipv4hdr).frags }) {
-        IpProto::Reserved
-    } else {
-        unsafe { (*ipv4hdr).proto() }.unwrap_or(IpProto::Reserved)
-    };
-
-    // ihl() returns the header length in bytes (already multiplied by 4)
-    let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
-    let l4_offset = l3_offset + ihl;
-
-    // Parse L4 ports
-    let (src_port, dst_port) = match protocol {
-        IpProto::Tcp => {
-            let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-            (
-                u16_from_be_bytes(unsafe { (*tcphdr).source }),
-                u16_from_be_bytes(unsafe { (*tcphdr).dest }),
-            )
-        }
-        IpProto::Udp => {
-            let udphdr: *const UdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-            (
-                u16_from_be_bytes(unsafe { (*udphdr).src }),
-                u16_from_be_bytes(unsafe { (*udphdr).dst }),
-            )
-        }
-        _ => (0u16, 0u16),
-    };
 
     // Source and destination: the address table, then the range trie, in
     // the slot read above; the stronger action of the two wins.
@@ -382,11 +344,11 @@ fn process_threatintel_v4(
         &matched,
         &src_addr,
         &dst_addr,
-        src_port,
-        dst_port,
-        protocol as u8,
+        meta.src_port,
+        meta.dst_port,
+        meta.proto,
         flags,
-        vlan_id,
+        meta.vlan_id,
     )
 }
 
@@ -396,35 +358,12 @@ fn process_threatintel_v6(
     ctx: &TcContext,
     slot_b: bool,
     gates: u32,
-    l3_offset: usize,
-    vlan_id: u16,
+    meta: &pktmeta::PktMeta,
     flags: u8,
 ) -> Result<i32, ()> {
-    let ipv6hdr: *const Ipv6Hdr = unsafe { ptr_at(ctx, l3_offset)? };
+    let ipv6hdr: *const Ipv6Hdr = unsafe { ptr_at(ctx, meta.l3())? };
     let src_raw: [u8; 16] = unsafe { (*ipv6hdr).src_addr };
     let dst_raw: [u8; 16] = unsafe { (*ipv6hdr).dst_addr };
-    let raw_next_hdr = unsafe { (*ipv6hdr).next_hdr };
-
-    // Skip IPv6 extension headers to find the actual L4 protocol.
-    let (next_hdr, l4_offset) =
-        skip_ipv6_ext_headers(ctx, l3_offset + IPV6_HDR_LEN, raw_next_hdr).ok_or(())?;
-
-    // Parse L4 ports
-    let (src_port, dst_port) = if next_hdr == PROTO_TCP {
-        let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-        (
-            u16_from_be_bytes(unsafe { (*tcphdr).source }),
-            u16_from_be_bytes(unsafe { (*tcphdr).dest }),
-        )
-    } else if next_hdr == PROTO_UDP {
-        let udphdr: *const UdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-        (
-            u16_from_be_bytes(unsafe { (*udphdr).src }),
-            u16_from_be_bytes(unsafe { (*udphdr).dst }),
-        )
-    } else {
-        (0u16, 0u16)
-    };
 
     // IOC lookup: bloom filter pre-check for IPv6.
     let hit = stronger(
@@ -440,7 +379,15 @@ fn process_threatintel_v6(
     let src_addr = ipv6_addr_to_u32x4(&src_raw);
     let dst_addr = ipv6_addr_to_u32x4(&dst_raw);
     apply_threatintel_action(
-        ctx, &matched, &src_addr, &dst_addr, src_port, dst_port, next_hdr, flags, vlan_id,
+        ctx,
+        &matched,
+        &src_addr,
+        &dst_addr,
+        meta.src_port,
+        meta.dst_port,
+        meta.proto,
+        flags,
+        meta.vlan_id,
     )
 }
 
@@ -495,8 +442,6 @@ fn apply_threatintel_action(
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
-
-// ptr_at, skip_ipv6_ext_headers imported from ebpf_helpers::tc
 
 /// Increment a per-CPU metric counter.
 #[inline(always)]
