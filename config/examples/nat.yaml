@@ -19,9 +19,15 @@
 #   - bpf_l3_csum_replace    - incremental IP header checksum update (IPv4 only)
 #   - bpf_l4_csum_replace    - incremental TCP/UDP pseudo-header checksum update (IPv4/IPv6)
 #
-# Port allocation for SNAT/masquerade uses a hash-based scheme over an
-# LRU HashMap (65536 entries), ensuring even distribution across the
-# configured port range.
+# SNAT/masquerade gives each flow a source port by trying up to 16
+# candidates: from a point hashed from the source inside the rule's port
+# range, or the flow's own port first when the rule has no range, then ports
+# from 61000 up. The first candidate no other flow holds towards the same
+# peer is claimed in an LRU table (65536 entries); a flow finding all 16 held
+# is dropped and counted as port_exhausted, never given another flow's
+# replies. Keep a rule's port range outside the host's ip_local_port_range
+# when the translated address is one of the host's own: a port both pick
+# towards the same peer would send the host's replies to the translated flow.
 #
 # A rule is IPv4 or IPv6 as a whole: it is installed in one map or the other,
 # so its addresses and its match CIDRs must all belong to the same family.

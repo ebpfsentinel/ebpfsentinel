@@ -26,7 +26,9 @@ pub const NAT_METRIC_DNAT_APPLIED: u32 = 1;
 pub const NAT_METRIC_MASQ_APPLIED: u32 = 2;
 /// Metric index: a translated flow landed on the reply tuple another flow
 /// already held, so the older flow's replies are no longer translated back.
-/// Port-range SNAT picks a port by hash, and two sources can pick the same one.
+/// Only destination translation still does this, when two rules send one
+/// client port to the same server port; source translation claims its reply
+/// tuple and drops the flow instead (`NAT_METRIC_PORT_EXHAUSTED`).
 pub const NAT_METRIC_PORT_ALLOC_FAIL: u32 = 3;
 pub const NAT_METRIC_ERRORS: u32 = 4;
 /// Metric index: total packets seen (unconditional, first instruction).
@@ -53,8 +55,8 @@ pub const NAT_METRIC_REWRITE_DROPPED: u32 = 12;
 /// have left in clear on the plain route.
 pub const NAT_METRIC_XFRM_FAILED: u32 = 13;
 /// Metric index: a new flow dropped because every source port it could be
-/// given was held by another flow. Taking one over would send the other
-/// flow's replies to this one.
+/// given was held by another flow, through source translation or hairpin.
+/// Taking one over would send the other flow's replies to this one.
 pub const NAT_METRIC_PORT_EXHAUSTED: u32 = 14;
 pub const NAT_METRIC_COUNT: u32 = 15;
 
@@ -304,6 +306,44 @@ pub struct NatReverseValueV6 {
 /// translated flow, evicted least recently used.
 pub const MAX_NAT_REVERSE_ENTRIES: u32 = 65_536;
 
+/// Candidate source ports a source-translated flow tries before it is
+/// dropped.
+pub const SNAT_PORT_PROBES: u32 = 16;
+
+/// Where a rule with no port range moves a flow whose own port is held:
+/// above the default Linux ephemeral range (32768-60999), so a moved flow
+/// does not land on a port the host's own sockets pick for the same
+/// address. Nothing reads `ip_local_port_range`: a host that widens it past
+/// 61000 can still collide, as can a rule whose range overlaps it.
+pub const SNAT_SPILL_FLOOR: u32 = 61_000;
+
+/// Spread a source address (an IPv6 one folded to 32 bits) and port over the
+/// candidate ports, so one flow meets the same candidates on every packet and
+/// two sources rarely start on the same one.
+#[inline(always)]
+#[must_use]
+pub const fn snat_port_spread(addr: u32, port: u16) -> u32 {
+    addr.wrapping_mul(2_654_435_761) ^ (port as u32).wrapping_mul(2_246_822_519)
+}
+
+/// Candidate `i` of a source-translated flow. With a range, the candidates
+/// walk the range from the point `spread` picks, so the first is the port
+/// the flow was always given. Without one, the first is the flow's own port,
+/// which a rule without a range keeps whenever it can, and the others sit
+/// above `SNAT_SPILL_FLOOR`.
+#[inline(always)]
+#[must_use]
+pub const fn snat_candidate_port(i: u32, spread: u32, own_port: u16, start: u16, end: u16) -> u16 {
+    if start != 0 && end >= start {
+        let size = (end - start) as u32 + 1;
+        start + (spread.wrapping_add(i) % size) as u16
+    } else if i == 0 {
+        own_port
+    } else {
+        (SNAT_SPILL_FLOOR + spread.wrapping_add(i) % (65_536 - SNAT_SPILL_FLOOR)) as u16
+    }
+}
+
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for NatRuleEntry {}
 #[cfg(feature = "userspace")]
@@ -490,6 +530,62 @@ mod tests {
         assert_eq!(mem::size_of::<NatReverseValueV6>(), 20);
         assert_eq!(mem::offset_of!(NatReverseValueV6, addr), 0);
         assert_eq!(mem::offset_of!(NatReverseValueV6, port), 16);
+    }
+
+    #[test]
+    fn a_ranged_flow_starts_on_its_hashed_port_and_never_leaves_the_range() {
+        let spread = snat_port_spread(0x0A00_0005, 40_000);
+        // The first candidate is the port the hash always gave this source.
+        assert_eq!(
+            snat_candidate_port(0, spread, 40_000, 20_000, 20_099),
+            20_000 + (spread % 100) as u16
+        );
+        let mut seen = [false; 100];
+        for i in 0..SNAT_PORT_PROBES {
+            let port = snat_candidate_port(i, spread, 40_000, 20_000, 20_099);
+            assert!(
+                (20_000..=20_099).contains(&port),
+                "{port} outside the range"
+            );
+            let slot = usize::from(port - 20_000);
+            assert!(!seen[slot], "candidate {i} repeats port {port}");
+            seen[slot] = true;
+        }
+    }
+
+    #[test]
+    fn a_range_smaller_than_the_probe_count_stays_inside_it() {
+        let spread = snat_port_spread(7, 1);
+        for i in 0..SNAT_PORT_PROBES {
+            let port = snat_candidate_port(i, spread, 1, 5_000, 5_002);
+            assert!((5_000..=5_002).contains(&port));
+        }
+        // A one-port range offers that port alone.
+        for i in 0..SNAT_PORT_PROBES {
+            assert_eq!(snat_candidate_port(i, spread, 1, 65_535, 65_535), 65_535);
+        }
+    }
+
+    #[test]
+    fn a_flow_without_a_range_keeps_its_port_first_then_spills_above_the_ephemeral_range() {
+        let spread = snat_port_spread(0xC0A8_0102, 33_000);
+        assert_eq!(snat_candidate_port(0, spread, 33_000, 0, 0), 33_000);
+        for i in 1..SNAT_PORT_PROBES {
+            let port = snat_candidate_port(i, spread, 33_000, 0, 0);
+            assert!(
+                u32::from(port) >= SNAT_SPILL_FLOOR,
+                "{port} below the spill floor"
+            );
+        }
+        // An inverted range is no range.
+        assert_eq!(snat_candidate_port(0, spread, 33_000, 9, 3), 33_000);
+    }
+
+    #[test]
+    fn the_spread_tells_sources_apart_and_is_stable() {
+        assert_eq!(snat_port_spread(1, 2), snat_port_spread(1, 2));
+        assert_ne!(snat_port_spread(1, 2), snat_port_spread(1, 3));
+        assert_ne!(snat_port_spread(1, 2), snat_port_spread(2, 2));
     }
 
     #[test]

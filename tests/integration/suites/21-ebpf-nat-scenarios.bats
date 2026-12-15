@@ -602,3 +602,93 @@ for name, c in clients:
     exhausted_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_PORT_EXHAUSTED_LABELS")" || true
     [ "${exhausted_after:-0}" = "${exhausted_before:-0}" ]
 }
+
+# ── Source translation datapath ──────────────────────────────────
+
+NAT_SNAT_APPLIED_LABELS='{interface="NAT_METRICS",action="snat_applied"}'
+
+@test "snat rule gives two sources on the same port two translated ports and each its own reply" {
+    require_root
+    _require_local_client
+    require_tool python3
+
+    # Two sources the rule matches, and the address it translates to, which
+    # the host must own to answer the namespace's ARP for the replies.
+    local a="10.200.0.11" b="10.200.0.12" translated="10.200.0.20" addr
+    for addr in "$a" "$b" "$translated"; do
+        ip addr add "${addr}/32" dev "$EBPF_VETH_HOST" 2>/dev/null || true
+    done
+
+    local marker="snat-pair-$$" out="${DATA_DIR}/snat-pair.out"
+    local before exhausted_before
+    before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_SNAT_APPLIED_LABELS")" || true
+    exhausted_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_PORT_EXHAUSTED_LABELS")" || true
+
+    # The peer in the namespace echoes two datagrams and writes the peers it
+    # saw, one per line.
+    ip netns exec "$EBPF_TEST_NS" python3 - "$EBPF_NS_IP" "$out" >/dev/null 2>&1 3>&- <<'PY' &
+import socket, sys
+host, out = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((host, 18099))
+s.settimeout(10)
+peers = []
+try:
+    while len(peers) < 2:
+        data, peer = s.recvfrom(2048)
+        s.sendto(data, peer)
+        if peer not in peers:
+            peers.append(peer)
+except socket.timeout:
+    pass
+with open(out, "w") as f:
+    for p in peers:
+        f.write("%s:%d\n" % p)
+PY
+    local peer_pid=$!
+    sleep 1
+
+    local seen
+    seen="$(python3 -c '
+import socket, sys
+marker, peer, a, b = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+for name, addr in (("a", a), ("b", b)):
+    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c.bind((addr, 40500))
+    c.settimeout(2)
+    c.sendto(("%s-%s" % (marker, name)).encode(), (peer, 18099))
+    try:
+        echo, back = c.recvfrom(2048)
+        print("client-%s=%s:%d %s" % ((name,) + back + (echo.decode(),)))
+    except socket.timeout:
+        print("client-%s=nothing" % name)
+    c.close()
+' "$marker" "$EBPF_NS_IP" "$a" "$b")" || true
+    wait "$peer_pid" || true
+
+    for addr in "$a" "$b" "$translated"; do
+        ip addr del "${addr}/32" dev "$EBPF_VETH_HOST" 2>/dev/null || true
+    done
+
+    local peers=""
+    [ -f "$out" ] && peers="$(cat "$out")"
+    echo "seen: ${seen}" >&2
+    echo "peers: ${peers}" >&2
+    # Both reached the peer from the translated address, on two ports: the
+    # first kept its own, the second was moved above the ephemeral range.
+    [ "$(echo "$peers" | grep -c "^${translated}:")" = "2" ]
+    echo "$peers" | grep -qx "${translated}:40500"
+    local moved
+    moved="$(echo "$peers" | grep -v -x "${translated}:40500" | cut -d: -f2)"
+    [ -n "$moved" ] && [ "$moved" -ge 61000 ]
+    # Each source gets its own datagram back.
+    echo "$seen" | grep -qx "client-a=${EBPF_NS_IP}:18099 ${marker}-a"
+    echo "$seen" | grep -qx "client-b=${EBPF_NS_IP}:18099 ${marker}-b"
+
+    local after
+    after="$(wait_for_metric ebpfsentinel_packets_total "$(( ${before:-0} + 2 ))" 30 "$NAT_SNAT_APPLIED_LABELS")"
+    [ -n "$after" ]
+    local exhausted_after
+    exhausted_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_PORT_EXHAUSTED_LABELS")" || true
+    [ "${exhausted_after:-0}" = "${exhausted_before:-0}" ]
+}

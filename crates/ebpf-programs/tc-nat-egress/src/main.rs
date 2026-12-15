@@ -14,11 +14,12 @@ use ebpf_common::{
         MAX_NAT_REVERSE_ENTRIES, MAX_NAT_RULES, MAX_NAT_RULES_V6, MAX_NPTV6_RULES,
         NAT_MATCH_DST_IP, NAT_MATCH_DST_PORT, NAT_MATCH_PROTO, NAT_MATCH_SRC_IP, NAT_METRIC_COUNT,
         NAT_METRIC_ERRORS, NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED,
-        NAT_METRIC_NPTV6_TRANSLATED, NAT_METRIC_PORT_ALLOC_FAIL, NAT_METRIC_REVERSE_APPLIED,
+        NAT_METRIC_NPTV6_TRANSLATED, NAT_METRIC_PORT_EXHAUSTED, NAT_METRIC_REVERSE_APPLIED,
         NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_SNAT_APPLIED,
         NAT_METRIC_TOTAL_SEEN, NAT_METRIC_XFRM_FAILED, NAT_METRIC_XFRM_STEERED,
         NAT_TYPE_MASQUERADE, NatReverseKeyV4, NatReverseKeyV6, NatReverseValueV4,
-        NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
+        NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry, SNAT_PORT_PROBES,
+        snat_candidate_port, snat_port_spread,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -364,8 +365,10 @@ struct SnatScanCtx {
     protocol: u8,
     /// Result: translated source IP (0 = no match).
     new_src_ip: u32,
-    /// Result: translated source port.
-    new_src_port: u16,
+    /// Result: first port of the matched rule's range (0 = no range).
+    port_start: u16,
+    /// Result: last port of the matched rule's range.
+    port_end: u16,
     /// Result: NAT type of the matched rule.
     nat_type: u8,
     /// 1 if a rule matched, 0 otherwise.
@@ -398,8 +401,10 @@ struct SnatScanCtxV6 {
     protocol: u8,
     /// Result: translated source address.
     new_src_addr: [u32; 4],
-    /// Result: translated source port.
-    new_src_port: u16,
+    /// Result: first port of the matched rule's range (0 = no range).
+    port_start: u16,
+    /// Result: last port of the matched rule's range.
+    port_end: u16,
     /// Result: NAT type of the matched rule.
     nat_type: u8,
     /// 1 if a rule matched, 0 otherwise.
@@ -441,16 +446,8 @@ unsafe extern "C" fn scan_snat_rule_v4(index: u32, ctx: *mut c_void) -> i64 {
                 }
 
                 lctx.new_src_ip = new_src_ip;
-                lctx.new_src_port = if rule.nat_port_start != 0 {
-                    allocate_port(
-                        lctx.src_ip,
-                        lctx.src_port,
-                        rule.nat_port_start,
-                        rule.nat_port_end,
-                    )
-                } else {
-                    lctx.src_port
-                };
+                lctx.port_start = rule.nat_port_start;
+                lctx.port_end = rule.nat_port_end;
                 lctx.nat_type = rule.nat_type;
                 lctx.xfrm_if_id = rule.xfrm_if_id;
                 lctx.xfrm_link = rule.xfrm_link;
@@ -497,16 +494,8 @@ unsafe extern "C" fn scan_snat_rule_v6(index: u32, ctx: *mut c_void) -> i64 {
                 }
 
                 lctx.new_src_addr = new_src_addr;
-                lctx.new_src_port = if rule.nat_port_start != 0 {
-                    allocate_port_v6(
-                        &lctx.src_addr,
-                        lctx.src_port,
-                        rule.nat_port_start,
-                        rule.nat_port_end,
-                    )
-                } else {
-                    lctx.src_port
-                };
+                lctx.port_start = rule.nat_port_start;
+                lctx.port_end = rule.nat_port_end;
                 lctx.nat_type = rule.nat_type;
                 lctx.matched = 1;
                 return 1;
@@ -642,7 +631,8 @@ fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         dst_port,
         protocol,
         new_src_ip: 0,
-        new_src_port: 0,
+        port_start: 0,
+        port_end: 0,
         nat_type: 0,
         matched: 0,
         iface_groups,
@@ -664,7 +654,29 @@ fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
 
     if scan_ctx.matched != 0 {
         let translated_ip = scan_ctx.new_src_ip;
-        let new_src_port = scan_ctx.new_src_port;
+
+        // The source port is chosen, and the reply tuple claimed under it,
+        // before the packet changes: a flow with no port left is dropped
+        // whole rather than sent with a reply nobody can translate back.
+        let probe = SnatProbeV4 {
+            peer_ip: dst_ip,
+            translated_ip,
+            peer_port: dst_port,
+            port_start: scan_ctx.port_start,
+            port_end: scan_ctx.port_end,
+            protocol,
+            claim: u8::from(!trace::tc(ctx)),
+        };
+        let owner = NatReverseValueV4 {
+            addr: src_ip,
+            port: src_port,
+            _pad: 0,
+        };
+        let new_src_port = snat_source_port_v4(&probe, &owner);
+        if new_src_port == NO_PORT {
+            return Ok(drop_port_exhausted(ctx));
+        }
+        let new_src_port = new_src_port as u16;
 
         // Rewrite packet.
         rewrite_src_ip(ctx, l3_offset, l4_offset, protocol, src_ip, translated_ip)?;
@@ -690,25 +702,6 @@ fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
                 0,
                 NAT_METRIC_SNAT_APPLIED,
             );
-        }
-
-        // The peer's reply arrives through `tc-nat-ingress`, which puts the
-        // original source back as its destination before routing.
-        let reply = NatReverseKeyV4 {
-            src_ip: dst_ip,
-            dst_ip: translated_ip,
-            src_port: dst_port,
-            dst_port: new_src_port,
-            protocol,
-            _pad: [0; 3],
-        };
-        let orig = NatReverseValueV4 {
-            addr: src_ip,
-            port: src_port,
-            _pad: 0,
-        };
-        if !trace::tc(ctx) {
-            track_reverse_v4(&NAT_SNAT_REVERSE, &reply, &orig);
         }
 
         // IPsec steering: push matched traffic through an xfrmi device.
@@ -890,7 +883,8 @@ fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         dst_port,
         protocol,
         new_src_addr: [0; 4],
-        new_src_port: 0,
+        port_start: 0,
+        port_end: 0,
         nat_type: 0,
         matched: 0,
         iface_groups,
@@ -907,7 +901,27 @@ fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
 
     if scan_ctx.matched != 0 {
         let translated_addr = scan_ctx.new_src_addr;
-        let new_src_port = scan_ctx.new_src_port;
+
+        // Chosen and claimed before the packet changes, as for IPv4.
+        let probe = SnatProbeV6 {
+            peer_addr: dst_addr,
+            translated_addr,
+            peer_port: dst_port,
+            port_start: scan_ctx.port_start,
+            port_end: scan_ctx.port_end,
+            protocol,
+            claim: u8::from(!trace::tc(ctx)),
+        };
+        let owner = NatReverseValueV6 {
+            addr: src_addr,
+            port: src_port,
+            _pad: 0,
+        };
+        let new_src_port = snat_source_port_v6(&probe, &owner);
+        if new_src_port == NO_PORT {
+            return Ok(drop_port_exhausted(ctx));
+        }
+        let new_src_port = new_src_port as u16;
 
         rewrite_src_ip_v6(ctx, ipv6_src_off, l4_csum, &src_addr, &translated_addr)?;
         if new_src_port != src_port {
@@ -932,23 +946,6 @@ fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
                 0,
                 NAT_METRIC_SNAT_APPLIED,
             );
-        }
-
-        let reply = NatReverseKeyV6 {
-            src_addr: dst_addr,
-            dst_addr: translated_addr,
-            src_port: dst_port,
-            dst_port: new_src_port,
-            protocol,
-            _pad: [0; 3],
-        };
-        let orig = NatReverseValueV6 {
-            addr: src_addr,
-            port: src_port,
-            _pad: 0,
-        };
-        if !trace::tc(ctx) {
-            track_reverse_v6(&NAT_SNAT_REVERSE_V6, &reply, &orig);
         }
     }
 
@@ -1090,29 +1087,176 @@ fn apply_nptv6_src(
     Ok(())
 }
 
-/// Allocate a port from the rule's port range using a hash-based scheme.
+// ── Source port choice ─────────────────────────────────────────────
+//
+// A translated flow is known on the way back only by its reply tuple
+// (peer, translated address, peer port, translated port), so two sources
+// given the same translated port towards the same peer would share one
+// reverse entry and one would receive the other's replies. Each flow
+// therefore claims its reply tuple with `BPF_NOEXIST` before its first
+// packet leaves, trying a bounded list of candidate ports, and is dropped
+// when every candidate belongs to another flow.
+//
+// A candidate held by a flow that has ended stays held until the LRU table
+// evicts it; the table holds `MAX_NAT_REVERSE_ENTRIES` flows, and only a
+// peer and port shared by that many sources exhausts a candidate list.
+
+/// `BPF_NOEXIST`: insert only when the key is absent.
+const BPF_NOEXIST: u64 = 1;
+/// Returned by the port choice when no candidate is free.
+const NO_PORT: u32 = 0x1_0000;
+
+/// Count and record a flow dropped for want of a source port.
 #[inline(always)]
-fn allocate_port(orig_addr: u32, orig_port: u16, range_start: u16, range_end: u16) -> u16 {
-    if range_start == 0 || range_end < range_start {
-        return orig_port;
-    }
-    let range_size = (range_end - range_start + 1) as u32;
-    let hash = orig_addr.wrapping_mul(2654435761) ^ (orig_port as u32).wrapping_mul(2246822519);
-    let offset = hash % range_size;
-    range_start + offset as u16
+fn drop_port_exhausted(ctx: &TcContext) -> i32 {
+    increment_metric(ctx, NAT_METRIC_PORT_EXHAUSTED);
+    trace::tc_record(
+        ctx,
+        stage::NAT_EGRESS,
+        reason::REWRITE,
+        0,
+        NAT_METRIC_PORT_EXHAUSTED,
+    );
+    TC_ACT_SHOT
 }
 
-/// Allocate a port for IPv6 SNAT. XOR-folds the 128-bit address to u32 before hashing.
-#[inline(always)]
-fn allocate_port_v6(orig_addr: &[u32; 4], orig_port: u16, range_start: u16, range_end: u16) -> u16 {
-    if range_start == 0 || range_end < range_start {
-        return orig_port;
+/// The reply tuple of an IPv4 flow, less the translated port.
+#[repr(C)]
+struct SnatProbeV4 {
+    peer_ip: u32,
+    translated_ip: u32,
+    peer_port: u16,
+    port_start: u16,
+    port_end: u16,
+    protocol: u8,
+    /// Non-zero to record the port claimed; zero for a traced packet, which
+    /// writes no map.
+    claim: u8,
+}
+
+/// The translated source port of an IPv4 flow, or `NO_PORT`.
+///
+/// Every candidate is read first: one already recorded for this source is
+/// taken back, so a flow keeps its port on every packet. Otherwise the first
+/// free one is claimed with `BPF_NOEXIST`, so a flow never takes over
+/// another's reverse entry.
+#[inline(never)]
+fn snat_source_port_v4(probe: &SnatProbeV4, owner: &NatReverseValueV4) -> u32 {
+    let spread = snat_port_spread(owner.addr, owner.port);
+    let mut reply = NatReverseKeyV4 {
+        src_ip: probe.peer_ip,
+        dst_ip: probe.translated_ip,
+        src_port: probe.peer_port,
+        dst_port: 0,
+        protocol: probe.protocol,
+        _pad: [0; 3],
+    };
+    let mut free = NO_PORT;
+    for i in 0..SNAT_PORT_PROBES {
+        let port = snat_candidate_port(i, spread, owner.port, probe.port_start, probe.port_end);
+        reply.dst_port = port;
+        // SAFETY: the value is compared and dropped at once; a concurrent
+        // update can at worst make the comparison miss, which costs a
+        // candidate, never a wrong mapping.
+        match unsafe { NAT_SNAT_REVERSE.get(&reply) } {
+            Some(held) => {
+                if held.addr == owner.addr && held.port == owner.port {
+                    return u32::from(port);
+                }
+            }
+            None => {
+                if free == NO_PORT {
+                    free = u32::from(port);
+                }
+            }
+        }
     }
-    let folded = orig_addr[0] ^ orig_addr[1] ^ orig_addr[2] ^ orig_addr[3];
-    let range_size = (range_end - range_start + 1) as u32;
-    let hash = folded.wrapping_mul(2654435761) ^ (orig_port as u32).wrapping_mul(2246822519);
-    let offset = hash % range_size;
-    range_start + offset as u16
+    if free == NO_PORT || probe.claim == 0 {
+        return free;
+    }
+    reply.dst_port = free as u16;
+    if NAT_SNAT_REVERSE.insert(&reply, owner, BPF_NOEXIST).is_ok() {
+        return free;
+    }
+    // Another CPU wrote the tuple between the read and the insert: it is
+    // ours only if that was a packet of this same flow.
+    // SAFETY: as above, the value is compared and dropped at once.
+    match unsafe { NAT_SNAT_REVERSE.get(&reply) } {
+        Some(held) if held.addr == owner.addr && held.port == owner.port => free,
+        Some(_) => NO_PORT,
+        None => {
+            // The insert failed with the key absent: the table could not
+            // take it. The flow leaves translated and its replies do not
+            // come back, as before this choice existed.
+            increment_metric!(NAT_METRICS, NAT_METRIC_REVERSE_UNTRACKED);
+            free
+        }
+    }
+}
+
+/// The reply tuple of an IPv6 flow, less the translated port.
+#[repr(C)]
+struct SnatProbeV6 {
+    peer_addr: [u32; 4],
+    translated_addr: [u32; 4],
+    peer_port: u16,
+    port_start: u16,
+    port_end: u16,
+    protocol: u8,
+    /// Non-zero to record the port claimed; zero for a traced packet.
+    claim: u8,
+}
+
+/// IPv6 variant of [`snat_source_port_v4`].
+#[inline(never)]
+fn snat_source_port_v6(probe: &SnatProbeV6, owner: &NatReverseValueV6) -> u32 {
+    let folded = owner.addr[0] ^ owner.addr[1] ^ owner.addr[2] ^ owner.addr[3];
+    let spread = snat_port_spread(folded, owner.port);
+    let mut reply = NatReverseKeyV6 {
+        src_addr: probe.peer_addr,
+        dst_addr: probe.translated_addr,
+        src_port: probe.peer_port,
+        dst_port: 0,
+        protocol: probe.protocol,
+        _pad: [0; 3],
+    };
+    let mut free = NO_PORT;
+    for i in 0..SNAT_PORT_PROBES {
+        let port = snat_candidate_port(i, spread, owner.port, probe.port_start, probe.port_end);
+        reply.dst_port = port;
+        // SAFETY: the value is compared and dropped at once.
+        match unsafe { NAT_SNAT_REVERSE_V6.get(&reply) } {
+            Some(held) => {
+                if held.addr == owner.addr && held.port == owner.port {
+                    return u32::from(port);
+                }
+            }
+            None => {
+                if free == NO_PORT {
+                    free = u32::from(port);
+                }
+            }
+        }
+    }
+    if free == NO_PORT || probe.claim == 0 {
+        return free;
+    }
+    reply.dst_port = free as u16;
+    if NAT_SNAT_REVERSE_V6
+        .insert(&reply, owner, BPF_NOEXIST)
+        .is_ok()
+    {
+        return free;
+    }
+    // SAFETY: the value is compared and dropped at once.
+    match unsafe { NAT_SNAT_REVERSE_V6.get(&reply) } {
+        Some(held) if held.addr == owner.addr && held.port == owner.port => free,
+        Some(_) => NO_PORT,
+        None => {
+            increment_metric!(NAT_METRICS, NAT_METRIC_REVERSE_UNTRACKED);
+            free
+        }
+    }
 }
 
 // ── Checksum helpers ────────────────────────────────────────────────
@@ -1386,45 +1530,6 @@ fn match_snat_rule_v6(
 }
 
 // ipv6_mask_match, u32x4_to_bytes imported from ebpf_helpers::net
-
-/// Record the reply tuple of a translated flow.
-///
-/// Written only when the entry is missing or says something else, so a
-/// flow costs one lookup per packet rather than one update. An entry that
-/// says something else belonged to another flow on the same reply tuple,
-/// which loses its translation back and is counted as such.
-#[inline(always)]
-fn track_reverse_v4(
-    map: &LruHashMap<NatReverseKeyV4, NatReverseValueV4, { MAX_NAT_REVERSE_ENTRIES as usize }>,
-    reply: &NatReverseKeyV4,
-    orig: &NatReverseValueV4,
-) {
-    match unsafe { map.get(reply) } {
-        Some(held) if held == orig => return,
-        Some(_) => increment_metric!(NAT_METRICS, NAT_METRIC_PORT_ALLOC_FAIL),
-        None => {}
-    }
-    if map.insert(reply, orig, 0).is_err() {
-        increment_metric!(NAT_METRICS, NAT_METRIC_REVERSE_UNTRACKED);
-    }
-}
-
-/// IPv6 variant of [`track_reverse_v4`].
-#[inline(always)]
-fn track_reverse_v6(
-    map: &LruHashMap<NatReverseKeyV6, NatReverseValueV6, { MAX_NAT_REVERSE_ENTRIES as usize }>,
-    reply: &NatReverseKeyV6,
-    orig: &NatReverseValueV6,
-) {
-    match unsafe { map.get(reply) } {
-        Some(held) if held == orig => return,
-        Some(_) => increment_metric!(NAT_METRICS, NAT_METRIC_PORT_ALLOC_FAIL),
-        None => {}
-    }
-    if map.insert(reply, orig, 0).is_err() {
-        increment_metric!(NAT_METRICS, NAT_METRIC_REVERSE_UNTRACKED);
-    }
-}
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

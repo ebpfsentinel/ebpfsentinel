@@ -45,7 +45,14 @@ conntrack:
 
 nat:
   enabled: true
-  snat_rules: []
+  # Two host addresses in 10.200.0.8/29 leave as 10.200.0.20, with no port
+  # range: two sockets bound to the same port must leave as two flows.
+  snat_rules:
+    - id: nat-snat-shared-port
+      type: snat
+      translated_addr: "10.200.0.20"
+      match_src: "10.200.0.8/29"
+      match_protocol: udp
   dnat_rules:
     - id: nat-redirect-udp
       type: redirect
