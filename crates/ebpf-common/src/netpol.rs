@@ -131,7 +131,10 @@ pub struct NetpolReplyKey {
     /// The transport protocol, so a port and an echo identifier of the same
     /// value never open the way for each other.
     pub protocol: u8,
-    pub _pad: [u8; 4],
+    /// The pod's own port for UDP, host order, so the answer reaches the
+    /// socket that asked and no other port of the pod; zero for ICMP.
+    pub local_port: u16,
+    pub _pad: [u8; 2],
 }
 
 #[cfg(feature = "userspace")]

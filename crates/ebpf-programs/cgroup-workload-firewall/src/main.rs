@@ -324,7 +324,8 @@ static NETPOL_RULES: LpmTrie<[u8; NETPOL_KEY_LEN], NetpolEntry, { NETPOL_MAX_ENT
 static NETPOL_CGROUPS: HashMap<u64, NetpolCgroup, { NETPOL_MAX_CGROUPS as usize }, ON_INSERT> =
     HashMap::new();
 
-/// (cgroup, peer, peer port, family) -> instant the way back closes.
+/// (cgroup, peer, peer port, family, protocol, pod port) -> instant the
+/// way back closes.
 ///
 /// A UDP datagram an ingress-isolated pod sends opens its answer, as a
 /// stateful implementation of the policy does. LRU because an exchange that
@@ -1584,13 +1585,14 @@ fn remember_reply(ctx: &SkBuffContext) {
     let Some(packet) = packet(ctx) else {
         return;
     };
-    let port = if packet.protocol == IPPROTO_UDP {
-        let Ok(dport) = ctx.load::<u16>(packet.l4 + 2) else {
+    let (port, local_port) = if packet.protocol == IPPROTO_UDP {
+        let (Ok(sport), Ok(dport)) = (ctx.load::<u16>(packet.l4), ctx.load::<u16>(packet.l4 + 2))
+        else {
             return;
         };
-        u16::from_be(dport)
+        (u16::from_be(dport), u16::from_be(sport))
     } else if let Some(id) = echo_id(ctx, &packet, echo_request(packet.v6)) {
-        id
+        (id, 0)
     } else {
         return;
     };
@@ -1600,7 +1602,8 @@ fn remember_reply(ctx: &SkBuffContext) {
         port,
         family: u8::from(packet.v6),
         protocol: packet.protocol,
-        _pad: [0; 4],
+        local_port,
+        _pad: [0; 2],
     };
     let now = unsafe { bpf_ktime_get_boot_ns() };
     if let Some(expires) = unsafe { NETPOL_REPLIES.get(&key) }
@@ -1665,7 +1668,12 @@ fn admit(ctx: &SkBuffContext) -> i32 {
             port,
             family: u8::from(packet.v6),
             protocol: packet.protocol,
-            _pad: [0; 4],
+            local_port: if packet.protocol == IPPROTO_UDP {
+                local_port
+            } else {
+                0
+            },
+            _pad: [0; 2],
         };
         if let Some(expires) = unsafe { NETPOL_REPLIES.get(&key) }
             && *expires > unsafe { bpf_ktime_get_boot_ns() }
