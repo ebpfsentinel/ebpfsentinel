@@ -504,6 +504,11 @@ enum Route {
 /// would overwrite the earlier rule's action and reverse their priority. The
 /// earlier rule matches everything the later one does, which leaves the later
 /// one nothing to decide: it is covered rather than written.
+///
+/// The five-tuple map is read before the port map, so a five-tuple rule after
+/// a port rule on its port and protocol would be read first and win against
+/// the rule above it. That port rule matches every packet the five-tuple rule
+/// would, so the five-tuple rule is covered too.
 fn route_v4(rules: &[FirewallRuleEntry], five_tuple_map: bool, port_map: bool) -> Vec<Route> {
     let mut routes = Vec::with_capacity(rules.len());
     let mut five_tuples: HashSet<FiveTupleKey> = HashSet::new();
@@ -528,7 +533,9 @@ fn route_v4(rules: &[FirewallRuleEntry], five_tuple_map: bool, port_map: bool) -
                 rule.dst_port_start,
                 rule.protocol,
             );
-            if five_tuples.insert(key) {
+            if ports.contains(&(rule.dst_port_start, rule.protocol)) {
+                Route::Covered
+            } else if five_tuples.insert(key) {
                 Route::FiveTuple(key)
             } else {
                 Route::Covered
@@ -1051,6 +1058,18 @@ mod tests {
         let routes = route_v4(&[any, fast_path_candidate()], true, true);
         assert_eq!(routes[0], Route::Port((22, 6)));
         assert!(matches!(routes[1], Route::FiveTuple(_)));
+    }
+
+    #[test]
+    fn a_five_tuple_rule_below_a_port_rule_on_its_port_is_covered() {
+        let mut tuple = fast_path_candidate();
+        tuple.dst_port_start = 22;
+        tuple.dst_port_end = 22;
+        let routes = route_v4(&[port_rule(22, 1), tuple], true, true);
+        assert_eq!(routes, vec![Route::Port((22, 6)), Route::Covered]);
+        let routes = route_v4(&[tuple, port_rule(22, 1)], true, true);
+        assert!(matches!(routes[0], Route::FiveTuple(_)));
+        assert_eq!(routes[1], Route::Port((22, 6)));
     }
 
     #[test]
