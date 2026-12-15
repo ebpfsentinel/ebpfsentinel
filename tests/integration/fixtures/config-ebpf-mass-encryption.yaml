@@ -27,6 +27,8 @@ file_watch:
     - __DATA_DIR__
   mass_encryption:
     mode: shadow
+    # Suite 104 turns it off on a restart and finds no probe placed.
+    crypto_calls: true
 
 # The firewall passes everything; it is loaded because it is what the
 # agent reports as its datapath being up.

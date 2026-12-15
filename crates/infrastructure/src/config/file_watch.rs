@@ -175,6 +175,14 @@ pub struct MassEncryptionConfig {
     /// wrote before it died. Off by default, needs `enforce` and
     /// `response.kill_process.enabled`.
     pub stop: bool,
+
+    /// Whether the calls into the system crypto libraries are counted per
+    /// process and read beside the files the same process rewrites. On by
+    /// default. Counting them places a uprobe on each encryption entry point
+    /// of every libcrypto a process maps, so every process on the host pays
+    /// for a probe hit on each of those calls; off spares that cost, and
+    /// each verdict then names the crypto rate as a signal not read here.
+    pub crypto_calls: bool,
 }
 
 impl Default for MassEncryptionConfig {
@@ -182,6 +190,7 @@ impl Default for MassEncryptionConfig {
         Self {
             mode: RuleMode::Shadow,
             stop: false,
+            crypto_calls: true,
         }
     }
 }
@@ -358,9 +367,22 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.filesystems, vec!["/".to_owned()]);
         assert_eq!(config.mass_encryption.mode, RuleMode::Shadow);
+        assert!(config.mass_encryption.crypto_calls);
         assert!(!config.write_refusal.enabled);
         assert_eq!(config.write_refusal.mode, RuleMode::Shadow);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn the_crypto_call_counter_is_counted_unless_turned_off() {
+        let parsed: FileWatchConfig =
+            serde_norway::from_str("mass_encryption:\n  mode: enforce\n").expect("parses");
+        assert!(parsed.mass_encryption.crypto_calls);
+        let parsed: FileWatchConfig =
+            serde_norway::from_str("mass_encryption:\n  crypto_calls: false\n").expect("parses");
+        assert!(!parsed.mass_encryption.crypto_calls);
+        assert_eq!(parsed.mass_encryption.mode, RuleMode::Shadow);
+        assert!(parsed.validate().is_ok());
     }
 
     #[test]

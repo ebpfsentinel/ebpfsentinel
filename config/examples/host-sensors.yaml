@@ -84,9 +84,14 @@ file_watch:
   # The composed mass encryption verdict. shadow (the default) counts each
   # verdict by workload and raises nothing; enforce raises an alert. stop
   # also kills the run and needs enforce and response.kill_process.enabled.
+  # crypto_calls counts each process's calls into the system crypto library
+  # beside the files it rewrites; it places a uprobe on the encryption entry
+  # points of every libcrypto any process maps, so every process pays a probe
+  # hit per call. false spares that, and verdicts name the signal unread.
   mass_encryption:
     mode: shadow
     stop: false
+    crypto_calls: true
 
   # Write-opens refused in the kernel past a count, through the BPF LSM
   # where it is active at boot and a fanotify permission group elsewhere

@@ -4114,8 +4114,14 @@ pub async fn run(
             }
         }
         // The calls into the crypto libraries are read against the same
-        // table, so they are counted only where mass encryption is.
-        if ebpf_capable && let Some(ref ransom) = ransom_for_files {
+        // table, so they are counted only where mass encryption is, and
+        // only where the operator has not turned the counter off: it probes
+        // every process mapping libcrypto, not only the ones watched.
+        if let Some(ref ransom) = ransom_for_files
+            && !config.file_watch.mass_encryption.crypto_calls
+        {
+            crypto_calls_turned_off(ransom);
+        } else if ebpf_capable && let Some(ref ransom) = ransom_for_files {
             let loader = start_crypto_calls(
                 &ebpf_dir,
                 &host_proc_root(),
@@ -7644,6 +7650,20 @@ pub fn install_mass_encryption_stop(
         std::time::Duration::from_millis(domain::ransom::RANSOM_STOP_SETTLE_MS),
     );
     info!("mass encryption runs are stopped on a verdict in force");
+}
+
+/// Why the crypto rate is not read when the operator turned the counter off,
+/// told where a refusal to load would be told: in the counter's status and in
+/// every verdict the engine reaches. No program is loaded, so none is listed.
+fn crypto_calls_turned_off(ransom: &application::ransom_service::RansomService) {
+    let reason = "file_watch.mass_encryption.crypto_calls is off".to_string();
+    info!("encryption calls not counted: {reason}");
+    adapters::ebpf::crypto_attach::publish_status(adapters::ebpf::crypto_attach::CryptoStatus {
+        attached: false,
+        libraries: 0,
+        reason: Some(reason.clone()),
+    });
+    ransom.set_crypto_calls(Some(reason));
 }
 
 /// Count the calls into the system crypto libraries and hand each process's

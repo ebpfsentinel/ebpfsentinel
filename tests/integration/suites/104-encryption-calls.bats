@@ -15,6 +15,8 @@
 #     snapshot, reaches the verdict on the prior: the exec is read on the
 #     boot clock and the rewrites on the wall clock, so the two are only
 #     paired inside one window when the exec is moved onto the wall clock.
+#   * With file_watch.mass_encryption.crypto_calls off the counter places
+#     no probe, and a verdict names the crypto rate as unread and why.
 #
 # Requires: root, kernel >= 6.18, jq, python3, libcrypto.so.3.
 
@@ -258,6 +260,54 @@ PY
     }
     jq -e '.recent | last | .message | contains("zfs dataset or snapshot destroyed")' <<<"${body}" >/dev/null || {
         echo "the verdict does not name the snapshot destroyed: ${body}" >&2
+        return 1
+    }
+}
+
+@test "the counter turned off places no probe, and a verdict names the crypto rate unread and why" {
+    # Last in the suite: it restarts the agent on the same file with the
+    # counter off, which every test above needs on.
+    stop_ebpf_agent 2>/dev/null || true
+    sed -i 's/crypto_calls: true/crypto_calls: false/' "${PREPARED_CONFIG}"
+    grep -q 'crypto_calls: false' "${PREPARED_CONFIG}" || {
+        echo "the prepared file carries no crypto_calls key to turn off" >&2
+        return 1
+    }
+    start_ebpf_agent "${PREPARED_CONFIG}"
+    wait_for_ebpf_loaded 30 || { echo "eBPF programs not loaded after the restart" >&2; return 1; }
+    _wait_enabled || { echo "the verdict never reported itself evaluated after the restart" >&2; return 1; }
+    # Given the time the counter took to load in the first test, a program
+    # loaded despite the setting would show by now.
+    if wait_for_ebpf_program "uprobe-crypto" 10; then
+        echo "uprobe-crypto loaded with crypto_calls off" >&2
+        return 1
+    fi
+    grep -q 'file_watch.mass_encryption.crypto_calls is off' "${AGENT_LOG_FILE}" || {
+        echo "the agent did not say why the calls are not counted" >&2
+        return 1
+    }
+
+    local victim="${DATA_DIR}/work/counter-off"
+    _tree "${victim}"
+    _settle
+    local before
+    before="$(_shadow_events)"
+    run _rewrite "${victim}" prior 0.05
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    local attempt=0
+    while [ "${attempt}" -lt 30 ] && [ "$(_shadow_events)" -le "${before}" ]; do
+        sleep 0.5
+        attempt=$((attempt + 1))
+    done
+    local body
+    body="$(_verdict)"
+    [ "$(jq -r '.shadow.events' <<<"${body}")" -gt "${before}" ] || {
+        echo "no verdict on the prior with the counter off: ${body}" >&2
+        return 1
+    }
+    jq -e '.recent | last | .message | contains("crypto_rate (file_watch.mass_encryption.crypto_calls is off)")' \
+        <<<"${body}" >/dev/null || {
+        echo "the verdict does not name the crypto rate unread and why: ${body}" >&2
         return 1
     }
 }

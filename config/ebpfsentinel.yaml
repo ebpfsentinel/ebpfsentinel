@@ -615,6 +615,7 @@ qos:
 #   mass_encryption:
 #     mode: shadow               # shadow counts verdicts; enforce raises an alert
 #     stop: false                # needs enforce and response.kill_process.enabled
+#     crypto_calls: true         # a uprobe on each libcrypto encryption call, every process
 #   write_refusal:
 #     enabled: false
 #     mode: shadow               # shadow counts what would be refused; enforce refuses
