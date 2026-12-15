@@ -1401,26 +1401,25 @@ impl FirewallAppService {
             };
         // A rule naming no address matches both families, as the engine and
         // the exposure reading take it, and each family's packets are matched
-        // against their own array only, so it is held in both. A set is
-        // looked up against IPv4 addresses only, so a rule naming one stays
-        // in the IPv4 array.
+        // against their own array only, so it is held in both. A set holds
+        // prefixes of both families, so a rule naming only sets is too.
         let mut entries = Vec::with_capacity(kernel_rules.len());
         for kernel_rule in kernel_rules {
             let rule = &kernel_rule.rule;
+            let (src_set, dst_set) = (kernel_rule.src_set_id, kernel_rule.dst_set_id);
             if rule.is_v6() {
-                entries.push(KernelEntry::V6(rule.to_ebpf_entry_v6()));
+                entries.push(KernelEntry::V6(
+                    rule.to_ebpf_entry_v6_with_sets(src_set, dst_set),
+                ));
                 continue;
             }
-            entries.push(KernelEntry::V4(rule.to_ebpf_entry_with_sets(
-                kernel_rule.src_set_id,
-                kernel_rule.dst_set_id,
-            )));
-            if rule.src_ip.is_none()
-                && rule.dst_ip.is_none()
-                && kernel_rule.src_set_id == 0
-                && kernel_rule.dst_set_id == 0
-            {
-                entries.push(KernelEntry::V6(rule.to_ebpf_entry_v6()));
+            entries.push(KernelEntry::V4(
+                rule.to_ebpf_entry_with_sets(src_set, dst_set),
+            ));
+            if rule.src_ip.is_none() && rule.dst_ip.is_none() {
+                entries.push(KernelEntry::V6(
+                    rule.to_ebpf_entry_v6_with_sets(src_set, dst_set),
+                ));
             }
         }
         Some(entries)
@@ -2518,6 +2517,11 @@ mod tests {
             entries[0].match_flags & ebpf_common::firewall::MATCH_SRC_SET,
             0
         );
+        // A set holds IPv6 prefixes too: the IPv6 array matches it as well.
+        let v6 = map.v6.lock().unwrap().clone();
+        assert_eq!(v6.len(), 1);
+        assert_eq!(v6[0].src_set_id, 4);
+        assert_ne!(v6[0].match_flags & ebpf_common::firewall::MATCH_SRC_SET, 0);
     }
 
     #[test]

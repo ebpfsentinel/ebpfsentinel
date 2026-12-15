@@ -1,76 +1,142 @@
 use crate::ebpf::map_store::MapStore;
-use aya::maps::{HashMap, MapData};
+use aya::maps::MapData;
+use aya::maps::lpm_trie::{Key, LpmTrie};
 use domain::common::error::DomainError;
-use ebpf_common::firewall::IpSetKeyV4;
+use domain::firewall::entity::IpNetwork;
+use ebpf_common::firewall::{IPSET_ID_BITS, ipset_key_v4, ipset_key_v6};
 use ports::secondary::nat_map_port::IpSetMapPort;
 use tracing::info;
 
-/// Manages the eBPF IP set maps used for alias matching.
+/// Manages the tries a rule naming a set alias is matched against.
 ///
-/// Uses 1 map:
-/// - `FW_IPSET_V4`: `HashMap<IpSetKeyV4, u8>` (IPv4 IP set entries)
+/// - `FW_IPSET_LPM_V4`: `LpmTrie<[u8; 6], u8>`, set id then IPv4 prefix
+/// - `FW_IPSET_LPM_V6`: `LpmTrie<[u8; 18], u8>`, set id then IPv6 prefix
+///
+/// A key's prefix length counts the set id, so every entry and every lookup
+/// match the set id in full and a prefix of one set never answers for another.
 pub struct IpSetMapManager {
-    ipset_v4: HashMap<MapData, IpSetKeyV4, u8>,
+    v4: LpmTrie<MapData, [u8; 6], u8>,
+    v6: LpmTrie<MapData, [u8; 18], u8>,
     cached_count: usize,
 }
 
 impl IpSetMapManager {
-    /// Create a new `IpSetMapManager` by taking ownership of the IP set map.
+    /// Create a new `IpSetMapManager` by taking ownership of the set tries.
     pub fn new(ebpf: &mut dyn MapStore) -> Result<Self, anyhow::Error> {
-        let ipset_v4 = HashMap::try_from(
-            ebpf.take_map("FW_IPSET_V4")
-                .ok_or_else(|| anyhow::anyhow!("map 'FW_IPSET_V4' not found"))?,
-        )?;
-
-        info!("IP set map acquired (FW_IPSET_V4)");
+        let mut take = |name: &str| {
+            ebpf.take_map(name)
+                .ok_or_else(|| anyhow::anyhow!("map '{name}' not found"))
+        };
+        let v4 = LpmTrie::try_from(take("FW_IPSET_LPM_V4")?)?;
+        let v6 = LpmTrie::try_from(take("FW_IPSET_LPM_V6")?)?;
+        info!("IP set tries acquired (FW_IPSET_LPM_V4, FW_IPSET_LPM_V6)");
         Ok(Self {
-            ipset_v4,
+            v4,
+            v6,
             cached_count: 0,
         })
+    }
+
+    fn count(&self) -> usize {
+        self.v4.keys().filter_map(Result::ok).count()
+            + self.v6.keys().filter_map(Result::ok).count()
+    }
+}
+
+/// The trie key of `net` in set `set_id`, either family.
+enum SetKey {
+    V4(Key<[u8; 6]>),
+    V6(Key<[u8; 18]>),
+}
+
+fn set_key(set_id: u8, net: &IpNetwork) -> SetKey {
+    match *net {
+        IpNetwork::V4 { addr, prefix_len } => SetKey::V4(Key::new(
+            IPSET_ID_BITS + u32::from(prefix_len),
+            ipset_key_v4(set_id, addr.to_be_bytes()),
+        )),
+        IpNetwork::V6 { addr, prefix_len } => SetKey::V6(Key::new(
+            IPSET_ID_BITS + u32::from(prefix_len),
+            ipset_key_v6(set_id, addr),
+        )),
     }
 }
 
 impl IpSetMapPort for IpSetMapManager {
-    fn load_ipset_v4(&mut self, set_id: u8, addrs: &[u32]) -> Result<(), DomainError> {
-        // Clear existing entries for this set_id
-        self.clear_ipset_v4(set_id)?;
-
-        // Insert new entries
-        for &addr in addrs {
-            let key = IpSetKeyV4 {
-                set_id: u16::from(set_id),
-                _pad: [0; 2],
-                addr,
+    fn load_ipset(&mut self, set_id: u8, nets: &[IpNetwork]) -> Result<(), DomainError> {
+        self.clear_ipset(set_id)?;
+        for net in nets {
+            let inserted = match set_key(set_id, net) {
+                SetKey::V4(key) => self.v4.insert(&key, &1, 0),
+                SetKey::V6(key) => self.v6.insert(&key, &1, 0),
             };
-            self.ipset_v4.insert(&key, &1, 0).map_err(|e| {
-                DomainError::EngineError(format!("ipset V4 insert set_id={set_id} failed: {e}"))
+            inserted.map_err(|e| {
+                DomainError::EngineError(format!("ip set {set_id} insert of {net:?} failed: {e}"))
             })?;
         }
-
-        // Update cached count
-        self.cached_count = self.ipset_v4.keys().filter_map(Result::ok).count();
-        info!(set_id, count = addrs.len(), "IPv4 IP set loaded");
+        self.cached_count = self.count();
+        info!(set_id, count = nets.len(), "IP set loaded");
         Ok(())
     }
 
-    fn clear_ipset_v4(&mut self, set_id: u8) -> Result<(), DomainError> {
-        let set_id_u16 = u16::from(set_id);
-        let keys_to_remove: Vec<IpSetKeyV4> = self
-            .ipset_v4
+    fn clear_ipset(&mut self, set_id: u8) -> Result<(), DomainError> {
+        let v4: Vec<Key<[u8; 6]>> = self
+            .v4
             .keys()
             .filter_map(Result::ok)
-            .filter(|k| k.set_id == set_id_u16)
+            .filter(|k| k.data()[1] == set_id)
             .collect();
-
-        for key in &keys_to_remove {
-            let _ = self.ipset_v4.remove(key);
+        for key in &v4 {
+            let _ = self.v4.remove(key);
         }
-
-        self.cached_count = self.ipset_v4.keys().filter_map(Result::ok).count();
+        let v6: Vec<Key<[u8; 18]>> = self
+            .v6
+            .keys()
+            .filter_map(Result::ok)
+            .filter(|k| k.data()[1] == set_id)
+            .collect();
+        for key in &v6 {
+            let _ = self.v6.remove(key);
+        }
+        self.cached_count = self.count();
         Ok(())
     }
 
     fn ipset_entry_count(&self) -> Result<usize, DomainError> {
         Ok(self.cached_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_counts_the_set_id_in_its_prefix() {
+        let net = IpNetwork::V4 {
+            addr: 0x0A00_0000,
+            prefix_len: 8,
+        };
+        let SetKey::V4(key) = set_key(5, &net) else {
+            panic!("an IPv4 network gives an IPv4 key");
+        };
+        assert_eq!(key.prefix_len(), 24);
+        assert_eq!(key.data(), [0, 5, 10, 0, 0, 0]);
+    }
+
+    #[test]
+    fn an_ipv6_network_keys_the_ipv6_trie() {
+        let mut addr = [0u8; 16];
+        addr[0] = 0x20;
+        addr[1] = 0x01;
+        let net = IpNetwork::V6 {
+            addr,
+            prefix_len: 32,
+        };
+        let SetKey::V6(key) = set_key(9, &net) else {
+            panic!("an IPv6 network gives an IPv6 key");
+        };
+        assert_eq!(key.prefix_len(), 48);
+        assert_eq!(key.data()[..4], [0, 9, 0x20, 0x01]);
     }
 }

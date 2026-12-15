@@ -215,7 +215,7 @@ impl Sides {
                 // A criterion pairing an IPv4 side with an IPv6 one matches
                 // nothing, and the two live in different rule tables. The IP
                 // set map is IPv4 only, so it pairs with IPv4 alone.
-                if !families_agree(src_net, src_set_id, dst_net, dst_set_id) {
+                if !families_agree(src_net, dst_net) {
                     continue;
                 }
                 for src_port in &self.src_ports {
@@ -280,23 +280,13 @@ pub fn expand_for_kernel(
     Ok(out)
 }
 
-/// Whether both sides of a rule belong to the same address family.
-fn families_agree(
-    src_net: Option<IpNetwork>,
-    src_set_id: u8,
-    dst_net: Option<IpNetwork>,
-    dst_set_id: u8,
-) -> bool {
+/// Whether both sides of a rule belong to the same address family. A set
+/// holds prefixes of both families, so it agrees with either and is not
+/// asked here.
+fn families_agree(src_net: Option<IpNetwork>, dst_net: Option<IpNetwork>) -> bool {
     let src_v6 = src_net.as_ref().is_some_and(IpNetwork::is_v6);
     let dst_v6 = dst_net.as_ref().is_some_and(IpNetwork::is_v6);
-    if src_net.is_some() && dst_net.is_some() && src_v6 != dst_v6 {
-        return false;
-    }
-    // An IP set only holds IPv4 addresses.
-    if (src_set_id != 0 && dst_v6) || (dst_set_id != 0 && src_v6) {
-        return false;
-    }
-    true
+    !(src_net.is_some() && dst_net.is_some() && src_v6 != dst_v6)
 }
 
 fn ip_side(
@@ -503,14 +493,17 @@ mod tests {
     }
 
     #[test]
-    fn a_set_never_pairs_with_an_ipv6_criterion() {
+    fn a_set_pairs_with_an_ipv6_criterion() {
         let mut r = rule();
         r.src_alias = Some("blocklist".to_string());
         r.dst_ip = Some(v6());
         let mut b = AliasBindings::default();
         b.bind_set("blocklist", 4);
 
-        assert!(expand_for_kernel(&r, &b).is_err());
+        let out = expand_for_kernel(&r, &b).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].src_set_id, 4);
+        assert_eq!(out[0].rule.dst_ip, Some(v6()));
     }
 
     #[test]

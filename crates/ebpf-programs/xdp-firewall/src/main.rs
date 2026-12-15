@@ -31,16 +31,16 @@ use ebpf_common::{
         FIREWALL_RULE_BANKS, FW_EMPTY_HASH_5TUPLE, FW_EMPTY_HASH_PORT, FW_EMPTY_IFACE_GROUPS,
         FW_EMPTY_LPM_V4, FW_EMPTY_LPM_V6, FW_EMPTY_SRC_LIMITS, FW_EMPTY_TENANTS, FW_EMPTY_ZONES,
         FirewallRuleEntry, FirewallRuleEntryV6, FwHashKey5Tuple, FwHashKeyPort, FwHashValue,
-        ICMP_WILDCARD, IpSetKeyV4, LPM_NO_DEADLINE, LpmValue, MATCH_CT_STATE, MATCH_DST_IP,
-        MATCH_DST_PORT, MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT, MATCH_SRC_SET,
-        MATCH2_DSCP, MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE, MATCH2_NEGATE_DST,
-        MATCH2_NEGATE_SRC, MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES,
-        MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT, MAX_IPSET_ENTRIES_V4, MAX_LPM_RULES,
-        MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE, PacketCtx, RULE_HIT_SLOTS,
-        RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, SHADOW_STAT_SLOTS,
+        ICMP_WILDCARD, IPSET_ID_BITS, IpSetKeyV4, LPM_NO_DEADLINE, LpmValue, MATCH_CT_STATE,
+        MATCH_DST_IP, MATCH_DST_PORT, MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT,
+        MATCH_SRC_SET, MATCH2_DSCP, MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE,
+        MATCH2_NEGATE_DST, MATCH2_NEGATE_SRC, MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES,
+        MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT, MAX_IPSET_ENTRIES_V4, MAX_IPSET_PREFIXES,
+        MAX_LPM_RULES, MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE, PacketCtx,
+        RULE_HIT_SLOTS, RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, SHADOW_STAT_SLOTS,
         SHADOW_VERDICT_ALLOW, SHADOW_VERDICT_DENY, ShadowFlowKey, ShadowMeta, ShadowRuleStats,
         ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank, generation_count,
-        rule_state_slot,
+        ipset_key_v4, rule_state_slot,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
     zone::{
@@ -361,10 +361,57 @@ static CT_NF_CONN_OFFSETS: Array<NfConnOffsets, 1> = Array::new();
 
 // ── IP Set maps ─────────────────────────────────────────────────────
 
-/// IPv4 IP set HashMap for large alias matching (GeoIP, blocklists).
+/// The overload set: sources past a per-source ceiling, written here.
 /// Key: (set_id, addr). Presence = membership.
 #[btf_map]
 static FW_IPSET_V4: HashMap<IpSetKeyV4, u8, { MAX_IPSET_ENTRIES_V4 as usize }> = HashMap::new();
+
+/// The IPv4 prefixes of every alias set a rule names, keyed by
+/// [`ipset_key_v4`]: a host and a network are both a prefix.
+#[btf_map]
+static FW_IPSET_LPM_V4: LpmTrie<[u8; 6], u8, { MAX_IPSET_PREFIXES as usize }> = LpmTrie::new();
+
+/// The IPv6 prefixes of the same sets, keyed by `ebpf_common::firewall::ipset_key_v6`.
+#[btf_map]
+static FW_IPSET_LPM_V6: LpmTrie<[u8; 18], u8, { MAX_IPSET_PREFIXES as usize }> = LpmTrie::new();
+
+/// Whether IPv4 `addr` (host order) falls in a prefix of set `set_id`.
+#[inline(always)]
+fn in_set_v4(set_id: u8, addr: u32) -> bool {
+    let key = Key::new(IPSET_ID_BITS + 32, ipset_key_v4(set_id, addr.to_be_bytes()));
+    FW_IPSET_LPM_V4.get(&key).is_some()
+}
+
+/// Per-CPU room for the IPv6 set key: built on the stack, its 22 bytes push
+/// the deepest call chain past the 512-byte stack limit.
+#[btf_map]
+static IPSET_KEY_V6: PerCpuArray<Key<[u8; 18]>, 1> = PerCpuArray::new();
+
+/// Whether IPv6 `addr` (host-order words) falls in a prefix of set `set_id`,
+/// keyed as `ebpf_common::firewall::ipset_key_v6` lays it out.
+#[inline(always)]
+fn in_set_v6(set_id: u8, addr: &[u32; 4]) -> bool {
+    let Some(key) = IPSET_KEY_V6.get_ptr_mut(0) else {
+        return false;
+    };
+    // SAFETY: `key` points at this CPU's slot of a one-entry per-CPU array,
+    // valid for the whole program run and touched by nothing else meanwhile;
+    // the byte array inside the packed key has alignment 1.
+    let key = unsafe { &mut *key };
+    key.prefix_len = IPSET_ID_BITS + 128;
+    key.data[0] = 0;
+    key.data[1] = set_id;
+    let mut w = 0usize;
+    while w < 4 {
+        let b = addr[w].to_be_bytes();
+        key.data[2 + w * 4] = b[0];
+        key.data[3 + w * 4] = b[1];
+        key.data[4 + w * 4] = b[2];
+        key.data[5 + w * 4] = b[3];
+        w += 1;
+    }
+    FW_IPSET_LPM_V6.get(key).is_some()
+}
 
 // ── Connection limit maps ───────────────────────────────────────────
 
@@ -2194,28 +2241,12 @@ fn match_rule_v4(
         return false;
     }
 
-    // Source IP set check
-    if (flags & MATCH_SRC_SET) != 0 {
-        let key = IpSetKeyV4 {
-            set_id: rule.src_set_id as u16,
-            _pad: [0; 2],
-            addr: src_ip,
-        };
-        if unsafe { FW_IPSET_V4.get(&key) }.is_none() {
-            return false;
-        }
+    // IP set checks
+    if (flags & MATCH_SRC_SET) != 0 && !in_set_v4(rule.src_set_id, src_ip) {
+        return false;
     }
-
-    // Destination IP set check
-    if (flags & MATCH_DST_SET) != 0 {
-        let key = IpSetKeyV4 {
-            set_id: rule.dst_set_id as u16,
-            _pad: [0; 2],
-            addr: dst_ip,
-        };
-        if unsafe { FW_IPSET_V4.get(&key) }.is_none() {
-            return false;
-        }
+    if (flags & MATCH_DST_SET) != 0 && !in_set_v4(rule.dst_set_id, dst_ip) {
+        return false;
     }
 
     true
@@ -3135,6 +3166,14 @@ fn match_rule_v6(
 
     // DSCP check
     if (flags2 & MATCH2_DSCP) != 0 && dscp != rule.dscp_match {
+        return false;
+    }
+
+    // IP set checks
+    if (flags & MATCH_SRC_SET) != 0 && !in_set_v6(rule.src_set_id, src_addr) {
+        return false;
+    }
+    if (flags & MATCH_DST_SET) != 0 && !in_set_v6(rule.dst_set_id, dst_addr) {
         return false;
     }
 

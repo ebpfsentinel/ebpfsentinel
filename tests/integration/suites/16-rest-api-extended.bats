@@ -131,10 +131,10 @@ teardown_file() {
         return 1
     }
     assert_json_field "$body" '.alias' 'it-alias-external'
-    # The kernel set holds IPv4 hosts only: the /24 is matched in userspace
-    # and the answer says so instead of counting it as loaded.
-    echo "$body" | jq -e '.kernel_set_entries == 1 or .kernel_set_entries == 0' >/dev/null || {
-        echo "expected kernel_set_entries to count the one host at most: ${body}" >&2
+    # The kernel set holds networks as well as hosts: both members are in
+    # it, unless the firewall program did not load and there is no set.
+    echo "$body" | jq -e '.kernel_set_entries == 2 or .kernel_set_entries == 0' >/dev/null || {
+        echo "expected kernel_set_entries to count both members: ${body}" >&2
         return 1
     }
 }

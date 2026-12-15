@@ -1,4 +1,5 @@
 use domain::common::error::DomainError;
+use domain::firewall::entity::IpNetwork;
 use ebpf_common::nat::{HairpinConfig, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry};
 
 /// Secondary port for NAT eBPF map operations.
@@ -35,17 +36,17 @@ pub trait NatMapPort: Send + Sync {
 
 /// Secondary port for firewall IP set map operations.
 ///
-/// Manages the `FW_IPSET_V4`/`FW_IPSET_V6` and `FW_PORTSET` eBPF maps
-/// used for large alias matching (`GeoIP` blocklists, etc.).
+/// Manages the `FW_IPSET_LPM_V4` and `FW_IPSET_LPM_V6` eBPF tries a rule
+/// naming a set alias (an external list, a resolved name) is matched against.
 pub trait IpSetMapPort: Send + Sync {
-    /// Load entries for a given set ID into the IPv4 IP set map.
-    /// Replaces any existing entries for this set ID.
-    fn load_ipset_v4(&mut self, set_id: u8, addrs: &[u32]) -> Result<(), DomainError>;
+    /// Load the prefixes of set `set_id`, both families, hosts and networks
+    /// alike, replacing what the set held.
+    fn load_ipset(&mut self, set_id: u8, nets: &[IpNetwork]) -> Result<(), DomainError>;
 
-    /// Clear all entries for a given set ID from the IPv4 IP set map.
-    fn clear_ipset_v4(&mut self, set_id: u8) -> Result<(), DomainError>;
+    /// Empty set `set_id`.
+    fn clear_ipset(&mut self, set_id: u8) -> Result<(), DomainError>;
 
-    /// Return the total number of entries across all IP sets.
+    /// Return the total number of prefixes across all IP sets.
     fn ipset_entry_count(&self) -> Result<usize, DomainError>;
 }
 

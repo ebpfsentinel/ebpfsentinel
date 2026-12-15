@@ -16,10 +16,9 @@ use ports::secondary::nat_map_port::IpSetMapPort;
 pub struct ExternalAliasLoad {
     /// Members the alias resolves to for rules matched in userspace.
     pub members: usize,
-    /// IPv4 host addresses written into the kernel IP set. A network or an
-    /// IPv6 member stays out of it, and an agent with no kernel IP set
-    /// writes none.
-    pub kernel_hosts: usize,
+    /// Prefixes written into the kernel IP set, hosts and networks of both
+    /// families; an agent with no kernel IP set writes none.
+    pub kernel_entries: usize,
 }
 
 /// Application-level alias service.
@@ -74,7 +73,7 @@ impl AliasAppService {
             let Some(&set_id) = self.set_id_map.get(name) else {
                 continue;
             };
-            if let Err(e) = port.load_ipset_v4(set_id, &ipset_host_addrs(name, ips)) {
+            if let Err(e) = port.load_ipset(set_id, ips) {
                 tracing::warn!(alias = %name, "failed to load external IP set: {e}");
             }
         }
@@ -157,15 +156,14 @@ impl AliasAppService {
                 "no kernel IP set left for alias '{alias_name}'"
             )));
         };
-        let addrs = ipset_host_addrs(alias_name, ips);
-        let kernel_hosts = match self.ipset_port {
+        let kernel_entries = match self.ipset_port {
             Some(ref mut ipset_port) => {
-                ipset_port.load_ipset_v4(set_id, &addrs).map_err(|e| {
+                ipset_port.load_ipset(set_id, ips).map_err(|e| {
                     DomainError::EngineError(format!(
                         "the kernel refused the IP set of alias '{alias_name}': {e}"
                     ))
                 })?;
-                addrs.len()
+                ips.len()
             }
             None => 0,
         };
@@ -175,7 +173,7 @@ impl AliasAppService {
         self.update_metrics();
         Ok(ExternalAliasLoad {
             members: ips.len(),
-            kernel_hosts,
+            kernel_entries,
         })
     }
 
@@ -290,11 +288,10 @@ impl AliasAppService {
             );
             return false;
         };
-        if let Some(ref mut ipset_port) = self.ipset_port {
-            let addrs = ipset_host_addrs(name, ips);
-            if let Err(e) = ipset_port.load_ipset_v4(set_id, &addrs) {
-                tracing::warn!(alias = name, "failed to load IP set: {e}");
-            }
+        if let Some(ref mut ipset_port) = self.ipset_port
+            && let Err(e) = ipset_port.load_ipset(set_id, ips)
+        {
+            tracing::warn!(alias = name, "failed to load IP set: {e}");
         }
         true
     }
@@ -434,31 +431,6 @@ impl AliasAppService {
         self.metrics
             .set_rules_loaded("aliases", self.resolver.aliases().len() as u64);
     }
-}
-
-/// Addresses of an alias that the kernel IP set map can hold.
-///
-/// The map is keyed by an exact address, so only IPv4 host addresses fit.
-/// A CIDR would have to be stored as every address it covers, and IPv6 has no
-/// set map at all; both are reported so a rule that relies on them is not
-/// silently narrowed to the network address alone.
-fn ipset_host_addrs(alias_name: &str, ips: &[IpNetwork]) -> Vec<u32> {
-    let mut addrs = Vec::with_capacity(ips.len());
-    let mut skipped = 0usize;
-    for ip in ips {
-        match ip {
-            IpNetwork::V4 { addr, prefix_len } if *prefix_len == 32 => addrs.push(*addr),
-            _ => skipped += 1,
-        }
-    }
-    if skipped > 0 {
-        tracing::warn!(
-            alias = alias_name,
-            skipped,
-            "alias members that are not IPv4 host addresses stay out of the kernel IP set"
-        );
-    }
-    addrs
 }
 
 /// Convert domain `IpNetwork` CIDRs to eBPF LPM Trie entry types.
@@ -737,8 +709,8 @@ mod tests {
 
     /// Records what each set id was loaded with, so a test can assert the
     /// addresses the kernel would match against.
-    /// One recorded `load_ipset_v4` call: the set id and its addresses.
-    type IpSetLoad = (u8, Vec<u32>);
+    /// One recorded `load_ipset` call: the set id and its prefixes.
+    type IpSetLoad = (u8, Vec<IpNetwork>);
 
     #[derive(Clone, Default)]
     struct RecordingIpSet {
@@ -746,11 +718,11 @@ mod tests {
     }
 
     impl IpSetMapPort for RecordingIpSet {
-        fn load_ipset_v4(&mut self, set_id: u8, addrs: &[u32]) -> Result<(), DomainError> {
-            self.loaded.lock().unwrap().push((set_id, addrs.to_vec()));
+        fn load_ipset(&mut self, set_id: u8, nets: &[IpNetwork]) -> Result<(), DomainError> {
+            self.loaded.lock().unwrap().push((set_id, nets.to_vec()));
             Ok(())
         }
-        fn clear_ipset_v4(&mut self, _set_id: u8) -> Result<(), DomainError> {
+        fn clear_ipset(&mut self, _set_id: u8) -> Result<(), DomainError> {
             Ok(())
         }
         fn ipset_entry_count(&self) -> Result<usize, DomainError> {
@@ -830,7 +802,13 @@ mod tests {
         let set_id = svc.assigned_set_id("partner").expect("set assigned");
         assert_eq!(
             recorder.loaded.lock().unwrap().clone(),
-            vec![(set_id, vec![0xC000_0201])]
+            vec![(
+                set_id,
+                vec![IpNetwork::V4 {
+                    addr: 0xC000_0201,
+                    prefix_len: 32
+                }]
+            )]
         );
     }
 
@@ -876,7 +854,22 @@ mod tests {
             .assigned_set_id("lan-addrs")
             .expect("interface group alias gets a set id");
         let loaded = recorder.loaded.lock().unwrap().clone();
-        assert_eq!(loaded, vec![(set_id, vec![0x0A00_0001, 0x0A00_0002])]);
+        assert_eq!(
+            loaded,
+            vec![(
+                set_id,
+                vec![
+                    IpNetwork::V4 {
+                        addr: 0x0A00_0001,
+                        prefix_len: 32
+                    },
+                    IpNetwork::V4 {
+                        addr: 0x0A00_0002,
+                        prefix_len: 32
+                    }
+                ]
+            )]
+        );
     }
 
     #[test]
@@ -903,17 +896,26 @@ mod tests {
 
         let set_id = svc.assigned_set_id("feed").expect("external alias set id");
         let loaded = reloaded.loaded.lock().unwrap().clone();
-        assert_eq!(loaded, vec![(set_id, vec![0xC000_0201])]);
+        assert_eq!(
+            loaded,
+            vec![(
+                set_id,
+                vec![IpNetwork::V4 {
+                    addr: 0xC000_0201,
+                    prefix_len: 32
+                }]
+            )]
+        );
     }
 
     /// A kernel IP set that refuses every load.
     struct RefusingIpSet;
 
     impl IpSetMapPort for RefusingIpSet {
-        fn load_ipset_v4(&mut self, _set_id: u8, _addrs: &[u32]) -> Result<(), DomainError> {
+        fn load_ipset(&mut self, _set_id: u8, _nets: &[IpNetwork]) -> Result<(), DomainError> {
             Err(DomainError::EngineError("map full".to_string()))
         }
-        fn clear_ipset_v4(&mut self, _set_id: u8) -> Result<(), DomainError> {
+        fn clear_ipset(&mut self, _set_id: u8) -> Result<(), DomainError> {
             Ok(())
         }
         fn ipset_entry_count(&self) -> Result<usize, DomainError> {
@@ -933,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn external_content_answers_the_hosts_the_kernel_set_holds() {
+    fn external_content_answers_every_prefix_the_kernel_set_holds() {
         let mut svc = external_feed_service();
         svc.set_ipset_port(Box::new(RecordingIpSet::default()));
         let load = svc
@@ -959,7 +961,7 @@ mod tests {
             load,
             ExternalAliasLoad {
                 members: 3,
-                kernel_hosts: 1,
+                kernel_entries: 3,
             }
         );
     }
@@ -980,7 +982,7 @@ mod tests {
             load,
             ExternalAliasLoad {
                 members: 1,
-                kernel_hosts: 0,
+                kernel_entries: 0,
             }
         );
     }

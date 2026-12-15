@@ -27,9 +27,9 @@ pub struct ExternalAliasContentResponse {
     /// How many addresses the alias now holds, for rules resolved in
     /// userspace.
     pub ips_loaded: usize,
-    /// How many of them the kernel IP set matches on: IPv4 host addresses
-    /// only, a network or an IPv6 member stays out of it. `0` on an agent
-    /// whose firewall program did not load.
+    /// How many of them the kernel IP set matches on: every member, hosts
+    /// and networks of both families. `0` on an agent whose firewall program
+    /// did not load.
     pub kernel_set_entries: usize,
 }
 
@@ -127,6 +127,6 @@ pub async fn set_external_alias_content(
         status: "ok",
         alias: alias_id,
         ips_loaded: load.members,
-        kernel_set_entries: load.kernel_hosts,
+        kernel_set_entries: load.kernel_entries,
     }))
 }

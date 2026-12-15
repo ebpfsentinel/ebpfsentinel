@@ -14925,7 +14925,7 @@
           },
           "kernel_set_entries": {
             "type": "integer",
-            "description": "How many of them the kernel IP set matches on: IPv4 host addresses\nonly, a network or an IPv6 member stays out of it. `0` on an agent\nwhose firewall program did not load.",
+            "description": "How many of them the kernel IP set matches on: every member, hosts\nand networks of both families. `0` on an agent whose firewall program\ndid not load.",
             "minimum": 0
           },
           "status": {

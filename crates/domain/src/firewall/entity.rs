@@ -1054,9 +1054,26 @@ impl FirewallRule {
     /// Convert to an array-based IPv6 eBPF rule entry.
     ///
     /// Same semantics as `to_ebpf_entry()` but with 128-bit addresses.
-    #[allow(clippy::too_many_lines)]
     pub fn to_ebpf_entry_v6(&self) -> FirewallRuleEntryV6 {
+        self.to_ebpf_entry_v6_with_sets(0, 0)
+    }
+
+    /// Convert to an IPv6 eBPF rule entry matching a side against a kernel IP
+    /// set, as [`Self::to_ebpf_entry_with_sets`] does for IPv4: a set holds
+    /// prefixes of both families, so a rule naming one is held in both arrays.
+    #[allow(clippy::too_many_lines)]
+    pub fn to_ebpf_entry_v6_with_sets(
+        &self,
+        src_set_id: u8,
+        dst_set_id: u8,
+    ) -> FirewallRuleEntryV6 {
         let mut flags: u8 = 0;
+        if src_set_id != 0 {
+            flags |= MATCH_SRC_SET;
+        }
+        if dst_set_id != 0 {
+            flags |= MATCH_DST_SET;
+        }
 
         // Source IPv6
         let (src_addr, src_mask) = match self.src_ip {
@@ -1179,8 +1196,8 @@ impl FirewallRule {
             vlan_id: self.vlan_id.unwrap_or(VLAN_ANY),
             action: action_to_u8(self.action),
             ct_state_mask,
-            src_set_id: 0,
-            dst_set_id: 0,
+            src_set_id,
+            dst_set_id,
             tcp_flags_match,
             tcp_flags_mask,
             icmp_type,
@@ -1855,6 +1872,19 @@ mod tests {
 
         rule.action = FirewallAction::Reject;
         assert_eq!(rule.to_ebpf_entry().action, ACTION_REJECT);
+    }
+
+    #[test]
+    fn an_ipv6_entry_carries_its_set_ids_and_their_flags() {
+        let entry = make_rule("r", 1).to_ebpf_entry_v6_with_sets(3, 0);
+        assert_eq!(entry.src_set_id, 3);
+        assert_eq!(entry.dst_set_id, 0);
+        assert_ne!(entry.match_flags & MATCH_SRC_SET, 0);
+        assert_eq!(entry.match_flags & MATCH_DST_SET, 0);
+        assert_eq!(
+            make_rule("r", 1).to_ebpf_entry_v6().match_flags & MATCH_SRC_SET,
+            0
+        );
     }
 
     #[test]

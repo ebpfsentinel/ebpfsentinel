@@ -233,10 +233,38 @@ pub const CT_MATCH_INVALID: u8 = 0x08;
 
 // ── IP/Port set types ───────────────────────────────────────────────
 
-/// Maximum entries per IP set HashMap.
+/// Maximum entries of the overload set the datapath writes.
 pub const MAX_IPSET_ENTRIES_V4: u32 = 65_536;
 
-/// Key for IPv4 IP set lookup (set_id + address).
+/// Maximum prefixes, every set together, of each family's set trie.
+pub const MAX_IPSET_PREFIXES: u32 = 65_536;
+
+/// Bits of a set trie key ahead of the address: the set id, big-endian, which
+/// every lookup and every entry matches in full.
+pub const IPSET_ID_BITS: u32 = 16;
+
+/// The data of an IPv4 set trie key: the set id, then the address in network
+/// order, so a prefix of the address is a prefix of the key.
+#[inline(always)]
+pub fn ipset_key_v4(set_id: u8, addr: [u8; 4]) -> [u8; 6] {
+    [0, set_id, addr[0], addr[1], addr[2], addr[3]]
+}
+
+/// The data of an IPv6 set trie key, laid out as [`ipset_key_v4`].
+#[inline(always)]
+pub fn ipset_key_v6(set_id: u8, addr: [u8; 16]) -> [u8; 18] {
+    let mut key = [0u8; 18];
+    key[1] = set_id;
+    let mut i = 0;
+    while i < 16 {
+        key[2 + i] = addr[i];
+        i += 1;
+    }
+    key
+}
+
+/// Key of the overload set, the one set the datapath writes (set id
+/// `OVERLOAD_SET_ID`, IPv4 hosts).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpSetKeyV4 {
@@ -976,6 +1004,17 @@ mod tests {
     }
 
     // ── IP Set types ─────────────────────────────────────────────────
+
+    #[test]
+    fn a_set_trie_key_puts_the_set_id_ahead_of_the_address() {
+        assert_eq!(ipset_key_v4(3, [10, 0, 0, 1]), [0, 3, 10, 0, 0, 1]);
+        let key = ipset_key_v6(
+            7,
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
+        assert_eq!(key[..4], [0, 7, 0x20, 0x01]);
+        assert_eq!(key[17], 1);
+    }
 
     #[test]
     fn test_ipset_key_v4_size() {
