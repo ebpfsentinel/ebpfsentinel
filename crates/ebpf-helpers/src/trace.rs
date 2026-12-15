@@ -15,21 +15,24 @@
 //!
 //! - **XDP**: 32 bytes of metadata in front of the packet, which only an
 //!   XDP program on this host or the test run itself can place there.
-//! - **tc**: `skb->mark` and `skb->priority` both set to a fixed value. A
-//!   socket sets either only with `CAP_NET_ADMIN`, which already holds the
-//!   power to detach the programs, and no program of the agent writes them
-//!   but the IDS, which marks a forensics mirror copy with another value and
-//!   puts the packet's own mark back.
+//! - **tc**: `skb->mark` set to a fixed value and `skb->priority` to a nonce
+//!   the agent draws at start and writes in [`TRACE_NONCE`]. A process allowed
+//!   to set both on its sockets still has to guess the nonce, and a map nobody
+//!   wrote holds zero, which matches nothing. No program of the agent writes
+//!   either field but the IDS, which marks a forensics mirror copy with another
+//!   value and puts the packet's own mark back.
 //!
 //! A program reports what it decided for a traced packet in the same place:
 //! the XDP stages append a record to the metadata, and a tc classifier, which
 //! the agent runs one at a time, leaves its record in `skb->cb`, returned to
 //! userspace through the test run's output context.
 
+use aya_ebpf::macros::map;
+use aya_ebpf::maps::Array;
 use aya_ebpf::programs::{TcContext, XdpContext};
 
 pub use ebpf_common::trace::{
-    NO_RULE, TC_TRACE_MARK, TC_TRACE_PRIORITY, TC_VERDICT_MAGIC, XDP_COUNT_OFF, XDP_RECORDS_OFF,
+    NO_RULE, TC_TRACE_MARK, TC_VERDICT_MAGIC, XDP_COUNT_OFF, XDP_RECORDS_OFF,
     XDP_TRACE_MAGIC, XDP_TRACE_META_LEN, XDP_TRACE_RECORDS, fast_path, reason, stage,
 };
 
@@ -46,14 +49,27 @@ pub fn xdp(ctx: &XdpContext) -> bool {
     unsafe { *(meta as *const u32) == XDP_TRACE_MAGIC }
 }
 
-/// Whether this tc invocation is a trace.
+/// The nonce a traced tc packet carries in `skb->priority`, written by the
+/// agent once the object is loaded.
+#[map]
+pub static TRACE_NONCE: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Whether this tc invocation is a trace. Live traffic stops at the mark, so
+/// the lookup is paid only by a packet already carrying it.
 #[inline(always)]
 #[must_use]
 pub fn tc(ctx: &TcContext) -> bool {
     let skb = crate::raw_skb(ctx);
-    // SAFETY: `mark` and `priority` are readable fields of the classifier's
-    // `__sk_buff`.
-    unsafe { (*skb).mark == TC_TRACE_MARK && (*skb).priority == TC_TRACE_PRIORITY }
+    // SAFETY: `mark` is a readable field of the classifier's `__sk_buff`.
+    if unsafe { (*skb).mark } != TC_TRACE_MARK {
+        return false;
+    }
+    match TRACE_NONCE.get(0) {
+        // SAFETY: `priority` is a readable field of the classifier's
+        // `__sk_buff`.
+        Some(&nonce) => nonce != 0 && unsafe { (*skb).priority } == nonce,
+        None => false,
+    }
 }
 
 /// Append what an XDP stage decided to a traced packet's metadata. Does

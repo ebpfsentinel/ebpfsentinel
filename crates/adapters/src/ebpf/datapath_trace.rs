@@ -7,17 +7,43 @@
 //! metadata; each classifier leaves its record in `skb->cb`. The walk stops
 //! at the first program whose return keeps the packet from the next hook.
 
+use std::hash::BuildHasher;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::OnceLock;
 
 use domain::trace::{ProgramRun, TraceDirection, TraceError, TraceHook};
-use ebpf_common::trace::{
-    TC_TRACE_MARK, TC_TRACE_PRIORITY, TraceRecord, tc_record, xdp_records, xdp_trace_metadata,
-};
+use ebpf_common::trace::{TC_TRACE_MARK, TraceRecord, tc_record, xdp_records, xdp_trace_metadata};
 use ports::secondary::datapath_trace_port::{DatapathRuns, DatapathTracePort};
 
 use super::prog_test_run::{
     SkbContext, TC_ACT_OK, TestRunError, XDP_PASS, run_tc_with_context, run_xdp_with_metadata,
 };
+
+/// The value a traced tc packet carries in `skb->priority`, drawn once per
+/// process and written by the loader in every object's `TRACE_NONCE`.
+///
+/// A fixed value would let any process allowed to set the mark and the
+/// priority on its own sockets pass as a trace, and a trace writes nothing:
+/// no counter, no event, no connection state. The draw comes from the
+/// standard library's per-process random hasher keys, never zero, because
+/// zero is what an unwritten map holds.
+#[must_use]
+pub fn trace_nonce() -> u32 {
+    static NONCE: OnceLock<u32> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let state = std::collections::hash_map::RandomState::new();
+        let mut salt = 0u64;
+        loop {
+            let drawn = state.hash_one((std::process::id(), salt));
+            #[allow(clippy::cast_possible_truncation)]
+            let folded = (drawn ^ (drawn >> 32)) as u32;
+            if folded != 0 {
+                return folded;
+            }
+            salt += 1;
+        }
+    })
+}
 
 /// `TCX_NEXT`, `-1` read unsigned: hand the packet to the next program.
 const TCX_NEXT: u32 = u32::MAX;
@@ -111,7 +137,7 @@ pub fn run_plan(
             TraceHook::TcIngress | TraceHook::TcEgress => {
                 let ctx = SkbContext {
                     mark: TC_TRACE_MARK,
-                    priority: TC_TRACE_PRIORITY,
+                    priority: trace_nonce(),
                     cb: [0; 5],
                 };
                 let (outcome, ctx_out) = run_tc_with_context(program.fd.as_fd(), &packet, ctx)?;
@@ -138,6 +164,12 @@ pub fn run_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_trace_nonce_is_never_the_value_of_an_unwritten_map_and_never_moves() {
+        assert_ne!(trace_nonce(), 0);
+        assert_eq!(trace_nonce(), trace_nonce());
+    }
 
     #[test]
     fn only_a_pass_leaves_xdp_for_the_next_hook() {

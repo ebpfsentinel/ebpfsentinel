@@ -67,6 +67,19 @@ pub struct EbpfLoader {
     kfunc_hosted_maps: HashMap<String, OwnedFd>,
 }
 
+/// Give an object carrying the tc trace check the nonce a trace of this
+/// process carries. A failed write leaves zero there, which matches no
+/// packet: tracing that object answers nothing, and live traffic is counted.
+fn write_trace_nonce(hosted: &HashMap<String, OwnedFd>) {
+    let Some(fd) = hosted.get(ebpf_common::trace::TRACE_NONCE_MAP) else {
+        return;
+    };
+    let nonce = super::datapath_trace::trace_nonce();
+    if let Err(error) = super::kfunc_attach::array_u32_set(fd.as_raw_fd(), 0, nonce) {
+        warn!(%error, "trace nonce not written: a trace of this object answers nothing");
+    }
+}
+
 impl EbpfLoader {
     /// Build a loader from a raw-loaded object: maps go into the
     /// `MapStore` the managers consume, programs into `kfunc_progs` where the
@@ -86,6 +99,7 @@ impl EbpfLoader {
         // Take a handle on every map whose fullness an operator can act on,
         // before this object's maps disperse into the managers that own them.
         super::map_fill::register(&loaded.hosted);
+        write_trace_nonce(&loaded.hosted);
         let refused_progs = loaded
             .refused
             .into_iter()

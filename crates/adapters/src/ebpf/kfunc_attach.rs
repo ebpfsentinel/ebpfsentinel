@@ -287,7 +287,19 @@ pub fn attach_tcx(
 /// Works regardless of whether `prog_fd` came from aya or the raw loader.
 pub fn prog_array_set(array_fd: RawFd, index: u32, prog_fd: RawFd) -> Result<(), KfuncAttachError> {
     #[allow(clippy::cast_sign_loss)]
-    let value: u32 = prog_fd as u32;
+    array_u32_set(array_fd, index, prog_fd as u32).map_err(|err| KfuncAttachError::ProgArray {
+        index,
+        errno: err.raw_os_error().unwrap_or(0),
+        message: err.to_string(),
+    })
+}
+
+/// Set slot `index` of an array whose values are four bytes wide.
+///
+/// # Errors
+///
+/// The kernel's refusal of the update.
+pub fn array_u32_set(array_fd: RawFd, index: u32, value: u32) -> io::Result<()> {
     let mut attr = MapElemAttr {
         #[allow(clippy::cast_sign_loss)]
         map_fd: array_fd as u32,
@@ -307,12 +319,7 @@ pub fn prog_array_set(array_fd: RawFd, index: u32, prog_fd: RawFd) -> Result<(),
         )
     };
     if rc < 0 {
-        let err = io::Error::last_os_error();
-        return Err(KfuncAttachError::ProgArray {
-            index,
-            errno: err.raw_os_error().unwrap_or(0),
-            message: err.to_string(),
-        });
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

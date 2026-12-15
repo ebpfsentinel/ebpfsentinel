@@ -21,9 +21,7 @@ use std::path::PathBuf;
 
 use adapters::ebpf::loader::EbpfLoader;
 use adapters::ebpf::prog_test_run::{self, SkbContext};
-use ebpf_common::trace::{
-    TC_TRACE_MARK, TC_TRACE_PRIORITY, tc_record, xdp_records, xdp_trace_metadata,
-};
+use ebpf_common::trace::{TC_TRACE_MARK, tc_record, xdp_records, xdp_trace_metadata};
 
 /// Object file, entry program, and whether it is an XDP program.
 const TRACED_PROGRAMS: &[(&str, &str, bool)] = &[
@@ -284,7 +282,7 @@ fn run_traced(
     } else {
         let ctx = SkbContext {
             mark: TC_TRACE_MARK,
-            priority: TC_TRACE_PRIORITY,
+            priority: adapters::ebpf::datapath_trace::trace_nonce(),
             cb: [0; 5],
         };
         let (outcome, ctx_out) = prog_test_run::run_tc_with_context(fd, packet, ctx)?;

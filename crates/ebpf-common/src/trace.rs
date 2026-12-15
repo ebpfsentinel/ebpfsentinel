@@ -11,8 +11,10 @@
 //!   starting with [`XDP_TRACE_MAGIC`]. Only an XDP program on this host or
 //!   the test run itself can place metadata there; a wire cannot.
 //! - **tc**: `skb->mark` equal to [`TC_TRACE_MARK`] and `skb->priority` equal
-//!   to [`TC_TRACE_PRIORITY`]. A socket sets either only with
-//!   `CAP_NET_ADMIN`, which already holds the power to detach the programs.
+//!   to the nonce the agent drew at start and wrote in each object's
+//!   [`TRACE_NONCE_MAP`]. A process that may set both on its own sockets
+//!   cannot read that map, so it cannot make its traffic look like a trace and
+//!   leave no counter, no event and no state behind.
 
 /// The first word of the XDP metadata of a traced packet.
 pub const XDP_TRACE_MAGIC: u32 = 0x5452_4345;
@@ -20,8 +22,9 @@ pub const XDP_TRACE_MAGIC: u32 = 0x5452_4345;
 /// `skb->mark` of a traced packet.
 pub const TC_TRACE_MARK: u32 = 0x5452_4345;
 
-/// `skb->priority` of a traced packet.
-pub const TC_TRACE_PRIORITY: u32 = 0xEB5E_0001;
+/// The one-slot array holding the nonce a traced tc packet carries in
+/// `skb->priority`. Zero, the value of a map nobody wrote, matches nothing.
+pub const TRACE_NONCE_MAP: &str = "TRACE_NONCE";
 
 /// The bytes of XDP metadata a trace carries: the magic word, the number of
 /// records written, and three records of eight bytes. 32 is also the most
