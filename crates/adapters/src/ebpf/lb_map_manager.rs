@@ -18,8 +18,8 @@ pub struct LbMapManager {
     services_map: HashMap<MapData, LbServiceKey, LbServiceConfigV2>,
     backends_map: HashMap<MapData, u32, LbBackendEntry>,
     /// `DevMap` for XDP redirect to backend interfaces.
-    /// When populated, the eBPF program uses `redirect()` for wire-speed
-    /// forwarding instead of MAC swap + `XDP_TX`.
+    /// When populated, an L2 DSR frame leaves through `redirect()` instead
+    /// of `XDP_TX` on the receiving interface.
     devmap: Option<DevMap<MapData>>,
     /// `LB_MAGLEV`: per-service Maglev lookup ring (consistent hashing).
     /// Optional - only present in the `xdp-loadbalancer` program.
@@ -210,7 +210,7 @@ impl LbMapManager {
         }
 
         // Populate DevMap for XDP redirect. Resolve ifindex from the backend IP.
-        // If resolution fails, the eBPF program falls back to MAC swap + XDP_TX.
+        // If resolution fails, an L2 DSR frame leaves by XDP_TX instead.
         if let Some(ref mut dm) = self.devmap {
             match resolve_ifindex_for_ip(entry.addr_v4, entry.is_ipv6 == 1) {
                 Some(ifindex) => {
