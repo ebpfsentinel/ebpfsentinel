@@ -2346,6 +2346,9 @@ fn check_connection_limits(
     if !src_limited && !rule_limited {
         return true;
     }
+    // One clock read for the whole admission: the source window and the
+    // hold's admission time are the same instant.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
 
     // A flow already counted is not counted again: the ceiling is on open
     // connections, and a second packet of one connection is not a second
@@ -2360,7 +2363,6 @@ fn check_connection_limits(
     // ceiling turns it away.
     let mut counted_src: Option<*mut SrcStateCounter> = None;
     if src_limited {
-        let now = unsafe { bpf_ktime_get_boot_ns() };
         match CT_SRC_COUNTERS.get_ptr_mut(&src_key) {
             Some(c) => {
                 // Already overloaded and the mark still stands → DROP.
@@ -2432,7 +2434,7 @@ fn check_connection_limits(
             rule_idx: counted_rule,
             counted_src: src_limited as u8,
             _pad: [0; 3],
-            admitted_ns: unsafe { bpf_ktime_get_boot_ns() },
+            admitted_ns: now,
         };
         let _ = CT_LIMIT_HOLDS.insert(unsafe { &*k }, &hold, 0);
     }
