@@ -166,6 +166,12 @@ fn try_announce(ctx: &XdpContext) -> Result<u32, ()> {
         copy_4b_asm!(arp_p.add(24), req_spa.as_ptr());
     }
 
+    // A trace runs on the agent's own copy of a frame: the reply it forges
+    // goes nowhere, so it is not counted as one sent.
+    if ebpf_helpers::trace::xdp(ctx) {
+        return Ok(xdp_action::XDP_TX);
+    }
+
     match VIP_ARP_REPLIES.get_ptr_mut(&vip_key) {
         Some(c) => unsafe { *c += 1 },
         None => {
