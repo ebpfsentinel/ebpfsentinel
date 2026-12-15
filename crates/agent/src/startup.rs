@@ -9990,26 +9990,45 @@ pub fn report_nat_tunnel_rules(nat: &infrastructure::config::NatConfig) -> Vec<S
 ///
 /// `xfrm_interface` and `fou` register those kfuncs when they are loaded, and
 /// a stock image loads them only once a tunnel of that kind exists. The
-/// translation loads without them; what goes is the steering through an
-/// `xfrmi` device or the FOU header, and the operator reads which rule that is
-/// rather than finding it out from a packet that left unwrapped.
+/// translation loads without them, and the operator reads which rule loses
+/// what rather than finding it out from the traffic. A source rule steering
+/// into an `xfrmi` device drops what it translates rather than send it in
+/// clear; a destination rule limited to an `xfrmi` device can no longer read
+/// the device a packet came through and matches nothing; a FOU rule sends
+/// its traffic without the header.
 fn tunnel_rules_without_kfuncs(
     degraded: &[adapters::ebpf::kfunc_loader::DegradedProgram],
     nat: &infrastructure::config::NatConfig,
 ) -> Vec<String> {
     let lost = |kfunc: &str| degraded.iter().any(|d| d.kfuncs.iter().any(|k| k == kfunc));
-    let xfrm_lost = lost("bpf_skb_get_xfrm_info") || lost("bpf_skb_set_xfrm_info");
+    let xfrm_set_lost = lost("bpf_skb_set_xfrm_info");
+    let xfrm_get_lost = lost("bpf_skb_get_xfrm_info");
     let fou_lost = lost("bpf_skb_set_fou_encap");
     let mut lines = Vec::new();
-    for rule in nat.snat_rules.iter().chain(&nat.dnat_rules) {
+    for (rule, source) in nat
+        .snat_rules
+        .iter()
+        .map(|r| (r, true))
+        .chain(nat.dnat_rules.iter().map(|r| (r, false)))
+    {
         if !rule.enabled {
             continue;
         }
-        if xfrm_lost && rule.ipsec.is_some() {
+        if rule.ipsec.is_some() && source && xfrm_set_lost {
             lines.push(format!(
-                "NAT rule {} names an xfrmi device, but this kernel has no xfrm kfuncs \
-                 (load the xfrm_interface module, then restart the agent): the rule translates \
-                 without the IPsec steering",
+                "NAT rule {} names an xfrmi device, but this kernel has no \
+                 bpf_skb_set_xfrm_info (load the xfrm_interface module, then restart the \
+                 agent): every packet the rule translates is dropped rather than sent \
+                 outside the tunnel",
+                rule.id
+            ));
+        }
+        if rule.ipsec.is_some() && !source && xfrm_get_lost {
+            lines.push(format!(
+                "NAT rule {} names an xfrmi device, but this kernel has no \
+                 bpf_skb_get_xfrm_info (load the xfrm_interface module, then restart the \
+                 agent): the rule cannot see which device a packet came through and \
+                 translates nothing",
                 rule.id
             ));
         }
@@ -10572,7 +10591,9 @@ mod tests {
             "agent:\n  interfaces: [eth0]\nnat:\n  enabled: true\n  snat_rules:\n    \
              - id: via-ipsec\n      type: masquerade\n      interface: eth0\n      ipsec: { if_id: 7 }\n    \
              - id: via-fou\n      type: masquerade\n      interface: eth0\n      fou: { dport: 5555 }\n    \
-             - id: plain\n      type: masquerade\n      interface: eth0\n",
+             - id: plain\n      type: masquerade\n      interface: eth0\n  dnat_rules:\n    \
+             - id: from-ipsec\n      type: dnat\n      translated_addr: \"10.0.1.10\"\n      \
+             ipsec: { if_id: 7 }\n",
         )
         .unwrap()
         .nat
@@ -10595,7 +10616,21 @@ mod tests {
         );
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("via-ipsec") && lines[0].contains("xfrm_interface"));
+        assert!(lines[0].contains("dropped rather than sent outside the tunnel"));
         assert!(lines[1].contains("via-fou") && lines[1].contains("fou module"));
+    }
+
+    #[test]
+    fn a_lost_xfrm_read_names_the_destination_rule_and_a_lost_write_the_source_rule() {
+        let read =
+            tunnel_rules_without_kfuncs(&lost(&["bpf_skb_get_xfrm_info"]), &nat_with_tunnels());
+        assert_eq!(read.len(), 1);
+        assert!(read[0].contains("from-ipsec") && read[0].contains("translates nothing"));
+
+        let write =
+            tunnel_rules_without_kfuncs(&lost(&["bpf_skb_set_xfrm_info"]), &nat_with_tunnels());
+        assert_eq!(write.len(), 1);
+        assert!(write[0].contains("via-ipsec") && write[0].contains("dropped"));
     }
 
     #[test]

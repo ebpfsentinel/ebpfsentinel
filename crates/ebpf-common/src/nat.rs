@@ -48,7 +48,11 @@ pub const NAT_METRIC_FOU_ENCAP: u32 = 11;
 /// Metric index: a packet dropped because a write into it failed after the
 /// decision to translate it, so it would have left half translated.
 pub const NAT_METRIC_REWRITE_DROPPED: u32 = 12;
-pub const NAT_METRIC_COUNT: u32 = 13;
+/// Metric index: a packet of a rule that steers it into an IPsec `xfrmi`
+/// device, dropped because `skb_set_xfrm_info` failed: it would otherwise
+/// have left in clear on the plain route.
+pub const NAT_METRIC_XFRM_FAILED: u32 = 13;
+pub const NAT_METRIC_COUNT: u32 = 14;
 
 // ── NAT match flags ─────────────────────────────────────────────────
 
@@ -496,6 +500,7 @@ mod tests {
             NAT_METRIC_XFRM_STEERED,
             NAT_METRIC_FOU_ENCAP,
             NAT_METRIC_REWRITE_DROPPED,
+            NAT_METRIC_XFRM_FAILED,
         ];
         assert_eq!(indices.len(), NAT_METRIC_COUNT as usize);
         for (i, &a) in indices.iter().enumerate() {

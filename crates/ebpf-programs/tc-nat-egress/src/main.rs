@@ -16,9 +16,9 @@ use ebpf_common::{
         NAT_METRIC_ERRORS, NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED,
         NAT_METRIC_NPTV6_TRANSLATED, NAT_METRIC_PORT_ALLOC_FAIL, NAT_METRIC_REVERSE_APPLIED,
         NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_SNAT_APPLIED,
-        NAT_METRIC_TOTAL_SEEN, NAT_METRIC_XFRM_STEERED, NAT_TYPE_MASQUERADE, NatReverseKeyV4,
-        NatReverseKeyV6, NatReverseValueV4, NatReverseValueV6, NatRuleEntry, NatRuleEntryV6,
-        NptV6RuleEntry,
+        NAT_METRIC_TOTAL_SEEN, NAT_METRIC_XFRM_FAILED, NAT_METRIC_XFRM_STEERED,
+        NAT_TYPE_MASQUERADE, NatReverseKeyV4, NatReverseKeyV6, NatReverseValueV4,
+        NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -712,15 +712,16 @@ fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         }
 
         // IPsec steering: push matched traffic through an xfrmi device.
-        apply_xfrm_and_fou(ctx, &scan_ctx);
+        return Ok(apply_xfrm_and_fou(ctx, &scan_ctx));
     }
 
     Ok(TC_ACT_OK)
 }
 
-/// Apply IPsec steering and/or FOU/GUE encap from a matched SNAT rule.
+/// Apply IPsec steering and/or FOU/GUE encap from a matched SNAT rule, and
+/// return the packet's verdict.
 #[inline(always)]
-fn apply_xfrm_and_fou(ctx: &TcContext, scan: &SnatScanCtx) {
+fn apply_xfrm_and_fou(ctx: &TcContext, scan: &SnatScanCtx) -> i32 {
     if scan.xfrm_if_id != 0 {
         let info = BpfXfrmInfo {
             if_id: scan.xfrm_if_id,
@@ -728,6 +729,23 @@ fn apply_xfrm_and_fou(ctx: &TcContext, scan: &SnatScanCtx) {
         };
         if unsafe { skb_set_xfrm_info(raw_skb(ctx) as *mut _, &info) } {
             increment_metric(ctx, NAT_METRIC_XFRM_STEERED);
+        } else {
+            // The rule says this traffic travels inside the tunnel. Without
+            // the steering it would leave on the plain route, readable by
+            // anyone on the path, so it does not leave at all. The kfunc
+            // fails when the kernel has no `xfrm_interface` module (the
+            // loader then turns the call into an error return), when the
+            // packet already carries a metadata destination, or when the
+            // kernel cannot allocate one.
+            increment_metric(ctx, NAT_METRIC_XFRM_FAILED);
+            trace::tc_record(
+                ctx,
+                stage::NAT_EGRESS,
+                reason::REWRITE,
+                0,
+                NAT_METRIC_XFRM_FAILED,
+            );
+            return TC_ACT_SHOT;
         }
     }
     if scan.fou_dport != 0 {
@@ -744,6 +762,7 @@ fn apply_xfrm_and_fou(ctx: &TcContext, scan: &SnatScanCtx) {
             increment_metric(ctx, NAT_METRIC_FOU_ENCAP);
         }
     }
+    TC_ACT_OK
 }
 
 /// IPv6 SNAT processing.
