@@ -3,6 +3,7 @@ mod cli_parity;
 mod ebpf_cost;
 mod ebpf_load;
 mod sign_ebpf;
+mod stack_args;
 
 use std::path::PathBuf;
 

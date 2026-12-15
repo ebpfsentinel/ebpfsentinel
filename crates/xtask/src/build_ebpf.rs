@@ -238,6 +238,7 @@ pub fn build_all() -> Result<()> {
         let dst = output_dir.join(program);
         std::fs::copy(&src, &dst)
             .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
+        crate::stack_args::check(&dst)?;
         println!("  -> {}", dst.display());
     }
 
