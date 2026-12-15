@@ -35,6 +35,19 @@ pub const ATTRIBUTION_MAX_SOCKETS: u32 = 65_536;
 /// connection; past it the flow carries no workload rather than a stale one.
 pub const ATTRIBUTION_IDENTITY_TTL_NS: u64 = 12 * 60 * 60 * 1_000_000_000;
 
+/// How old a recorded identity may grow before a hook naming the same task
+/// writes it again.
+///
+/// The sendmsg hooks fire on every datagram an unconnected socket sends, and
+/// a resolver or a metrics exporter sends thousands a second through one
+/// socket. Rewriting an identical entry each time costs an LRU update per
+/// datagram, and since the egress join copies the stamp into `SOCKET_FLOW`,
+/// a second write there too. An entry naming the same task is left alone
+/// until it is this old, so a busy socket costs one lookup per datagram and
+/// one write a second, and a reader's notion of when the socket was last
+/// used is never more than this behind.
+pub const ATTRIBUTION_REFRESH_NS: u64 = 1_000_000_000;
+
 /// Capacity of `SOCKET_FLOW`, the index from an established five-tuple back
 /// to the socket cookie.
 ///
@@ -63,7 +76,9 @@ pub const ATTRIBUTION_FAMILY_IPV6: u8 = 10;
 pub const ATTRIBUTION_METRIC_CONNECT: u32 = 0;
 /// Metric index: identities written by the post-bind hooks.
 pub const ATTRIBUTION_METRIC_POST_BIND: u32 = 1;
-/// Metric index: identities written by the sendmsg hooks.
+/// Metric index: identities written by the sendmsg hooks. A datagram whose
+/// socket already names the same task, recorded less than
+/// `ATTRIBUTION_REFRESH_NS` ago, writes nothing and is not counted.
 pub const ATTRIBUTION_METRIC_SENDMSG: u32 = 2;
 /// Metric index: identities written or refreshed by the `sockops` hook.
 pub const ATTRIBUTION_METRIC_SOCK_OPS: u32 = 3;
@@ -136,6 +151,32 @@ pub struct SocketIdentity {
     /// IP protocol as the kernel numbers it, 0 where the hook did not carry one.
     pub protocol: u8,
     pub _pad: [u8; 5],
+}
+
+impl SocketIdentity {
+    /// Whether `fresh`, about to be written over this recorded entry, would
+    /// say nothing it does not already say.
+    ///
+    /// True when every field but the stamp agrees and the recorded stamp is
+    /// younger than `ATTRIBUTION_REFRESH_NS` at `fresh`'s. A different task,
+    /// thread, credential, cgroup or hook is always written, so a socket
+    /// handed to another process is renamed on its next datagram; a stamp
+    /// that went backwards is written too, since only a rewrite can explain
+    /// it away.
+    #[inline(always)]
+    #[must_use]
+    pub const fn covers(&self, fresh: &Self) -> bool {
+        self.cgroup_id == fresh.cgroup_id
+            && self.pid == fresh.pid
+            && self.tgid == fresh.tgid
+            && self.uid == fresh.uid
+            && self.gid == fresh.gid
+            && self.hook == fresh.hook
+            && self.family == fresh.family
+            && self.protocol == fresh.protocol
+            && fresh.at_ns >= self.at_ns
+            && fresh.at_ns - self.at_ns < ATTRIBUTION_REFRESH_NS
+    }
 }
 
 #[cfg(feature = "userspace")]
@@ -258,6 +299,59 @@ mod tests {
         assert_eq!(mem::offset_of!(SocketIdentity, hook), 32);
         assert_eq!(mem::offset_of!(SocketIdentity, family), 33);
         assert_eq!(mem::offset_of!(SocketIdentity, protocol), 34);
+    }
+
+    fn identity(at_ns: u64) -> SocketIdentity {
+        SocketIdentity {
+            at_ns,
+            cgroup_id: 7,
+            pid: 100,
+            tgid: 100,
+            uid: 1000,
+            gid: 1000,
+            hook: ATTRIBUTION_HOOK_SENDMSG,
+            family: ATTRIBUTION_FAMILY_IPV4,
+            protocol: 17,
+            _pad: [0; 5],
+        }
+    }
+
+    #[test]
+    fn the_same_task_inside_the_refresh_interval_is_not_written_again() {
+        let stored = identity(5_000);
+        assert!(stored.covers(&identity(5_000)));
+        assert!(stored.covers(&identity(5_000 + ATTRIBUTION_REFRESH_NS - 1)));
+    }
+
+    #[test]
+    fn the_same_task_past_the_refresh_interval_is_written_again() {
+        let stored = identity(5_000);
+        assert!(!stored.covers(&identity(5_000 + ATTRIBUTION_REFRESH_NS)));
+    }
+
+    #[test]
+    fn a_stamp_that_went_backwards_is_written_again() {
+        assert!(!identity(5_000).covers(&identity(4_999)));
+    }
+
+    #[test]
+    fn any_other_field_that_changed_is_written_at_once() {
+        let stored = identity(5_000);
+        let changes: [fn(&mut SocketIdentity); 8] = [
+            |i| i.cgroup_id = 8,
+            |i| i.pid = 101,
+            |i| i.tgid = 101,
+            |i| i.uid = 0,
+            |i| i.gid = 0,
+            |i| i.hook = ATTRIBUTION_HOOK_CONNECT,
+            |i| i.family = ATTRIBUTION_FAMILY_IPV6,
+            |i| i.protocol = 6,
+        ];
+        for change in changes {
+            let mut fresh = identity(5_001);
+            change(&mut fresh);
+            assert!(!stored.covers(&fresh), "{fresh:?}");
+        }
     }
 
     #[test]

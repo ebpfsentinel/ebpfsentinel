@@ -433,7 +433,7 @@ coverage:
     topology: none
     kernel_min: "6.18"
     profile: datapath
-    notes: "Socket hooks naming the cgroup and the process behind a connection. 161 places the same client in two cgroups created after the agent started and reads each TCP connection and UDP datagram back from /api/v1/conntrack/connections with the inode of its own cgroup as workload.cgroup and its pid; loaded on its defaults in 67, connect() cost with and without it measured in perf/07"
+    notes: "Socket hooks naming the cgroup and the process behind a connection. 161 places the same client in two cgroups created after the agent started and reads each TCP connection and UDP datagram back from /api/v1/conntrack/connections with the inode of its own cgroup as workload.cgroup and its pid, and holds a burst of datagrams through one socket to a handful of identity writes rather than one per datagram; loaded on its defaults in 67, connect() cost with and without it measured in perf/07"
 
   - kind: ebpf_program
     feature: cgroup-connect-redirect

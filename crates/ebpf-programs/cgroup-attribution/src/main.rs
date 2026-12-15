@@ -578,7 +578,8 @@ fn record_listener(ctx: &SockContext, cookie: u64, identity: SocketIdentity, hoo
 }
 
 /// Write one identity, or count why there was nothing to write. The identity
-/// written is handed back so a hook with more to record reads the task once.
+/// written, or the one already recorded when it says the same, is handed back
+/// so a hook with more to record reads the task once.
 ///
 /// A cookie of zero is the kernel saying this socket has none, which happens
 /// before a socket is fully set up. There is no key then, and inventing one
@@ -609,6 +610,15 @@ fn insert(
         protocol: protocol as u8,
         _pad: [0; 5],
     };
+    // A datagram socket fires this on every send; the entry it already
+    // carries is kept while it names the same task and is recent enough, so a
+    // busy socket costs a lookup rather than an LRU update per datagram.
+    if let Some(stored_ptr) = SOCKET_IDENTITY.get_ptr(&cookie) {
+        let stored = unsafe { *stored_ptr };
+        if stored.covers(&identity) {
+            return Some(stored);
+        }
+    }
     if SOCKET_IDENTITY.insert(&cookie, &identity, 0).is_err() {
         increment_metric!(ATTRIBUTION_METRICS, ATTRIBUTION_METRIC_INSERT_FAILED);
         return None;

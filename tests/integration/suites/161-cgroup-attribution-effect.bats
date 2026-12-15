@@ -12,6 +12,9 @@
 #     agent which was which.
 #   * A UDP datagram one of them sends is named the same way, read at
 #     sendmsg rather than at connect.
+#   * A burst of datagrams through one unconnected socket rewrites its
+#     identity a handful of times, not once per datagram: the sendmsg
+#     counter, which counts writes, rises by far less than the burst.
 #
 # Suite 107 reads the same naming across two machines; this one reads the
 # cgroup, which only a task beside the agent can be placed in.
@@ -186,4 +189,34 @@ _flow() {
     row="$(_flow 17 "$UDP_PORT" "$CLIENT_A_PID")"
     [ -n "$row" ]
     jq -e --argjson cg "$CGROUP_A_ID" '.workload.cgroup == $cg' <<<"$row"
+}
+
+@test "a burst of datagrams through one socket does not rewrite its identity per datagram" {
+    local burst=5000 before after sent
+    wait_for_ebpf_counters ATTRIBUTION_METRICS 25
+    before="$(ebpf_counter ATTRIBUTION_METRICS sendmsg)"
+    [ -n "$before" ]
+
+    # One socket, the burst sent as fast as python goes, which is well under
+    # the second an identity is kept for before it is written again.
+    sent="$(bash -c 'echo $$ > "$1/cgroup.procs"; shift; exec "$@"' _ \
+        "/sys/fs/cgroup/${CGROUP_A}" python3 -c '
+import socket, sys
+host, port, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(count):
+    udp.sendto(b"burst\n", (host, port))
+print(count)
+' "$EBPF_NS_IP" "$UDP_PORT" "$burst")"
+    [ "$sent" = "$burst" ]
+
+    # Two polls of the kernel counters, so every write the burst made is on
+    # /metrics before it is read.
+    sleep 21
+    after="$(ebpf_counter ATTRIBUTION_METRICS sendmsg)"
+    [ -n "$after" ]
+    echo "sendmsg writes: before=${before} after=${after} burst=${burst}" >&2
+    # The two clients beside it add about one write a second each; a write
+    # per datagram would add the whole burst.
+    [ "$(awk -v a="$after" -v b="$before" 'BEGIN { print int(a - b) }')" -lt 1000 ]
 }
