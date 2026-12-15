@@ -5,9 +5,12 @@
 //! from its BTF before the hook attaches: where `sk_buff` keeps its device
 //! and its input interface, where `net_device` keeps its index, its name and
 //! the node that links it into its namespace's device list (which tells a
-//! device from the queue pointer sharing its word), and which value of `enum skb_drop_reason` is the first one that means a
-//! drop. The reason names come from the same enumeration, so a kernel that
-//! adds a reason is counted under that reason's own name.
+//! device from the queue pointer sharing its word), and which value of
+//! `enum skb_drop_reason` is the first one that means a drop. The two tc
+//! reasons are looked up by name there too, so the program counts a tc
+//! verdict in a slot of its own instead of a hash entry per packet. The
+//! reason names come from the same enumeration, so a kernel that adds a
+//! reason is counted under that reason's own name.
 //!
 //! The same object also counts the drops of the workloads somebody is
 //! watching, under each one's cgroup, which takes where a socket keeps its
@@ -19,10 +22,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use aya::maps::{Array, HashMap as AyaHashMap, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues};
 use domain::common::error::DomainError;
-use domain::drops::RawDrop;
+use domain::drops::{ANY_INTERFACE, RawDrop};
 use ebpf_common::drop_reason::{
-    DROP_METRIC_KEYS_FULL, DROP_METRIC_UNCONFIGURED, DROP_WATCH_MAX, DropReasonConfig,
-    DropReasonKey, DropWorkloadKey,
+    DROP_METRIC_KEYS_FULL, DROP_METRIC_TC_EGRESS, DROP_METRIC_TC_INGRESS, DROP_METRIC_UNCONFIGURED,
+    DROP_WATCH_MAX, DropReasonConfig, DropReasonKey, DropWorkloadKey,
 };
 use ports::secondary::drop_counter_port::DropCounterPort;
 use tracing::{info, warn};
@@ -43,6 +46,9 @@ const SUBSYS_PREFIX: &str = "SKB_DROP_REASON_SUBSYS_";
 /// The first reason that means a drop: the two below it say the packet was
 /// consumed or has not been dropped yet.
 const FIRST_DROP: &str = "SKB_DROP_REASON_NOT_SPECIFIED";
+/// The reasons a tc program's drop verdict is freed under, counted apart.
+const TC_INGRESS: &str = "TC_INGRESS";
+const TC_EGRESS: &str = "TC_EGRESS";
 /// Where a subsystem's reasons start in the reason's value.
 const SUBSYS_SHIFT: u32 = 16;
 
@@ -138,6 +144,17 @@ impl ReasonNames {
             .cloned()
             .unwrap_or_else(|| format!("UNKNOWN_{value}"))
     }
+
+    /// The value of the reason named `name` (without its prefix), `0` when
+    /// this kernel does not define it. Zero is below every drop, so a
+    /// program handed it never matches a counted reason.
+    #[must_use]
+    pub fn value(&self, name: &str) -> u32 {
+        self.names
+            .iter()
+            .find(|(_, known)| known.as_str() == name)
+            .map_or(0, |(value, _)| *value)
+    }
 }
 
 /// Read the layout and the reasons off the running kernel's BTF.
@@ -184,6 +201,8 @@ pub fn resolve_from_btf() -> Result<(DropReasonConfig, ReasonNames), String> {
             kn_id: socket[4],
             dev_list,
             list_prev,
+            tc_ingress: names.value(TC_INGRESS),
+            tc_egress: names.value(TC_EGRESS),
         },
         names,
     ))
@@ -219,6 +238,9 @@ pub struct DropReasonCounter {
     watched: AyaHashMap<MapData, u64, u8>,
     workloads: PerCpuHashMap<MapData, DropWorkloadKey, u64>,
     names: ReasonNames,
+    /// The tc reasons the program counts apart, `0` where the kernel has none.
+    tc_ingress: u32,
+    tc_egress: u32,
 }
 
 impl DropReasonCounter {
@@ -266,6 +288,8 @@ impl DropReasonCounter {
             watched,
             workloads,
             names,
+            tc_ingress: config.tc_ingress,
+            tc_egress: config.tc_egress,
         })
     }
 
@@ -364,6 +388,16 @@ pub fn key_name(name: &[u8]) -> String {
     String::from_utf8_lossy(&name[..end]).into_owned()
 }
 
+/// The row a tc reason's slot is read as: its reason, on any interface.
+fn tc_drop(names: &ReasonNames, value: u32, packets: u64) -> RawDrop {
+    RawDrop {
+        reason: names.name(value),
+        ifindex: 0,
+        name: ANY_INTERFACE.to_owned(),
+        packets,
+    }
+}
+
 impl DropCounterPort for DropReasonCounter {
     fn read(&self) -> Result<(Vec<RawDrop>, u64), DomainError> {
         let mut raw = Vec::new();
@@ -376,6 +410,14 @@ impl DropCounterPort for DropReasonCounter {
                 name: key_name(&key.name),
                 packets: values.iter().sum(),
             });
+        }
+        for (value, slot) in [
+            (self.tc_ingress, DROP_METRIC_TC_INGRESS),
+            (self.tc_egress, DROP_METRIC_TC_EGRESS),
+        ] {
+            if value != 0 {
+                raw.push(tc_drop(&self.names, value, self.metric(slot)));
+            }
         }
         let uncounted = self
             .metric(DROP_METRIC_KEYS_FULL)
@@ -478,6 +520,47 @@ mod tests {
         assert_eq!(names.name(3 << 16), "SUBSYS_OPENVSWITCH");
         assert_eq!(names.name(4), "UNKNOWN_4");
         assert_eq!(names.name(1), "UNKNOWN_1");
+    }
+
+    #[test]
+    fn the_tc_reasons_are_found_by_name_and_absent_ones_are_zero() {
+        let names = ReasonNames::from_members(
+            &members(&[
+                ("SKB_DROP_REASON_NOT_SPECIFIED", 2),
+                ("SKB_DROP_REASON_TC_EGRESS", 62),
+                ("SKB_DROP_REASON_TC_INGRESS", 74),
+                ("SKB_DROP_REASON_TC_COOKIE_ERROR", 108),
+            ]),
+            &[],
+        )
+        .expect("NOT_SPECIFIED is present");
+        assert_eq!(names.value(TC_INGRESS), 74);
+        assert_eq!(names.value(TC_EGRESS), 62);
+        let older =
+            ReasonNames::from_members(&members(&[("SKB_DROP_REASON_NOT_SPECIFIED", 2)]), &[])
+                .expect("NOT_SPECIFIED is present");
+        assert_eq!(older.value(TC_INGRESS), 0);
+        assert!(older.first_drop > 0);
+    }
+
+    #[test]
+    fn a_tc_slot_is_read_as_its_reason_on_any_interface() {
+        let names = ReasonNames::from_members(
+            &members(&[
+                ("SKB_DROP_REASON_NOT_SPECIFIED", 2),
+                ("SKB_DROP_REASON_TC_INGRESS", 74),
+            ]),
+            &[],
+        )
+        .expect("NOT_SPECIFIED is present");
+        let row = tc_drop(&names, 74, 9);
+        assert_eq!(row.reason, "TC_INGRESS");
+        assert_eq!(row.ifindex, 0);
+        assert_eq!(
+            domain::drops::interface_label(&row.name, row.ifindex),
+            ANY_INTERFACE
+        );
+        assert_eq!(row.packets, 9);
     }
 
     #[test]

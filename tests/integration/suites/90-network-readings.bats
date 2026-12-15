@@ -13,6 +13,8 @@
 #     graph's range is refused rather than clamped.
 #   * Datagrams sent to a port nothing listens on are counted by the kernel
 #     drop counter as NO_SOCKET on the interface they arrived on.
+#   * Packets a tc filter drops are counted as TC_EGRESS on any interface,
+#     in a slot of their own rather than one hash entry per device.
 #   * Fragments of a datagram that never completes, freed out of the
 #     reassembly tree when it expires, are counted on the interface they
 #     arrived on, by name or by index, never under a label read off the tree
@@ -41,6 +43,7 @@ OPEN_PORT=8882
 CLOSED_PORT=8883
 PROMISE_PORT=8443
 DEAD_PORT=8889
+TC_DROP_PORT=8890
 
 setup_file() {
     require_root
@@ -108,6 +111,7 @@ teardown_file() {
         [ -f "${DATA_DIR}/${f}.pid" ] && kill "$(cat "${DATA_DIR}/${f}.pid")" 2>/dev/null
     done
     nft delete table inet ebpfsentinel_readings 2>/dev/null || true
+    ip netns exec "$EBPF_TEST_NS" tc qdisc del dev "$EBPF_VETH_NS" clsact 2>/dev/null || true
     stop_ebpf_agent 2>/dev/null || true
     destroy_test_netns 2>/dev/null || true
     rm -rf "$DATA_DIR"
@@ -279,6 +283,46 @@ PY
         false
     }
     [ "$(get_metrics_value ebpfsentinel_kernel_drops_uncounted_total)" = "0" ]
+}
+
+@test "packets a tc filter drops are counted as TC_EGRESS on any interface" {
+    require_tool tc
+    local egress='[.drops[] | select(.reason == "TC_EGRESS" and .interface == "any") | .packets] | add // 0'
+    local before
+    before="$(api_get /api/v1/ebpf/drop-reasons | jq "$egress")"
+
+    # A classic filter in the namespace drops one port on the way out; the
+    # kernel frees what it shoots under TC_EGRESS, as it does for the
+    # agent's own tc programs.
+    ip netns exec "$EBPF_TEST_NS" tc qdisc add dev "$EBPF_VETH_NS" clsact
+    ip netns exec "$EBPF_TEST_NS" tc filter add dev "$EBPF_VETH_NS" egress \
+        protocol ip flower ip_proto udp dst_port "$TC_DROP_PORT" action drop
+    ip netns exec "$EBPF_TEST_NS" python3 - "$EBPF_HOST_IP" "$TC_DROP_PORT" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(50):
+    s.sendto(b"x", (sys.argv[1], int(sys.argv[2])))
+PY
+
+    local i now=0 body=""
+    for i in $(seq 1 20); do
+        body="$(api_get /api/v1/ebpf/drop-reasons)"
+        now="$(echo "$body" | jq "$egress")"
+        [ "$now" -ge $((before + 50)) ] && break
+        sleep 0.5
+    done
+    ip netns exec "$EBPF_TEST_NS" tc qdisc del dev "$EBPF_VETH_NS" clsact
+    [ "$now" -ge $((before + 50)) ] || {
+        echo "# TC_EGRESS on any went from ${before} to ${now}: ${body}" >&3
+        false
+    }
+    # No tc drop reaches the per-interface table.
+    [ "$(echo "$body" | jq '[.drops[] | select(.reason == "TC_EGRESS" and .interface != "any")] | length')" = "0" ]
+    wait_for_metric ebpfsentinel_kernel_drops_total 50 20 \
+        '{reason="TC_EGRESS",interface="any"}' >/dev/null || {
+        echo "# $(scrape_metrics | grep '^ebpfsentinel_kernel_drops')" >&3
+        false
+    }
 }
 
 @test "fragments freed out of an expired reassembly are counted on the interface they arrived on" {

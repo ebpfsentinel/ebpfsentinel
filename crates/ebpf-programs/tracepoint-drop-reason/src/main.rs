@@ -22,8 +22,9 @@ use aya_ebpf::{
 };
 use ebpf_common::drop_reason::{
     DROP_IFNAME_LEN, DROP_METRIC_COUNT, DROP_METRIC_COUNTED, DROP_METRIC_KEYS_FULL,
-    DROP_METRIC_UNCONFIGURED, DROP_REASON_MAX_KEYS, DROP_WATCH_MAX, DROP_WORKLOAD_MAX_KEYS,
-    DropReasonConfig, DropReasonKey, DropWorkloadKey, counted_reason,
+    DROP_METRIC_TC_EGRESS, DROP_METRIC_TC_INGRESS, DROP_METRIC_UNCONFIGURED, DROP_REASON_MAX_KEYS,
+    DROP_WATCH_MAX, DROP_WORKLOAD_MAX_KEYS, DropReasonConfig, DropReasonKey, DropWorkloadKey,
+    counted_reason,
 };
 use ebpf_helpers::increment_metric;
 
@@ -61,7 +62,8 @@ static DROP_WATCHED: HashMap<u64, u8, { DROP_WATCH_MAX as usize }> = HashMap::ne
 static DROP_WORKLOADS: PerCpuHashMap<DropWorkloadKey, u64, { DROP_WORKLOAD_MAX_KEYS as usize }> =
     PerCpuHashMap::new();
 
-/// Per-CPU counters. Index: 0=counted, 1=keys_full, 2=unconfigured.
+/// Per-CPU counters. Index: 0=counted, 1=keys_full, 2=unconfigured,
+/// 3=tc_ingress, 4=tc_egress.
 #[btf_map]
 static DROP_METRICS: PerCpuArray<u64, { DROP_METRIC_COUNT as usize }> = PerCpuArray::new();
 
@@ -85,6 +87,17 @@ pub fn drop_reason_kfree_skb(ctx: RawTracePointContext) -> i32 {
     let skb = ctx.arg::<u64>(0);
     if DROP_WATCHING.get(0).is_some_and(|n| *n != 0) {
         count_workload(reason, skb, ctx.arg::<u64>(3), &config);
+    }
+    // A tc verdict is counted in its own slot, without its interface: under
+    // a flood the agent's own tc programs drop every packet, and a hash
+    // update each would cost more than the verdict did.
+    if reason == config.tc_ingress {
+        increment_metric!(DROP_METRICS, DROP_METRIC_TC_INGRESS);
+        return 0;
+    }
+    if reason == config.tc_egress {
+        increment_metric!(DROP_METRICS, DROP_METRIC_TC_EGRESS);
+        return 0;
     }
     let key = key_of(reason, skb, &config);
     if let Some(count) = DROP_COUNTS.get_ptr_mut(&key) {

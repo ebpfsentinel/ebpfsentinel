@@ -27,6 +27,15 @@
 //! linked into its namespace's device list both ways, and otherwise counts
 //! the packet under the index it arrived on.
 //!
+//! A packet a tc program drops (`SKB_DROP_REASON_TC_INGRESS` and
+//! `TC_EGRESS`) is counted in a per-CPU slot of its own, without its
+//! interface: the agent's own tc programs drop by the million under attack,
+//! and a hash update per packet on top of the verdict they already paid for
+//! would make the counter the expensive part of a flood. The two values are
+//! named from BTF like every other reason; zero, on a kernel that names
+//! neither, never matches since every counted reason is at least
+//! `first_drop`.
+//!
 //! While somebody investigates one workload's drops, its cgroup is written
 //! into a watch set and each drop whose socket sits in a watched cgroup is
 //! also counted under that cgroup and its reason. The socket is the one the
@@ -62,8 +71,12 @@ pub const DROP_METRIC_COUNTED: u32 = 0;
 pub const DROP_METRIC_KEYS_FULL: u32 = 1;
 /// Metric index: drops seen before userspace wrote the configuration.
 pub const DROP_METRIC_UNCONFIGURED: u32 = 2;
+/// Metric index: packets a tc program dropped on ingress, any interface.
+pub const DROP_METRIC_TC_INGRESS: u32 = 3;
+/// Metric index: packets a tc program dropped on egress, any interface.
+pub const DROP_METRIC_TC_EGRESS: u32 = 4;
 /// Total number of metric slots (one past the last index).
-pub const DROP_METRIC_COUNT: u32 = 3;
+pub const DROP_METRIC_COUNT: u32 = 5;
 
 /// Length of `net_device.name`, `IFNAMSIZ`.
 pub const DROP_IFNAME_LEN: usize = 16;
@@ -128,6 +141,10 @@ pub struct DropReasonConfig {
     pub dev_list: u32,
     /// Byte offset of `list_head.prev`.
     pub list_prev: u32,
+    /// Value of `SKB_DROP_REASON_TC_INGRESS`, zero when the kernel has none.
+    pub tc_ingress: u32,
+    /// Value of `SKB_DROP_REASON_TC_EGRESS`, zero when the kernel has none.
+    pub tc_egress: u32,
 }
 
 #[cfg(feature = "userspace")]
@@ -158,7 +175,7 @@ mod tests {
     #[test]
     fn the_key_and_the_configuration_carry_no_implicit_padding() {
         assert_eq!(mem::size_of::<DropReasonKey>(), 24);
-        assert_eq!(mem::size_of::<DropReasonConfig>(), 52);
+        assert_eq!(mem::size_of::<DropReasonConfig>(), 60);
         assert_eq!(mem::size_of::<DropWorkloadKey>(), 16);
     }
 

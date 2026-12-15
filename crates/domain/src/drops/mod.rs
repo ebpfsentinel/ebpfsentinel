@@ -17,6 +17,11 @@ use std::collections::{BTreeMap, HashMap};
 /// interface left to read.
 pub const NO_INTERFACE: &str = "none";
 
+/// The label for drops counted without their interface: a tc program's
+/// drop verdict, counted in one slot per direction so a flood the agent
+/// drops at tc does not pay a hash update per packet.
+pub const ANY_INTERFACE: &str = "any";
+
 /// One counter as the kernel side holds it, its reason already named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDrop {
@@ -336,11 +341,11 @@ pub const DESCRIBED_REASONS: &[(&str, &str)] = &[
     ),
     (
         "TC_INGRESS",
-        "A traffic-control program or filter dropped it on the way in.",
+        "A traffic-control program or filter dropped it on the way in; counted on any interface.",
     ),
     (
         "TC_EGRESS",
-        "A traffic-control program or filter dropped it on the way out.",
+        "A traffic-control program or filter dropped it on the way out; counted on any interface.",
     ),
     (
         "QDISC_DROP",
