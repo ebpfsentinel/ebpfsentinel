@@ -14,14 +14,14 @@ MINIKUBE_VERSION="v1.35.0"
 ARCH="$(dpkg --print-architecture)"
 
 if ! command -v kubectl &>/dev/null; then
-  curl -fsSL --retry 3 --retry-delay 5 --max-time 180 -o /usr/local/bin/kubectl \
+  curl -fsSL --retry 3 --retry-delay 5 --speed-limit 10240 --speed-time 60 --max-time 1200 -o /usr/local/bin/kubectl \
     "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl"
   chmod +x /usr/local/bin/kubectl
   kubectl version --client >/dev/null
 fi
 
 if ! command -v minikube &>/dev/null; then
-  curl -fsSL --retry 3 --retry-delay 5 --max-time 180 -o /usr/local/bin/minikube \
+  curl -fsSL --retry 3 --retry-delay 5 --speed-limit 10240 --speed-time 60 --max-time 1200 -o /usr/local/bin/minikube \
     "https://storage.googleapis.com/minikube/releases/${MINIKUBE_VERSION}/minikube-linux-${ARCH}"
   chmod +x /usr/local/bin/minikube
   minikube version >/dev/null
@@ -33,7 +33,7 @@ HELM_VERSION="v4.0.3"
 if ! command -v helm &>/dev/null; then
   HELM_TGZ="helm-${HELM_VERSION}-linux-${ARCH}.tar.gz"
   HELM_TMP="$(mktemp -d)"
-  curl -fsSL --retry 3 --retry-delay 5 --max-time 180 -o "${HELM_TMP}/${HELM_TGZ}" \
+  curl -fsSL --retry 3 --retry-delay 5 --speed-limit 10240 --speed-time 60 --max-time 1200 -o "${HELM_TMP}/${HELM_TGZ}" \
     "https://get.helm.sh/${HELM_TGZ}"
   curl -fsSL --retry 3 --retry-delay 5 --max-time 60 -o "${HELM_TMP}/${HELM_TGZ}.sha256sum" \
     "https://get.helm.sh/${HELM_TGZ}.sha256sum"
