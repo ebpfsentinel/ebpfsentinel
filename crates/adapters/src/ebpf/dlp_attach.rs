@@ -531,6 +531,21 @@ pub struct DlpUprobeAttacher {
     /// watcher, and the offset-driven set for libraries that scan cannot name -
     /// and neither may publish over the other's probes.
     owner: &'static str,
+    /// Whether this attacher also places the kernel TLS probes, and the last
+    /// reason they could not be placed. Only the scan attacher asks for them:
+    /// they cover every process at once, so one set per agent is the whole
+    /// coverage.
+    kernel_tls: KernelTls,
+}
+
+/// The kernel TLS half of an attacher: not asked for, asked for and not yet
+/// placed (with the refusal already reported, so a retry every tick logs
+/// once), or placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KernelTls {
+    Off,
+    Pending(Option<String>),
+    Attached,
 }
 
 impl DlpUprobeAttacher {
@@ -545,6 +560,7 @@ impl DlpUprobeAttacher {
             attached: HashMap::new(),
             published: false,
             owner: UPROBE_OWNER_SCAN,
+            kernel_tls: KernelTls::Off,
         }
     }
 
@@ -582,6 +598,7 @@ impl DlpUprobeAttacher {
             attached: HashMap::new(),
             published: false,
             owner: UPROBE_OWNER_SCAN,
+            kernel_tls: KernelTls::Off,
         })
     }
 
@@ -603,6 +620,43 @@ impl DlpUprobeAttacher {
     pub fn with_owner(mut self, owner: &'static str) -> Self {
         self.owner = owner;
         self
+    }
+
+    /// Also place the kernel TLS probes, from the first pass of
+    /// [`watch`](Self::watch) on. A host where the `tls` module is not loaded
+    /// yet refuses them; the watcher tries again every pass, since the module
+    /// loads the first time any process enables kernel TLS on a socket.
+    #[must_use]
+    pub fn with_kernel_tls(mut self) -> Self {
+        self.kernel_tls = KernelTls::Pending(None);
+        self
+    }
+
+    /// Place the kernel TLS probes if asked for and not placed yet. A refusal
+    /// is logged when its reason changes, not on every pass.
+    pub fn ensure_kernel_tls(&mut self) {
+        let KernelTls::Pending(last) = self.kernel_tls.clone() else {
+            return;
+        };
+        match self.attach_ktls() {
+            Ok(_) => {
+                info!(
+                    symbols = "tls_sw_sendmsg, tls_sw_recvmsg",
+                    "kernel TLS probes attached"
+                );
+                self.kernel_tls = KernelTls::Attached;
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                if last.as_deref() != Some(reason.as_str()) {
+                    info!(
+                        reason = %reason,
+                        "kernel TLS probes not attached yet; retried while the tls module is absent"
+                    );
+                }
+                self.kernel_tls = KernelTls::Pending(Some(reason));
+            }
+        }
     }
 
     /// Number of distinct SSL libraries currently attached.
@@ -1354,6 +1408,7 @@ impl DlpUprobeAttacher {
                     break;
                 }
                 _ = ticker.tick() => {
+                    self.ensure_kernel_tls();
                     let outcome = self.reconcile();
                     if outcome.attached > 0 || outcome.detached > 0 {
                         info!(
@@ -2148,6 +2203,21 @@ mod tests {
             };
             assert!(!attacher.attaches_ex(&probe), "{program}");
         }
+    }
+
+    #[test]
+    fn only_an_attacher_asked_for_kernel_tls_tries_to_place_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plain = DlpUprobeAttacher::new(dir.path());
+        plain.ensure_kernel_tls();
+        assert_eq!(plain.kernel_tls, KernelTls::Off);
+
+        // No descriptor and no warden: refused, the reason kept so the next
+        // pass retries without logging it again, and nothing half-attached.
+        let mut asked = DlpUprobeAttacher::new(dir.path()).with_kernel_tls();
+        asked.ensure_kernel_tls();
+        assert!(matches!(asked.kernel_tls, KernelTls::Pending(Some(_))));
+        assert_eq!(asked.attached_count(), 0);
     }
 
     #[test]

@@ -9116,7 +9116,11 @@ pub fn try_load_uprobe_dlp(
     // valid in the warden's namespace when the host proc is mounted there too, so
     // a brokered attach needs no path translation.
     let proc_root = host_proc_root();
-    let mut attacher = adapters::ebpf::DlpUprobeAttacher::with_programs(&proc_root, &loader)?;
+    // The scan attacher also owns the kernel TLS probes: they cover every
+    // process at once, and its watcher retries them until the `tls` module is
+    // loaded.
+    let mut attacher =
+        adapters::ebpf::DlpUprobeAttacher::with_programs(&proc_root, &loader)?.with_kernel_tls();
     // Second attacher over the same programs, for libraries the symbol scan
     // cannot find because they export neither `SSL_write` nor `SSL_read`. It
     // discovers nothing on its own: a caller hands it a path and the offsets it
