@@ -50,6 +50,23 @@ const SSL_UPROBES: &[(&str, &str, bool)] = &[
     ("ssl_read_ret", "SSL_read", true),
 ];
 
+/// OpenSSL's size-taking calls: (loader program name, exported symbol,
+/// `is_uretprobe`).
+///
+/// `SSL_write_ex` and `SSL_read_ex` return 1 or 0 and give the byte count
+/// through a `size_t *`, so both are read at return; in OpenSSL neither goes
+/// through `SSL_write` or `SSL_read`, so an application calling them is
+/// invisible to [`SSL_UPROBES`]. They are optional, unlike the `int` set: an
+/// OpenSSL 1.1.0 or a `BoringSSL` build may not export them, and such a library
+/// is still probed on the calls it has. They take the last fd slots, after
+/// [`KTLS_PROGRAMS`].
+const SSL_EX_UPROBES: [(&str, &str, bool); 4] = [
+    ("ssl_write_ex_entry", "SSL_write_ex", false),
+    ("ssl_write_ex_ret", "SSL_write_ex", true),
+    ("ssl_read_ex_entry", "SSL_read_ex", false),
+    ("ssl_read_ex_ret", "SSL_read_ex", true),
+];
+
 /// Go `crypto/tls` probe programs: write entry, read entry, and the probe that
 /// sits on each return instruction of the read function. They live in the
 /// same object as [`SSL_UPROBES`] and take their fd slots right after them.
@@ -132,8 +149,11 @@ impl<'a> TargetScope<'a> {
 /// tell a probe on the kernel from a probe on a file.
 const KTLS_ATTACH_TARGET: &str = "kernel";
 
+/// First fd slot of [`SSL_EX_UPROBES`].
+const SSL_EX_BASE: usize = SSL_UPROBES.len() + GO_TLS_PROGRAMS.len() + KTLS_PROGRAMS.len();
+
 /// Every uprobe program the attacher holds an fd for.
-const PROGRAM_COUNT: usize = SSL_UPROBES.len() + GO_TLS_PROGRAMS.len() + KTLS_PROGRAMS.len();
+const PROGRAM_COUNT: usize = SSL_EX_BASE + SSL_EX_UPROBES.len();
 
 /// Push the message-iterator member offsets resolved from the running kernel's
 /// BTF into the `KTLS_ITER_OFFSETS` array the kernel TLS probes read.
@@ -283,7 +303,8 @@ pub struct AttachedUprobe {
 /// One probe resolved and ready to attach: everything the link needs, decided
 /// before any syscall is issued.
 struct PlannedProbe {
-    /// Index into the program fd array: [`SSL_UPROBES`] then [`GO_TLS_PROGRAMS`].
+    /// Index into the program fd array: [`SSL_UPROBES`], [`GO_TLS_PROGRAMS`],
+    /// [`KTLS_PROGRAMS`] then [`SSL_EX_UPROBES`].
     index: usize,
     program: &'static str,
     symbol: String,
@@ -482,8 +503,8 @@ pub struct DlpUprobeAttacher {
     /// Proc filesystem root (`/proc`, or `/host/proc` when the host proc is
     /// bind-mounted into the agent container).
     proc_root: PathBuf,
-    /// Raw fds of the DLP uprobe programs, aligned with [`SSL_UPROBES`] then
-    /// [`GO_TLS_PROGRAMS`]. Valid for the life of the owning [`EbpfLoader`];
+    /// Raw fds of the DLP uprobe programs, aligned with [`SSL_UPROBES`],
+    /// [`GO_TLS_PROGRAMS`], [`KTLS_PROGRAMS`] then [`SSL_EX_UPROBES`]. Valid for the life of the owning [`EbpfLoader`];
     /// `-1` for a scan-only attacher.
     fds: [Option<RawFd>; PROGRAM_COUNT],
     /// Warden control socket. When set (rootless posture), the privileged
@@ -533,12 +554,18 @@ impl DlpUprobeAttacher {
             .iter()
             .map(|(prog, _, _)| *prog)
             .chain(GO_TLS_PROGRAMS)
-            .chain(KTLS_PROGRAMS.iter().map(|(prog, _, _)| *prog));
+            .chain(KTLS_PROGRAMS.iter().map(|(prog, _, _)| *prog))
+            .chain(SSL_EX_UPROBES.iter().map(|(prog, _, _)| *prog));
         for (i, prog) in programs.enumerate() {
             // A program the warden holds is attached by name and has no
             // descriptor here.
             fds[i] = loader.program_fd(prog);
-            if fds[i].is_none() && ebpfsentinel_warden_proto::held_program(prog).is_none() {
+            // The `_ex` set is optional: without its descriptors the library
+            // is probed on the `int` calls alone.
+            if fds[i].is_none()
+                && i < SSL_EX_BASE
+                && ebpfsentinel_warden_proto::held_program(prog).is_none()
+            {
                 anyhow::bail!("DLP uprobe program '{prog}' was not loaded through the BPF token");
             }
         }
@@ -974,6 +1001,44 @@ impl DlpUprobeAttacher {
                 on_return: *retprobe,
             });
         }
+        // The `_ex` calls are resolved only on a library the agent reads
+        // itself and that is OpenSSL's: an authoritative plan carries no
+        // offset for them, and a library with its own symbol names has no
+        // such call. A library that does not export them keeps the rest.
+        if !t.preresolved && t.symbol_names.is_none() {
+            // Entry and return sit on one symbol: it is resolved once.
+            let mut last: Option<(&str, Option<u64>)> = None;
+            for (i, (program, symbol, retprobe)) in SSL_EX_UPROBES.iter().enumerate() {
+                let offset = match last {
+                    Some((name, offset)) if name == *symbol => offset,
+                    _ => {
+                        let offset = kfunc_attach::resolve_symbol_offset(path, symbol)
+                            .map_err(|e| {
+                                debug!(
+                                    target = path,
+                                    symbol,
+                                    error = %e,
+                                    "DLP: the library does not export this call, it is not probed"
+                                );
+                            })
+                            .ok();
+                        last = Some((*symbol, offset));
+                        offset
+                    }
+                };
+                let Some(offset) = offset else {
+                    continue;
+                };
+                planned.push(PlannedProbe {
+                    index: SSL_EX_BASE + i,
+                    program: *program,
+                    symbol: (*symbol).to_owned(),
+                    offset,
+                    retprobe: *retprobe,
+                    on_return: *retprobe,
+                });
+            }
+        }
         Ok(planned)
     }
 
@@ -1132,8 +1197,28 @@ impl DlpUprobeAttacher {
             .attach_path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("non-UTF-8 library path"))?;
-        let planned = Self::plan_probes(t, path)?;
+        let planned = Self::plan_probes(t, path)?
+            .into_iter()
+            .filter(|p| p.index < SSL_EX_BASE || self.attaches_ex(p))
+            .collect();
         self.create_links(t, planned, sticky)
+    }
+
+    /// Whether this attacher can create the link of an [`SSL_EX_UPROBES`]
+    /// probe itself.
+    ///
+    /// The warden attaches only the programs it holds, by name, and the `_ex`
+    /// programs are not among them: through a warden the library is probed on
+    /// the `int` calls alone, and the log says so once per library.
+    fn attaches_ex(&self, probe: &PlannedProbe) -> bool {
+        let attachable = self.warden.is_none() && self.fds[probe.index].is_some();
+        if !attachable && probe.program == SSL_EX_UPROBES[0].0 {
+            debug!(
+                symbol = probe.symbol,
+                "DLP: SSL_write_ex and SSL_read_ex are not probed in this posture"
+            );
+        }
+        attachable
     }
 
     /// Create one link per planned probe against `t`, through the warden when
@@ -1952,19 +2037,71 @@ mod tests {
         // and attach the wrong program.
         let ssl: Vec<&str> = SSL_UPROBES.iter().map(|(p, _, _)| *p).collect();
         let ktls: Vec<&str> = KTLS_PROGRAMS.iter().map(|(p, _, _)| *p).collect();
+        let ex: Vec<&str> = SSL_EX_UPROBES.iter().map(|(p, _, _)| *p).collect();
         let all: Vec<&str> = ssl
             .iter()
             .chain(GO_TLS_PROGRAMS.iter())
             .chain(ktls.iter())
+            .chain(ex.iter())
             .copied()
             .collect();
         assert_eq!(all.len(), PROGRAM_COUNT);
         let distinct: HashSet<&str> = all.iter().copied().collect();
         assert_eq!(distinct.len(), PROGRAM_COUNT, "two sets name one program");
         assert_eq!(
-            SSL_UPROBES.len() + GO_TLS_PROGRAMS.len() + ktls.len(),
+            SSL_UPROBES.len() + GO_TLS_PROGRAMS.len() + ktls.len() + ex.len(),
             PROGRAM_COUNT
         );
+        // The `_ex` set comes last, so the bases the other sets index from
+        // do not move.
+        assert_eq!(all[SSL_EX_BASE], SSL_EX_UPROBES[0].0);
+    }
+
+    #[test]
+    fn each_ex_call_is_probed_at_entry_and_at_return() {
+        // The count is only known once the call returns, and the buffer and
+        // the count's address only at entry: one without the other reads
+        // nothing.
+        for symbol in ["SSL_write_ex", "SSL_read_ex"] {
+            let probes: Vec<bool> = SSL_EX_UPROBES
+                .iter()
+                .filter(|(_, s, _)| *s == symbol)
+                .map(|(_, _, ret)| *ret)
+                .collect();
+            assert_eq!(probes, vec![false, true], "{symbol}");
+        }
+    }
+
+    #[test]
+    fn an_authoritative_plan_never_carries_the_ex_calls() {
+        // The warden's scan resolves `SSL_write` and `SSL_read` only; probing
+        // `_ex` there would mean reading an ELF the agent cannot read.
+        let t = warden_target(0x1_1000, 0x2_2000);
+
+        let planned = DlpUprobeAttacher::plan_probes(&t, "/proc/9/root/lib/libssl.so.3").unwrap();
+
+        assert!(planned.iter().all(|p| p.index < SSL_EX_BASE));
+        assert!(!planned.iter().any(|p| p.symbol.ends_with("_ex")));
+    }
+
+    #[test]
+    fn an_attacher_without_the_ex_programs_drops_their_probes() {
+        // A scan-only attacher, like a posture that loaded the object without
+        // them, holds no descriptor for the `_ex` programs: the probes are
+        // left out rather than failing the whole library.
+        let dir = tempfile::tempdir().unwrap();
+        let attacher = DlpUprobeAttacher::new(dir.path());
+        for (i, (program, symbol, retprobe)) in SSL_EX_UPROBES.iter().enumerate() {
+            let probe = PlannedProbe {
+                index: SSL_EX_BASE + i,
+                program: *program,
+                symbol: (*symbol).to_owned(),
+                offset: 0x10,
+                retprobe: *retprobe,
+                on_return: *retprobe,
+            };
+            assert!(!attacher.attaches_ex(&probe), "{program}");
+        }
     }
 
     #[test]

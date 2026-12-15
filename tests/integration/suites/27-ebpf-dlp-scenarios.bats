@@ -569,6 +569,48 @@ _dlp_flow_sources_since() {
     ! echo "$sources" | grep -q "kernel_socket"
 }
 
+# CPython's ssl module (3.10 and later) writes through SSL_write_ex and reads
+# through SSL_read_ex, never through SSL_write or SSL_read: it is the client
+# that proves the size-taking calls are probed, read at their return.
+_send_tls_data_ex() {
+    local data="$1"
+    timeout 5 python3 - "$data" <<'PY' 2>/dev/null || true
+import socket, ssl, sys, time
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with socket.create_connection(("127.0.0.1", 9443), timeout=3) as raw:
+    with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+        tls.sendall((sys.argv[1] + "\n").encode())
+        # Held open past the alert, so the alert can still name the writer.
+        time.sleep(2)
+PY
+}
+
+@test "a write through SSL_write_ex is scanned like one through SSL_write" {
+    require_root
+    [ -f "$DATA_DIR/tls_server.pid" ] || soft_skip "TLS server not running"
+    command -v python3 &>/dev/null || soft_skip "python3 not installed"
+    python3 -c 'import sys, ssl; sys.exit(not (sys.version_info >= (3, 10) and ssl.OPENSSL_VERSION_INFO >= (1, 1, 1)))' \
+        || soft_skip "this python does not write through SSL_write_ex"
+
+    # Entry and return probes on SSL_write_ex are both linked: the count the
+    # call wrote is only known at its return.
+    wait_for_uprobe_link ssl_write_ex_entry 20
+    wait_for_uprobe_link ssl_write_ex_ret 20
+
+    local since
+    since="$(date +%s%N)"
+    _send_tls_data_ex "payment card: 4111111111111111 written through SSL_write_ex"
+    sleep 1
+
+    local paths
+    paths="$(api_get "/api/v1/alerts?component=dlp&from=${since}&limit=200" 2>/dev/null \
+        | jq -r '[(.alerts // .)[] | .executable_path // empty] | join(" ")' 2>/dev/null)" || paths=""
+    echo "dlp alerts since the write name: '${paths}'" >&2
+    echo "$paths" | grep -q "python"
+}
+
 @test "TLS echo server cleanup" {
     _stop_tls_echo_server
 }

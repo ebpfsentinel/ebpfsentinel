@@ -20,7 +20,8 @@ use ebpf_common::dlp::{
     DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN, DLP_METRIC_WRITE_EVENTS, DLP_RECORD_MAX,
     DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS, DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT,
     DLP_TASK_SOCKET_MAX_TASKS, DLP_TASK_SOCKET_WINDOW_NS, DlpEvent, DlpEventSmall, DlpRecordHeader,
-    DlpSocket, DlpTaskSocket, KtlsIterOffsets, SockOffsets, SslReadArgs,
+    DlpSocket, DlpTaskSocket, KtlsIterOffsets, SockOffsets, SslExArgs, SslReadArgs, dlp_ex_buf_len,
+    dlp_ex_len,
 };
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::kfuncs::BpfDynptr;
@@ -46,6 +47,16 @@ static EVENTS: RingBuf<DlpEvent, { 1024 * 4096 }> = RingBuf::new();
 /// SSL_read) are automatically reclaimed when the map is full.
 #[btf_map]
 static SSL_READ_ARGS: LruHashMap<u64, SslReadArgs, 10240> = LruHashMap::new();
+
+/// `SSL_write_ex` context: the buffer and the address of the byte count,
+/// saved at entry for the return probe. The `_ex` call says how much it wrote
+/// only once it returns, through that address, so the plaintext is taken then.
+#[btf_map]
+static SSL_WRITE_EX_ARGS: LruHashMap<u64, SslExArgs, 10240> = LruHashMap::new();
+
+/// `SSL_read_ex` context, as `SSL_WRITE_EX_ARGS` keeps it for the write.
+#[btf_map]
+static SSL_READ_EX_ARGS: LruHashMap<u64, SslExArgs, 10240> = LruHashMap::new();
 
 /// Go `crypto/tls` read context: the slice saved at `(*Conn).Read` entry for
 /// the probes on its return instructions. Keyed by `(tgid, goroutine)` rather
@@ -182,6 +193,54 @@ pub fn ssl_read_ret(ctx: RetProbeContext) {
     }
 }
 
+/// Intercept `SSL_write_ex(ssl, buf, num, written)` at entry and save the
+/// buffer with the address of the count, for the return probe.
+///
+/// OpenSSL 3 applications reach for the `_ex` calls (curl, and every caller
+/// writing more than `INT_MAX` at once), and in OpenSSL `SSL_write_ex` does
+/// not go through `SSL_write`: a probe on the `int` call alone never sees it.
+#[uprobe]
+pub fn ssl_write_ex_entry(ctx: ProbeContext) {
+    increment_metric(DLP_METRIC_TOTAL_SEEN);
+    match try_ssl_ex_entry(&ctx, &SSL_WRITE_EX_ARGS) {
+        Ok(()) => {}
+        Err(()) => increment_metric(DLP_METRIC_ERRORS),
+    }
+}
+
+/// Intercept `SSL_write_ex` return: on success, take the bytes it says it
+/// wrote out of the buffer saved at entry.
+#[uretprobe]
+pub fn ssl_write_ex_ret(ctx: RetProbeContext) {
+    match try_ssl_write_ex_ret(&ctx) {
+        Ok(()) => {}
+        Err(()) => increment_metric(DLP_METRIC_ERRORS),
+    }
+}
+
+/// Intercept `SSL_read_ex(ssl, buf, num, readbytes)` at entry and save the
+/// buffer with the address of the count, for the return probe.
+#[uprobe]
+pub fn ssl_read_ex_entry(ctx: ProbeContext) {
+    increment_metric(DLP_METRIC_TOTAL_SEEN);
+    // Whatever an earlier frame left belongs to another read.
+    let _ = SSL_READ_SOCKET.remove(&bpf_get_current_pid_tgid());
+    match try_ssl_ex_entry(&ctx, &SSL_READ_EX_ARGS) {
+        Ok(()) => {}
+        Err(()) => increment_metric(DLP_METRIC_ERRORS),
+    }
+}
+
+/// Intercept `SSL_read_ex` return: on success, read the bytes it says it
+/// filled out of the buffer saved at entry.
+#[uretprobe]
+pub fn ssl_read_ex_ret(ctx: RetProbeContext) {
+    match try_ssl_read_ex_ret(&ctx) {
+        Ok(()) => {}
+        Err(()) => increment_metric(DLP_METRIC_ERRORS),
+    }
+}
+
 /// Intercept Go `crypto/tls.(*Conn).Write(b []byte)` at entry. The register
 /// ABI passes the receiver and the slice header in the first three integer
 /// registers, so the plaintext pointer and its length are read from there.
@@ -265,6 +324,10 @@ fn try_ssl_write(ctx: &ProbeContext) -> Result<(), ()> {
     // SSL_write(SSL *ssl, const void *buf, int num)
     //   arg(0) = ssl, arg(1) = buf, arg(2) = num
     stamp_uprobe_active();
+    // A library whose `SSL_write_ex` is a wrapper over `SSL_write` (BoringSSL)
+    // reaches here inside the `_ex` frame. This probe takes the bytes, so the
+    // frame's return probe must find nothing to take a second time.
+    let _ = SSL_WRITE_EX_ARGS.remove(&bpf_get_current_pid_tgid());
     let buf: *const u8 = ctx.arg(1).ok_or(())?;
     let num: i32 = ctx.arg(2).ok_or(())?;
 
@@ -285,6 +348,9 @@ fn try_ssl_read_entry(ctx: &ProbeContext) -> Result<(), ()> {
     let pid_tgid = bpf_get_current_pid_tgid();
     // Whatever an earlier frame left belongs to another read.
     let _ = SSL_READ_SOCKET.remove(&pid_tgid);
+    // Inside an `SSL_read_ex` wrapping this call, this frame reports the
+    // bytes and the outer return probe must find nothing to report again.
+    let _ = SSL_READ_EX_ARGS.remove(&pid_tgid);
     let buf: *const u8 = ctx.arg(1).ok_or(())?;
     let num: i32 = ctx.arg(2).ok_or(())?;
 
@@ -340,6 +406,106 @@ fn try_ssl_read_ret(ctx: &RetProbeContext) -> Result<(), ()> {
         DLP_DIRECTION_READ,
         socket,
     );
+    increment_metric(DLP_METRIC_READ_EVENTS);
+    Ok(())
+}
+
+/// Save an `_ex` call's buffer and count address into `args`, keyed by thread.
+///
+/// The arguments are `(ssl, buf, num, count)`, `num` and `*count` being
+/// `size_t`. What an earlier frame on this thread left is dropped first, so a
+/// return probe can only ever pair with the entry of its own call.
+#[inline(always)]
+fn try_ssl_ex_entry(
+    ctx: &ProbeContext,
+    args: &LruHashMap<u64, SslExArgs, 10240>,
+) -> Result<(), ()> {
+    stamp_uprobe_active();
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let _ = args.remove(&pid_tgid);
+    let buf: u64 = ctx.arg(1).ok_or(())?;
+    let num: u64 = ctx.arg(2).ok_or(())?;
+    let count: u64 = ctx.arg(3).ok_or(())?;
+    if buf == 0 || num == 0 || count == 0 {
+        return Ok(());
+    }
+    let saved = SslExArgs {
+        buf_ptr: buf,
+        count_ptr: count,
+        buf_len: dlp_ex_buf_len(num),
+        _padding: 0,
+    };
+    let _ = args.insert(&pid_tgid, &saved, 0);
+    Ok(())
+}
+
+/// Take the saved `_ex` frame of this thread out of `args` and the length it
+/// moved, or `None` when there is nothing to report: no frame (a wrapped
+/// `int` call already reported it), a failed call, or no byte moved.
+#[inline(always)]
+fn take_ssl_ex(
+    ctx: &RetProbeContext,
+    args: &LruHashMap<u64, SslExArgs, 10240>,
+) -> Result<Option<(u64, u32)>, ()> {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let Some(saved_ptr) = args.get_ptr(&pid_tgid) else {
+        return Ok(None);
+    };
+    // SAFETY: the pointer came from a lookup on this map and the value is
+    // copied out before the entry is removed.
+    let saved = unsafe { *saved_ptr };
+    let _ = args.remove(&pid_tgid);
+
+    let ret: i32 = ctx.ret();
+    if ret != 1 {
+        return Ok(None);
+    }
+    let mut count: u64 = 0;
+    // SAFETY: `count` is a live stack `u64` of the size read; the source is
+    // the caller's `size_t *`, read with the fault-tolerant user helper.
+    let rc = unsafe {
+        generated::bpf_probe_read_user(
+            (&raw mut count).cast::<c_void>(),
+            core::mem::size_of::<u64>() as u32,
+            saved.count_ptr as *const c_void,
+        )
+    };
+    if rc != 0 {
+        return Err(());
+    }
+    let len = dlp_ex_len(ret, count, saved.buf_len);
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some((saved.buf_ptr, len)))
+}
+
+#[inline(always)]
+fn try_ssl_write_ex_ret(ctx: &RetProbeContext) -> Result<(), ()> {
+    let Some((buf, len)) = take_ssl_ex(ctx, &SSL_WRITE_EX_ARGS)? else {
+        return Ok(());
+    };
+    emit_dlp_event(buf as *const u8, len, DLP_DIRECTION_WRITE, task_socket());
+    increment_metric(DLP_METRIC_WRITE_EVENTS);
+    Ok(())
+}
+
+#[inline(always)]
+fn try_ssl_read_ex_ret(ctx: &RetProbeContext) -> Result<(), ()> {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let read_socket = SSL_READ_SOCKET
+        .get_ptr(&pid_tgid)
+        // SAFETY: the pointer came from a lookup on this map and the value
+        // is copied out before the entry is removed.
+        .map(|ptr| unsafe { *ptr });
+    let _ = SSL_READ_SOCKET.remove(&pid_tgid);
+    let Some((buf, len)) = take_ssl_ex(ctx, &SSL_READ_EX_ARGS)? else {
+        return Ok(());
+    };
+    // As for `SSL_read`: the socket a kernel TLS receive read under this call
+    // names the read itself.
+    let socket = read_socket.unwrap_or_else(task_socket);
+    emit_dlp_event(buf as *const u8, len, DLP_DIRECTION_READ, socket);
     increment_metric(DLP_METRIC_READ_EVENTS);
     Ok(())
 }
@@ -836,7 +1002,8 @@ fn try_ktls_recvmsg_entry(ctx: &ProbeContext) -> Result<(), ()> {
         // `SSL_read` frame open on this thread. No frame open, nothing kept.
         let pid_tgid = bpf_get_current_pid_tgid();
         if let Some(socket) = socket
-            && SSL_READ_ARGS.get_ptr(&pid_tgid).is_some()
+            && (SSL_READ_ARGS.get_ptr(&pid_tgid).is_some()
+                || SSL_READ_EX_ARGS.get_ptr(&pid_tgid).is_some())
         {
             let _ = SSL_READ_SOCKET.insert(&pid_tgid, &socket, 0);
         }

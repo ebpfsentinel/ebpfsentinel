@@ -397,12 +397,65 @@ pub struct SslReadArgs {
     pub _padding: u32,
 }
 
-// SAFETY: Both types are #[repr(C)], Copy, 'static, and contain only primitive
+/// Per-task context saved at `SSL_write_ex` or `SSL_read_ex` entry, consumed
+/// at its return.
+///
+/// The `_ex` calls return 1 or 0 and hand the byte count back through a
+/// `size_t *` they write before returning, so the return probe needs that
+/// pointer as well as the buffer: the count is read out of the caller's
+/// memory once the call has filled it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SslExArgs {
+    /// User-space buffer pointer passed to the call.
+    pub buf_ptr: u64,
+    /// User-space address of the `size_t` the call writes its byte count to.
+    pub count_ptr: u64,
+    /// Buffer length the call was given, capped at `i32::MAX` the way the
+    /// `int` calls cap it.
+    pub buf_len: u32,
+    /// Explicit padding for alignment.
+    pub _padding: u32,
+}
+
+/// The length an `SSL_write_ex` or `SSL_read_ex` call moved, from what it
+/// returned and the count it wrote back, clamped to the buffer it was given.
+///
+/// Zero means there is nothing to read: the call failed (any return but 1,
+/// where the count is left unspecified) or moved no byte. The clamp is what
+/// keeps a count the caller's memory says is larger than the buffer from
+/// reading past it.
+#[must_use]
+pub const fn dlp_ex_len(ret: i32, count: u64, buf_len: u32) -> u32 {
+    if ret != 1 {
+        return 0;
+    }
+    if count < buf_len as u64 {
+        count as u32
+    } else {
+        buf_len
+    }
+}
+
+/// The `size_t` length an `_ex` call was given, capped at what the `int`
+/// calls can be given, so one excerpt length type serves both.
+#[must_use]
+pub const fn dlp_ex_buf_len(num: u64) -> u32 {
+    if num > i32::MAX as u64 {
+        i32::MAX as u32
+    } else {
+        num as u32
+    }
+}
+
+// SAFETY: These types are #[repr(C)], Copy, 'static, and contain only primitive
 // types with explicit padding. Safe for zero-copy eBPF map operations via aya.
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for DlpEvent {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for SslReadArgs {}
+#[cfg(feature = "userspace")]
+unsafe impl aya::Pod for SslExArgs {}
 
 #[cfg(test)]
 mod tests {
@@ -447,6 +500,43 @@ mod tests {
         assert_eq!(mem::offset_of!(SslReadArgs, buf_ptr), 0);
         assert_eq!(mem::offset_of!(SslReadArgs, buf_len), 8);
         assert_eq!(mem::offset_of!(SslReadArgs, _padding), 12);
+    }
+
+    #[test]
+    fn ssl_ex_args_is_a_fixed_layout_map_value() {
+        assert_eq!(mem::size_of::<SslExArgs>(), 24);
+        assert_eq!(mem::align_of::<SslExArgs>(), 8);
+        assert_eq!(mem::offset_of!(SslExArgs, buf_ptr), 0);
+        assert_eq!(mem::offset_of!(SslExArgs, count_ptr), 8);
+        assert_eq!(mem::offset_of!(SslExArgs, buf_len), 16);
+    }
+
+    #[test]
+    fn an_ex_call_that_failed_moved_nothing_whatever_its_count_says() {
+        // On a return of 0 the count is unspecified and may hold anything the
+        // caller left there.
+        assert_eq!(dlp_ex_len(0, 512, 4096), 0);
+        assert_eq!(dlp_ex_len(-1, 512, 4096), 0);
+        assert_eq!(dlp_ex_len(2, 512, 4096), 0);
+    }
+
+    #[test]
+    fn an_ex_call_that_succeeded_moved_its_count() {
+        assert_eq!(dlp_ex_len(1, 512, 4096), 512);
+        assert_eq!(dlp_ex_len(1, 0, 4096), 0);
+    }
+
+    #[test]
+    fn an_ex_count_past_the_buffer_is_held_to_the_buffer() {
+        assert_eq!(dlp_ex_len(1, 8192, 4096), 4096);
+        assert_eq!(dlp_ex_len(1, u64::MAX, 4096), 4096);
+    }
+
+    #[test]
+    fn an_ex_length_is_capped_where_the_int_calls_cap_it() {
+        assert_eq!(dlp_ex_buf_len(4096), 4096);
+        assert_eq!(dlp_ex_buf_len(i32::MAX as u64), i32::MAX as u32);
+        assert_eq!(dlp_ex_buf_len(u64::MAX), i32::MAX as u32);
     }
 
     #[test]
