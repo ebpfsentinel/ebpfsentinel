@@ -487,6 +487,14 @@ now holds one per Maglev service configured, 0.66 MB with the one ring this
 fixture gets, and `LB_BACKENDS` and `LB_BACKEND_MAC` hold 256 backends
 instead of 65,536.
 
+Three maps have changed shape since these runs and their lines above are the
+measured ones, not the current: `TCP_EDGES` is now an `lru_percpu_hash`, so a
+full table evicts its oldest edge rather than refusing a new one, at the same
+size; `QOS_FLOW_STATE` is keyed by the 40-byte flow (addresses, ports,
+protocol) rather than 4 bytes, which grows each of its 65,536 entries by
+36 bytes, the same on any number of CPUs since only the value is per CPU; `DLP_TASK_SOCKET` carries a 56-byte value instead of 48. The next run of
+the memory script replaces these figures.
+
 ### Measuring it
 
 `tests/perf/measure-footprint.sh`, from the host, with the agent VM of

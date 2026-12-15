@@ -176,9 +176,12 @@ _write_config() {
         off) block="tcp_health:
   enabled: true
   send_latency: false" ;;
+        # Every connection timed, not one in eight: the arm measures what
+        # a timed connection costs, the reference the sampling divides.
         on) block="tcp_health:
   enabled: true
-  send_latency: true" ;;
+  send_latency: true
+  send_latency_sample: 1" ;;
     esac
     cat > "$cfg" <<EOF
 agent:
