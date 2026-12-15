@@ -52,6 +52,7 @@ use ebpf_common::{
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
+use ebpf_helpers::frag::{self, FRAG_LATER};
 use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due, flow_event_due};
 use ebpf_helpers::kfuncs::{xdp_rx_hash, xdp_rx_timestamp};
 use ebpf_helpers::net::{
@@ -61,7 +62,7 @@ use ebpf_helpers::net::{
 use ebpf_helpers::parse_vlan_tags;
 use ebpf_helpers::ringbuf::{avail_data, submit_flags};
 use ebpf_helpers::trace::{self, NO_RULE, reason, stage};
-use ebpf_helpers::xdp::{ptr_at, skip_ipv6_ext_headers};
+use ebpf_helpers::xdp::{L4_OFFSET_MASK, ipv6_chain, ptr_at};
 use ebpf_helpers::{increment_metric, ringbuf_has_backpressure};
 use network_types::{eth::EthHdr, ip::Ipv4Hdr};
 
@@ -582,19 +583,29 @@ fn process_ratelimit_v4(
     let proto_raw = unsafe { (*ipv4hdr).proto };
     let protocol = proto_raw as u8;
     let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
-    let l4_offset = l3_offset + ihl;
+    if ihl < IPV4_MIN_HDR_LEN {
+        return Err(());
+    }
+    // Opaque past the check: knowing the transport header starts at least 20
+    // bytes in, the compiler would drop the bound on the IPv4 header that the
+    // SYN cookie check reads, and the verifier needs it.
+    let l4_offset = l3_offset + ebpf_helpers::opaque_usize(ihl);
+    // A later fragment carries no transport header: the protections that
+    // read one are skipped for it, and the source's rate limit counts it.
+    let later = frag::ipv4_fragment(u16::from_be_bytes(unsafe { (*ipv4hdr).frags })) == FRAG_LATER;
+    let l4 = launder(u64::from(if later { NO_L4 } else { protocol })) as u8;
 
     // ── DDoS: ICMP flood protection ────────────────────────────────
     // With the protection off, ICMP is a packet like any other and the
     // source's rate-limit rule below counts it.
-    if protocol == PROTO_ICMP
+    if l4 == PROTO_ICMP
         && let Some(cfg) = icmp_protection()
     {
         return process_icmp_v4(ctx, cfg, l4_offset, src_ip, dst_ip, flags, vlan_id);
     }
 
     // ── DDoS: SYN cookie ACK validation + SYN flood detection ─────
-    if protocol == PROTO_TCP {
+    if l4 == PROTO_TCP {
         // If this is a bare ACK, check if it completes a SYN cookie handshake
         if let Some(action) = validate_syncookie_ack_v4(ctx, l3_offset, l4_offset) {
             return Ok(action);
@@ -612,7 +623,7 @@ fn process_ratelimit_v4(
 
     // ── DDoS: UDP amplification protection ─────────────────────────
     // No vector port is armed, so the source-port probe can only miss.
-    if protocol == PROTO_UDP
+    if l4 == PROTO_UDP
         && !feature_empty(gates, FW_EMPTY_AMP_PORTS)
         && let Some(action) =
             check_udp_amplification(ctx, l4_offset, src_ip, dst_ip, flags, vlan_id)
@@ -643,7 +654,7 @@ fn process_ratelimit_v4(
         }
         let src_addr = [src_ip, 0, 0, 0];
         let dst_addr = [dst_ip, 0, 0, 0];
-        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, protocol);
+        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, l4);
         emit_ratelimit_event(
             ctx,
             &src_addr,
@@ -687,7 +698,7 @@ fn process_ratelimit_v4(
     } else {
         let src_addr = [src_ip, 0, 0, 0];
         let dst_addr = [dst_ip, 0, 0, 0];
-        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, protocol);
+        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, l4);
 
         emit_ratelimit_event(
             ctx,
@@ -728,8 +739,19 @@ fn process_ratelimit_v6(
     let raw_next_hdr = unsafe { (*ipv6hdr).next_hdr };
 
     // Skip IPv6 extension headers to find the actual L4 protocol.
-    let (next_hdr, l4_offset) =
-        skip_ipv6_ext_headers(ctx, l3_offset + IPV6_HDR_LEN, raw_next_hdr).ok_or(())?;
+    // A later fragment stops on its Fragment header and carries no
+    // transport header: the protections that read one are skipped for it,
+    // and the source's rate limit counts it.
+    let chain = ipv6_chain(ctx, l3_offset + IPV6_HDR_LEN, raw_next_hdr).ok_or(())?;
+    let l4 = if chain.frag == FRAG_LATER {
+        NO_L4
+    } else {
+        chain.proto
+    };
+    let l4_word =
+        launder(u64::from(l4) | (u64::from(chain.proto) << 8) | ((chain.l4_off as u64) << 16));
+    let (l4, next_hdr) = (l4_word as u8, (l4_word >> 8) as u8);
+    let l4_offset = (l4_word >> 16) as usize & L4_OFFSET_MASK;
 
     // Hash IPv6 src to u32 for the DDoS trackers below, which share the IPv4
     // maps. The rate limit rules and buckets use the full address instead.
@@ -739,7 +761,7 @@ fn process_ratelimit_v6(
     // With the protection off, an echo request is counted by the source's
     // rate-limit rule below; every other ICMPv6 type (neighbour discovery
     // among them) is passed, since starving it cuts the link.
-    if next_hdr == PROTO_ICMPV6 {
+    if l4 == PROTO_ICMPV6 {
         if let Some(cfg) = icmp_protection() {
             return process_icmp_v6(
                 ctx, cfg, l4_offset, &src_addr, &dst_addr, src_hash, flags, vlan_id,
@@ -753,7 +775,7 @@ fn process_ratelimit_v6(
     }
 
     // ── DDoS: SYN cookie ACK validation + SYN flood detection (IPv6)
-    if next_hdr == PROTO_TCP {
+    if l4 == PROTO_TCP {
         // If this is a bare ACK, check if it completes a SYN cookie handshake
         if let Some(action) = validate_syncookie_ack_v6(ctx, l3_offset, l4_offset) {
             return Ok(action);
@@ -772,7 +794,7 @@ fn process_ratelimit_v6(
     }
 
     // ── DDoS: UDP amplification (IPv6) ─────────────────────────────
-    if next_hdr == PROTO_UDP
+    if l4 == PROTO_UDP
         && !feature_empty(gates, FW_EMPTY_AMP_PORTS)
         && let Some(action) = check_udp_amp_v6(
             ctx, l4_offset, &src_addr, &dst_addr, src_hash, flags, vlan_id,
@@ -804,7 +826,7 @@ fn process_ratelimit_v6(
             increment_metric(traced, METRIC_PASSED);
             return Ok(xdp_action::XDP_PASS);
         }
-        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, next_hdr);
+        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, l4);
         emit_ratelimit_event(
             ctx,
             &src_addr,
@@ -848,7 +870,7 @@ fn process_ratelimit_v6(
         increment_metric(traced, METRIC_PASSED);
         Ok(xdp_action::XDP_PASS)
     } else {
-        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, next_hdr);
+        let (src_port, dst_port) = read_l4_ports_raw(ctx, l4_offset, l4);
 
         emit_ratelimit_event(
             ctx,
@@ -1001,6 +1023,33 @@ fn read_l4_ports_raw(ctx: &XdpContext, l4_offset: usize, protocol: u8) -> (u16, 
     }
     (0u16, 0u16)
 }
+
+/// The smallest IPv4 header: a smaller IHL puts the transport header inside
+/// the addresses.
+const IPV4_MIN_HDR_LEN: usize = 20;
+
+/// Per-CPU slot the transport fields are laundered through: read back, they
+/// are a value the verifier no longer follows path by path, so the
+/// protections after them are walked once rather than once per fragment kind
+/// and chain of IPv6 extension headers.
+#[btf_map]
+static RL_L4_SCRATCH: PerCpuArray<u64, 1> = PerCpuArray::new();
+
+/// Write `value` to `RL_L4_SCRATCH` and read it back.
+#[inline(always)]
+fn launder(value: u64) -> u64 {
+    let Some(slot) = RL_L4_SCRATCH.get_ptr_mut(0) else {
+        return value;
+    };
+    unsafe {
+        *slot = value;
+    }
+    RL_L4_SCRATCH.get(0).copied().unwrap_or(value)
+}
+
+/// The transport a later fragment is read as: none, since its first
+/// fragment carried the header.
+const NO_L4: u8 = 0;
 
 // ── DDoS: SYN Flood Protection ──────────────────────────────────────
 
@@ -2397,7 +2446,7 @@ fn check_leaky_bucket(
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-// ptr_at, skip_ipv6_ext_headers imported from ebpf_helpers::xdp
+// ptr_at, ipv6_chain imported from ebpf_helpers::xdp
 
 /// Increment a per-CPU metric counter.
 #[inline(always)]
