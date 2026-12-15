@@ -903,21 +903,32 @@ fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         let translated_addr = scan_ctx.new_src_addr;
 
         // Chosen and claimed before the packet changes, as for IPv4.
-        let probe = SnatProbeV6 {
-            peer_addr: dst_addr,
-            translated_addr,
-            peer_port: dst_port,
-            port_start: scan_ctx.port_start,
-            port_end: scan_ctx.port_end,
-            protocol,
-            claim: u8::from(!trace::tc(ctx)),
+        let Some(probe) = SNAT_PROBE_V6.get_ptr_mut(0) else {
+            return Ok(drop_port_exhausted(ctx));
         };
-        let owner = NatReverseValueV6 {
-            addr: src_addr,
-            port: src_port,
-            _pad: 0,
-        };
-        let new_src_port = snat_source_port_v6(&probe, &owner);
+        // SAFETY: the per-CPU slot is this CPU's alone for the program's run.
+        unsafe {
+            *probe = SnatProbeV6 {
+                reply: NatReverseKeyV6 {
+                    src_addr: dst_addr,
+                    dst_addr: translated_addr,
+                    src_port: dst_port,
+                    dst_port: 0,
+                    protocol,
+                    _pad: [0; 3],
+                },
+                owner: NatReverseValueV6 {
+                    addr: src_addr,
+                    port: src_port,
+                    _pad: 0,
+                },
+                port_start: scan_ctx.port_start,
+                port_end: scan_ctx.port_end,
+                claim: u8::from(!trace::tc(ctx)),
+                _pad: [0; 3],
+            };
+        }
+        let new_src_port = snat_source_port_v6();
         if new_src_port == NO_PORT {
             return Ok(drop_port_exhausted(ctx));
         }
@@ -1194,38 +1205,44 @@ fn snat_source_port_v4(probe: &SnatProbeV4, owner: &NatReverseValueV4) -> u32 {
     }
 }
 
-/// The reply tuple of an IPv6 flow, less the translated port.
+/// The reply tuple of an IPv6 flow, its translated port still to choose, and
+/// the source the port is chosen for.
 #[repr(C)]
 struct SnatProbeV6 {
-    peer_addr: [u32; 4],
-    translated_addr: [u32; 4],
-    peer_port: u16,
+    reply: NatReverseKeyV6,
+    owner: NatReverseValueV6,
     port_start: u16,
     port_end: u16,
-    protocol: u8,
     /// Non-zero to record the port claimed; zero for a traced packet.
     claim: u8,
+    _pad: [u8; 3],
 }
 
-/// IPv6 variant of [`snat_source_port_v4`].
+/// Where the IPv6 port choice keeps its probe. On the stack, the key, the
+/// owner and the probe take the IPv6 path past the 512 bytes the kernel
+/// allows the three nested frames together.
+#[btf_map]
+static SNAT_PROBE_V6: PerCpuArray<SnatProbeV6, 1> = PerCpuArray::new();
+
+/// IPv6 variant of [`snat_source_port_v4`], on the probe in
+/// [`SNAT_PROBE_V6`]. [`NO_PORT`] when the probe cannot be reached.
 #[inline(never)]
-fn snat_source_port_v6(probe: &SnatProbeV6, owner: &NatReverseValueV6) -> u32 {
+fn snat_source_port_v6() -> u32 {
+    let Some(probe) = SNAT_PROBE_V6.get_ptr_mut(0) else {
+        return NO_PORT;
+    };
+    // SAFETY: the per-CPU slot is this CPU's alone for the program's run.
+    let probe = unsafe { &mut *probe };
+    let owner = &probe.owner;
     let folded = owner.addr[0] ^ owner.addr[1] ^ owner.addr[2] ^ owner.addr[3];
     let spread = snat_port_spread(folded, owner.port);
-    let mut reply = NatReverseKeyV6 {
-        src_addr: probe.peer_addr,
-        dst_addr: probe.translated_addr,
-        src_port: probe.peer_port,
-        dst_port: 0,
-        protocol: probe.protocol,
-        _pad: [0; 3],
-    };
+    let reply = &mut probe.reply;
     let mut free = NO_PORT;
     for i in 0..SNAT_PORT_PROBES {
         let port = snat_candidate_port(i, spread, owner.port, probe.port_start, probe.port_end);
         reply.dst_port = port;
         // SAFETY: the value is compared and dropped at once.
-        match unsafe { NAT_SNAT_REVERSE_V6.get(&reply) } {
+        match unsafe { NAT_SNAT_REVERSE_V6.get(&*reply) } {
             Some(held) => {
                 if held.addr == owner.addr && held.port == owner.port {
                     return u32::from(port);
@@ -1243,13 +1260,13 @@ fn snat_source_port_v6(probe: &SnatProbeV6, owner: &NatReverseValueV6) -> u32 {
     }
     reply.dst_port = free as u16;
     if NAT_SNAT_REVERSE_V6
-        .insert(&reply, owner, BPF_NOEXIST)
+        .insert(&*reply, owner, BPF_NOEXIST)
         .is_ok()
     {
         return free;
     }
     // SAFETY: the value is compared and dropped at once.
-    match unsafe { NAT_SNAT_REVERSE_V6.get(&reply) } {
+    match unsafe { NAT_SNAT_REVERSE_V6.get(&*reply) } {
         Some(held) if held.addr == owner.addr && held.port == owner.port => free,
         Some(_) => NO_PORT,
         None => {
