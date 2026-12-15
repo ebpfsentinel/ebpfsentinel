@@ -543,7 +543,12 @@ PY
     local count
     count="$(api_get "/api/v1/alerts?component=dlp&from=${since}&limit=200" 2>/dev/null \
         | jq '[(.alerts // .)[] | select(.flow_source == "kernel_socket")] | length' 2>/dev/null)" || count=0
-    [ "${count:-0}" -ge 1 ]
+    if [ "${count:-0}" -lt 1 ]; then
+        echo "flow sources: $(_dlp_flow_sources_since "$since")"
+        scrape_metrics "http://${AGENT_HOST}:${AGENT_HTTP_PORT}/metrics" 2>/dev/null \
+            | grep -E 'DLP_METRICS|ebpfsentinel_dlp_scans' | head -20 || true
+        return 1
+    fi
 }
 
 # ── Socket attribution: the join, and what happens without it ──
