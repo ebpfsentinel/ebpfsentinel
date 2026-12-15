@@ -503,19 +503,12 @@ impl WriteRefusalAttacher {
         // hooks decide escapes its parent's count. It is not a condition of
         // the refusal: without it each process counts on its own, which is
         // still a refusal, and the log says what was lost.
-        let fork = loader
-            .program_fd(WRITE_REFUSAL_FORK_PROGRAM)
-            .ok_or_else(|| {
-                format!("program `{WRITE_REFUSAL_FORK_PROGRAM}` is not in the loaded object")
-            })
-            .and_then(|prog_fd| {
-                kfunc_attach::attach_raw_tracepoint(
-                    WRITE_REFUSAL_FORK_PROGRAM,
-                    prog_fd,
-                    WRITE_REFUSAL_FORK_TRACEPOINT,
-                )
-                .map_err(|e| e.to_string())
-            });
+        // Rootless, the warden holds the program and attaches it.
+        let fork = super::preload::attach_raw_tracepoint(
+            loader,
+            WRITE_REFUSAL_FORK_PROGRAM,
+            WRITE_REFUSAL_FORK_TRACEPOINT,
+        );
         let fork = match fork {
             Ok(link) => Some(link),
             Err(reason) => {

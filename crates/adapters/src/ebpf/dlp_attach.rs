@@ -1031,7 +1031,7 @@ impl DlpUprobeAttacher {
                 };
                 planned.push(PlannedProbe {
                     index: SSL_EX_BASE + i,
-                    program: *program,
+                    program,
                     symbol: (*symbol).to_owned(),
                     offset,
                     retprobe: *retprobe,
@@ -1207,11 +1207,15 @@ impl DlpUprobeAttacher {
     /// Whether this attacher can create the link of an [`SSL_EX_UPROBES`]
     /// probe itself.
     ///
-    /// The warden attaches only the programs it holds, by name, and the `_ex`
-    /// programs are not among them: through a warden the library is probed on
+    /// The warden attaches only the programs it holds, by name; directly, the
+    /// program needs its descriptor. Without either the library is probed on
     /// the `int` calls alone, and the log says so once per library.
     fn attaches_ex(&self, probe: &PlannedProbe) -> bool {
-        let attachable = self.warden.is_none() && self.fds[probe.index].is_some();
+        let attachable = if self.warden.is_some() {
+            ebpfsentinel_warden_proto::held_program(probe.program).is_some()
+        } else {
+            self.fds[probe.index].is_some()
+        };
         if !attachable && probe.program == SSL_EX_UPROBES[0].0 {
             debug!(
                 symbol = probe.symbol,
@@ -2094,7 +2098,7 @@ mod tests {
         for (i, (program, symbol, retprobe)) in SSL_EX_UPROBES.iter().enumerate() {
             let probe = PlannedProbe {
                 index: SSL_EX_BASE + i,
-                program: *program,
+                program,
                 symbol: (*symbol).to_owned(),
                 offset: 0x10,
                 retprobe: *retprobe,

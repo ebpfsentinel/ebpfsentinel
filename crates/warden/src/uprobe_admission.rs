@@ -27,6 +27,8 @@ use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SegmentFlags, S
 pub const PROBED_FUNCTIONS: &[&str] = &[
     "SSL_write",
     "SSL_read",
+    "SSL_write_ex",
+    "SSL_read_ex",
     "gnutls_record_send",
     "gnutls_record_recv",
     "wolfSSL_write",
