@@ -55,8 +55,13 @@ pub const IDS_METRIC_PACKETS_TRUNCATED: u32 = 11;
 /// being inspected. Counted so a host whose own traffic happens to carry that
 /// mark, and so escapes the IDS, shows it rather than going quiet.
 pub const IDS_METRIC_MIRROR_COPIES_PASSED: u32 = 12;
+/// Metric index: an L7 segment not captured because its connection had
+/// spent its capture budget. Counted apart from `IDS_METRIC_EVENTS_DROPPED`,
+/// which counts what a full ring refused, so a connection held to its
+/// share is told from a ring that overflowed.
+pub const IDS_METRIC_L7_OVER_BUDGET: u32 = 13;
 /// Total number of IDS metric slots (one past the last index).
-pub const IDS_METRIC_COUNT: u32 = 13;
+pub const IDS_METRIC_COUNT: u32 = 14;
 
 /// Entries the `IDS_CAPTURE_PORTS` table holds.
 pub const IDS_CAPTURE_PORT_ENTRIES: u32 = 4096;
@@ -201,6 +206,72 @@ pub const L7_DENIED_FLOWS_MAX_ENTRIES: u32 = 32768;
 /// since nothing the datapath sees proves the refused connection is closed
 /// at the server.
 pub const L7_DENIED_FLOW_TTL_NS: u64 = 600 * 1_000_000_000;
+
+/// Bytes of L7 payload one direction of a connection may hand up at once
+/// (256 KiB): enough for a TLS handshake and a run of requests with their
+/// headers, a sixteenth of the capture ring. Past it the direction is held
+/// to [`L7_CAPTURE_REFILL_NS_PER_KIB`], so one bulk transfer on an
+/// inspected port cannot fill the ring the other connections' requests are
+/// read from.
+pub const L7_CAPTURE_BURST_BYTES: u32 = 256 * 1024;
+
+/// Nanoseconds per KiB the capture budget earns back (15.625 ms, 64 KiB a
+/// second). A long-lived connection keeps being read: a request sent after
+/// a pause finds its budget refilled, while a direction streaming data
+/// hands up 64 KiB a second of it and the rest goes uncaptured, counted
+/// under `IDS_METRIC_L7_OVER_BUDGET`.
+pub const L7_CAPTURE_REFILL_NS_PER_KIB: u64 = 15_625_000;
+
+/// Capacity of `L7_CAPTURE_BUDGET`, one entry per direction. A direction
+/// evicted as least recently used starts again from a full budget, which
+/// only ever gives it more of the ring, never less.
+pub const L7_CAPTURE_BUDGET_MAX_ENTRIES: u32 = 16384;
+
+/// How much of a direction's capture budget is left. Spent and refilled by
+/// the datapath alone; userspace never reads it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L7CaptureBudget {
+    /// Payload bytes the direction may still hand up.
+    pub tokens: u32,
+    pub _pad: u32,
+    /// Boot time (ns) up to which the budget has been refilled.
+    pub refilled_ns: u64,
+}
+
+/// The budget of a direction after `elapsed_ns` without a refill and one
+/// segment of `cost` bytes: `None` when the segment is not to be captured,
+/// else the budget to store. The classifier calls this very function, so
+/// the tests below hold what the datapath does.
+#[inline(always)]
+#[must_use]
+pub const fn l7_capture_spend(
+    budget: L7CaptureBudget,
+    now_ns: u64,
+    cost: u32,
+) -> Option<L7CaptureBudget> {
+    let elapsed = now_ns.saturating_sub(budget.refilled_ns);
+    let kib = elapsed / L7_CAPTURE_REFILL_NS_PER_KIB;
+    let mut tokens = budget.tokens;
+    let mut refilled_ns = budget.refilled_ns;
+    if kib > 0 {
+        let cap = (L7_CAPTURE_BURST_BYTES / 1024) as u64;
+        let kib = if kib > cap { cap } else { kib };
+        tokens = tokens.saturating_add(kib as u32 * 1024);
+        if tokens > L7_CAPTURE_BURST_BYTES {
+            tokens = L7_CAPTURE_BURST_BYTES;
+        }
+        refilled_ns = now_ns;
+    }
+    if tokens == 0 {
+        return None;
+    }
+    Some(L7CaptureBudget {
+        tokens: tokens.saturating_sub(cost),
+        _pad: 0,
+        refilled_ns,
+    })
+}
 
 /// Key of `L7_DENIED_FLOWS`: one direction of a TCP connection, as the
 /// packet carries it. Addresses use the layout of `PacketEvent`: an IPv4
@@ -356,8 +427,8 @@ mod tests {
 
     #[test]
     fn a_passed_mirror_copy_has_a_slot_of_its_own() {
-        // The last slot, inside the array the kernel sizes from the count.
-        assert_eq!(IDS_METRIC_MIRROR_COPIES_PASSED, IDS_METRIC_COUNT - 1);
+        // Inside the array the kernel sizes from the count.
+        assert!(IDS_METRIC_MIRROR_COPIES_PASSED < IDS_METRIC_COUNT);
         for other in [
             IDS_METRIC_MATCHED,
             IDS_METRIC_DROPPED,
@@ -374,6 +445,70 @@ mod tests {
         ] {
             assert_ne!(IDS_METRIC_MIRROR_COPIES_PASSED, other);
         }
+    }
+
+    #[test]
+    fn an_over_budget_segment_has_a_slot_of_its_own() {
+        // The last slot, inside the array the kernel sizes from the count.
+        assert_eq!(IDS_METRIC_L7_OVER_BUDGET, IDS_METRIC_COUNT - 1);
+        assert_ne!(IDS_METRIC_L7_OVER_BUDGET, IDS_METRIC_EVENTS_DROPPED);
+        assert_ne!(IDS_METRIC_L7_OVER_BUDGET, IDS_METRIC_PACKETS_LOST);
+        assert_ne!(IDS_METRIC_L7_OVER_BUDGET, IDS_METRIC_MIRROR_COPIES_PASSED);
+    }
+
+    fn fresh(now_ns: u64) -> L7CaptureBudget {
+        L7CaptureBudget {
+            tokens: L7_CAPTURE_BURST_BYTES,
+            _pad: 0,
+            refilled_ns: now_ns,
+        }
+    }
+
+    #[test]
+    fn a_direction_streaming_past_its_burst_stops_being_captured() {
+        let mut budget = fresh(0);
+        let mut captured = 0u32;
+        // 2 KiB segments back to back, no time passing.
+        for _ in 0..1000 {
+            match l7_capture_spend(budget, 0, 2048) {
+                Some(next) => {
+                    captured += 2048;
+                    budget = next;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(captured, L7_CAPTURE_BURST_BYTES);
+        assert!(l7_capture_spend(budget, 0, 2048).is_none());
+    }
+
+    #[test]
+    fn a_spent_budget_earns_back_its_rate_and_never_more_than_the_burst() {
+        let spent = L7CaptureBudget {
+            tokens: 0,
+            _pad: 0,
+            refilled_ns: 0,
+        };
+        // One refill step gives back one KiB.
+        let next = l7_capture_spend(spent, L7_CAPTURE_REFILL_NS_PER_KIB, 0).expect("refilled");
+        assert_eq!(next.tokens, 1024);
+        // A second gives 64 KiB, the stated rate.
+        let next = l7_capture_spend(spent, 1_000_000_000, 0).expect("refilled");
+        assert_eq!(next.tokens, 64 * 1024);
+        // An hour idle gives back the burst and no more.
+        let next = l7_capture_spend(spent, 3_600 * 1_000_000_000, 0).expect("refilled");
+        assert_eq!(next.tokens, L7_CAPTURE_BURST_BYTES);
+    }
+
+    #[test]
+    fn a_request_after_a_pause_is_captured_on_a_long_lived_connection() {
+        let spent = L7CaptureBudget {
+            tokens: 0,
+            _pad: 0,
+            refilled_ns: 0,
+        };
+        assert!(l7_capture_spend(spent, 1_000_000, 512).is_none());
+        assert!(l7_capture_spend(spent, 100_000_000, 512).is_some());
     }
 
     #[test]

@@ -1747,7 +1747,7 @@ pub async fn load_ebpf_programs(
     // filtering alone loads it, as the standalone agent does.
     let ids_ok = if config.ids.enabled || config.l7.enabled {
         match startup::try_load_tc_ids(&ebpf_dir, config) {
-            Ok((mut loader, ids_mgr_opt, l7_mgr_opt, ids_rdr, reader)) => {
+            Ok((mut loader, ids_mgr_opt, l7_mgr_opt, ids_rdr, reader, capture_reader)) => {
                 let event_tx_clone = event_tx.clone();
                 let rb_obs = RingBufObserver::new(
                     "tc-ids",
@@ -1756,6 +1756,17 @@ pub async fn load_ebpf_programs(
                 let task_cancel_3 = readers.clone();
                 tokio::spawn(async move {
                     reader.run(event_tx_clone, task_cancel_3, rb_obs).await;
+                });
+                let event_tx_clone = event_tx.clone();
+                let rb_obs = RingBufObserver::new(
+                    "tc-ids-capture",
+                    Arc::clone(&services.metrics) as Arc<dyn MetricsPort>,
+                );
+                let task_cancel_3 = readers.clone();
+                tokio::spawn(async move {
+                    capture_reader
+                        .run(event_tx_clone, task_cancel_3, rb_obs)
+                        .await;
                 });
                 startup::install_ids_workload_scope(&services.ids_workload_scope, &mut loader);
                 startup::install_l7_flow_refusals(&services.l7_flow_refusals, &mut loader);

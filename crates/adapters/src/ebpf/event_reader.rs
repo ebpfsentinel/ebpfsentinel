@@ -77,15 +77,27 @@ pub(crate) fn watch_ringbuf(
     Ok(unsafe { AsyncFd::register_with_interest(ring_buf, tokio::io::Interest::READABLE) }?)
 }
 
+/// The ring tc-ids hands captured L7 payloads and whole packets up on, apart
+/// from `EVENTS`, which carries its alerts. Its records have the layout of
+/// `EVENTS` records, so the same reader drains both.
+pub const CAPTURE_EVENTS_MAP: &str = "CAPTURE_EVENTS";
+
 impl EventReader {
     /// Create a new `EventReader` by taking ownership of the EVENTS map.
     pub fn new(ebpf: &mut dyn MapStore) -> Result<Self, anyhow::Error> {
+        Self::from_map(ebpf, "EVENTS")
+    }
+
+    /// Create an `EventReader` over the ring named `name`, taking ownership
+    /// of it: a program with more than one ring of `PacketEvent` records
+    /// gets one reader per ring.
+    pub fn from_map(ebpf: &mut dyn MapStore, name: &str) -> Result<Self, anyhow::Error> {
         let map = ebpf
-            .take_map("EVENTS")
-            .ok_or_else(|| anyhow::anyhow!("map 'EVENTS' not found in eBPF object"))?;
+            .take_map(name)
+            .ok_or_else(|| anyhow::anyhow!("map '{name}' not found in eBPF object"))?;
         let ring_buf = RingBuf::try_from(map)?;
         let async_fd = watch_ringbuf(ring_buf)?;
-        info!("EVENTS RingBuf reader initialized");
+        info!("{name} RingBuf reader initialized");
         Ok(Self { ring_buf: async_fd })
     }
 
@@ -233,6 +245,19 @@ fn decode_event(bytes: &[u8]) -> Option<AgentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ring_the_object_lacks_is_named_in_the_error() {
+        let mut maps = crate::ebpf::map_store::TokenMaps::default();
+        let e = EventReader::from_map(&mut maps, CAPTURE_EVENTS_MAP)
+            .err()
+            .expect("an empty store holds no ring");
+        assert!(e.to_string().contains("CAPTURE_EVENTS"), "{e}");
+        let e = EventReader::new(&mut maps)
+            .err()
+            .expect("an empty store holds no ring");
+        assert!(e.to_string().contains("'EVENTS'"), "{e}");
+    }
 
     #[test]
     fn packet_event_byte_parsing() {

@@ -132,8 +132,10 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
         // eighth counts the packets of a connection an L7 rule refused. The
         // last three count the packets handed up whole for the rules decided
         // on each packet, those the ring had no room for, and those cut at
-        // the record's size. The last one counts the packets passed on
-        // uninspected because they carry the forensics mirror's mark.
+        // the record's size. Then the packets passed on uninspected because
+        // they carry the forensics mirror's mark, and last the L7 segments
+        // left uncaptured because their connection had spent its share of
+        // the capture ring.
         "IDS_METRICS" => &[
             (0, "matched"),
             (1, "dropped"),
@@ -148,6 +150,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (10, "packets_lost"),
             (11, "packets_truncated"),
             (12, "mirror_copies_passed"),
+            (13, "l7_over_budget"),
         ],
         // What tc-ids decided on a request's first segment, before the server
         // saw it: one slot per verdict, then why a request went unread, then
@@ -767,6 +770,22 @@ mod tests {
                 .find(|(idx, _)| *idx == ebpf_common::ids::IDS_METRIC_MIRROR_COPIES_PASSED)
                 .map(|(_, l)| *l),
             Some("mirror_copies_passed")
+        );
+    }
+
+    #[test]
+    fn a_segment_held_to_its_capture_budget_is_not_read_as_a_lost_event() {
+        // A connection held to its share is policy, a full ring is loss: an
+        // operator reads the two apart.
+        let labels = metric_labels("IDS_METRICS");
+        let label = |idx| labels.iter().find(|(i, _)| *i == idx).map(|(_, l)| *l);
+        assert_eq!(
+            label(ebpf_common::ids::IDS_METRIC_L7_OVER_BUDGET),
+            Some("l7_over_budget")
+        );
+        assert_ne!(
+            label(ebpf_common::ids::IDS_METRIC_L7_OVER_BUDGET),
+            label(ebpf_common::ids::IDS_METRIC_EVENTS_DROPPED)
         );
     }
 

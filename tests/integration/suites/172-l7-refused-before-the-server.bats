@@ -18,6 +18,9 @@
 #   * an allowed request is answered;
 #   * a new connection reusing the addresses and ports of a refused one is
 #     still refused, its SYN shot;
+#   * a connection streaming past its capture budget has its later segments
+#     counted l7_over_budget instead of captured, and a refusal on another
+#     connection still lands;
 #   * the API and `l7 list` say which rules are enforced before the server.
 #
 # The responder runs beside the agent and writes its log there, so the suite
@@ -304,6 +307,59 @@ except socket.timeout:
     outcome="$(_exchange 8888 $'GET /api/other-tuple HTTP/1.1\r\nHost: testhost\r\n\r\n')"
     [ "${outcome}" = "answered" ] || {
         echo "a request from another source port was not answered: ${outcome}" >&2
+        return 1
+    }
+}
+
+@test "a connection streaming past its capture budget stops being captured and a refusal still lands" {
+    wait_for_ebpf_counters IDS_METRICS 25
+    local before
+    before="$(ebpf_counter IDS_METRICS l7_over_budget)"
+    before="${before:-0}"
+
+    # One allowed request carrying about 1 MiB of header lines: the server
+    # reads every line, so the whole stream crosses the classifier, four times
+    # the burst a connection direction may put on the capture ring.
+    local outcome
+    outcome="$(wire_client timeout 60 python3 -c '
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.create_connection((host, port), timeout=30)
+pad = b"X-Pad: " + b"a" * 1017 + b"\r\n"
+try:
+    s.sendall(b"GET /api/bulk HTTP/1.1\r\nHost: testhost\r\n" + pad * 1024 + b"\r\n")
+    print("answered" if s.recv(4096) else "closed")
+except ConnectionResetError:
+    print("reset")
+except socket.timeout:
+    print("silent")
+' "${EBPF_HOST_IP}" 8888 2>/dev/null || echo "error")"
+    [ "${outcome}" = "answered" ] || {
+        echo "the bulk request was not answered: ${outcome}" >&2
+        return 1
+    }
+
+    local after
+    after="$(ebpf_counter_above IDS_METRICS l7_over_budget "${before%.*}" 25)"
+    [ "${after%.*}" -gt "${before%.*}" ] || {
+        echo "no segment of the bulk request was held to its budget: ${before} -> ${after}" >&2
+        dump_ebpf_counters IDS_METRICS >&2
+        return 1
+    }
+
+    # The budget is per connection and a refusal rides the alert ring, so a
+    # denied path on a new connection is reset and raises its alert as before.
+    local refused_before
+    refused_before="$(_edge_verdict refused)"
+    outcome="$(_exchange 8888 $'GET /admin HTTP/1.1\r\nHost: after-bulk\r\n\r\n')"
+    [ "${outcome}" = "reset" ] || {
+        echo "GET /admin after the bulk request was not reset: ${outcome}" >&2
+        return 1
+    }
+    local refused_after
+    refused_after="$(_wait_above _edge_verdict refused "${refused_before}")"
+    [ "${refused_after%.*}" -gt "${refused_before%.*}" ] || {
+        echo "the refusal after the bulk request was not counted: ${refused_before} -> ${refused_after}" >&2
         return 1
     }
 }

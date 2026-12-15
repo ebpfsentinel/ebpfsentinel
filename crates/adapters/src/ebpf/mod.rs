@@ -122,7 +122,7 @@ pub use dlp_scope::{
 };
 pub use dns_event_reader::DnsEventReader;
 pub use ebpf_map_write_adapter::EbpfMapWriteAdapter;
-pub use event_reader::EventReader;
+pub use event_reader::{CAPTURE_EVENTS_MAP, EventReader};
 pub use feature_gates::Feature as FirewallFeature;
 pub use helper_probe::{
     HelperReport, HelperSupport, MissingHelper, ProbeStatus, ProbeType,

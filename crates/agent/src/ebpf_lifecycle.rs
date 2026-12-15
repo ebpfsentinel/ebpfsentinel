@@ -448,7 +448,7 @@ impl EbpfProgramManager {
     // ── Per-program enable implementations ─────────────────────────
 
     async fn enable_tc_ids(&mut self, config: &AgentConfig) -> anyhow::Result<()> {
-        let (mut loader, ids_mgr_opt, l7_mgr_opt, ids_rdr, reader) =
+        let (mut loader, ids_mgr_opt, l7_mgr_opt, ids_rdr, reader, capture_reader) =
             startup::try_load_tc_ids(&self.ebpf_dir, config)?;
 
         let cancel = CancellationToken::new();
@@ -456,8 +456,12 @@ impl EbpfProgramManager {
         let c = cancel.clone();
         let obs = self.ringbuf_observer("tc-ids");
         let jh = tokio::spawn(async move { reader.run(tx, c, obs).await });
+        let tx = self.event_tx.clone();
+        let c = cancel.clone();
+        let obs = self.ringbuf_observer("tc-ids-capture");
+        let capture_jh = tokio::spawn(async move { capture_reader.run(tx, c, obs).await });
 
-        let reader_handles = vec![jh];
+        let reader_handles = vec![jh, capture_jh];
 
         startup::install_ids_workload_scope(&self.services.ids_workload_scope, &mut loader);
         startup::install_l7_flow_refusals(&self.services.l7_flow_refusals, &mut loader);

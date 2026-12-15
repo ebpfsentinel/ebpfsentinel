@@ -2475,7 +2475,7 @@ pub async fn run(
         // flag, so the program must load whenever IDS *or* L7 is enabled.
         ids_ok = if config.ids.enabled || config.l7.enabled {
             match try_load_tc_ids(&ebpf_dir, &config) {
-                Ok((mut loader, ids_mgr_opt, l7_mgr_opt, ids_rdr, reader)) => {
+                Ok((mut loader, ids_mgr_opt, l7_mgr_opt, ids_rdr, reader, capture_reader)) => {
                     let event_tx_clone = event_tx.clone();
                     let rb_obs = RingBufObserver::new(
                         "tc-ids",
@@ -2484,6 +2484,17 @@ pub async fn run(
                     let task_cancel_5 = ids_cancel.clone();
                     tokio::spawn(async move {
                         reader.run(event_tx_clone, task_cancel_5, rb_obs).await;
+                    });
+                    let event_tx_clone = event_tx.clone();
+                    let rb_obs = RingBufObserver::new(
+                        "tc-ids-capture",
+                        Arc::clone(&metrics) as Arc<dyn MetricsPort>,
+                    );
+                    let task_cancel_5 = ids_cancel.clone();
+                    tokio::spawn(async move {
+                        capture_reader
+                            .run(event_tx_clone, task_cancel_5, rb_obs)
+                            .await;
                     });
                     install_ids_workload_scope(&ids_workload_scope, &mut loader);
                     install_l7_flow_refusals(&l7_flow_refusals, &mut loader);
@@ -6254,12 +6265,16 @@ pub fn try_load_xdp_ratelimit(
     Ok((loader, rl_mgr_opt, rl_lpm_opt, rdrs, reader, guards))
 }
 
-/// IDS program load result: loader, IDS map manager, L7 ports manager, metrics readers, event reader.
+/// IDS program load result: loader, IDS map manager, L7 ports manager,
+/// metrics readers, the reader of the alert ring, and the reader of the
+/// capture ring (L7 payloads and whole packets), each to be run on its own
+/// task so a flood of captures never holds up an alert.
 pub type TcIdsResult = (
     EbpfLoader,
     Option<IdsMapManager>,
     Option<L7PortsManager>,
     Vec<MetricsReader>,
+    EventReader,
     EventReader,
 );
 
@@ -6324,8 +6339,17 @@ pub fn try_load_tc_ids(ebpf_dir: &str, config: &AgentConfig) -> anyhow::Result<T
     .collect();
 
     let reader = EventReader::new(loader.ebpf_mut())?;
+    let capture_reader =
+        EventReader::from_map(loader.ebpf_mut(), adapters::ebpf::CAPTURE_EVENTS_MAP)?;
 
-    Ok((loader, ids_mgr_opt, l7_mgr_opt, ids_metrics_rdr, reader))
+    Ok((
+        loader,
+        ids_mgr_opt,
+        l7_mgr_opt,
+        ids_metrics_rdr,
+        reader,
+        capture_reader,
+    ))
 }
 
 /// Load the TC threat intel program: attach TC ingress, set up maps, create event reader.

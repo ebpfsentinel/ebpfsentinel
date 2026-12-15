@@ -30,12 +30,14 @@ use ebpf_common::{
         IDS_ACTION_DROP, IDS_CAPTURE_PORT_ENTRIES, IDS_METRIC_CGROUP_ATTRIBUTED,
         IDS_METRIC_CGROUP_TENANT_RESOLVED, IDS_METRIC_COUNT, IDS_METRIC_CT_KILL_CONFIRMED,
         IDS_METRIC_DROPPED, IDS_METRIC_ERRORS, IDS_METRIC_EVENTS_DROPPED,
-        IDS_METRIC_L7_FLOW_DROPPED, IDS_METRIC_MATCHED, IDS_METRIC_MIRROR_COPIES_PASSED,
-        IDS_METRIC_PACKETS_CAPTURED, IDS_METRIC_PACKETS_LOST, IDS_METRIC_PACKETS_TRUNCATED,
-        IDS_METRIC_TOTAL_SEEN, IDS_MIRROR_COPY_MARK, IDS_SAMPLING_RANDOM, IDS_SCOPE_WORKLOAD,
-        IDS_WORKLOAD_SCOPE_MAX_ENTRIES, IdsCaptureKey, IdsPatternKey, IdsPatternValue,
-        IdsSamplingConfig, IdsWorkloadScopeKey, L7_DENIED_FLOW_TTL_NS, L7_DENIED_FLOWS_MAX_ENTRIES,
-        L7FlowKey, L7FlowVerdict, WORKLOAD_LINK_MAX_ENTRIES, is_mirror_copy,
+        IDS_METRIC_L7_FLOW_DROPPED, IDS_METRIC_L7_OVER_BUDGET, IDS_METRIC_MATCHED,
+        IDS_METRIC_MIRROR_COPIES_PASSED, IDS_METRIC_PACKETS_CAPTURED, IDS_METRIC_PACKETS_LOST,
+        IDS_METRIC_PACKETS_TRUNCATED, IDS_METRIC_TOTAL_SEEN, IDS_MIRROR_COPY_MARK,
+        IDS_SAMPLING_RANDOM, IDS_SCOPE_WORKLOAD, IDS_WORKLOAD_SCOPE_MAX_ENTRIES, IdsCaptureKey,
+        IdsPatternKey, IdsPatternValue, IdsSamplingConfig, IdsWorkloadScopeKey,
+        L7_CAPTURE_BUDGET_MAX_ENTRIES, L7_CAPTURE_BURST_BYTES, L7_DENIED_FLOW_TTL_NS,
+        L7_DENIED_FLOWS_MAX_ENTRIES, L7CaptureBudget, L7FlowKey, L7FlowVerdict,
+        WORKLOAD_LINK_MAX_ENTRIES, is_mirror_copy, l7_capture_spend,
     },
     l7edge::{
         EDGE_BUF, EDGE_MAX_RULES, EDGE_STAT_COUNT, EDGE_STAT_RST_RATE_LIMITED, EDGE_STEPS,
@@ -55,10 +57,10 @@ use ebpf_helpers::net::{
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
 use ebpf_helpers::reject::{REJECT_RATELIMIT_ENTRIES, RejectBucket, reject_allowed, reject_key};
-use ebpf_helpers::ringbuf::{avail_data, submit_flags};
+use ebpf_helpers::ringbuf::{avail_data, backpressure_threshold, submit_flags};
 use ebpf_helpers::tc::{ptr_at, skip_ipv6_ext_headers};
 use ebpf_helpers::trace::{self, reason, stage};
-use ebpf_helpers::{emit_packet_event, increment_metric, opaque_usize, ringbuf_has_backpressure};
+use ebpf_helpers::{emit_packet_event, increment_metric, opaque_usize};
 use network_types::{
     ip::{IpProto, Ipv4Hdr},
     tcp::TcpHdr,
@@ -87,12 +89,22 @@ static IDS_SRC_PATTERNS: HashMap<IdsPatternKey, IdsPatternValue, 10240> = HashMa
 #[btf_map]
 static IDS_METRICS: PerCpuArray<u64, { IDS_METRIC_COUNT as usize }> = PerCpuArray::new();
 
-/// Kernel->userspace event ring buffer, 4 MiB: about 1,460 L7 records of
-/// 2,152 bytes before backpressure refuses new ones. Four times the packet
-/// rings because an L7 record carries up to 2 KiB of payload, and at 1 MiB
-/// the ring would hold about 365 of them (sizing in `ebpf_helpers::ringbuf`).
+/// Kernel->userspace alert ring, 1 MiB: the IDS matches and the L7 records
+/// of requests refused before the server, the two kinds an alert is raised
+/// from. Captured payloads go to `CAPTURE_EVENTS`, so a burst of traffic on
+/// an inspected port fills that ring and never this one: about 7,500 IDS
+/// records, or about 365 refused requests of 2,152 bytes, before
+/// backpressure (sizing in `ebpf_helpers::ringbuf`).
 #[btf_map]
-static EVENTS: RingBuf<PacketEvent, { 1024 * 4096 }> = RingBuf::new();
+static EVENTS: RingBuf<PacketEvent, { 256 * 4096 }> = RingBuf::new();
+
+/// Kernel->userspace capture ring, 4 MiB: L7 payloads and whole packets
+/// handed up for userspace to read, about 1,460 records of 2,152 bytes
+/// before backpressure. Four times the alert ring because a capture record
+/// carries up to 2 KiB, and at 1 MiB it would hold about 365 of them. Each
+/// direction of a connection draws on its share through `L7_CAPTURE_BUDGET`.
+#[btf_map]
+static CAPTURE_EVENTS: RingBuf<PacketEvent, { 1024 * 4096 }> = RingBuf::new();
 
 /// When each flow was last reported per rule and verdict
 /// (`ebpf_helpers::gate`).
@@ -211,6 +223,22 @@ static L7_DENIED_FLOWS: LruHashMap<
     L7FlowVerdict,
     { L7_DENIED_FLOWS_MAX_ENTRIES as usize },
 > = LruHashMap::new();
+
+/// What each direction of an inspected connection may still hand up to
+/// `CAPTURE_EVENTS`: a burst of `L7_CAPTURE_BURST_BYTES`, then the refill
+/// rate. A direction evicted as least recently used starts from a full
+/// budget again.
+#[btf_map]
+static L7_CAPTURE_BUDGET: LruHashMap<
+    L7FlowKey,
+    L7CaptureBudget,
+    { L7_CAPTURE_BUDGET_MAX_ENTRIES as usize },
+> = LruHashMap::new();
+
+/// Per-CPU room for the budget a direction starts from, so seeding its
+/// entry takes nothing from the classifier's frame.
+#[btf_map]
+static L7_CAPTURE_SEED: PerCpuArray<L7CaptureBudget, 1> = PerCpuArray::new();
 
 /// Per-CPU room for the `L7_DENIED_FLOWS` key. The classifier's frame is
 /// close to the verifier's 512-byte ceiling, so a 40-byte key is built here
@@ -410,11 +438,54 @@ const METRIC_PACKETS_CAPTURED: u32 = IDS_METRIC_PACKETS_CAPTURED;
 const METRIC_PACKETS_LOST: u32 = IDS_METRIC_PACKETS_LOST;
 const METRIC_PACKETS_TRUNCATED: u32 = IDS_METRIC_PACKETS_TRUNCATED;
 const METRIC_MIRROR_COPIES_PASSED: u32 = IDS_METRIC_MIRROR_COPIES_PASSED;
+const METRIC_L7_OVER_BUDGET: u32 = IDS_METRIC_L7_OVER_BUDGET;
 
-/// Returns `true` if the EVENTS RingBuf has backpressure (>75% full).
+/// Returns `true` if `ring` has backpressure (>75% full). The macro of the
+/// same name takes the map by name; this takes it by reference so one body
+/// serves both rings.
 #[inline(always)]
-fn ringbuf_has_backpressure() -> bool {
-    ringbuf_has_backpressure!(EVENTS)
+fn ring_has_backpressure<const N: usize>(ring: &RingBuf<PacketEvent, N>) -> bool {
+    avail_data(ring) > backpressure_threshold(ring)
+}
+
+/// Spend `cost` bytes of this direction's capture budget. Returns `false`
+/// when the budget is spent, and the segment is then not captured.
+///
+/// The entry is updated in place without a lock, as the per-source reject
+/// buckets are: two CPUs racing on one direction cost at most a segment's
+/// worth of budget either way.
+#[inline(always)]
+fn l7_capture_allowed(flow: &FlowMeta, cost: u32) -> bool {
+    // No scratch slot means no key to account against: capture as the
+    // datapath did before budgets, the ring's backpressure still applies.
+    let Some(key) = fill_flow_key(flow) else {
+        return true;
+    };
+    // SAFETY: a helper with no argument and no side effect.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    // SAFETY: the per-CPU key slot filled above, held for this call.
+    let key = unsafe { &*key };
+    if let Some(budget) = L7_CAPTURE_BUDGET.get_ptr_mut(key) {
+        // SAFETY: the pointer is the map's value for this key.
+        let Some(next) = l7_capture_spend(unsafe { *budget }, now, cost) else {
+            return false;
+        };
+        // SAFETY: as above; a racing write from another CPU is the
+        // imprecision the doc comment accepts.
+        unsafe { *budget = next };
+        return true;
+    }
+    let Some(seed) = L7_CAPTURE_SEED.get_ptr_mut(0) else {
+        return true;
+    };
+    // SAFETY: this CPU's seed slot, held for the length of this call.
+    unsafe {
+        (*seed).tokens = L7_CAPTURE_BURST_BYTES.saturating_sub(cost);
+        (*seed)._pad = 0;
+        (*seed).refilled_ns = now;
+        let _ = L7_CAPTURE_BUDGET.insert(key, &*seed, 0);
+    }
+    true
 }
 
 /// Returns `true` if the event should be sampled out (i.e., skipped).
@@ -1749,10 +1820,6 @@ fn emit_l7_event(ctx: &TcContext, flow: &FlowMeta, l7_offset: usize, seq: u32) {
     if trace::tc(ctx) {
         return;
     }
-    if ringbuf_has_backpressure() {
-        increment_metric(false, METRIC_EVENTS_DROPPED);
-        return;
-    }
 
     // Full packet size including non-linear fragments, which `ctx.len()`
     // alone does not count. Falls back to `ctx.len()` if the dynptr cannot
@@ -1761,21 +1828,70 @@ fn emit_l7_event(ctx: &TcContext, flow: &FlowMeta, l7_offset: usize, seq: u32) {
     let pkt_len = unsafe { skb_packet_size(raw_skb(ctx) as *mut _) }
         .map_or(ctx.len() as usize, |total| total as usize);
     let payload_avail = pkt_len.saturating_sub(l7_offset);
+    // A segment with no L7 payload (a bare ACK) carries nothing to inspect,
+    // and spends no budget.
+    if payload_avail == 0 {
+        return;
+    }
 
     let segment = L7Segment {
         tcp_seq: seq,
         wire_len: payload_avail as u32,
     };
-    if payload_avail <= SMALL_L7_PAYLOAD {
-        emit_l7_small(ctx, flow, l7_offset, payload_avail, segment);
+    // A request refused before the server is an alert: it goes to the alert
+    // ring and is never held to the connection's capture budget.
+    if flow.l7_action == L7_ACTION_REFUSED_BEFORE_SERVER {
+        emit_l7_on(&EVENTS, ctx, flow, l7_offset, payload_avail, segment);
+        return;
+    }
+    if ring_has_backpressure(&CAPTURE_EVENTS) {
+        increment_metric(false, METRIC_EVENTS_DROPPED);
+        return;
+    }
+    let cost = if payload_avail > MAX_L7_PAYLOAD {
+        MAX_L7_PAYLOAD
     } else {
-        emit_l7_full(ctx, flow, l7_offset, payload_avail, segment);
+        payload_avail
+    };
+    if !l7_capture_allowed(flow, cost as u32) {
+        increment_metric(false, METRIC_L7_OVER_BUDGET);
+        return;
+    }
+    emit_l7_on(
+        &CAPTURE_EVENTS,
+        ctx,
+        flow,
+        l7_offset,
+        payload_avail,
+        segment,
+    );
+}
+
+/// Emit one L7 record on `ring`, in the tier its payload fits.
+#[inline(always)]
+fn emit_l7_on<const N: usize>(
+    ring: &RingBuf<PacketEvent, N>,
+    ctx: &TcContext,
+    flow: &FlowMeta,
+    l7_offset: usize,
+    payload_avail: usize,
+    segment: L7Segment,
+) {
+    if ring_has_backpressure(ring) {
+        increment_metric(false, METRIC_EVENTS_DROPPED);
+        return;
+    }
+    if payload_avail <= SMALL_L7_PAYLOAD {
+        emit_l7_small(ring, ctx, flow, l7_offset, payload_avail, segment);
+    } else {
+        emit_l7_full(ring, ctx, flow, l7_offset, payload_avail, segment);
     }
 }
 
 /// Small L7 event (624 bytes): for packets with at most 512 bytes of TCP payload.
 #[inline(always)]
-fn emit_l7_small(
+fn emit_l7_small<const N: usize>(
+    ring: &RingBuf<PacketEvent, N>,
     ctx: &TcContext,
     flow: &FlowMeta,
     l7_offset: usize,
@@ -1805,7 +1921,7 @@ fn emit_l7_small(
     // non-zero and elide the lower clamp) then clamp to `[1, CAP]`: the stored
     // value now carries the lower bound, which survives the spill/reload.
     let to_load = opaque_usize(to_load).clamp(1, SMALL_L7_PAYLOAD);
-    if let Some(mut entry) = EVENTS.reserve_untyped::<L7EventSmall>(0) {
+    if let Some(mut entry) = ring.reserve_untyped::<L7EventSmall>(0) {
         let ptr = entry.as_mut_ptr();
         let loaded = unsafe {
             fill_l7_header(ctx, &mut (*ptr).header, flow, to_load as u32);
@@ -1829,7 +1945,7 @@ fn emit_l7_small(
             entry.discard(0);
             increment_metric(false, METRIC_ERRORS);
         } else {
-            entry.submit(submit_flags(avail_data(&EVENTS)));
+            entry.submit(submit_flags(avail_data(ring)));
         }
     } else {
         increment_metric(false, METRIC_EVENTS_DROPPED);
@@ -1842,7 +1958,8 @@ fn emit_l7_small(
 /// sleepable arena-alloc kfunc is unavailable here; the copy-based
 /// `RingBuf` path is the sole transport.
 #[inline(always)]
-fn emit_l7_full(
+fn emit_l7_full<const N: usize>(
+    ring: &RingBuf<PacketEvent, N>,
     ctx: &TcContext,
     flow: &FlowMeta,
     l7_offset: usize,
@@ -1872,7 +1989,7 @@ fn emit_l7_full(
     // non-zero and elide the lower clamp) then clamp to `[1, CAP]`: the stored
     // value now carries the lower bound, which survives the spill/reload.
     let to_load = opaque_usize(to_load).clamp(1, MAX_L7_PAYLOAD);
-    if let Some(mut entry) = EVENTS.reserve_untyped::<L7EventBuf>(0) {
+    if let Some(mut entry) = ring.reserve_untyped::<L7EventBuf>(0) {
         let ptr = entry.as_mut_ptr();
         let loaded = unsafe {
             fill_l7_header(ctx, &mut (*ptr).header, flow, to_load as u32);
@@ -1894,7 +2011,7 @@ fn emit_l7_full(
             entry.discard(0);
             increment_metric(false, METRIC_ERRORS);
         } else {
-            entry.submit(submit_flags(avail_data(&EVENTS)));
+            entry.submit(submit_flags(avail_data(ring)));
         }
     } else {
         increment_metric(false, METRIC_EVENTS_DROPPED);
@@ -1909,7 +2026,7 @@ fn emit_packet(ctx: &TcContext, flow: &FlowMeta, l3_offset: usize, protocol: u8)
     if trace::tc(ctx) {
         return;
     }
-    if ringbuf_has_backpressure() {
+    if ring_has_backpressure(&CAPTURE_EVENTS) {
         increment_metric(false, METRIC_PACKETS_LOST);
         return;
     }
@@ -1949,7 +2066,7 @@ fn emit_packet_small(
     protocol: u8,
 ) -> bool {
     let to_load = opaque_usize(wire_len).clamp(1, SMALL_PACKET_CAPTURE);
-    let Some(mut entry) = EVENTS.reserve_untyped::<PacketEventSmall>(0) else {
+    let Some(mut entry) = CAPTURE_EVENTS.reserve_untyped::<PacketEventSmall>(0) else {
         increment_metric(false, METRIC_PACKETS_LOST);
         return false;
     };
@@ -1971,7 +2088,7 @@ fn emit_packet_small(
         increment_metric(false, METRIC_ERRORS);
         return false;
     }
-    entry.submit(submit_flags(avail_data(&EVENTS)));
+    entry.submit(submit_flags(avail_data(&CAPTURE_EVENTS)));
     true
 }
 
@@ -1986,7 +2103,7 @@ fn emit_packet_full(
     protocol: u8,
 ) -> bool {
     let to_load = opaque_usize(wire_len).clamp(1, MAX_PACKET_CAPTURE);
-    let Some(mut entry) = EVENTS.reserve_untyped::<PacketEventBuf>(0) else {
+    let Some(mut entry) = CAPTURE_EVENTS.reserve_untyped::<PacketEventBuf>(0) else {
         increment_metric(false, METRIC_PACKETS_LOST);
         return false;
     };
@@ -2008,7 +2125,7 @@ fn emit_packet_full(
         increment_metric(false, METRIC_ERRORS);
         return false;
     }
-    entry.submit(submit_flags(avail_data(&EVENTS)));
+    entry.submit(submit_flags(avail_data(&CAPTURE_EVENTS)));
     true
 }
 
