@@ -345,7 +345,9 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
         // said: `refused` in enforce, `would_refuse` in shadow, `matched` by
         // a rule that alerts only. `event_lost` is a record the ring had no
         // room for and `unreadable` an act whose caller could not be read,
-        // decided on the rules naming no caller.
+        // decided on the rules naming no caller. `executable_replaced` is a
+        // prctl that would have named another file as a task's executable,
+        // refused while a rule in force names an executable.
         "HOST_REFUSE_METRICS" => &[
             (0, "checked"),
             (1, "refused"),
@@ -353,6 +355,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (3, "matched"),
             (4, "event_lost"),
             (5, "unreadable"),
+            (6, "executable_replaced"),
         ],
         // Every descriptor asked for on one of the agent's own maps or
         // links that the guard decided, then the refusals: a writable map

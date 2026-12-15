@@ -140,8 +140,11 @@ pub const HOST_REFUSE_METRIC_EVENT_LOST: u32 = 4;
 /// Metric index: acts whose caller executable could not be read, decided
 /// as if by an unknown executable.
 pub const HOST_REFUSE_METRIC_UNREADABLE: u32 = 5;
+/// Metric index: replacements of a task's executable through `prctl`
+/// refused while a rule in force names an executable.
+pub const HOST_REFUSE_METRIC_EXECUTABLE_REPLACED: u32 = 6;
 /// How many counters the metrics array holds.
-pub const HOST_REFUSE_METRIC_COUNT: u32 = 6;
+pub const HOST_REFUSE_METRIC_COUNT: u32 = 7;
 
 /// One key of the rule map.
 ///
@@ -337,7 +340,11 @@ pub struct HostRefuseConfig {
     pub warden_tgid: u32,
     /// Non-zero once the slot is complete.
     pub valid: u32,
-    pub _pad: u32,
+    /// Non-zero while a rule in force names an executable, as its subject
+    /// or as an exemption: a replacement of the executable through `prctl`
+    /// is then refused, since it would have the task judged as another
+    /// program.
+    pub refuse_executable_replacement: u32,
 }
 
 /// One match, as the kernel reports it.

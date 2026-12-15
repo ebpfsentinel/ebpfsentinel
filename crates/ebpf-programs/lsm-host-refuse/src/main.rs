@@ -12,6 +12,7 @@ use aya_ebpf::{
     macros::{btf_map, lsm, raw_tracepoint},
     programs::{LsmContext, RawTracePointContext},
 };
+use ebpf_common::executable::replaces_executable;
 use ebpf_common::host_refuse::{
     HOST_REFUSE_AF_ALG, HOST_REFUSE_AF_INET, HOST_REFUSE_AF_INET6, HOST_REFUSE_ALG_KEY_BITS,
     HOST_REFUSE_ALG_NAME_BYTES, HOST_REFUSE_ALG_TYPE_BYTES, HOST_REFUSE_CONFIG_SLOT,
@@ -21,18 +22,18 @@ use ebpf_common::host_refuse::{
     HOST_REFUSE_HOOK_MOUNT, HOST_REFUSE_HOOK_PTRACE, HOST_REFUSE_IPPROTO_TCP,
     HOST_REFUSE_IPPROTO_UDP, HOST_REFUSE_MAX_ALGORITHMS, HOST_REFUSE_MAX_CGROUPS,
     HOST_REFUSE_MAX_KEYS, HOST_REFUSE_MAX_UIDS, HOST_REFUSE_METRIC_CHECKED,
-    HOST_REFUSE_METRIC_COUNT, HOST_REFUSE_METRIC_EVENT_LOST, HOST_REFUSE_METRIC_MATCHED,
-    HOST_REFUSE_METRIC_REFUSED, HOST_REFUSE_METRIC_UNREADABLE, HOST_REFUSE_METRIC_WOULD_REFUSE,
-    HOST_REFUSE_MODULE_FROM_FILE, HOST_REFUSE_MODULE_FROM_MEMORY, HOST_REFUSE_MOUNT_ATTACH,
-    HOST_REFUSE_MOUNT_BIND, HOST_REFUSE_MOUNT_MOVE, HOST_REFUSE_MOUNT_NEW,
-    HOST_REFUSE_MOUNT_PROPAGATION, HOST_REFUSE_MOUNT_REMOUNT, HOST_REFUSE_MS_BIND,
-    HOST_REFUSE_MS_MOVE, HOST_REFUSE_MS_PROPAGATION, HOST_REFUSE_MS_REMOUNT,
-    HOST_REFUSE_NAME_BYTES, HOST_REFUSE_PROTOCOL_TCP, HOST_REFUSE_PROTOCOL_UDP,
-    HOST_REFUSE_PTRACE_MODE_ATTACH, HOST_REFUSE_REFUSAL, HOST_REFUSE_ROOT_BY_CALL,
-    HOST_REFUSE_ROOT_BY_EXEC, HOST_REFUSE_S_IFMT, HOST_REFUSE_S_IFSOCK, HOST_REFUSE_SOURCE_LSM,
-    HOST_REFUSE_SOURCE_TRACEPOINT, HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey,
-    HostRefuseCgroupKey, HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue,
-    fs_type_key,
+    HOST_REFUSE_METRIC_COUNT, HOST_REFUSE_METRIC_EVENT_LOST,
+    HOST_REFUSE_METRIC_EXECUTABLE_REPLACED, HOST_REFUSE_METRIC_MATCHED, HOST_REFUSE_METRIC_REFUSED,
+    HOST_REFUSE_METRIC_UNREADABLE, HOST_REFUSE_METRIC_WOULD_REFUSE, HOST_REFUSE_MODULE_FROM_FILE,
+    HOST_REFUSE_MODULE_FROM_MEMORY, HOST_REFUSE_MOUNT_ATTACH, HOST_REFUSE_MOUNT_BIND,
+    HOST_REFUSE_MOUNT_MOVE, HOST_REFUSE_MOUNT_NEW, HOST_REFUSE_MOUNT_PROPAGATION,
+    HOST_REFUSE_MOUNT_REMOUNT, HOST_REFUSE_MS_BIND, HOST_REFUSE_MS_MOVE,
+    HOST_REFUSE_MS_PROPAGATION, HOST_REFUSE_MS_REMOUNT, HOST_REFUSE_NAME_BYTES,
+    HOST_REFUSE_PROTOCOL_TCP, HOST_REFUSE_PROTOCOL_UDP, HOST_REFUSE_PTRACE_MODE_ATTACH,
+    HOST_REFUSE_REFUSAL, HOST_REFUSE_ROOT_BY_CALL, HOST_REFUSE_ROOT_BY_EXEC, HOST_REFUSE_S_IFMT,
+    HOST_REFUSE_S_IFSOCK, HOST_REFUSE_SOURCE_LSM, HOST_REFUSE_SOURCE_TRACEPOINT,
+    HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey, HostRefuseCgroupKey,
+    HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue, fs_type_key,
 };
 use ebpf_helpers::atomic::{NEST_SLOTS, add, fetch_add};
 use ebpf_helpers::gate::{
@@ -303,6 +304,40 @@ pub fn host_refuse_path_chroot(ctx: LsmContext) -> i32 {
         detail: 0,
     };
     decide(config, &act)
+}
+
+/// `LSM_HOOK(int, -ENOSYS, task_prctl, int option, unsigned long arg2,
+/// unsigned long arg3, unsigned long arg4, unsigned long arg5)`
+///
+/// A rule naming an executable, as its subject or as an exemption, reads it
+/// through `mm->exe_file`, which `PR_SET_MM_EXE_FILE` and `PR_SET_MM_MAP`
+/// replace: while such a rule is in force, every replacement is refused,
+/// whichever program asks, since the one it would become is read only after
+/// this hook. The agent and the warden keep the call. The previous verdict
+/// is the sixth argument.
+#[lsm(hook = "task_prctl")]
+pub fn host_refuse_task_prctl(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(5);
+    if previous != 0 {
+        return previous;
+    }
+    let option: i32 = ctx.arg(0);
+    let arg2: u64 = ctx.arg(1);
+    if !replaces_executable(option, arg2) {
+        return 0;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    if config.refuse_executable_replacement == 0 {
+        return 0;
+    }
+    let tgid = (current_pid_tgid() >> 32) as u32;
+    if tgid == config.agent_tgid || (config.warden_tgid != 0 && tgid == config.warden_tgid) {
+        return 0;
+    }
+    increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_EXECUTABLE_REPLACED);
+    HOST_REFUSE_REFUSAL
 }
 
 /// `LSM_HOOK(int, 0, task_fix_setuid, struct cred *new, const struct cred *old, int flags)`

@@ -85,6 +85,9 @@ pub const HOST_REFUSE_PTRACE_PROGRAM: &str = "host_refuse_ptrace_access_check";
 pub const HOST_REFUSE_MOUNT_PROGRAM: &str = "host_refuse_sb_mount";
 /// The program deciding a mount attached through `move_mount(2)`.
 pub const HOST_REFUSE_MOVE_MOUNT_PROGRAM: &str = "host_refuse_move_mount";
+/// The program refusing a replacement of the executable through `prctl`
+/// while a rule in force names an executable.
+pub const HOST_REFUSE_PRCTL_PROGRAM: &str = "host_refuse_task_prctl";
 /// The fallback, reporting without the BPF LSM.
 pub const HOST_REFUSE_TRACEPOINT_PROGRAM: &str = "host_refuse_sys_enter";
 
@@ -103,7 +106,7 @@ pub const HOST_REFUSE_CORE_PROGRAMS: [&str; 4] = [
 /// its hook and the number of parameters the program was written for: it
 /// reads the previous program's verdict from the argument after them, so a
 /// kernel whose hook takes another count is not attached to.
-pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 9] = [
+pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 10] = [
     (HOST_REFUSE_SENDMSG_PROGRAM, "bpf_lsm_socket_sendmsg", 3),
     (HOST_REFUSE_ACCEPT_PROGRAM, "bpf_lsm_socket_accept", 2),
     (HOST_REFUSE_SETUID_PROGRAM, "bpf_lsm_task_fix_setuid", 3),
@@ -125,11 +128,12 @@ pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 9] = [
     (HOST_REFUSE_PTRACE_PROGRAM, "bpf_lsm_ptrace_access_check", 2),
     (HOST_REFUSE_MOUNT_PROGRAM, "bpf_lsm_sb_mount", 5),
     (HOST_REFUSE_MOVE_MOUNT_PROGRAM, "bpf_lsm_move_mount", 2),
+    (HOST_REFUSE_PRCTL_PROGRAM, "bpf_lsm_task_prctl", 5),
 ];
 
 /// Every LSM program, which loads only on a kernel built with the BPF LSM:
 /// the object is still worth loading for its fallback without them.
-pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 13] = [
+pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 14] = [
     HOST_REFUSE_EXEC_PROGRAM,
     HOST_REFUSE_CONNECT_PROGRAM,
     HOST_REFUSE_SENDMSG_PROGRAM,
@@ -143,6 +147,7 @@ pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 13] = [
     HOST_REFUSE_PTRACE_PROGRAM,
     HOST_REFUSE_MOUNT_PROGRAM,
     HOST_REFUSE_MOVE_MOUNT_PROGRAM,
+    HOST_REFUSE_PRCTL_PROGRAM,
 ];
 
 /// What the agent can say about the refusal program, for the start-up log,
@@ -668,9 +673,10 @@ struct Maps {
     tracepoint: Option<OwnedFd>,
     /// The slot as last written, `None` until armed.
     armed: Option<HostRefuseConfig>,
-    /// Whether a rule decides connect, and whether one decides bind: what
-    /// turns on the decision of connected sends and of accepts.
-    uses: (bool, bool),
+    /// Whether a rule decides connect, whether one decides bind, and whether
+    /// one in force names an executable: what turns on the decision of
+    /// connected sends, of accepts and of executable replacements.
+    uses: (bool, bool, bool),
 }
 
 fn engine(what: &str, e: impl std::fmt::Display) -> DomainError {
@@ -679,7 +685,7 @@ fn engine(what: &str, e: impl std::fmt::Display) -> DomainError {
 
 impl Maps {
     /// Write the slot with the hooks `uses` turns on, once armed.
-    fn set_uses(&mut self, uses: (bool, bool)) -> Result<(), DomainError> {
+    fn set_uses(&mut self, uses: (bool, bool, bool)) -> Result<(), DomainError> {
         self.uses = uses;
         let Some(armed) = self.armed else {
             return Ok(());
@@ -687,6 +693,7 @@ impl Maps {
         let slot = HostRefuseConfig {
             decide_connected: u32::from(uses.0),
             decide_accept: u32::from(uses.1),
+            refuse_executable_replacement: u32::from(uses.2),
             ..armed
         };
         if slot == armed {
@@ -833,7 +840,7 @@ impl HostRefuseMaps {
                 narrowed: HashMap::new(),
                 tracepoint: None,
                 armed: None,
-                uses: (false, false),
+                uses: (false, false, false),
             }),
             names: Arc::new(RwLock::new(HashMap::new())),
             route,
@@ -867,6 +874,7 @@ impl HostRefuseMaps {
             warden_tgid,
             decide_connected: u32::from(maps.uses.0),
             decide_accept: u32::from(maps.uses.1),
+            refuse_executable_replacement: u32::from(maps.uses.2),
             valid: 1,
             ..offsets
         };
@@ -900,6 +908,20 @@ impl HostRefuseMaps {
     }
 }
 
+/// Whether a rule of `plan` in force refuses on the caller's executable, by
+/// naming it or by exempting it: only then can a task gain or shed a rule by
+/// replacing the executable its memory map names.
+fn names_executable_in_force(plan: &HostRefusalPlan, enforced: &[&str]) -> bool {
+    plan.rules().iter().any(|rule| {
+        rule.refuse
+            && enforced.contains(&rule.id.as_str())
+            && rule
+                .entries
+                .iter()
+                .any(|e| !e.subjects.is_empty() || !e.exempt.is_empty())
+    })
+}
+
 /// Whether the fallback has anything to report for `plan`: an exec is heard
 /// by the process table already.
 fn needs_tracepoint(plan: &HostRefusalPlan) -> bool {
@@ -920,11 +942,20 @@ impl HostRefusalPort for HostRefuseMaps {
 
     fn apply(&self, plan: &HostRefusalPlan, enforced: &[&str]) -> Result<Vec<String>, DomainError> {
         let compiled = compile(plan, enforced, &mut executable_identity);
-        let uses = (plan.uses(RefuseHook::Connect), plan.uses(RefuseHook::Bind));
+        let uses = (
+            plan.uses(RefuseHook::Connect),
+            plan.uses(RefuseHook::Bind),
+            names_executable_in_force(plan, enforced),
+        );
         let mut maps = self.lock();
         // A hook is turned on before the rules it reads and off after them,
-        // so no rule is ever in the kernel undecided on the held socket.
-        let on = (maps.uses.0 || uses.0, maps.uses.1 || uses.1);
+        // so no rule is ever in the kernel undecided on the held socket or
+        // on a replaced executable.
+        let on = (
+            maps.uses.0 || uses.0,
+            maps.uses.1 || uses.1,
+            maps.uses.2 || uses.2,
+        );
         maps.set_uses(on)?;
         maps.write(&compiled)?;
         maps.set_uses(uses)?;
@@ -1031,13 +1062,13 @@ impl HostRefuseAttacher {
                 info!(
                     "host refusal attached on socket_sendmsg, socket_accept, task_fix_setuid, \
                      bprm_creds_from_file, kernel_read_file, kernel_load_data, \
-                     ptrace_access_check, sb_mount and move_mount"
+                     ptrace_access_check, sb_mount, move_mount and task_prctl"
                 );
             }
             Err(reason) => {
                 warn!(
                     "host refusal: gaining root, module loads, ptrace attaches, mounts, sends on a \
-                     connected socket and accepts are not heard: {reason}"
+                     connected socket, accepts and executable replacements are not heard: {reason}"
                 );
                 self.host_hooks = Some(reason);
             }
@@ -1336,6 +1367,24 @@ mod tests {
         assert_eq!(codes.len(), RefuseHook::ALL.len());
         assert_eq!(hook_of(0), None);
         assert_eq!(hook_of(10), None);
+    }
+
+    #[test]
+    fn an_executable_replacement_is_refused_only_while_a_rule_in_force_names_one() {
+        let named = plan(
+            r#"[{"id":"no-root","then":["refuse"],
+                "when":{"process.gains_root":{"exe":{"not_in":["/usr/bin/unshare"]}}}},
+               {"id":"no-sh","then":["refuse"],
+                "when":{"process.connects":{"exe":["/bin/sh"]}}}]"#,
+        );
+        assert!(names_executable_in_force(&named, &["no-root"]));
+        assert!(names_executable_in_force(&named, &["no-sh"]));
+        assert!(!names_executable_in_force(&named, &[]));
+        let anonymous = plan(
+            r#"[{"id":"no-tmpfs","then":["refuse"],
+                "when":{"process.mounts":{"fs_type":["tmpfs"]}}}]"#,
+        );
+        assert!(!names_executable_in_force(&anonymous, &["no-tmpfs"]));
     }
 
     #[test]
