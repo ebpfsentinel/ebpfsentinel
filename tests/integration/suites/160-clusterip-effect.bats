@@ -57,12 +57,21 @@ agent_pod() {
                 and .metadata.annotations["checksum/config"] == $want)][0].metadata.name // empty'
 }
 
+# metrics_body - the agent's metrics page. The chart binds the agent to the
+# node's loopback, so it is read on the node, not through the API server.
+# `minikube ssh` hands the output back through a terminal, carriage returns
+# included, and a value ending in one is no integer to `[`.
+metrics_body() {
+    local body
+    body="$(minikube -p "$PROFILE" ssh -- curl -sf http://127.0.0.1:9090/metrics)" || return 1
+    printf '%s\n' "${body//$'\r'/}"
+}
+
 wait_for_agent() {
     local pod="" waited=0
     while [ "$waited" -lt 90 ]; do
         pod="$(agent_pod)"
-        if [ -n "$pod" ] && k get --raw \
-            "/api/v1/namespaces/${NAMESPACE}/pods/http:${pod}:9090/proxy/metrics" >/dev/null 2>&1; then
+        if [ -n "$pod" ] && metrics_body >/dev/null 2>&1; then
             return 0
         fi
         sleep 2
@@ -79,8 +88,7 @@ wait_for_agent() {
 # first counted.
 translated() {
     local body value
-    body="$(k get --raw \
-        "/api/v1/namespaces/${NAMESPACE}/pods/http:$(agent_pod):9090/proxy/metrics")" || return 1
+    body="$(metrics_body)" || return 1
     value="$(grep '^ebpfsentinel_packets_total{' <<<"$body" \
         | grep 'interface="CLUSTERIP_METRICS"' | grep 'action="translated"' \
         | awk '{print $NF}' | head -1)"
