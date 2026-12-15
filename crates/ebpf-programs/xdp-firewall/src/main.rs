@@ -195,13 +195,15 @@ static ZONE_METRICS_DROPPED: PerCpuArray<u64, { ZONE_METRIC_SLOTS as usize }> = 
 
 /// Fast-path: 5-tuple exact-match HashMap (proto, src_ip, dst_ip, src_port, dst_port) → action.
 /// Rules with exact values in all 5 fields (no wildcards, ranges, or extended flags) are
-/// placed here by userspace for O(1) lookup before the Array+bpf_loop scan.
+/// placed here by userspace for O(1) lookup before the Array+bpf_loop scan. IPv4 only:
+/// an IPv6 rule is answered by the prefix trie or the scan.
 #[btf_map]
 static FW_HASH_5TUPLE: HashMap<FwHashKey5Tuple, FwHashValue, { MAX_FW_HASH_5TUPLE as usize }> =
     HashMap::new();
 
 /// Fast-path: protocol+port HashMap (proto, dst_port) → action.
-/// Rules that match only on protocol and destination port (all other fields wildcard).
+/// Rules that match only on protocol and destination port (all other fields wildcard),
+/// consulted on the IPv4 path only, as `FW_HASH_5TUPLE`.
 #[btf_map]
 static FW_HASH_PORT: HashMap<FwHashKeyPort, FwHashValue, { MAX_FW_HASH_PORT as usize }> =
     HashMap::new();
