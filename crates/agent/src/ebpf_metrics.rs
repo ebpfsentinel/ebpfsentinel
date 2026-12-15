@@ -319,8 +319,10 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
         // a watched directory. `refused` and `would_refuse` are past the
         // threshold, in enforce and in shadow; `unresolved` is a call whose
         // path could not be walked or ran deeper than the walk goes, let
-        // through; `table_full` a new writer the counter map had no room
-        // for, let through; `event_lost` a record the ring had no room for;
+        // through; `table_full` a writer the kernel would not update the
+        // counter map for, let through (the map evicts its least recent
+        // writer, so it stays at zero outside memory pressure); `event_lost`
+        // a record the ring had no room for;
         // `expected` a write under a system path by an executable expected
         // there, or by the kernel itself, let through.
         "WRITE_REFUSAL_METRICS" => &[

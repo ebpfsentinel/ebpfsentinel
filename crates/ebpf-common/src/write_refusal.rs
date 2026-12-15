@@ -47,10 +47,10 @@ pub const WRITE_REFUSAL_MAX_DIRECTORIES: u32 = 256;
 /// decided, and is counted as such.
 pub const WRITE_REFUSAL_MAX_DEPTH: u32 = 16;
 
-/// How many writers are counted at once. The map is a plain hash sized here,
-/// and a writer arriving once it is full is let through and counted: the
-/// refusal fails open, never closed. Userspace removes the writers whose
-/// window has passed.
+/// How many writers are counted at once. The map is an LRU sized here: a
+/// writer arriving once it is full takes the place of the writer that wrote
+/// least recently, so a run is always counted. Userspace still removes the
+/// writers whose window has passed, so the table rarely has to evict.
 pub const WRITE_REFUSAL_MAX_WRITERS: u32 = 16_384;
 
 /// Capacity of `WRITE_REFUSAL_EVENTS`, in bytes. One record per writer and
@@ -83,7 +83,9 @@ pub const WRITE_REFUSAL_METRIC_WOULD_REFUSE: u32 = 3;
 /// Metric index: writes whose directory chain could not be read, or ran
 /// deeper than [`WRITE_REFUSAL_MAX_DEPTH`], let through undecided.
 pub const WRITE_REFUSAL_METRIC_UNRESOLVED: u32 = 4;
-/// Metric index: writers let through because the counter map was full.
+/// Metric index: writers let through uncounted because the kernel refused
+/// the update of the counter map. The map evicts its least recent writer
+/// rather than filling, so this stays at zero outside memory pressure.
 pub const WRITE_REFUSAL_METRIC_TABLE_FULL: u32 = 5;
 /// Metric index: records the ring buffer had no room for. The decision is
 /// taken whatever happens to the record.

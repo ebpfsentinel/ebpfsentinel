@@ -5,7 +5,7 @@ use aya_ebpf::helpers::generated::{
     bpf_get_current_cgroup_id, bpf_probe_read_kernel, bpf_probe_read_kernel_str,
 };
 use aya_ebpf::{
-    btf_maps::{Array, HashMap, PerCpuArray, RingBuf},
+    btf_maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     helpers::{bpf_get_current_pid_tgid, bpf_get_current_task, bpf_ktime_get_boot_ns},
     macros::{btf_map, lsm},
     programs::LsmContext,
@@ -51,15 +51,17 @@ static WRITE_REFUSAL_WRITERS: HashMap<
 > = HashMap::new();
 
 /// Each writer's count inside its window, keyed by thread group or by cgroup
-/// as configured. A plain hash rather than an LRU: an LRU would evict the
-/// writer being counted under exactly the load a run produces, so a full map
-/// lets the newcomer through and says so instead.
+/// as configured. An LRU rather than a plain hash: a full plain hash refused
+/// every new writer until the userspace sweep, so a run starting once
+/// enough idle writers sat in the table was never counted at all. A writer
+/// being counted touches its entry on every write, so the entries the LRU
+/// gives up are the writers that stopped writing, not the one in progress.
 #[btf_map]
-static WRITE_REFUSAL_COUNTS: HashMap<
+static WRITE_REFUSAL_COUNTS: LruHashMap<
     u64,
     WriteRefusalCount,
     { WRITE_REFUSAL_MAX_WRITERS as usize },
-> = HashMap::new();
+> = LruHashMap::new();
 
 /// Writers that reached the threshold, once per writer and window.
 #[btf_map]
@@ -186,6 +188,9 @@ fn decide(config: &WriteRefusalConfig, path: *const u8, hook: u8) -> i32 {
     let previous = unsafe { WRITE_REFUSAL_COUNTS.get(&key) }.copied();
     let threshold = write_refusal_threshold(regime, config.threshold);
     let step = write_refusal_step(previous, now_ns, config.window_ns, threshold);
+    // An LRU update makes room for itself, so a failure here is the kernel
+    // refusing the allocation, not a full table; the write goes through
+    // uncounted and the metric says so.
     if WRITE_REFUSAL_COUNTS.insert(&key, &step.next, 0).is_err() {
         increment_metric!(WRITE_REFUSAL_METRICS, WRITE_REFUSAL_METRIC_TABLE_FULL);
         return 0;
