@@ -108,6 +108,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (6, "mtu_exceeded"),
             (7, "reject_throttled"),
             (8, "frags_pulled"),
+            (9, "reject_global_throttled"),
         ],
         // The rate limiter counts what it let through rather than what it
         // recognised: slot 0 is incremented on every XDP_PASS, including the

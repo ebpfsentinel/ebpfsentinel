@@ -952,8 +952,8 @@ mod tests {
             add(&["bpf_xdp_get_buff_len"]);
         }
         // `ebpf_helpers::reject`: the per-source refusal throttle reads the
-        // clock to refill its bucket.
-        if code.contains("reject_allowed(") {
+        // clock to refill its bucket, the host-wide one to move its window.
+        if code.contains("reject_allowed(") || code.contains("reject_global_allowed(") {
             add(&["bpf_ktime_get_boot_ns"]);
         }
 

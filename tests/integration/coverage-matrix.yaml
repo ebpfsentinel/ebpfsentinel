@@ -306,7 +306,7 @@ coverage:
     topology: 2vm
     kernel_min: "6.18"
     profile: nightly
-    notes: "TCP RST / ICMP forging tail-call; perf/04 wire-validates checksums + src/dst swap + whitelist bypass"
+    notes: "TCP RST / ICMP forging tail-call; perf/04 wire-validates checksums + src/dst swap + whitelist bypass; a flood from thousands of forged sources held to the host-wide reply budget and counted in reject_global_throttled in 42"
 
   - kind: ebpf_program
     feature: xdp-ratelimit

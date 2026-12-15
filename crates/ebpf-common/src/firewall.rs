@@ -128,8 +128,12 @@ pub const FIREWALL_METRIC_REJECT_THROTTLED: u32 = 7;
 /// Metric index: frames larger than one buffer whose headers lay past the
 /// first fragment and were pulled into it so the rules could read them.
 pub const FIREWALL_METRIC_FRAGS_PULLED: u32 = 8;
+/// Metric index: reject responses suppressed because the host-wide reply
+/// budget was spent, whatever the source: a flood from many forged sources
+/// is answered up to the budget and dropped silently past it.
+pub const FIREWALL_METRIC_REJECT_GLOBAL_THROTTLED: u32 = 9;
 /// Total number of firewall metric slots.
-pub const FIREWALL_METRIC_COUNT: u32 = 9;
+pub const FIREWALL_METRIC_COUNT: u32 = 10;
 
 // ── Per-packet context (shared between xdp-firewall and xdp-firewall-reject) ──
 
@@ -931,7 +935,8 @@ mod tests {
         assert_eq!(FIREWALL_METRIC_MTU_EXCEEDED, 6);
         assert_eq!(FIREWALL_METRIC_REJECT_THROTTLED, 7);
         assert_eq!(FIREWALL_METRIC_FRAGS_PULLED, 8);
-        assert_eq!(FIREWALL_METRIC_COUNT, 9);
+        assert_eq!(FIREWALL_METRIC_REJECT_GLOBAL_THROTTLED, 9);
+        assert_eq!(FIREWALL_METRIC_COUNT, 10);
     }
 
     #[test]

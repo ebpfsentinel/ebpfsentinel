@@ -14,22 +14,25 @@
 
 use aya_ebpf::{
     bindings::xdp_action,
-    btf_maps::{LruHashMap, PerCpuArray},
+    btf_maps::{Array, LruHashMap, PerCpuArray},
     helpers::bpf_xdp_adjust_tail,
     macros::{btf_map, xdp},
     programs::XdpContext,
 };
 use ebpf_common::event::{FLAG_FRAGMENT, FLAG_IPV6};
 use ebpf_common::firewall::{
-    ACTION_DROP, FIREWALL_METRIC_COUNT, FIREWALL_METRIC_REJECT_THROTTLED, FIREWALL_METRIC_REJECTED,
-    PacketCtx,
+    ACTION_DROP, FIREWALL_METRIC_COUNT, FIREWALL_METRIC_REJECT_GLOBAL_THROTTLED,
+    FIREWALL_METRIC_REJECT_THROTTLED, FIREWALL_METRIC_REJECTED, PacketCtx,
 };
 use ebpf_helpers::checksum::{
     compute_icmp_csum, compute_icmpv6_csum, compute_ipv4_csum, compute_tcp_csum_v4,
     compute_tcp_csum_v6,
 };
 use ebpf_helpers::net::{Ipv6Hdr, PROTO_ICMPV6, PROTO_TCP};
-use ebpf_helpers::reject::{REJECT_RATELIMIT_ENTRIES, RejectBucket, reject_allowed, reject_key};
+use ebpf_helpers::reject::{
+    REJECT_RATELIMIT_ENTRIES, RejectBucket, RejectGlobal, reject_allowed, reject_global_allowed,
+    reject_key,
+};
 use ebpf_helpers::trace::{self, NO_RULE, reason, stage};
 use ebpf_helpers::xdp::{frame_len, ptr_at, ptr_at_mut};
 use ebpf_helpers::{barrier, copy_mac_asm};
@@ -63,6 +66,12 @@ static FIREWALL_METRICS: PerCpuArray<u64, { FIREWALL_METRIC_COUNT as usize }> = 
 #[btf_map]
 static REJECT_RATELIMIT: LruHashMap<u32, RejectBucket, REJECT_RATELIMIT_ENTRIES> =
     LruHashMap::new();
+
+// A flood from many forged sources finds a full bucket for each of them, so
+// the per-source cap alone still lets the host reflect at line rate. Every
+// reply also draws on one budget for the whole host, shared by every CPU.
+#[btf_map]
+static REJECT_GLOBAL: Array<RejectGlobal, 1> = Array::new();
 
 /// Per-CPU scratch buffer for ICMP/ICMPv6 payload (original header bytes).
 /// Stored in a map instead of the stack to stay under the 512-byte limit.
@@ -117,6 +126,13 @@ fn try_reject(ctx: &XdpContext) -> Result<u32, ()> {
     let src = unsafe { (*pkt).src_addr };
     if !reject_allowed(&REJECT_RATELIMIT, reject_key(&src), traced) {
         increment_metric(traced, FIREWALL_METRIC_REJECT_THROTTLED);
+        trace::xdp_record(ctx, stage::FIREWALL, ACTION_DROP, reason::RATE, NO_RULE);
+        return Ok(xdp_action::XDP_DROP);
+    }
+    // Checked after the per-source bucket, so one source past its own cap
+    // spends nothing of the budget the others are answered from.
+    if !reject_global_allowed(&REJECT_GLOBAL, traced) {
+        increment_metric(traced, FIREWALL_METRIC_REJECT_GLOBAL_THROTTLED);
         trace::xdp_record(ctx, stage::FIREWALL, ACTION_DROP, reason::RATE, NO_RULE);
         return Ok(xdp_action::XDP_DROP);
     }

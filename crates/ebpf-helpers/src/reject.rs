@@ -10,8 +10,18 @@
 //! The table is `REJECT_RATELIMIT`, declared by each program with the type
 //! below and shared through the pin path, so the programs draw on the same
 //! buckets: one definition here keeps their layouts from drifting apart.
+//!
+//! A flood from many forged sources spends one token from each of their
+//! buckets and is answered in full, so the XDP reject path also draws on one
+//! budget for the whole host, `REJECT_GLOBAL`: past it no source is answered
+//! until the next window opens.
 
-use aya_ebpf::{btf_maps::LruHashMap, helpers::bpf_ktime_get_boot_ns};
+use aya_ebpf::{
+    btf_maps::{Array, LruHashMap},
+    helpers::bpf_ktime_get_boot_ns,
+};
+
+use crate::atomic::{exchange, fetch_add};
 
 /// Token bucket state, keyed by the (folded) source address.
 #[repr(C)]
@@ -85,4 +95,54 @@ pub fn reject_allowed<const N: usize>(
     };
     let _ = map.insert(&src_key, &bucket, 0);
     true
+}
+
+/// The host-wide reply budget: the window it counts in and the replies
+/// forged since it opened. One entry, shared by every CPU, written only
+/// through the atomics.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RejectGlobal {
+    /// Boot-time (ns) the current window opened.
+    pub window_start_ns: u64,
+    /// Replies asked for in the current window, granted or not.
+    pub sent: u64,
+}
+
+/// Length of one window of the host-wide budget.
+pub const REJECT_GLOBAL_WINDOW_NS: u64 = 100_000_000;
+/// Replies forged per window across every source: 2000 a second. A host
+/// refusing more than that is being used to reflect, not answering clients.
+pub const REJECT_GLOBAL_PER_WINDOW: u64 = 200;
+
+/// Returns `true` if the host-wide budget allows one more forged reply,
+/// counting it. Returns `false` once the window's replies are spent.
+///
+/// The first CPU to see a window past its end opens the next one; a CPU
+/// racing it counts its reply against whichever window it reads, which can
+/// misplace a reply or two around the boundary and never lets a window run
+/// unbounded. A trace reads the budget as the next live packet would find
+/// it and spends nothing.
+#[inline(always)]
+pub fn reject_global_allowed(map: &Array<RejectGlobal, 1>, traced: bool) -> bool {
+    let Some(budget) = map.get_ptr_mut(0) else {
+        return false;
+    };
+    // SAFETY: a helper with no argument and no side effect.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    // SAFETY: `budget` is the only entry of a one-entry array, live for the
+    // whole run; both words are aligned `u64`s of the map value, and every
+    // write to them goes through the atomics.
+    unsafe {
+        let start = (*budget).window_start_ns;
+        let window_over = now.saturating_sub(start) >= REJECT_GLOBAL_WINDOW_NS;
+        if traced {
+            return window_over || (*budget).sent < REJECT_GLOBAL_PER_WINDOW;
+        }
+        // The first CPU to move the window on starts the new one's count.
+        if window_over && exchange(&raw mut (*budget).window_start_ns, now) == start {
+            let _ = exchange(&raw mut (*budget).sent, 0);
+        }
+        fetch_add(&raw mut (*budget).sent, 1) < REJECT_GLOBAL_PER_WINDOW
+    }
 }

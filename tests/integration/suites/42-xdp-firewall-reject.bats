@@ -17,6 +17,9 @@
 #      on the attacker side with valid checksums.
 #   3. A SYN sourced from the whitelisted subnet (scapy-spoofed) does
 #      NOT produce a RST.
+#   4. A SYN flood from thousands of forged sources is answered up to the
+#      host-wide reply budget, and the rest is counted in
+#      reject_global_throttled.
 
 load '../lib/ebpf_helpers'
 load '../lib/reject_helpers'
@@ -231,6 +234,50 @@ PY
     [ "$rst_count" -eq 0 ] || {
         echo "whitelisted source should NOT receive a RST, got ${rst_count}" >&2
         tshark -r "$local_pcap" 2>/dev/null | head -5 >&2 || true
+        return 1
+    }
+}
+
+@test "a flood from many forged sources is answered up to the host-wide budget" {
+    if ! "$EBPF_SCAPY_PY" -c "import scapy.all" >/dev/null 2>&1; then
+        echo "scapy not available - cannot forge the spoofed-source flood" >&2
+        return 1
+    fi
+
+    local before
+    before="$(_metric_or_zero ebpfsentinel_packets_total \
+        '{interface="FIREWALL_METRICS",action="reject_global_throttled"}')"
+
+    # Five thousand SYNs, each from its own forged source, so no source
+    # comes near its own bucket: only the host-wide budget (2000 replies a
+    # second) can hold the replies back. The frames are built once and sent
+    # from a raw socket in a tight loop, which outruns the budget where
+    # scapy's own send loop would not.
+    sudo -n "$EBPF_SCAPY_PY" - <<PY 2>/dev/null || true
+import socket
+from scapy.all import IP, TCP
+frames = [
+    bytes(IP(src="10.77.%d.%d" % (i >> 8, (i & 0xff) or 1), dst="${AGENT_VM_IP}")
+          / TCP(sport=40000 + (i % 20000), dport=${REJECT_TCP_PORT}, flags="S", seq=i))
+    for i in range(1, 5001)
+]
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+for f in frames:
+    s.sendto(f, ("${AGENT_VM_IP}", 0))
+PY
+
+    local after grew=0 i
+    for ((i = 0; i < 18; i++)); do
+        after="$(_metric_or_zero ebpfsentinel_packets_total \
+            '{interface="FIREWALL_METRICS",action="reject_global_throttled"}')"
+        if [ "$(echo "$after > $before" | bc -l)" = "1" ]; then
+            grew=1
+            break
+        fi
+        sleep 1
+    done
+    [ "$grew" = "1" ] || {
+        echo "reject_global_throttled did not grow: before=${before} after=${after}" >&2
         return 1
     }
 }
