@@ -62,8 +62,11 @@ pub const HOST_REFUSE_EXEC_PROGRAM: &str = "host_refuse_bprm_check";
 /// The program deciding a connect.
 pub const HOST_REFUSE_CONNECT_PROGRAM: &str = "host_refuse_socket_connect";
 /// The program deciding a datagram or Fast Open send to an address, as the
-/// connect to it.
+/// connect to it, and a send on a connected socket as the connect to its
+/// peer.
 pub const HOST_REFUSE_SENDMSG_PROGRAM: &str = "host_refuse_socket_sendmsg";
+/// The program deciding an accept as a bind of the listening port.
+pub const HOST_REFUSE_ACCEPT_PROGRAM: &str = "host_refuse_socket_accept";
 /// The program deciding a bind, internet or `AF_ALG`.
 pub const HOST_REFUSE_BIND_PROGRAM: &str = "host_refuse_socket_bind";
 /// The program deciding a chroot.
@@ -100,8 +103,9 @@ pub const HOST_REFUSE_CORE_PROGRAMS: [&str; 4] = [
 /// its hook and the number of parameters the program was written for: it
 /// reads the previous program's verdict from the argument after them, so a
 /// kernel whose hook takes another count is not attached to.
-pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 8] = [
+pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 9] = [
     (HOST_REFUSE_SENDMSG_PROGRAM, "bpf_lsm_socket_sendmsg", 3),
+    (HOST_REFUSE_ACCEPT_PROGRAM, "bpf_lsm_socket_accept", 2),
     (HOST_REFUSE_SETUID_PROGRAM, "bpf_lsm_task_fix_setuid", 3),
     (
         HOST_REFUSE_SETUID_EXEC_PROGRAM,
@@ -125,10 +129,11 @@ pub const HOST_REFUSE_HOST_PROGRAMS: [(&str, &str, u32); 8] = [
 
 /// Every LSM program, which loads only on a kernel built with the BPF LSM:
 /// the object is still worth loading for its fallback without them.
-pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 12] = [
+pub const HOST_REFUSE_LSM_PROGRAMS: [&str; 13] = [
     HOST_REFUSE_EXEC_PROGRAM,
     HOST_REFUSE_CONNECT_PROGRAM,
     HOST_REFUSE_SENDMSG_PROGRAM,
+    HOST_REFUSE_ACCEPT_PROGRAM,
     HOST_REFUSE_BIND_PROGRAM,
     HOST_REFUSE_CHROOT_PROGRAM,
     HOST_REFUSE_SETUID_PROGRAM,
@@ -220,7 +225,8 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
     let fdtable = members("fdtable", &["max_fds", "fd"])?;
     let sb = members("super_block", &["s_dev"])?;
     let bprm = members("linux_binprm", &["file"])?;
-    let socket = members("socket", &["sk"])?;
+    let socket = members("socket", &["sk", "file"])?;
+    let sock_common = members("sock_common", &["skc_family", "skc_dport", "skc_num"])?;
     let sock = members("sock", &["sk_protocol"])?;
     let path = members("path", &["dentry"])?;
     let dentry = members("dentry", &["d_name"])?;
@@ -246,6 +252,10 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
         sb_dev: sb[0],
         bprm_file: bprm[0],
         socket_sk: socket[0],
+        socket_file: socket[1],
+        sk_family: sock_common[0],
+        sk_dport: sock_common[1],
+        sk_num: sock_common[2],
         sock_protocol: sock[0],
         task_files: task[1],
         files_fdt: files[0],
@@ -656,6 +666,11 @@ struct Maps {
     narrowed: HashMap<u32, String>,
     /// The fallback's link, attached the first time a rule needs it.
     tracepoint: Option<OwnedFd>,
+    /// The slot as last written, `None` until armed.
+    armed: Option<HostRefuseConfig>,
+    /// Whether a rule decides connect, and whether one decides bind: what
+    /// turns on the decision of connected sends and of accepts.
+    uses: (bool, bool),
 }
 
 fn engine(what: &str, e: impl std::fmt::Display) -> DomainError {
@@ -663,6 +678,27 @@ fn engine(what: &str, e: impl std::fmt::Display) -> DomainError {
 }
 
 impl Maps {
+    /// Write the slot with the hooks `uses` turns on, once armed.
+    fn set_uses(&mut self, uses: (bool, bool)) -> Result<(), DomainError> {
+        self.uses = uses;
+        let Some(armed) = self.armed else {
+            return Ok(());
+        };
+        let slot = HostRefuseConfig {
+            decide_connected: u32::from(uses.0),
+            decide_accept: u32::from(uses.1),
+            ..armed
+        };
+        if slot == armed {
+            return Ok(());
+        }
+        self.config
+            .set(HOST_REFUSE_CONFIG_SLOT, &slot, 0)
+            .map_err(|e| engine("HOST_REFUSE_CONFIG write failed", e))?;
+        self.armed = Some(slot);
+        Ok(())
+    }
+
     fn write(&mut self, compiled: &CompiledRefusals) -> Result<(), DomainError> {
         // Algorithm names first, so a value testing them never finds its
         // entry empty; keys new or changed next; what is gone last.
@@ -796,6 +832,8 @@ impl HostRefuseMaps {
                 learned: HashMap::new(),
                 narrowed: HashMap::new(),
                 tracepoint: None,
+                armed: None,
+                uses: (false, false),
             }),
             names: Arc::new(RwLock::new(HashMap::new())),
             route,
@@ -823,16 +861,20 @@ impl HostRefuseMaps {
     ///
     /// Returns the kernel's refusal of the write.
     pub fn arm(&self, offsets: HostRefuseConfig, warden_tgid: u32) -> Result<(), anyhow::Error> {
+        let mut maps = self.lock();
         let slot = HostRefuseConfig {
             agent_tgid: std::process::id(),
             warden_tgid,
+            decide_connected: u32::from(maps.uses.0),
+            decide_accept: u32::from(maps.uses.1),
             valid: 1,
             ..offsets
         };
-        self.lock()
-            .config
+        maps.config
             .set(HOST_REFUSE_CONFIG_SLOT, &slot, 0)
-            .map_err(|e| anyhow::anyhow!("HOST_REFUSE_CONFIG write failed: {e}"))
+            .map_err(|e| anyhow::anyhow!("HOST_REFUSE_CONFIG write failed: {e}"))?;
+        maps.armed = Some(slot);
+        Ok(())
     }
 
     fn attach_tracepoint(&self, maps: &mut Maps) -> Result<(), DomainError> {
@@ -878,8 +920,14 @@ impl HostRefusalPort for HostRefuseMaps {
 
     fn apply(&self, plan: &HostRefusalPlan, enforced: &[&str]) -> Result<Vec<String>, DomainError> {
         let compiled = compile(plan, enforced, &mut executable_identity);
+        let uses = (plan.uses(RefuseHook::Connect), plan.uses(RefuseHook::Bind));
         let mut maps = self.lock();
+        // A hook is turned on before the rules it reads and off after them,
+        // so no rule is ever in the kernel undecided on the held socket.
+        let on = (maps.uses.0 || uses.0, maps.uses.1 || uses.1);
+        maps.set_uses(on)?;
         maps.write(&compiled)?;
+        maps.set_uses(uses)?;
         maps.renumber(plan)?;
         if self.route == HostRefusalRoute::Tracepoint && needs_tracepoint(plan) {
             self.attach_tracepoint(&mut maps)?;
@@ -981,15 +1029,15 @@ impl HostRefuseAttacher {
                 self.host_links = links;
                 self.host_hooks = None;
                 info!(
-                    "host refusal attached on task_fix_setuid, bprm_creds_from_file, \
-                     kernel_read_file, kernel_load_data, ptrace_access_check, sb_mount and \
-                     move_mount"
+                    "host refusal attached on socket_sendmsg, socket_accept, task_fix_setuid, \
+                     bprm_creds_from_file, kernel_read_file, kernel_load_data, \
+                     ptrace_access_check, sb_mount and move_mount"
                 );
             }
             Err(reason) => {
                 warn!(
-                    "host refusal: gaining root, module loads, ptrace attaches and mounts are \
-                     not heard: {reason}"
+                    "host refusal: gaining root, module loads, ptrace attaches, mounts, sends on a \
+                     connected socket and accepts are not heard: {reason}"
                 );
                 self.host_hooks = Some(reason);
             }

@@ -314,6 +314,23 @@ pub struct HostRefuseConfig {
     pub reading_module_compressed: u32,
     /// `LOADING_MODULE` of `enum kernel_load_data_id`.
     pub loading_module: u32,
+    /// `socket.file`
+    pub socket_file: u32,
+    /// `sock_common.skc_family`
+    pub sk_family: u32,
+    /// `sock_common.skc_dport`, the peer port in network order.
+    pub sk_dport: u32,
+    /// `sock_common.skc_num`, the local port in host order.
+    pub sk_num: u32,
+    /// Non-zero while a rule decides `connect`: a send on a connected socket
+    /// is then decided as a connect to its peer, so a socket connected by
+    /// another task and handed over is no way around the rule.
+    pub decide_connected: u32,
+    /// Non-zero while a rule decides `bind`: an accept is then decided as a
+    /// bind of the listening socket's port, so a listener opened by another
+    /// task, a service manager's for socket activation included, is no way
+    /// around the rule.
+    pub decide_accept: u32,
     /// The agent's thread group.
     pub agent_tgid: u32,
     /// The warden's thread group, 0 when none runs.
@@ -506,7 +523,7 @@ mod tests {
 
     #[test]
     fn the_config_and_the_cgroup_key_are_plain_words() {
-        assert_eq!(mem::size_of::<HostRefuseConfig>(), 188);
+        assert_eq!(mem::size_of::<HostRefuseConfig>(), 212);
         assert_eq!(mem::size_of::<HostRefuseCgroupKey>(), 16);
     }
 

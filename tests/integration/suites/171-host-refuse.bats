@@ -15,6 +15,9 @@
 #     the bind holds its port, the chroot is made.
 #   * Promoted to enforce, each act fails with EPERM and the rule counts it
 #     refused, on the route and on ebpfsentinel_host_refusals_total.
+#   * A socket connected or listening before the exec that hands it to the
+#     executable a rule names is decided on its use: the send is the
+#     connect to the peer's port, the accept the bind of the local port.
 #   * The agent itself is never refused: a rule refusing every connect to
 #     the OTLP sink refuses the suite's connect while the agent's own,
 #     exporting an alert, reaches the sink.
@@ -272,6 +275,42 @@ _host_hooks() {
     [[ "${mount}" == $4 ]]
 }
 
+# _inherited <connected|listening> - a socket opened by the system's
+# python3, which no rule names: connected to the connect rule's port, or
+# listening on the bind rule's port with a connection waiting. The suite's
+# copy then inherits it through exec and sends on it, or accepts on it, and
+# prints `ok` or the error by name.
+_inherited() {
+    python3 - "$1" "${DATA_DIR}/hr-py" "${CONNECT_PORT}" "${BIND_PORT}" 2>/dev/null <<'PY'
+import os, socket, sys
+
+kind, copy, connect_port, bind_port = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+if kind == "connected":
+    s = socket.create_connection(("127.0.0.1", connect_port), timeout=3)
+    use = "s.send(b'x')"
+else:
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", bind_port))
+    s.listen(4)
+    # The connection completes into the backlog before the copy accepts.
+    c = socket.create_connection(("127.0.0.1", bind_port), timeout=3)
+    use = "s.accept()[0].close()"
+s.set_inheritable(True)
+code = (
+    "import errno, socket, sys\n"
+    "s = socket.socket(fileno=int(sys.argv[1]))\n"
+    "s.settimeout(3)\n"
+    "try:\n"
+    f"    {use}\n"
+    "    print('ok')\n"
+    "except OSError as e:\n"
+    "    print(errno.errorcode.get(e.errno, str(e.errno)))\n"
+)
+os.execv(copy, [copy, "-c", code, str(s.fileno())])
+PY
+}
+
 _promote() {
     stop_ebpf_agent
     sed -i 's/^      mode: shadow$/      mode: enforce/' "${PREPARED_CONFIG}"
@@ -415,6 +454,25 @@ _promote() {
     metrics="$(scrape_metrics)"
     grep -E '^ebpfsentinel_host_refusals_total\{[^}]*rule="hr-connect"[^}]*outcome="refused"[^}]*\} [1-9]' \
         <<<"${metrics}"
+}
+
+@test "in enforce a socket opened before the exec is decided on its use" {
+    _requires_bpf_lsm
+    [ "$(api_get /api/v1/host-rules | jq -r '.rules[] | select(.id == "hr-connect") | .mode')" = "enforce" ] \
+        || _promote
+
+    local before
+    before="$(_count hr-connect refused)"
+    # Connected by an executable no rule names, then sent on by the copy
+    # the connect rule names: the send is the connect to the peer's port.
+    [ "$(_inherited connected)" = "EPERM" ]
+    _wait_count hr-connect refused $((before + 1))
+
+    before="$(_count hr-bind refused)"
+    # Listening by an executable no rule names, then accepted on by the
+    # copy the bind rule names: the accept is the bind of the port.
+    [ "$(_inherited listening)" = "EPERM" ]
+    _wait_count hr-bind refused $((before + 1))
 }
 
 @test "the agent's own connect is never refused" {

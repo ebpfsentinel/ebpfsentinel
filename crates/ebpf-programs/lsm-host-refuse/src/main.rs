@@ -149,23 +149,28 @@ pub fn host_refuse_socket_bind(ctx: LsmContext) -> i32 {
 ///
 /// A datagram sent with an address, and a TCP Fast Open `sendto`, reach the
 /// peer without a `connect`: the address they carry is decided as a connect
-/// to it. A send on a connected socket names no address and was decided when
-/// the socket connected. `msg_name` is the first member of `msghdr` and holds
-/// the kernel's copy of the address by the time the hook runs.
+/// to it. `msg_name` is the first member of `msghdr` and holds the kernel's
+/// copy of the address by the time the hook runs. A send on a connected
+/// socket names no address; while a rule decides `connect` it is decided as
+/// a connect to the socket's peer, since the task sending may not be the one
+/// that connected.
 #[lsm(hook = "socket_sendmsg")]
 pub fn host_refuse_socket_sendmsg(ctx: LsmContext) -> i32 {
     let previous: i32 = ctx.arg(3);
     if previous != 0 {
         return previous;
     }
-    let msg: *const u8 = ctx.arg(1);
-    let Some(address) = read_ptr(msg, 0) else {
-        return 0;
-    };
     let Some(config) = config() else {
         return 0;
     };
     let sock: *const u8 = ctx.arg(0);
+    let msg: *const u8 = ctx.arg(1);
+    let Some(address) = read_ptr(msg, 0) else {
+        if config.decide_connected == 0 {
+            return 0;
+        }
+        return held_socket(config, sock, HOST_REFUSE_HOOK_CONNECT);
+    };
     let protocol = read_ptr(sock, config.socket_sk)
         .and_then(|sk| read_value::<u16>(sk, config.sock_protocol))
         .map_or(0, |p| p as u8);
@@ -181,6 +186,67 @@ pub fn host_refuse_socket_sendmsg(ctx: LsmContext) -> i32 {
         None => 0,
     };
     with_scratch(judge)
+}
+
+/// `LSM_HOOK(int, 0, socket_accept, struct socket *sock, struct socket *newsock)`
+///
+/// While a rule decides `bind`, an accept is decided as a bind of the
+/// listening socket's port: the task accepting may not be the one that
+/// bound it.
+#[lsm(hook = "socket_accept")]
+pub fn host_refuse_socket_accept(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let Some(config) = config() else {
+        return 0;
+    };
+    if config.decide_accept == 0 {
+        return 0;
+    }
+    held_socket(config, ctx.arg(0), HOST_REFUSE_HOOK_BIND)
+}
+
+/// The act a use of an existing internet socket stands for: a connect to its
+/// peer's port, or a bind of its own. A socket with no file is one the
+/// kernel opened for itself and is never decided.
+#[inline(always)]
+fn held_socket(config: &HostRefuseConfig, sock: *const u8, hook: u8) -> i32 {
+    if read_ptr(sock, config.socket_file).is_none() {
+        return 0;
+    }
+    let Some(sk) = read_ptr(sock, config.socket_sk) else {
+        return 0;
+    };
+    let Some(family) = read_value::<u16>(sk, config.sk_family) else {
+        return 0;
+    };
+    if family != HOST_REFUSE_AF_INET && family != HOST_REFUSE_AF_INET6 {
+        return 0;
+    }
+    let port = if hook == HOST_REFUSE_HOOK_CONNECT {
+        read_value::<u16>(sk, config.sk_dport).map(u16::from_be)
+    } else {
+        read_value::<u16>(sk, config.sk_num)
+    };
+    let Some(port) = port else {
+        return 0;
+    };
+    let protocol = read_value::<u16>(sk, config.sock_protocol).map_or(0, |p| p as u8);
+    let act = Act {
+        hook,
+        object: u64::from(port),
+        object_dev: 0,
+        protocol,
+        family,
+        source: HOST_REFUSE_SOURCE_LSM,
+        alg: None,
+        name: Name::None,
+        subject: None,
+        detail: 0,
+    };
+    decide(config, &act)
 }
 
 /// Run `body` with the scratch slot this run holds. Past the last slot of

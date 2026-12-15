@@ -3139,6 +3139,7 @@ mod tests {
                 "path_chroot",
                 "ptrace_access_check",
                 "sb_mount",
+                "socket_accept",
                 "socket_bind",
                 "socket_connect",
                 "socket_sendmsg",
