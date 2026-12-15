@@ -1063,7 +1063,7 @@ const NO_L4: u8 = 0;
 #[inline(always)]
 fn check_syn_flood_v4(
     ctx: &XdpContext,
-    _l3_offset: usize,
+    l3_offset: usize,
     l4_offset: usize,
     src_ip: u32,
     dst_ip: u32,
@@ -1130,6 +1130,9 @@ fn check_syn_flood_v4(
             (*sctx).in_dst_port_be = (*tcphdr).dst_port;
             (*sctx).mss_idx = 4; // default MSS 1460
             (*sctx).flags = flags;
+            (*sctx).l3_off = syncookie_l3_off(l3_offset);
+            (*sctx).l4_off = syncookie_l4_off(l4_offset);
+            (*sctx).th_len = tcp_header_len(tcphdr);
         }
     }
     // Return sentinel - the entry point will tail-call to syncookie program.
@@ -1214,9 +1217,35 @@ fn check_syn_flood_v6(
             (*sctx).flags = flags | FLAG_IPV6;
             (*sctx).in_src_addr = raw_src_addr;
             (*sctx).in_dst_addr = raw_dst_addr;
+            (*sctx).l3_off = syncookie_l3_off(l3_offset);
+            (*sctx).l4_off = syncookie_l4_off(l4_offset);
+            (*sctx).th_len = tcp_header_len(tcphdr);
         }
     }
     Some(XDP_ACTION_SYNCOOKIE)
+}
+
+/// The IP header offset as the syncookie program reads it: at most two VLAN
+/// tags past the Ethernet header, so it fits a byte; anything else reads as
+/// 0, which the syncookie program refuses.
+#[inline(always)]
+fn syncookie_l3_off(l3_offset: usize) -> u8 {
+    u8::try_from(l3_offset).unwrap_or(0)
+}
+
+/// The TCP header offset, bounded by the parser well inside a `u16`.
+#[inline(always)]
+fn syncookie_l4_off(l4_offset: usize) -> u16 {
+    u16::try_from(l4_offset).unwrap_or(0)
+}
+
+/// The SYN's TCP header length with its options, from the data offset.
+#[inline(always)]
+fn tcp_header_len(tcphdr: *const TcpHdr) -> u8 {
+    // SAFETY: `tcphdr` was bounds-checked for a whole base TCP header, and
+    // the data offset is in its thirteenth byte.
+    let doff = unsafe { *(tcphdr as *const u8).add(12) } >> 4;
+    doff * 4
 }
 
 /// Check if the SYN rate for a source exceeds the configured threshold.

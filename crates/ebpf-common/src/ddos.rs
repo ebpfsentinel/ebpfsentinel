@@ -77,7 +77,12 @@ pub struct SyncookieCtx {
     pub mss_idx: u8,
     /// Flags: FLAG_IPV6 if IPv6 packet.
     pub flags: u8,
-    pub _pad: [u8; 2],
+    /// Offset of the IP header: the Ethernet header and up to two VLAN tags,
+    /// which the reply keeps so it leaves on the SYN's VLAN.
+    pub l3_off: u8,
+    /// Length of the SYN's TCP header, options included (20 to 60), so the
+    /// kernel reads the MSS the client offered.
+    pub th_len: u8,
     /// Raw IPv6 source address (network byte order). Only valid when
     /// `FLAG_IPV6` is set. Captured at the packet's true L3 offset by the
     /// ratelimit program so the syncookie program never re-reads the packet
@@ -86,6 +91,21 @@ pub struct SyncookieCtx {
     /// Raw IPv6 destination address (network byte order). Only valid when
     /// `FLAG_IPV6` is set.
     pub in_dst_addr: [u8; 16],
+    /// Offset of the TCP header, past IPv4 options or IPv6 extension headers.
+    pub l4_off: u16,
+    pub _pad: [u8; 2],
+}
+
+/// Per-CPU copy of the SYN's IP and TCP headers the cookie is computed over:
+/// copied out of the packet whatever their offset, so the kernel helper is
+/// handed a fixed-size buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SyncookieHdrs {
+    /// IPv4 header (first 20 bytes) or IPv6 fixed header (40 bytes).
+    pub ip: [u8; 40],
+    /// TCP header with its options, `SyncookieCtx::th_len` bytes of it.
+    pub tcp: [u8; 60],
 }
 
 // ── ICMP Protection Config ───────────────────────────────────────
@@ -311,6 +331,15 @@ unsafe impl aya::Pod for FloodCounterKey {}
 mod tests {
     use super::*;
     use core::mem;
+
+    #[test]
+    fn syncookie_ctx_keeps_its_layout() {
+        assert_eq!(mem::size_of::<SyncookieCtx>(), 60);
+        assert_eq!(mem::offset_of!(SyncookieCtx, l3_off), 22);
+        assert_eq!(mem::offset_of!(SyncookieCtx, th_len), 23);
+        assert_eq!(mem::offset_of!(SyncookieCtx, l4_off), 56);
+        assert_eq!(mem::size_of::<SyncookieHdrs>(), 100);
+    }
 
     #[test]
     fn ddos_syn_config_size() {

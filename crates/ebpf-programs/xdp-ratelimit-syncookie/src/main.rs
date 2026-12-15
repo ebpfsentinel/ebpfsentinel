@@ -8,7 +8,10 @@
 //! connections survive the flood while spoofed sources cannot.
 //!
 //! Reads `SYNCOOKIE_CTX` (PerCpuArray, shared via pinning) for the swapped
-//! reply addresses/ports captured by the ratelimit program.
+//! reply addresses/ports captured by the ratelimit program, and the offsets
+//! it found: the SYN's headers are read where they are (VLAN tags, IPv4
+//! options, IPv6 extension headers), the cookie covers the TCP options the
+//! client sent, and the reply keeps the SYN's VLAN tags.
 
 #![no_std]
 #![no_main]
@@ -16,7 +19,7 @@
 
 use aya_ebpf::bindings::{iphdr, ipv6hdr, tcphdr};
 use aya_ebpf::helpers::generated::{
-    bpf_tcp_raw_gen_syncookie_ipv4, bpf_tcp_raw_gen_syncookie_ipv6,
+    bpf_tcp_raw_gen_syncookie_ipv4, bpf_tcp_raw_gen_syncookie_ipv6, bpf_xdp_load_bytes,
 };
 use aya_ebpf::{
     bindings::xdp_action,
@@ -25,14 +28,16 @@ use aya_ebpf::{
     macros::{btf_map, xdp},
     programs::XdpContext,
 };
-use ebpf_common::ddos::{DDOS_METRIC_COUNT, DDOS_METRIC_SYNCOOKIE_SENT, SyncookieCtx};
+use ebpf_common::ddos::{
+    DDOS_METRIC_COUNT, DDOS_METRIC_SYNCOOKIE_SENT, SyncookieCtx, SyncookieHdrs,
+};
 use ebpf_common::event::FLAG_IPV6;
 use ebpf_helpers::checksum::{compute_ipv4_csum, compute_tcp_csum_v4_24, compute_tcp_csum_v6_24};
 use ebpf_helpers::net::{IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP};
 use ebpf_helpers::trace;
 use ebpf_helpers::xdp::{frame_len, ptr_at, ptr_at_mut};
 use ebpf_helpers::{barrier, copy_mac_asm};
-use network_types::{eth::EthHdr, ip::Ipv4Hdr, tcp::TcpHdr};
+use network_types::{eth::EthHdr, ip::Ipv4Hdr};
 
 #[btf_map]
 static SYNCOOKIE_CTX: PerCpuArray<SyncookieCtx, 1> = PerCpuArray::new();
@@ -40,10 +45,57 @@ static SYNCOOKIE_CTX: PerCpuArray<SyncookieCtx, 1> = PerCpuArray::new();
 #[btf_map]
 static DDOS_METRICS: PerCpuArray<u64, { DDOS_METRIC_COUNT as usize }> = PerCpuArray::new();
 
-/// Base TCP header length passed to the cookie generator. Passing the fixed
-/// base header (no options) keeps the verifier bounds check a constant size;
-/// the kernel still issues a valid cookie that round-trips via `tcp_syncookies`.
-const TH_BASE_LEN: u32 = 20;
+#[btf_map]
+static SYNCOOKIE_HDRS: PerCpuArray<SyncookieHdrs, 1> = PerCpuArray::new();
+
+/// Ethernet header alone, with one VLAN tag, with two: every offset the
+/// ratelimit program can hand over.
+const L3_UNTAGGED: usize = 14;
+const L3_ONE_TAG: usize = 18;
+const L3_TWO_TAGS: usize = 22;
+
+/// Ask the kernel for a cookie over the SYN's own headers, copied out of the
+/// packet at the offsets the ratelimit program found. The TCP header goes in
+/// whole, options included, so the cookie encodes the MSS the client
+/// offered. Returns the cookie and the MSS to announce.
+#[inline(always)]
+fn issue_cookie(ctx: &XdpContext, sctx: *const SyncookieCtx, ipv6: bool) -> Result<(u32, u16), ()> {
+    let l3 = u32::from(unsafe { (*sctx).l3_off });
+    let l4 = u32::from(unsafe { (*sctx).l4_off });
+    // A TCP header is 20 to 60 bytes in steps of four: the mask bounds it
+    // for the verifier, the check refuses a header shorter than the base.
+    let th_len = u32::from(unsafe { (*sctx).th_len }) & 0x3c;
+    if th_len < 20 {
+        return Err(());
+    }
+    let hdrs = SYNCOOKIE_HDRS.get_ptr_mut(0).ok_or(())?;
+    let ip_len: u32 = if ipv6 { 40 } else { 20 };
+    // SAFETY: `hdrs` is this CPU's slot of a one-entry per-CPU array, live
+    // for the whole run; both copies stay inside their own field, `ip_len` is
+    // at most 40 and `th_len` at most 60.
+    let value = unsafe {
+        let ip = (*hdrs).ip.as_mut_ptr();
+        let tcp = (*hdrs).tcp.as_mut_ptr();
+        if bpf_xdp_load_bytes(ctx.ctx, l3, ip.cast(), ip_len) != 0
+            || bpf_xdp_load_bytes(ctx.ctx, l4, tcp.cast(), th_len) != 0
+        {
+            return Err(());
+        }
+        if ipv6 {
+            bpf_tcp_raw_gen_syncookie_ipv6(ip.cast::<ipv6hdr>(), tcp.cast::<tcphdr>(), th_len)
+        } else {
+            bpf_tcp_raw_gen_syncookie_ipv4(ip.cast::<iphdr>(), tcp.cast::<tcphdr>(), th_len)
+        }
+    };
+    if value < 0 {
+        return Err(());
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cookie = value as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mss = (value >> 32) as u16;
+    Ok((cookie, mss))
+}
 
 #[xdp(frags)]
 pub fn xdp_ratelimit_syncookie(ctx: XdpContext) -> u32 {
@@ -84,6 +136,24 @@ fn increment_ddos_metric(index: u32) {
 
 #[inline(never)]
 fn send_syn_ack_v4(ctx: &XdpContext, sctx: *const SyncookieCtx) -> Result<u32, ()> {
+    let (cookie, mss) = issue_cookie(ctx, sctx, false)?;
+    match usize::from(unsafe { (*sctx).l3_off }) {
+        L3_UNTAGGED => forge_v4::<L3_UNTAGGED>(ctx, sctx, cookie, mss),
+        L3_ONE_TAG => forge_v4::<L3_ONE_TAG>(ctx, sctx, cookie, mss),
+        L3_TWO_TAGS => forge_v4::<L3_TWO_TAGS>(ctx, sctx, cookie, mss),
+        _ => Err(()),
+    }
+}
+
+/// Rewrite the SYN into its SYN+ACK in place, `L3` bytes of link header kept:
+/// the MACs are swapped and the VLAN tags and inner type stay as they came.
+#[inline(always)]
+fn forge_v4<const L3: usize>(
+    ctx: &XdpContext,
+    sctx: *const SyncookieCtx,
+    cookie: u32,
+    mss: u16,
+) -> Result<u32, ()> {
     let in_seq = unsafe { (*sctx).in_seq };
     let in_src_port_be = unsafe { (*sctx).in_src_port_be };
     let in_dst_port_be = unsafe { (*sctx).in_dst_port_be };
@@ -99,24 +169,9 @@ fn send_syn_ack_v4(ctx: &XdpContext, sctx: *const SyncookieCtx) -> Result<u32, (
         copy_mac_asm!(in_src_mac.as_mut_ptr(), p.add(6));
     }
 
-    // Issue a kernel SYN cookie from the *original* SYN headers before the
-    // packet is rewritten. Pointers are bounds-checked against the packet.
-    let iph_in: *const Ipv4Hdr = unsafe { ptr_at(ctx, 14)? };
-    let th_in: *const TcpHdr = unsafe { ptr_at(ctx, 34)? };
-    let value = unsafe {
-        bpf_tcp_raw_gen_syncookie_ipv4(iph_in as *mut iphdr, th_in as *mut tcphdr, TH_BASE_LEN)
-    };
-    if value < 0 {
-        return Err(());
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let cookie = value as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let mss = (value >> 32) as u16;
-
-    const PKT_LEN: usize = 14 + 20 + 24;
+    let pkt_len: usize = L3 + 20 + 24;
     let current_len = frame_len(ctx);
-    let delta = PKT_LEN as i32 - current_len as i32;
+    let delta = pkt_len as i32 - current_len as i32;
     if delta != 0 {
         let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) };
         if ret != 0 {
@@ -126,15 +181,16 @@ fn send_syn_ack_v4(ctx: &XdpContext, sctx: *const SyncookieCtx) -> Result<u32, (
     unsafe { barrier() };
 
     let eth: *mut EthHdr = unsafe { ptr_at_mut(ctx, 0)? };
-    let ip: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, 14)? };
-    let _end: *const u8 = unsafe { ptr_at(ctx, 34 + 23)? };
-    let tcp_out: *mut u8 = unsafe { ptr_at_mut(ctx, 34)? };
+    let ip: *mut Ipv4Hdr = unsafe { ptr_at_mut(ctx, L3)? };
+    let _end: *const u8 = unsafe { ptr_at(ctx, L3 + 20 + 23)? };
+    let tcp_out: *mut u8 = unsafe { ptr_at_mut(ctx, L3 + 20)? };
 
+    // The type field (outer VLAN type, or IPv4 untagged) and the tags after
+    // it are the SYN's and stay.
     unsafe {
         let p = eth as *mut u8;
         copy_mac_asm!(p, in_src_mac.as_ptr());
         copy_mac_asm!(p.add(6), in_dst_mac.as_ptr());
-        (*eth).ether_type = 0x0008u16; // ETH_P_IP
     }
 
     unsafe {
@@ -186,6 +242,24 @@ fn send_syn_ack_v4(ctx: &XdpContext, sctx: *const SyncookieCtx) -> Result<u32, (
 
 #[inline(never)]
 fn send_syn_ack_v6(ctx: &XdpContext, sctx: *const SyncookieCtx) -> Result<u32, ()> {
+    let (cookie, mss) = issue_cookie(ctx, sctx, true)?;
+    match usize::from(unsafe { (*sctx).l3_off }) {
+        L3_UNTAGGED => forge_v6::<L3_UNTAGGED>(ctx, sctx, cookie, mss),
+        L3_ONE_TAG => forge_v6::<L3_ONE_TAG>(ctx, sctx, cookie, mss),
+        L3_TWO_TAGS => forge_v6::<L3_TWO_TAGS>(ctx, sctx, cookie, mss),
+        _ => Err(()),
+    }
+}
+
+/// The IPv6 counterpart of [`forge_v4`]: extension headers the SYN carried
+/// are not repeated in the reply.
+#[inline(always)]
+fn forge_v6<const L3: usize>(
+    ctx: &XdpContext,
+    sctx: *const SyncookieCtx,
+    cookie: u32,
+    mss: u16,
+) -> Result<u32, ()> {
     let in_seq = unsafe { (*sctx).in_seq };
     let in_src_port_be = unsafe { (*sctx).in_src_port_be };
     let in_dst_port_be = unsafe { (*sctx).in_dst_port_be };
@@ -201,24 +275,9 @@ fn send_syn_ack_v6(ctx: &XdpContext, sctx: *const SyncookieCtx) -> Result<u32, (
         copy_mac_asm!(in_src_mac.as_mut_ptr(), p.add(6));
     }
 
-    // Issue a kernel SYN cookie from the original IPv6 SYN headers (offset 54
-    // = 14 eth + 40 IPv6) before the packet is rewritten.
-    let iph_in: *const Ipv6Hdr = unsafe { ptr_at(ctx, 14)? };
-    let th_in: *const TcpHdr = unsafe { ptr_at(ctx, 54)? };
-    let value = unsafe {
-        bpf_tcp_raw_gen_syncookie_ipv6(iph_in as *mut ipv6hdr, th_in as *mut tcphdr, TH_BASE_LEN)
-    };
-    if value < 0 {
-        return Err(());
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let cookie = value as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let mss = (value >> 32) as u16;
-
-    const PKT_LEN: usize = 14 + IPV6_HDR_LEN + 24;
+    let pkt_len: usize = L3 + IPV6_HDR_LEN + 24;
     let current_len = frame_len(ctx);
-    let delta = PKT_LEN as i32 - current_len as i32;
+    let delta = pkt_len as i32 - current_len as i32;
     if delta != 0 {
         let ret = unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) };
         if ret != 0 {
@@ -232,11 +291,10 @@ fn send_syn_ack_v6(ctx: &XdpContext, sctx: *const SyncookieCtx) -> Result<u32, (
         let p = eth as *mut u8;
         copy_mac_asm!(p, in_src_mac.as_ptr());
         copy_mac_asm!(p.add(6), in_dst_mac.as_ptr());
-        (*eth).ether_type = 0xDD86u16; // ETH_P_IPV6
     }
-    let ip6: *mut Ipv6Hdr = unsafe { ptr_at_mut(ctx, 14)? };
-    let _end: *const u8 = unsafe { ptr_at(ctx, 54 + 23)? };
-    let tcp_out: *mut u8 = unsafe { ptr_at_mut(ctx, 54)? };
+    let ip6: *mut Ipv6Hdr = unsafe { ptr_at_mut(ctx, L3)? };
+    let _end: *const u8 = unsafe { ptr_at(ctx, L3 + IPV6_HDR_LEN + 23)? };
+    let tcp_out: *mut u8 = unsafe { ptr_at_mut(ctx, L3 + IPV6_HDR_LEN)? };
 
     unsafe {
         (*ip6)._vtcfl = (6u32 << 28).to_be();
