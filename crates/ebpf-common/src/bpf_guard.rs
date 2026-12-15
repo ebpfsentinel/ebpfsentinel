@@ -157,6 +157,11 @@ pub struct BpfGuardConfig {
     pub inode_private: u32,
     /// Byte offset of `bpf_link.type`.
     pub link_type: u32,
+    /// Byte offset of `task_struct.group_leader`.
+    pub task_group_leader: u32,
+    /// Byte offset of `task_struct.start_boottime`; zero when the kernel's
+    /// BTF did not name it, which leaves a task's start time unchecked.
+    pub task_start_boottime: u32,
 }
 
 /// One thread group allowed to act on the protected objects.
@@ -164,13 +169,35 @@ pub struct BpfGuardConfig {
 /// `tgid` is the thread group as the namespace `(ns_dev, ns_ino)` numbers it.
 /// `ns_dev` is the kernel's encoding of the namespace filesystem's device. A
 /// slot whose `tgid` is zero is empty.
+///
+/// A number alone outlives its process: once the thread group exits, the next
+/// process the kernel numbers the same would pass for it. `start_ticks` is
+/// when the thread group started, in the clock ticks of `/proc/<pid>/stat`
+/// (`starttime`), and `tick_ns` the length of one tick; the kernel holds a
+/// task to the entry only when its leader's `start_boottime` falls in the
+/// same tick or the one beside it. A zero `tick_ns` leaves the start unchecked.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BpfGuardTask {
     pub ns_dev: u64,
     pub ns_ino: u64,
     pub tgid: u32,
-    pub _pad: u32,
+    pub tick_ns: u32,
+    pub start_ticks: u64,
+}
+
+/// Whether a thread group whose leader started `start_boottime_ns` after boot
+/// is the one `task` names. One tick either side is allowed: `/proc` rounds
+/// the start down to a tick, and a time namespace shifts what a reader sees by
+/// an offset that need not be a whole number of ticks.
+#[inline(always)]
+#[must_use]
+pub const fn started_as(task: &BpfGuardTask, start_boottime_ns: u64) -> bool {
+    if task.tick_ns == 0 {
+        return true;
+    }
+    let ticks = start_boottime_ns / task.tick_ns as u64;
+    ticks.saturating_add(1) >= task.start_ticks && ticks <= task.start_ticks.saturating_add(1)
 }
 
 #[cfg(feature = "userspace")]
@@ -185,8 +212,8 @@ mod tests {
     use core::mem;
 
     #[test]
-    fn the_config_is_fourteen_words() {
-        assert_eq!(mem::size_of::<BpfGuardConfig>(), 56);
+    fn the_config_is_sixteen_words() {
+        assert_eq!(mem::size_of::<BpfGuardConfig>(), 64);
         assert_eq!(mem::offset_of!(BpfGuardConfig, valid), 4);
         assert_eq!(mem::offset_of!(BpfGuardConfig, fd_walk), 8);
         assert_eq!(mem::offset_of!(BpfGuardConfig, link_id), 32);
@@ -194,10 +221,31 @@ mod tests {
     }
 
     #[test]
-    fn the_task_is_twenty_four_bytes_with_no_implicit_padding() {
-        assert_eq!(mem::size_of::<BpfGuardTask>(), 24);
+    fn the_task_is_thirty_two_bytes_with_no_implicit_padding() {
+        assert_eq!(mem::size_of::<BpfGuardTask>(), 32);
         assert_eq!(mem::offset_of!(BpfGuardTask, ns_ino), 8);
         assert_eq!(mem::offset_of!(BpfGuardTask, tgid), 16);
+        assert_eq!(mem::offset_of!(BpfGuardTask, tick_ns), 20);
+        assert_eq!(mem::offset_of!(BpfGuardTask, start_ticks), 24);
+    }
+
+    #[test]
+    fn a_process_numbered_like_the_task_but_started_later_is_not_it() {
+        let task = BpfGuardTask {
+            tgid: 42,
+            tick_ns: 10_000_000,
+            start_ticks: 500,
+            ..BpfGuardTask::default()
+        };
+        assert!(started_as(&task, 5_000_000_000));
+        assert!(started_as(&task, 5_009_999_999));
+        assert!(started_as(&task, 4_990_000_000));
+        assert!(started_as(&task, 5_010_000_000));
+        assert!(!started_as(&task, 5_020_000_000));
+        assert!(!started_as(&task, 4_980_000_000));
+        assert!(!started_as(&task, 90_000_000_000));
+        let unchecked = BpfGuardTask { tick_ns: 0, ..task };
+        assert!(started_as(&unchecked, 90_000_000_000));
     }
 
     #[test]

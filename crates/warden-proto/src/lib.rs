@@ -1750,6 +1750,42 @@ pub struct TaskIdentity {
     pub pid_ns_dev: u64,
     /// `st_ino` of `/proc/self/ns/pid`.
     pub pid_ns_ino: u64,
+    /// When the thread group started, in the clock ticks `starttime` of
+    /// `/proc/self/stat` counts; zero when unread. A number is reused once
+    /// its process exits, a start time is not.
+    #[serde(default)]
+    pub start_ticks: u64,
+    /// The boot time offset of the time namespace the start was read in, in
+    /// nanoseconds, from `/proc/self/timens_offsets`: what `/proc` added to
+    /// the kernel's own count. Zero outside a time namespace.
+    #[serde(default)]
+    pub timens_boottime_ns: i64,
+}
+
+/// `starttime`, the twenty-second field of a `/proc/<pid>/stat` line. The
+/// command name in the second field may hold spaces and parentheses, so the
+/// fields are counted from its last closing parenthesis.
+#[must_use]
+pub fn stat_start_ticks(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+/// The `boottime` line of a `timens_offsets` file, in nanoseconds.
+#[must_use]
+pub fn timens_boottime_ns(offsets: &str) -> i64 {
+    offsets
+        .lines()
+        .find_map(|line| {
+            let mut words = line.split_ascii_whitespace();
+            if words.next()? != "boottime" {
+                return None;
+            }
+            let secs: i64 = words.next()?.parse().ok()?;
+            let nanos: i64 = words.next()?.parse().ok()?;
+            Some(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
+        })
+        .unwrap_or(0)
 }
 
 impl TaskIdentity {
@@ -1762,10 +1798,18 @@ impl TaskIdentity {
     pub fn of_self() -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let ns = std::fs::metadata("/proc/self/ns/pid")?;
+        let start_ticks = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|stat| stat_start_ticks(&stat))
+            .unwrap_or(0);
+        let timens_boottime_ns = std::fs::read_to_string("/proc/self/timens_offsets")
+            .map_or(0, |offsets| timens_boottime_ns(&offsets));
         Ok(Self {
             tgid: std::process::id(),
             pid_ns_dev: ns.dev(),
             pid_ns_ino: ns.ino(),
+            start_ticks,
+            timens_boottime_ns,
         })
     }
 }
@@ -2550,8 +2594,8 @@ mod tests {
         PidObservation, PodmanRecord, PodmanStoreRead, ProcessFactsReading, ProcessMappings,
         ProcessStamp, ROOTED_CHUNK_MAX, Response, RootRuntime, RootedFile, RootedRead, RouteSpec,
         TPM_NONCE_LEN, TaskIdentity, TpmEnrolmentReply, TpmEvent, TpmQuoteReply, TpmStatus,
-        read_frame, root_runtime_path_allowed, valid_dpkg_list_name, valid_link_pin_name,
-        write_frame,
+        read_frame, root_runtime_path_allowed, stat_start_ticks, timens_boottime_ns,
+        valid_dpkg_list_name, valid_link_pin_name, write_frame,
     };
     use std::io::Cursor;
 
@@ -2960,6 +3004,8 @@ mod tests {
                     tgid: 4242,
                     pid_ns_dev: 4,
                     pid_ns_ino: 4_026_531_836,
+                    start_ticks: 123_456,
+                    timens_boottime_ns: 0,
                 },
             },
         ]
@@ -3561,5 +3607,21 @@ mod tests {
         assert!(err.to_string().contains("names no command"), "{err}");
         let empty = 0_u32.to_le_bytes();
         assert!(read_command(&mut Cursor::new(&empty)).is_err());
+    }
+
+    #[test]
+    fn the_start_is_counted_from_the_last_parenthesis_of_the_command() {
+        let stat = "4242 (a (b) c) S 1 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2";
+        assert_eq!(stat_start_ticks(stat), Some(987_654));
+        assert_eq!(stat_start_ticks("4242 (short) S 1"), None);
+        let own = std::fs::read_to_string("/proc/self/stat").expect("procfs");
+        assert!(stat_start_ticks(&own).is_some_and(|t| t > 0));
+    }
+
+    #[test]
+    fn the_boot_time_offset_is_read_from_its_line() {
+        let offsets = "monotonic 0 0\nboottime 3600 500\n";
+        assert_eq!(timens_boottime_ns(offsets), 3_600_000_000_500);
+        assert_eq!(timens_boottime_ns(""), 0);
     }
 }

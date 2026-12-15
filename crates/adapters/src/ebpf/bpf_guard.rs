@@ -166,6 +166,17 @@ pub fn resolve_layout() -> Result<GuardLayout, String> {
             "a pinned link of the agent's opens under the kernel's own permission checks"
         ),
     }
+    match start_walk_offsets() {
+        Ok([task_group_leader, task_start_boottime]) => {
+            config.task_group_leader = task_group_leader;
+            config.task_start_boottime = task_start_boottime;
+        }
+        Err(reason) => warn!(
+            reason,
+            "the guard knows the agent by its number alone, which the next process \
+             numbered the same would share once the agent is gone"
+        ),
+    }
     Ok(GuardLayout {
         config,
         cmd_program,
@@ -232,9 +243,20 @@ pub fn cmd_program_for(params: u32) -> Option<&'static str> {
     }
 }
 
-/// The entry the kernel compares for `identity`.
+/// The entry the kernel compares for `identity`. A start that was not read
+/// leaves the entry to its number alone.
 #[must_use]
 pub fn task_entry(identity: &TaskIdentity) -> BpfGuardTask {
+    let tick = clock_tick_ns();
+    let (tick_ns, start_ticks) = if identity.start_ticks == 0 || tick == 0 {
+        (0, 0)
+    } else {
+        // `/proc` added the time namespace's offset to the kernel's count;
+        // take it off again, to the nearest tick the comparison allows.
+        let offset = identity.timens_boottime_ns / i64::from(tick);
+        let start = i128::from(identity.start_ticks) - i128::from(offset);
+        (tick, u64::try_from(start).unwrap_or(0))
+    };
     BpfGuardTask {
         // `stat(2)` encodes a device one way and the kernel compares it in
         // its own encoding.
@@ -244,7 +266,36 @@ pub fn task_entry(identity: &TaskIdentity) -> BpfGuardTask {
         )),
         ns_ino: identity.pid_ns_ino,
         tgid: identity.tgid,
-        _pad: 0,
+        tick_ns,
+        start_ticks,
+    }
+}
+
+/// The length of one `/proc` clock tick, in nanoseconds.
+#[allow(unsafe_code)] // `sysconf` is the only way the tick length is told.
+fn clock_tick_ns() -> u32 {
+    // SAFETY: `sysconf` reads a constant and touches no memory of ours.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    match u32::try_from(per_second) {
+        Ok(hz) if hz > 0 => 1_000_000_000 / hz,
+        _ => 0,
+    }
+}
+
+/// The offset of the task's start time, the field and the start of
+/// `task_struct` its leader is reached through: `task_struct.group_leader`
+/// and `task_struct.start_boottime`.
+///
+/// # Errors
+///
+/// Returns the member the kernel's BTF does not describe.
+pub fn start_walk_offsets() -> Result<[u32; 2], String> {
+    let found =
+        kfunc::vmlinux_struct_member_offsets("task_struct", &["group_leader", "start_boottime"])
+            .map_err(|e| format!("the kernel BTF does not describe `task_struct`: {e}"))?;
+    match found.as_slice() {
+        [Some(leader), Some(start)] => Ok([*leader, *start]),
+        _ => Err("the kernel BTF has no `task_struct.group_leader` or `start_boottime`".into()),
     }
 }
 
@@ -443,12 +494,7 @@ impl BpfGuardMaps {
         if u32::try_from(tasks.len()).map_or(true, |n| n > capacity) {
             anyhow::bail!("{} allowed tasks, where {capacity} fit", tasks.len());
         }
-        let empty = BpfGuardTask {
-            ns_dev: 0,
-            ns_ino: 0,
-            tgid: 0,
-            _pad: 0,
-        };
+        let empty = BpfGuardTask::default();
         for slot in 0..capacity {
             let task = usize::try_from(slot)
                 .ok()
@@ -655,10 +701,54 @@ mod tests {
             tgid: 7,
             pid_ns_dev: dev,
             pid_ns_ino: 4_026_531_836,
+            start_ticks: 0,
+            timens_boottime_ns: 0,
         });
         assert_eq!(entry.ns_dev, u64::from(kernel_dev(8, 1)));
         assert_eq!(entry.ns_ino, 4_026_531_836);
         assert_eq!(entry.tgid, 7);
+    }
+
+    #[test]
+    fn the_task_entry_takes_the_time_namespace_off_its_start() {
+        let tick = clock_tick_ns();
+        assert!(tick > 0);
+        let entry = task_entry(&TaskIdentity {
+            tgid: 7,
+            pid_ns_dev: 4,
+            pid_ns_ino: 4_026_531_836,
+            start_ticks: 1_000,
+            timens_boottime_ns: 100 * i64::from(tick),
+        });
+        assert_eq!(entry.tick_ns, tick);
+        assert_eq!(entry.start_ticks, 900);
+        // The kernel's own count of that start is accepted, a later one not.
+        assert!(ebpf_common::bpf_guard::started_as(
+            &entry,
+            900 * u64::from(tick)
+        ));
+        assert!(!ebpf_common::bpf_guard::started_as(
+            &entry,
+            1_000 * u64::from(tick)
+        ));
+        // An identity whose start was not read is left to its number.
+        let unread = task_entry(&TaskIdentity {
+            tgid: 7,
+            pid_ns_dev: 4,
+            pid_ns_ino: 1,
+            start_ticks: 0,
+            timens_boottime_ns: 0,
+        });
+        assert_eq!(unread.tick_ns, 0);
+    }
+
+    #[test]
+    fn the_running_kernel_names_the_start_of_a_task() {
+        if !Path::new("/sys/kernel/btf/vmlinux").exists() {
+            return;
+        }
+        let [leader, start] = start_walk_offsets().expect("task_struct describes its start");
+        assert!(leader > 0 && start > 0);
     }
 
     #[test]

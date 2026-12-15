@@ -24,7 +24,7 @@ use aya_ebpf::{
     macros::{btf_map, lsm},
     programs::LsmContext,
 };
-use ebpf_common::bpf_guard::BpfGuardTask;
+use ebpf_common::bpf_guard::{BpfGuardTask, started_as};
 use ebpf_common::tamper_guard::{
     TAMPER_GUARD_CONFIG_SLOT, TAMPER_GUARD_EVENTS_RINGBUF_BYTES, TAMPER_GUARD_FMODE_WRITE,
     TAMPER_GUARD_INODE_CGROUP, TAMPER_GUARD_INODE_DIRECTORY, TAMPER_GUARD_KIND_CGROUP,
@@ -315,11 +315,19 @@ fn protected_task(config: &TamperGuardConfig, task: *const u8) -> Option<u32> {
     let leader = read_ptr(task, config.task_group_leader)?;
     let pid = read_ptr(leader, config.task_thread_pid)?;
     let level = read_value::<u32>(pid, config.pid_level)?;
+    // A number is handed to the next process once its owner exits; the
+    // start time is not. Unread layout leaves the comparison to the number.
+    let start = if config.task_start_boottime == 0 {
+        None
+    } else {
+        read_value::<u64>(leader, config.task_start_boottime)
+    };
     let mut slot = 0u32;
     while slot < TAMPER_GUARD_MAX_TASKS {
         if let Some(entry) = TAMPER_GUARD_TASKS.get(slot)
             && entry.tgid != 0
             && number_in(config, pid, level, entry.ns_ino) == Some(entry.tgid)
+            && start.is_none_or(|ns| started_as(entry, ns))
         {
             return Some(entry.tgid);
         }

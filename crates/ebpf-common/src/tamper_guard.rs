@@ -153,7 +153,9 @@ pub struct TamperGuardConfig {
     pub inode_sb: u32,
     /// Byte offset of `super_block.s_dev`.
     pub sb_dev: u32,
-    pub _pad: u32,
+    /// Byte offset of `task_struct.start_boottime`; zero when the kernel's
+    /// BTF did not name it, which leaves a task's start time unchecked.
+    pub task_start_boottime: u32,
 }
 
 /// One protected inode, by number and by device in the kernel's encoding.

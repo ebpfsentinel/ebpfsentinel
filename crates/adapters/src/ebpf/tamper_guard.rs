@@ -28,7 +28,7 @@ use ebpf_common::tamper_guard::{
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use super::event_reader::{drain_tick, watch_ringbuf};
 use super::kfunc;
@@ -134,6 +134,17 @@ pub fn resolve_layout() -> Result<TamperGuardConfig, String> {
         pid_namespace_inum,
     ] = resolve_walk_offsets()?;
     let files = resolve_offsets()?;
+    let task_start_boottime = match super::bpf_guard::start_walk_offsets() {
+        Ok([_, start]) => start,
+        Err(reason) => {
+            warn!(
+                reason,
+                "the guard knows the agent by its number alone, which the next process \
+                 numbered the same would share once the agent is gone"
+            );
+            0
+        }
+    };
     Ok(TamperGuardConfig {
         task_group_leader,
         task_thread_pid,
@@ -149,6 +160,7 @@ pub fn resolve_layout() -> Result<TamperGuardConfig, String> {
         inode_ino: files.inode_ino,
         inode_sb: files.inode_sb,
         sb_dev: files.sb_dev,
+        task_start_boottime,
         ..TamperGuardConfig::default()
     })
 }
@@ -289,12 +301,7 @@ impl TamperGuardMaps {
         if u32::try_from(tasks.len()).map_or(true, |n| n > capacity) {
             anyhow::bail!("{} protected tasks, where {capacity} fit", tasks.len());
         }
-        let empty = BpfGuardTask {
-            ns_dev: 0,
-            ns_ino: 0,
-            tgid: 0,
-            _pad: 0,
-        };
+        let empty = BpfGuardTask::default();
         for slot in 0..capacity {
             let task = usize::try_from(slot)
                 .ok()

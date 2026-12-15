@@ -37,7 +37,7 @@ use ebpf_common::bpf_guard::{
     BPF_GUARD_MAX_TCX_HOOKS, BPF_GUARD_MAY_OPEN, BPF_GUARD_METRIC_CHECKED, BPF_GUARD_METRIC_COUNT,
     BPF_GUARD_METRIC_REFUSED_ATTACH, BPF_GUARD_METRIC_REFUSED_LINK, BPF_GUARD_METRIC_REFUSED_MAP,
     BPF_GUARD_REFUSAL, BPF_GUARD_TCX_EGRESS, BPF_GUARD_TCX_INGRESS, BpfGuardConfig, BpfGuardTask,
-    tcx_hook_key,
+    started_as, tcx_hook_key,
 };
 use ebpf_helpers::increment_metric;
 
@@ -91,7 +91,7 @@ pub fn bpf_guard_map(ctx: LsmContext) -> i32 {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_CHECKED);
-    if allowed() {
+    if allowed(&config) {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_REFUSED_MAP);
@@ -168,7 +168,7 @@ pub fn bpf_guard_pin(ctx: LsmContext) -> i32 {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_CHECKED);
-    if allowed() {
+    if allowed(&config) {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_REFUSED_LINK);
@@ -211,7 +211,7 @@ fn decide_cmd(ctx: &LsmContext) -> i32 {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_CHECKED);
-    if allowed() {
+    if allowed(&config) {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_REFUSED_LINK);
@@ -225,9 +225,9 @@ fn decide_cmd(ctx: &LsmContext) -> i32 {
 /// where a CNI attaches its own datapath.
 #[inline(always)]
 fn decide_attach(ctx: &LsmContext, cmd: i32) -> i32 {
-    if armed().is_none() {
+    let Some(config) = armed() else {
         return 0;
-    }
+    };
     // `link_create` is `prog_fd, target_ifindex, attach_type, flags,
     // relative`; `BPF_PROG_ATTACH` is `target_ifindex, attach_bpf_fd,
     // attach_type, attach_flags, relative`.
@@ -258,7 +258,7 @@ fn decide_attach(ctx: &LsmContext, cmd: i32) -> i32 {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_CHECKED);
-    if allowed() {
+    if allowed(&config) {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_REFUSED_ATTACH);
@@ -275,9 +275,11 @@ fn armed() -> Option<BpfGuardConfig> {
 }
 
 /// Whether the calling thread group is one of the allowed tasks, as the
-/// kernel numbers it in that task's pid namespace.
+/// kernel numbers it in that task's pid namespace, and started when that
+/// task did: a number is handed to the next process once its owner exits.
 #[inline(always)]
-fn allowed() -> bool {
+fn allowed(config: &BpfGuardConfig) -> bool {
+    let start = caller_start(config);
     let mut slot = 0u32;
     while slot < BPF_GUARD_MAX_TASKS {
         if let Some(task) = BPF_GUARD_TASKS.get(slot)
@@ -292,13 +294,25 @@ fn allowed() -> bool {
                     core::mem::size_of::<bpf_pidns_info>() as u32,
                 )
             };
-            if rc == 0 && info.tgid == task.tgid {
+            if rc == 0 && info.tgid == task.tgid && start.is_none_or(|ns| started_as(task, ns)) {
                 return true;
             }
         }
         slot += 1;
     }
     false
+}
+
+/// When the calling thread group started, in nanoseconds since boot. `None`
+/// when the layout was not read, which leaves the comparison to the number.
+#[inline(always)]
+fn caller_start(config: &BpfGuardConfig) -> Option<u64> {
+    if config.task_group_leader == 0 || config.task_start_boottime == 0 {
+        return None;
+    }
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let leader = read_ptr(task, config.task_group_leader)?;
+    read_u64(leader, config.task_start_boottime)
 }
 
 /// The id of the link behind descriptor `fd` of the calling task, followed
