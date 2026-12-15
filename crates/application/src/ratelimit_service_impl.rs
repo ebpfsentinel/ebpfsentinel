@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
+
 use domain::common::entity::RuleId;
 use domain::common::error::DomainError;
 use domain::firewall::entity::IpNetwork;
@@ -32,6 +34,9 @@ pub struct RateLimitAppService {
     /// beside the file's policies and only their owner lifts, at expiry or
     /// on revoke. Every other policy came from the file or the API.
     containment_ids: HashSet<RuleId>,
+    /// The policy ids in the order last handed to the map, which a rule an
+    /// event carries is a position in.
+    loaded_rules: Arc<ArcSwap<Vec<RuleId>>>,
 }
 
 impl RateLimitAppService {
@@ -48,7 +53,14 @@ impl RateLimitAppService {
             default_burst: 0,
             default_algorithm: 0,
             containment_ids: HashSet::new(),
+            loaded_rules: Arc::new(ArcSwap::from_pointee(Vec::new())),
         }
+    }
+
+    /// The policy ids in the order the map was loaded with, kept current
+    /// across reloads, for naming the rule a rate limit event carries.
+    pub fn loaded_rules_handle(&self) -> Arc<ArcSwap<Vec<RuleId>>> {
+        Arc::clone(&self.loaded_rules)
     }
 
     /// Set the eBPF map port and perform an initial sync.
@@ -299,8 +311,11 @@ impl RateLimitAppService {
             return;
         };
 
+        let policies = self.engine.policies();
+        self.loaded_rules
+            .store(Arc::new(policies.iter().map(|p| p.id.clone()).collect()));
         if let Err(e) = map.load_policies(
-            self.engine.policies(),
+            policies,
             self.default_rate,
             self.default_burst,
             self.default_algorithm,

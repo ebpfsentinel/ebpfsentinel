@@ -18,6 +18,13 @@ pub const RATELIMIT_ACTION_PASS: u8 = 0;
 /// Action: drop the packet (rate limit exceeded).
 pub const RATELIMIT_ACTION_DROP: u8 = 1;
 
+/// A configuration no rule names.
+pub const RATELIMIT_RULE_UNNAMED: u32 = 0;
+/// The default configuration, applied to a source no policy names.
+pub const RATELIMIT_RULE_DEFAULT: u32 = u32::MAX;
+/// Set on a country tier's configuration, the tier in the low byte.
+pub const RATELIMIT_RULE_TIER: u32 = 0x8000_0000;
+
 /// Algorithm: token bucket (default).
 pub const ALGO_TOKEN_BUCKET: u8 = 0;
 /// Algorithm: fixed window.
@@ -147,8 +154,12 @@ pub struct RateLimitConfig {
     pub group_mask: u32,
     /// Tenant ID (0 = floating rule, applies to all tenants).
     pub tenant_id: u32,
-    /// Explicit trailing padding to reach 8-byte alignment (32 bytes total).
-    pub _pad2: [u8; 4],
+    /// The rule an event of this configuration names, copied into
+    /// `PacketEvent::rule_id`: a policy's position in the loaded list plus
+    /// one, `RATELIMIT_RULE_TIER` with the tier for a country tier,
+    /// `RATELIMIT_RULE_DEFAULT` for the default, `RATELIMIT_RULE_UNNAMED`
+    /// where nothing names it.
+    pub rule: u32,
 }
 
 /// Fixed window bucket state. Size: 16 bytes.
@@ -406,7 +417,7 @@ mod tests {
         assert_eq!(mem::offset_of!(RateLimitConfig, algorithm), 17);
         assert_eq!(mem::offset_of!(RateLimitConfig, group_mask), 20);
         assert_eq!(mem::offset_of!(RateLimitConfig, tenant_id), 24);
-        assert_eq!(mem::offset_of!(RateLimitConfig, _pad2), 28);
+        assert_eq!(mem::offset_of!(RateLimitConfig, rule), 28);
     }
 
     #[test]
@@ -536,7 +547,7 @@ mod tests {
             _padding: [0; 2],
             group_mask: 0,
             tenant_id: 0,
-            _pad2: [0; 4],
+            rule: 0,
         };
         assert_eq!(config.algorithm, 0);
     }

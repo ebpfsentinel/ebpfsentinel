@@ -75,6 +75,10 @@ const REFUSED_AFTER_REQUEST: &str = "refused_after_request";
 /// across cores.
 #[derive(Clone)]
 pub struct EventDispatcher {
+    /// Which rule each firewall slot and fast-path key holds, published by
+    /// the firewall service at every sync, so a firewall event names its rule.
+    firewall_rules: Option<Arc<ArcSwap<domain::trace::FirewallTraceIndex>>>,
+    ratelimit_rules: Option<Arc<ArcSwap<Vec<domain::common::entity::RuleId>>>>,
     ids_service: Arc<ArcSwap<IdsAppService>>,
     l7_service: Arc<ArcSwap<L7AppService>>,
     threatintel_service: Arc<ArcSwap<ThreatIntelAppService>>,
@@ -161,6 +165,8 @@ impl EventDispatcher {
             alert_tx,
             dns_cache,
             dns_cache_svc: None,
+            firewall_rules: None,
+            ratelimit_rules: None,
             ips_service: None,
             dlp_service: None,
             ddos_service: None,
@@ -488,6 +494,28 @@ impl EventDispatcher {
         self
     }
 
+    /// Name the rule behind each firewall event from the index the firewall
+    /// service publishes.
+    #[must_use]
+    pub fn with_firewall_rules(
+        mut self,
+        rules: Arc<ArcSwap<domain::trace::FirewallTraceIndex>>,
+    ) -> Self {
+        self.firewall_rules = Some(rules);
+        self
+    }
+
+    /// Name the policy behind each rate limit event from the list the rate
+    /// limit service last loaded.
+    #[must_use]
+    pub fn with_ratelimit_rules(
+        mut self,
+        rules: Arc<ArcSwap<Vec<domain::common::entity::RuleId>>>,
+    ) -> Self {
+        self.ratelimit_rules = Some(rules);
+        self
+    }
+
     /// Set the IPS service for auto-blacklisting on IDS detections.
     #[must_use]
     pub fn with_ips_service(mut self, svc: Arc<ArcSwap<IpsAppService>>) -> Self {
@@ -763,7 +791,34 @@ impl EventDispatcher {
         }
     }
 
+    /// The rule a firewall event names: its id when the index holds the slot
+    /// or key, `default` when no rule decided, and the kernel's identifier
+    /// when the rule set changed between the decision and this read.
+    fn firewall_rule_name(&self, event: &PacketEvent) -> String {
+        if event.rule_id == ebpf_common::trace::NO_RULE {
+            return "default".to_string();
+        }
+        let ipv6 = event.is_ipv6();
+        self.firewall_rules
+            .as_ref()
+            .and_then(|rules| {
+                rules
+                    .load()
+                    .name(
+                        event.rule_id,
+                        crate::addr_to_ip(event.src_addr, ipv6),
+                        crate::addr_to_ip(event.dst_addr, ipv6),
+                        event.src_port,
+                        event.dst_port,
+                        event.protocol,
+                    )
+                    .map(|id| id.0.clone())
+            })
+            .unwrap_or_else(|| event.rule_id.to_string())
+    }
+
     fn process_firewall_event(&self, event: PacketEvent) {
+        let rule = self.firewall_rule_name(&event);
         let action = action_label(event.action);
         self.metrics.record_packet("firewall", action);
         tracing::debug!(
@@ -773,7 +828,7 @@ impl EventDispatcher {
             dst_port = event.dst_port,
             protocol = event.protocol,
             action = event.action,
-            rule_id = event.rule_id,
+            rule = %rule,
             "firewall event"
         );
 
@@ -782,7 +837,7 @@ impl EventDispatcher {
         } else {
             AuditAction::Pass
         };
-        let detail = format!("firewall {action} rule_id={}", event.rule_id);
+        let detail = format!("firewall {action} rule={rule}");
         self.audit_service.record_security_decision(
             AuditComponent::Firewall,
             audit_action,
@@ -793,7 +848,7 @@ impl EventDispatcher {
             event.src_port,
             event.dst_port,
             event.protocol,
-            &event.rule_id.to_string(),
+            &rule,
             &detail,
         );
 
@@ -804,7 +859,7 @@ impl EventDispatcher {
             self.emit_packet_security_alert(
                 domain::alert::entity::PacketAlertComponent::Firewall,
                 &event,
-                &event.rule_id.to_string(),
+                &rule,
                 action,
                 &detail,
             );
@@ -813,6 +868,13 @@ impl EventDispatcher {
 
     fn process_ratelimit_event(&self, event: PacketEvent) {
         let action = action_label(event.action);
+        let rule = self
+            .ratelimit_rules
+            .as_ref()
+            .and_then(|rules| {
+                domain::ratelimit::entity::ratelimit_rule_name(event.rule_id, &rules.load())
+            })
+            .unwrap_or_default();
         self.metrics.record_packet("ratelimit", action);
         tracing::debug!(
             src_ip = %event.src_ip(),
@@ -821,6 +883,7 @@ impl EventDispatcher {
             dst_port = event.dst_port,
             protocol = event.protocol,
             action = event.action,
+            rule = %rule,
             "ratelimit event"
         );
 
@@ -840,7 +903,7 @@ impl EventDispatcher {
             event.src_port,
             event.dst_port,
             event.protocol,
-            "",
+            &rule,
             &detail,
         );
 
@@ -850,7 +913,7 @@ impl EventDispatcher {
         self.emit_packet_security_alert(
             domain::alert::entity::PacketAlertComponent::Ratelimit,
             &event,
-            "",
+            &rule,
             action,
             &detail,
         );
@@ -3372,6 +3435,75 @@ mod tests {
         match alert_rx.try_recv() {
             Ok(AlertEvent::PacketSecurity(alert)) => assert_eq!(alert.action_label, "log"),
             _ => panic!("a logged deny raises a firewall alert"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_firewall_event_names_the_rule_behind_its_slot() {
+        let ids = make_service_with_rules(vec![]);
+        let metrics = Arc::new(TestMetrics::new());
+        let (alert_tx, mut alert_rx) = mpsc::channel(10);
+        let mut index = domain::trace::FirewallTraceIndex::default();
+        index.record_v6(
+            domain::common::entity::RuleId("deny-ssh".to_string()),
+            domain::trace::RulePlacement::Array(3),
+        );
+        let rules = Arc::new(ArcSwap::from_pointee(index));
+        let dispatcher = make_dispatcher(Arc::clone(&ids), Arc::clone(&metrics), alert_tx)
+            .with_firewall_rules(Arc::clone(&rules));
+
+        let mut event = make_event(EVENT_TYPE_FIREWALL, 0);
+        event.flags |= ebpf_common::event::FLAG_IPV6;
+        event.action = 2;
+        event.rule_id = 3;
+        dispatcher.dispatch_event(event);
+        match alert_rx.try_recv() {
+            Ok(AlertEvent::PacketSecurity(alert)) => assert_eq!(alert.rule_id, "deny-ssh"),
+            _ => panic!("a logged deny raises a firewall alert"),
+        }
+
+        // No rule decided: the default policy did.
+        event.rule_id = ebpf_common::trace::NO_RULE;
+        dispatcher.dispatch_event(event);
+        match alert_rx.try_recv() {
+            Ok(AlertEvent::PacketSecurity(alert)) => assert_eq!(alert.rule_id, "default"),
+            _ => panic!("a logged deny raises a firewall alert"),
+        }
+
+        // A slot the index no longer holds keeps the kernel's number.
+        event.rule_id = 7;
+        dispatcher.dispatch_event(event);
+        match alert_rx.try_recv() {
+            Ok(AlertEvent::PacketSecurity(alert)) => assert_eq!(alert.rule_id, "7"),
+            _ => panic!("a logged deny raises a firewall alert"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ratelimit_event_names_the_policy_it_went_over() {
+        let ids = make_service_with_rules(vec![]);
+        let metrics = Arc::new(TestMetrics::new());
+        let (alert_tx, mut alert_rx) = mpsc::channel(10);
+        let rules = Arc::new(ArcSwap::from_pointee(vec![domain::common::entity::RuleId(
+            "api-clients".to_string(),
+        )]));
+        let dispatcher = make_dispatcher(Arc::clone(&ids), Arc::clone(&metrics), alert_tx)
+            .with_ratelimit_rules(rules);
+
+        let mut event = make_event(EVENT_TYPE_RATELIMIT, 0);
+        event.action = 1;
+        event.rule_id = 1;
+        dispatcher.dispatch_event(event);
+        match alert_rx.try_recv() {
+            Ok(AlertEvent::PacketSecurity(alert)) => assert_eq!(alert.rule_id, "api-clients"),
+            _ => panic!("a throttled source raises a rate limit alert"),
+        }
+
+        event.rule_id = ebpf_common::ratelimit::RATELIMIT_RULE_DEFAULT;
+        dispatcher.dispatch_event(event);
+        match alert_rx.try_recv() {
+            Ok(AlertEvent::PacketSecurity(alert)) => assert_eq!(alert.rule_id, "default"),
+            _ => panic!("a throttled source raises a rate limit alert"),
         }
     }
 

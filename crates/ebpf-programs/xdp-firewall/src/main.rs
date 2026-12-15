@@ -1295,7 +1295,7 @@ fn apply_default_policy(ctx: &XdpContext, ctx_raw: *mut core::ffi::c_void) -> Re
     };
 
     if drop {
-        emit_event(ctx_raw, ACTION_DROP);
+        emit_event(ctx_raw, ACTION_DROP, NO_RULE);
         increment_metric(ctx_raw, METRIC_DROPPED);
         count_zone(ctx_raw, zone, true);
         record(ctx_raw, ACTION_DROP, reason::DEFAULT, NO_RULE);
@@ -1807,7 +1807,7 @@ fn process_firewall_v4(
                 traced(ctx_raw),
             ) {
                 // Connection limit exceeded → DROP.
-                emit_event(ctx_raw, ACTION_DROP);
+                emit_event(ctx_raw, ACTION_DROP, matched_rule_idx as u32);
                 increment_metric(ctx_raw, METRIC_DROPPED);
                 record(ctx_raw, ACTION_DROP, reason::RATE, matched_rule_idx as u32);
                 return Ok(xdp_action::XDP_DROP);
@@ -3089,7 +3089,7 @@ fn process_firewall_v6(
                 matched_max_states,
                 traced(ctx_raw),
             ) {
-                emit_event(ctx_raw, ACTION_DROP);
+                emit_event(ctx_raw, ACTION_DROP, matched_rule_idx as u32);
                 increment_metric(ctx_raw, METRIC_DROPPED);
                 record(ctx_raw, ACTION_DROP, reason::RATE, matched_rule_idx as u32);
                 return Ok(xdp_action::XDP_DROP);
@@ -3271,7 +3271,7 @@ fn apply_fast_path_action(
         && (ct_state == CT_STATE_NEW || ct_state == 0xFF)
         && !check_connection_limits(src_key, -1, 0, traced(ctx_raw))
     {
-        emit_event(ctx_raw, ACTION_DROP);
+        emit_event(ctx_raw, ACTION_DROP, rule_id);
         increment_metric(ctx_raw, METRIC_DROPPED);
         record(ctx_raw, ACTION_DROP, reason::RATE, rule_id);
         return Ok(xdp_action::XDP_DROP);
@@ -3344,7 +3344,7 @@ fn apply_action(
     record(ctx_raw, action, why, rule_id);
     match action {
         ACTION_DROP => {
-            emit_event(ctx_raw, ACTION_DROP);
+            emit_event(ctx_raw, ACTION_DROP, rule_id);
             increment_metric(ctx_raw, METRIC_DROPPED);
             if traced(ctx_raw) {
                 return Ok(xdp_action::XDP_DROP);
@@ -3382,14 +3382,14 @@ fn apply_action(
             Ok(xdp_action::XDP_DROP)
         }
         ACTION_REJECT => {
-            emit_event(ctx_raw, ACTION_REJECT);
+            emit_event(ctx_raw, ACTION_REJECT, rule_id);
             increment_metric(ctx_raw, METRIC_REJECTED);
             // Return sentinel - the entry point will tail-call to
             // xdp-firewall-reject which has its own 512B stack.
             Ok(XDP_ACTION_REJECT)
         }
         ACTION_LOG => {
-            emit_event(ctx_raw, ACTION_LOG);
+            emit_event(ctx_raw, ACTION_LOG, rule_id);
             increment_metric(ctx_raw, METRIC_PASSED);
             Ok(xdp_action::XDP_PASS)
         }
@@ -3453,6 +3453,10 @@ fn increment_metric(ctx_raw: *mut core::ffi::c_void, index: u32) {
 /// counters stay exact). Skips emission under backpressure (>75% full). If the
 /// buffer is full, increment the events_dropped metric.
 ///
+/// `rule_id` names what decided exactly as a trace record does: the array
+/// slot of the rule, a `fast_path` identifier, or `NO_RULE` for the default
+/// policy. Userspace turns it into the rule's id.
+///
 /// Uses the kernel 6.3+ `bpf_xdp_metadata_rx_hash` and
 /// `bpf_xdp_metadata_rx_timestamp` kfuncs to attach hardware-offloaded
 /// RSS hash and RX timestamps when the underlying NIC driver supports
@@ -3460,7 +3464,7 @@ fn increment_metric(ctx_raw: *mut core::ffi::c_void, index: u32) {
 /// fields stay 0 - userspace consumers gate on
 /// `PacketEvent::has_hw_rss_hash` / `has_hw_timestamp`.
 #[inline(always)]
-fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8) {
+fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) {
     if traced(ctx_raw) {
         return;
     }
@@ -3510,7 +3514,7 @@ fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8) {
             (*ptr).event_type = EVENT_TYPE_FIREWALL;
             (*ptr).action = action;
             (*ptr).flags = (*pkt).flags;
-            (*ptr).rule_id = 0;
+            (*ptr).rule_id = rule_id;
             (*ptr).vlan_id = (*pkt).vlan_id;
             (*ptr).cpu_id = bpf_get_smp_processor_id() as u16;
             (*ptr).socket_cookie = 0;

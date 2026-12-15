@@ -1,8 +1,10 @@
 use crate::ebpf::map_store::MapStore;
 use aya::maps::{HashMap, MapData};
 use domain::common::error::DomainError;
-use domain::ratelimit::entity::{RateLimitMapKey, RateLimitPolicy};
-use ebpf_common::ratelimit::{ALGO_TOKEN_BUCKET, RateLimitConfig, RateLimitKey, RateLimitKeyV6};
+use domain::ratelimit::entity::{RateLimitMapKey, RateLimitPolicy, ratelimit_rule};
+use ebpf_common::ratelimit::{
+    ALGO_TOKEN_BUCKET, RATELIMIT_RULE_DEFAULT, RateLimitConfig, RateLimitKey, RateLimitKeyV6,
+};
 use ports::secondary::ratelimit_map_port::RateLimitMapPort;
 use tracing::info;
 
@@ -52,11 +54,12 @@ impl RateLimitMapManager {
         self.clear_config()?;
 
         // Insert per-policy entries
-        for policy in policies {
+        for (position, policy) in policies.iter().enumerate() {
             if !policy.enabled {
                 continue;
             }
-            let config = policy.to_ebpf_config();
+            let mut config = policy.to_ebpf_config();
+            config.rule = ratelimit_rule(position);
             match policy.to_ebpf_key() {
                 RateLimitMapKey::V4(key) => self
                     .config_map
@@ -178,7 +181,7 @@ fn build_default_config(rate: u64, burst: u64, algorithm: u8) -> RateLimitConfig
                 _padding: [0; 2],
                 group_mask: 0,
                 tenant_id: 0,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_DEFAULT,
             }
         }
         ebpf_common::ratelimit::ALGO_LEAKY_BUCKET => RateLimitConfig {
@@ -189,7 +192,7 @@ fn build_default_config(rate: u64, burst: u64, algorithm: u8) -> RateLimitConfig
             _padding: [0; 2],
             group_mask: 0,
             tenant_id: 0,
-            _pad2: [0; 4],
+            rule: RATELIMIT_RULE_DEFAULT,
         },
         _ => {
             // ALGO_TOKEN_BUCKET or unknown → token bucket
@@ -201,7 +204,7 @@ fn build_default_config(rate: u64, burst: u64, algorithm: u8) -> RateLimitConfig
                 _padding: [0; 2],
                 group_mask: 0,
                 tenant_id: 0,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_DEFAULT,
             }
         }
     }

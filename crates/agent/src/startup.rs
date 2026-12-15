@@ -4421,6 +4421,8 @@ pub async fn run(
     )
     .with_workload_resolver(workloads.clone())
     .with_port_promise(config.l7.port_mismatch.to_domain())
+    .with_firewall_rules(firewall_svc.read().await.trace_index_handle())
+    .with_ratelimit_rules(rl_svc.read().await.loaded_rules_handle())
     .with_ips_service(Arc::clone(&ips_svc))
     .with_ddos_service(Arc::clone(&ddos_svc))
     .with_dlp_service(Arc::clone(&dlp_svc))

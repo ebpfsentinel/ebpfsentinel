@@ -917,6 +917,7 @@ fn process_ratelimit_v4(
             flags,
             vlan_id,
             tier_cfg.action,
+            tier_cfg.rule,
         );
         // A rule configured to pass counts the excess and forwards it: the
         // limit is being sized against real traffic, so the verdict the
@@ -965,6 +966,7 @@ fn process_ratelimit_v4(
             flags,
             vlan_id,
             config.action,
+            config.rule,
         );
         // A rule configured to pass counts the excess and forwards it: the
         // limit is being sized against real traffic, so the verdict the
@@ -1093,6 +1095,7 @@ fn process_ratelimit_v6(
             flags,
             vlan_id,
             tier_cfg.action,
+            tier_cfg.rule,
         );
         // A rule configured to pass counts the excess and forwards it: the
         // limit is being sized against real traffic, so the verdict the
@@ -1138,6 +1141,7 @@ fn process_ratelimit_v6(
             flags,
             vlan_id,
             config.action,
+            config.rule,
         );
         // A rule configured to pass counts the excess and forwards it: the
         // limit is being sized against real traffic, so the verdict the
@@ -2876,6 +2880,7 @@ fn emit_ratelimit_event(
     flags: u8,
     vlan_id: u16,
     action: u8,
+    rule: u32,
 ) {
     let traced = trace::xdp(ctx);
     if traced {
@@ -2920,7 +2925,7 @@ fn emit_ratelimit_event(
             (*ptr).event_type = EVENT_TYPE_RATELIMIT;
             (*ptr).action = action;
             (*ptr).flags = flags;
-            (*ptr).rule_id = 0;
+            (*ptr).rule_id = rule;
             (*ptr).vlan_id = vlan_id;
             (*ptr).cpu_id = bpf_get_smp_processor_id() as u16;
             (*ptr).socket_cookie = 0;

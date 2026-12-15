@@ -4,8 +4,9 @@ use crate::common::entity::RuleId;
 use crate::firewall::entity::IpCidr;
 use ebpf_common::ratelimit::{
     ALGO_FIXED_WINDOW, ALGO_LEAKY_BUCKET, ALGO_SLIDING_WINDOW, ALGO_TOKEN_BUCKET,
-    RATELIMIT_ACTION_DROP, RATELIMIT_ACTION_PASS, RateLimitConfig as EbpfConfig,
-    RateLimitKey as EbpfKey, RateLimitKeyV6 as EbpfKeyV6,
+    RATELIMIT_ACTION_DROP, RATELIMIT_ACTION_PASS, RATELIMIT_RULE_DEFAULT, RATELIMIT_RULE_TIER,
+    RATELIMIT_RULE_UNNAMED, RateLimitConfig as EbpfConfig, RateLimitKey as EbpfKey,
+    RateLimitKeyV6 as EbpfKeyV6,
 };
 
 use super::error::RateLimitError;
@@ -178,7 +179,7 @@ impl RateLimitPolicy {
                     _padding: [0; 2],
                     group_mask: self.group_mask,
                     tenant_id: self.tenant_id,
-                    _pad2: [0; 4],
+                    rule: RATELIMIT_RULE_UNNAMED,
                 }
             }
             RateLimitAlgorithm::FixedWindow => EbpfConfig {
@@ -189,7 +190,7 @@ impl RateLimitPolicy {
                 _padding: [0; 2],
                 group_mask: self.group_mask,
                 tenant_id: self.tenant_id,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_UNNAMED,
             },
             RateLimitAlgorithm::SlidingWindow => EbpfConfig {
                 ns_per_token: self.rate,
@@ -199,7 +200,7 @@ impl RateLimitPolicy {
                 _padding: [0; 2],
                 group_mask: self.group_mask,
                 tenant_id: self.tenant_id,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_UNNAMED,
             },
             RateLimitAlgorithm::LeakyBucket => EbpfConfig {
                 ns_per_token: self.rate,
@@ -209,9 +210,33 @@ impl RateLimitPolicy {
                 _padding: [0; 2],
                 group_mask: self.group_mask,
                 tenant_id: self.tenant_id,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_UNNAMED,
             },
         }
+    }
+}
+
+/// The `rule` a loaded policy carries in the kernel: its position in the
+/// list handed to the map, plus one, so zero stays "no rule".
+#[must_use]
+pub fn ratelimit_rule(position: usize) -> u32 {
+    u32::try_from(position)
+        .ok()
+        .and_then(|p| p.checked_add(1))
+        .filter(|r| *r < RATELIMIT_RULE_TIER)
+        .unwrap_or(RATELIMIT_RULE_UNNAMED)
+}
+
+/// The name of the rule a rate limit event carries, read against the list of
+/// policies loaded in that order: the policy's id, `default` or the country
+/// tier, `None` where nothing names it.
+#[must_use]
+pub fn ratelimit_rule_name(rule: u32, loaded: &[RuleId]) -> Option<String> {
+    match rule {
+        RATELIMIT_RULE_UNNAMED => None,
+        RATELIMIT_RULE_DEFAULT => Some("default".to_string()),
+        r if r & RATELIMIT_RULE_TIER != 0 => Some(format!("tier-{}", r & 0xFF)),
+        r => loaded.get(r as usize - 1).map(|id| id.0.clone()),
     }
 }
 
@@ -254,7 +279,7 @@ impl CountryTierConfig {
                     _padding: [0; 2],
                     group_mask: 0,
                     tenant_id: 0,
-                    _pad2: [0; 4],
+                    rule: RATELIMIT_RULE_TIER | u32::from(self.tier_id),
                 }
             }
             RateLimitAlgorithm::FixedWindow => EbpfConfig {
@@ -265,7 +290,7 @@ impl CountryTierConfig {
                 _padding: [0; 2],
                 group_mask: 0,
                 tenant_id: 0,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_TIER | u32::from(self.tier_id),
             },
             RateLimitAlgorithm::SlidingWindow => EbpfConfig {
                 ns_per_token: self.rate,
@@ -275,7 +300,7 @@ impl CountryTierConfig {
                 _padding: [0; 2],
                 group_mask: 0,
                 tenant_id: 0,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_TIER | u32::from(self.tier_id),
             },
             RateLimitAlgorithm::LeakyBucket => EbpfConfig {
                 ns_per_token: self.rate,
@@ -285,7 +310,7 @@ impl CountryTierConfig {
                 _padding: [0; 2],
                 group_mask: 0,
                 tenant_id: 0,
-                _pad2: [0; 4],
+                rule: RATELIMIT_RULE_TIER | u32::from(self.tier_id),
             },
         }
     }
@@ -294,6 +319,26 @@ impl CountryTierConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_names_the_policy_behind_its_rule() {
+        let loaded = [RuleId("first".into()), RuleId("second".into())];
+        assert_eq!(
+            ratelimit_rule_name(ratelimit_rule(1), &loaded).as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            ratelimit_rule_name(RATELIMIT_RULE_DEFAULT, &loaded).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            ratelimit_rule_name(RATELIMIT_RULE_TIER | 3, &loaded).as_deref(),
+            Some("tier-3")
+        );
+        assert_eq!(ratelimit_rule_name(RATELIMIT_RULE_UNNAMED, &loaded), None);
+        // A reload between the event and its reading leaves the slot empty.
+        assert_eq!(ratelimit_rule_name(ratelimit_rule(5), &loaded), None);
+    }
     use crate::firewall::entity::IpNetwork;
 
     fn make_policy(id: &str, rate: u64, burst: u64) -> RateLimitPolicy {

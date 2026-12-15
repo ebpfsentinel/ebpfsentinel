@@ -228,14 +228,14 @@ pub async fn trace_packet(
         .map_err(|message| ApiError::Internal { message })?
         .map_err(|e| trace_error(&e))?;
 
-    let firewall = state.firewall_service.read().await;
+    let firewall_index = state.firewall_service.read().await.trace_index();
     let ids = state.ids_service.as_ref().map(|s| s.load_full());
     let threatintel = state.threatintel_service.load_full();
     let feed = |ip: &IpAddr| threatintel.lookup(ip).map(|ioc| ioc.feed_id.clone());
     name_rules(
         &mut report,
         &TraceNames {
-            firewall: Some(firewall.trace_index()),
+            firewall: Some(&firewall_index),
             ids_rules: ids.as_ref().map_or(&[], |s| s.list_rules()),
             threat_feed: Some(&feed),
         },

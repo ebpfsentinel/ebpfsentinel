@@ -1,3 +1,4 @@
+use arc_swap::ArcSwap;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -395,8 +396,10 @@ pub struct FirewallAppService {
     /// `Some` while the deny-all posture is in force, carrying what to restore.
     deny_all: Option<DenyAllSnapshot>,
     /// Which rule each kernel slot and fast-path key holds, as of the last
-    /// sync, so a trace names the rule behind what the datapath reports.
-    trace_index: FirewallTraceIndex,
+    /// sync, so a trace and a firewall event name the rule behind what the
+    /// datapath reports. Shared with the event dispatcher, which reads it on
+    /// every firewall record.
+    trace_index: Arc<ArcSwap<FirewallTraceIndex>>,
     /// Which rule each shadow slot holds, as of the last sync.
     shadow: ShadowIndex,
     /// What each rule has decided, across reloads.
@@ -425,7 +428,7 @@ impl FirewallAppService {
             interface_scope: InterfaceScopeBits::default(),
             default_policy: DEFAULT_POLICY_PASS,
             deny_all: None,
-            trace_index: FirewallTraceIndex::default(),
+            trace_index: Arc::new(ArcSwap::from_pointee(FirewallTraceIndex::default())),
             shadow: ShadowIndex::default(),
             hits: HitLedger::default(),
             api_rule_ids: HashSet::new(),
@@ -433,8 +436,14 @@ impl FirewallAppService {
     }
 
     /// Which rule each kernel slot and fast-path key holds.
-    pub fn trace_index(&self) -> &FirewallTraceIndex {
-        &self.trace_index
+    pub fn trace_index(&self) -> Arc<FirewallTraceIndex> {
+        self.trace_index.load_full()
+    }
+
+    /// The index itself, for a reader that keeps it across syncs: every
+    /// sync publishes its new contents there.
+    pub fn trace_index_handle(&self) -> Arc<ArcSwap<FirewallTraceIndex>> {
+        Arc::clone(&self.trace_index)
     }
 
     /// Publish what the aliases resolve to and re-project the rules onto the
@@ -535,7 +544,8 @@ impl FirewallAppService {
     /// Clear the eBPF map port (program unloaded).
     pub fn clear_map_port(&mut self) {
         self.map_port = None;
-        self.trace_index = FirewallTraceIndex::default();
+        self.trace_index
+            .store(Arc::new(FirewallTraceIndex::default()));
         self.shadow = ShadowIndex::default();
         self.hits = HitLedger::default();
     }
@@ -1534,7 +1544,7 @@ impl FirewallAppService {
         let exists: HashSet<&RuleId> = self.engine.rules().iter().map(|r| &r.id).collect();
         ledger.keep_only(&exists);
         if refused.is_none() {
-            self.trace_index = index;
+            self.trace_index.store(Arc::new(index));
         }
 
         match map.load_shadow_rules(&shadow.v4, &shadow.v6) {
