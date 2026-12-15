@@ -371,21 +371,25 @@ teardown_file() {
     }
 }
 
-# A veth with segmentation offload on hands the host one skb per TSO burst:
-# tens of segments behind a linear head that holds little more than the
-# headers. The policer charges the length the packet carries, so a bulk
-# upload made of such packets is held to the pipe's rate all the same.
+# The ingress hook sees one skb per aggregated burst: tens of segments behind
+# a linear head that holds little more than the headers. The policer charges
+# the length the packet carries, so a bulk upload made of such packets is held
+# to the pipe's rate all the same.
 @test "QoS policer holds a segmentation-offloaded upload to the pipe rate" {
     require_root
     require_tool iperf3
     require_tool ethtool
 
-    # A veth offers segmentation offload on every kernel above the floor, so
-    # one that refuses it is a broken test namespace, not a lane to skip.
-    ip netns exec "$EBPF_TEST_NS" ethtool -K "$EBPF_VETH_NS" tso on gso on sg on >/dev/null 2>&1 || true
-    ip netns exec "$EBPF_TEST_NS" ethtool -k "$EBPF_VETH_NS" 2>/dev/null \
-        | grep -q '^tcp-segmentation-offload: on' || {
-        echo "segmentation offload is off on ${EBPF_VETH_NS} in ${EBPF_TEST_NS}" >&2
+    # The agent's native XDP program on the host end makes the kernel take
+    # segmentation offload away from the namespace end, so the bursts are
+    # built on the host side instead: a veth carrying XDP receives through
+    # NAPI, and with receive offload on it aggregates the segments before the
+    # tc ingress hook runs. A veth that refuses it is a broken test namespace,
+    # not a lane to skip.
+    ethtool -K "$EBPF_VETH_HOST" gro on >/dev/null 2>&1 || true
+    ethtool -k "$EBPF_VETH_HOST" 2>/dev/null \
+        | grep -q '^generic-receive-offload: on' || {
+        echo "receive offload is off on ${EBPF_VETH_HOST}" >&2
         return 1
     }
 
