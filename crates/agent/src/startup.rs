@@ -698,7 +698,12 @@ pub async fn run(
     adapters::system::set_restrictive_umask();
 
     // ── 1. Load config ──────────────────────────────────────────────
-    let (config, digest) = AgentConfig::load_with_digest(Path::new(config_path))?;
+    let (config, digest) = AgentConfig::load_with_digest(Path::new(config_path)).map_err(|e| {
+        domain::error_code::CodedMessage::new(
+            e.code(),
+            format!("configuration {config_path} refused: {e}"),
+        )
+    })?;
     infrastructure::config::provenance::record_load(digest);
 
     // ── 2. Initialize logging ───────────────────────────────────────
@@ -752,11 +757,19 @@ pub async fn run(
             lock
         }
         Err(e) => {
+            let code = domain::error_code::KRN_STATE_DIRECTORY_HELD;
             error!(
                 path = %lock_path.display(),
-                "refusing to start: {e}; stop the running agent or point this one at its own state directory"
+                error.code = %code,
+                error.doc = %code.doc_url(),
+                error.message = %e,
+                "refusing to start: stop the running agent or point this one at its own state directory"
             );
-            return Err(anyhow::anyhow!("{e}"));
+            return Err(domain::error_code::CodedMessage::new(
+                code,
+                format!("{e}; stop the running agent or point this one at its own state directory"),
+            )
+            .into());
         }
     };
     // Opened once the state directory is ours, so a refused second process
@@ -1915,7 +1928,11 @@ pub async fn run(
     // gratuitous ARP, packet capture) to the warden over that socket.
     metrics.set_bpf_token_used(ebpf_capable);
     if !ebpf_capable && let Some(refusal) = enforcement_without_ebpf(&config, &workload_policy)? {
-        anyhow::bail!(refusal);
+        return Err(domain::error_code::CodedMessage::new(
+            domain::error_code::KRN_BPF_TOKEN_UNAVAILABLE,
+            refusal,
+        )
+        .into());
     }
 
     let mut ebpf_state = EbpfState::new();
@@ -2090,7 +2107,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("xdp-firewall load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("xdp-firewall", "degraded mode", &e);
                     metrics.set_ebpf_program_status("xdp_firewall", false);
                     false
                 }
@@ -2191,8 +2208,10 @@ pub async fn run(
                             info!("XDP tail-call: ratelimit → syncookie wired (slot 0)");
                         }
                         Err(e) => {
-                            warn!(
-                                "xdp-ratelimit-syncookie load failed (syncookie falls back to DROP): {e}"
+                            adapters::ebpf::load_failure::report(
+                                "xdp-ratelimit-syncookie",
+                                "syncookie falls back to DROP",
+                                &e,
                             );
                         }
                     }
@@ -2277,7 +2296,7 @@ pub async fn run(
                     rl_reached
                 }
                 Err(e) => {
-                    warn!("xdp-ratelimit load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("xdp-ratelimit", "degraded mode", &e);
                     metrics.set_ebpf_program_status("xdp_ratelimit", false);
                     false
                 }
@@ -2298,7 +2317,11 @@ pub async fn run(
                     info!("XDP tail-call: firewall → reject wired (slot 1)");
                 }
                 Err(e) => {
-                    warn!("xdp-firewall-reject load failed (REJECT falls back to DROP): {e}");
+                    adapters::ebpf::load_failure::report(
+                        "xdp-firewall-reject",
+                        "REJECT falls back to DROP",
+                        &e,
+                    );
                 }
             }
         }
@@ -2483,7 +2506,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("tc-ids load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("tc-ids", "degraded mode", &e);
                     metrics.set_ebpf_program_status("tc_ids", false);
                     false
                 }
@@ -2540,7 +2563,7 @@ pub async fn run(
                         true
                     }
                     Err(e) => {
-                        warn!("tc-threatintel load failed (degraded mode): {e}");
+                        adapters::ebpf::load_failure::report("tc-threatintel", "degraded mode", &e);
                         metrics.set_ebpf_program_status("tc_threatintel", false);
                         false
                     }
@@ -2572,7 +2595,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("tc-dns load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("tc-dns", "degraded mode", &e);
                     metrics.set_ebpf_program_status("tc_dns", false);
                     false
                 }
@@ -2614,7 +2637,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("uprobe-dlp load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("uprobe-dlp", "degraded mode", &e);
                     metrics.set_ebpf_program_status("uprobe_dlp", false);
                     false
                 }
@@ -2650,7 +2673,7 @@ pub async fn run(
                     attached
                 }
                 Err(e) => {
-                    warn!("cgroup-attribution load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("cgroup-attribution", "degraded mode", &e);
                     adapters::ebpf::attribution_attach::publish_status(
                         adapters::ebpf::AttributionStatus {
                             attached: false,
@@ -2910,7 +2933,7 @@ pub async fn run(
                     attached
                 }
                 Err(e) => {
-                    warn!("process tracing load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("tracepoint-process", "degraded mode", &e);
                     adapters::ebpf::process_attach::publish_status(
                         adapters::ebpf::ProcessTracingStatus {
                             attached: false,
@@ -3135,7 +3158,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("tc-conntrack load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("tc-conntrack", "degraded mode", &e);
                     metrics.set_ebpf_program_status("tc_conntrack", false);
                     false
                 }
@@ -3168,7 +3191,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("tc-nat load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("tc-nat", "degraded mode", &e);
                     metrics.set_ebpf_program_status("tc_nat_ingress", false);
                     metrics.set_ebpf_program_status("tc_nat_egress", false);
                     false
@@ -3194,7 +3217,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("tc-scrub load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("tc-scrub", "degraded mode", &e);
                     metrics.set_ebpf_program_status("tc_scrub", false);
                     false
                 }
@@ -3226,7 +3249,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("tc-qos load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("tc-qos", "degraded mode", &e);
                     metrics.set_ebpf_program_status("tc_qos", false);
                     false
                 }
@@ -3286,7 +3309,7 @@ pub async fn run(
                     true
                 }
                 Err(e) => {
-                    warn!("xdp-loadbalancer load failed (degraded mode): {e}");
+                    adapters::ebpf::load_failure::report("xdp-loadbalancer", "degraded mode", &e);
                     metrics.set_ebpf_program_status("xdp_loadbalancer", false);
                     false
                 }
@@ -5383,10 +5406,15 @@ fn check_kernel_version_from(path: &std::path::Path) -> anyhow::Result<()> {
     // The version floor + parsing live in `adapters::ebpf::kernel_probe`,
     // the single source of truth.
     probe_kernel_features_from(path).map_err(|e| {
-        anyhow::anyhow!(
-            "eBPFsentinel refuses to start: {e} The agent needs Linux \
-             {MIN_KERNEL_MAJOR}.{MIN_KERNEL_MINOR} or later and has no degraded mode below \
-             it; restart it once the host runs the new kernel."
+        let rendered = e.to_string();
+        let (reason, _) = domain::error_code::split_link(&rendered);
+        domain::error_code::CodedMessage::new(
+            e.code(),
+            format!(
+                "eBPFsentinel refuses to start: {reason} The agent needs Linux \
+                 {MIN_KERNEL_MAJOR}.{MIN_KERNEL_MINOR} or later and has no degraded mode below \
+                 it; restart it once the host runs the new kernel."
+            ),
         )
     })?;
     Ok(())
@@ -5823,8 +5851,12 @@ mod program_dir_tests {
 pub fn read_ebpf_program(dir: &str, name: &str) -> anyhow::Result<Vec<u8>> {
     check_required_helpers(name)?;
     let path = Path::new(dir).join(name);
-    let bytes = std::fs::read(&path)
-        .map_err(|e| anyhow::anyhow!("failed to read eBPF program '{}': {e}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        adapters::ebpf::load_failure::Coded::object_unreadable(format!(
+            "failed to read eBPF program '{}': {e}",
+            path.display()
+        ))
+    })?;
     adapters::ebpf::load_measure::name_object(name, &bytes);
     Ok(bytes)
 }
@@ -5843,12 +5875,13 @@ fn check_required_helpers(name: &str) -> anyhow::Result<()> {
     if gaps.is_empty() {
         return Ok(());
     }
-    Err(anyhow::anyhow!(
+    Err(adapters::ebpf::load_failure::Coded::helper_missing(format!(
         "{}. Loading it would be rejected by the verifier with an opaque 'invalid func' error, \
          so it is refused up front. Upgrade the host kernel, or disable the feature that needs \
          this program.",
         gaps.join("; ")
     ))
+    .into())
 }
 
 // ── Per-program load functions ───────────────────────────────────────
@@ -7132,7 +7165,11 @@ pub async fn arm_process_kill(
     let (loader, metrics_rdr, maps, attacher, status) = match try_load_signal(ebpf_dir) {
         Ok(loaded) => loaded,
         Err(e) => {
-            warn!("process signalling load failed: {e}");
+            adapters::ebpf::load_failure::report(
+                "tracepoint-signal",
+                "stopping a process is unavailable",
+                &e,
+            );
             metrics.set_ebpf_program_status("tracepoint_signal", false);
             adapters::ebpf::signal_attach::publish_status(adapters::ebpf::SignalStatus {
                 attached: false,
@@ -9482,8 +9519,12 @@ pub fn establish_bpf_token_at(
             Some(h)
         }
         Err(e) => {
+            let rendered = e.to_string();
+            let (message, _) = domain::error_code::split_link(&rendered);
             error!(
-                error = %e,
+                error.code = %e.code(),
+                error.doc = %e.code().doc_url(),
+                error.message = message,
                 "BPF token unavailable - running in API-only mode (no eBPF). The warden \
                  delegates the bpffs: start the agent with EBPFSENTINEL_WARDEN_SOCK pointing \
                  at a running warden."

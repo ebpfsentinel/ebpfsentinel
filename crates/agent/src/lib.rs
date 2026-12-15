@@ -8,6 +8,8 @@ pub mod ddos_guards;
 pub mod dns_resolver;
 pub mod ebpf_lifecycle;
 pub mod ebpf_metrics;
+pub mod error_catalogue;
+pub mod failure;
 pub mod feed_fetch;
 pub mod http;
 pub mod lifecycle;

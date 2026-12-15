@@ -4,7 +4,13 @@ use anyhow::Result;
 
 use ebpfsentinel_agent::cli::{self, NoExtension};
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = agent_main() {
+        ebpfsentinel_agent::failure::exit(&e);
+    }
+}
+
+fn agent_main() -> Result<()> {
     let matches = cli::parse_with(&NoExtension);
 
     // The rootless daemon self-bootstraps its user namespace + delegated bpffs

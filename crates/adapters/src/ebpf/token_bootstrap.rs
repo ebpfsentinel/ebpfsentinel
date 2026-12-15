@@ -19,6 +19,8 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
 use super::bpf_token::{self, BpfTokenError};
+use domain::error_code::{ErrorCode, KRN_BPF_TOKEN_UNAVAILABLE, KRN_KERNEL_BELOW_FLOOR};
+
 use super::kernel_probe::{KernelFeatures, KernelProbeError};
 
 /// Token-creation policy: just the delegated bpffs mount to create the
@@ -69,20 +71,34 @@ pub enum BootstrapError {
     #[error(
         "kernel {major}.{minor} lacks BPF_TOKEN_CREATE - eBPFsentinel loads eBPF \
          only through a BPF token, which needs 6.9, and the agent's floor is 6.18. \
-         Upgrade the host kernel."
+         Upgrade the host kernel.{see}",
+        see = KRN_KERNEL_BELOW_FLOOR.see()
     )]
     KernelTooOld { major: u32, minor: u32 },
 
     #[error(
         "BPF token creation failed against `{bpffs}`: {source}. The bpffs must be \
          delegated by the warden and mounted by the agent's self-bootstrap before \
-         the agent starts: point EBPFSENTINEL_WARDEN_SOCK at a running warden."
+         the agent starts: point EBPFSENTINEL_WARDEN_SOCK at a running warden.{see}",
+        see = KRN_BPF_TOKEN_UNAVAILABLE.see()
     )]
     TokenCreate {
         bpffs: String,
         #[source]
         source: BpfTokenError,
     },
+}
+
+impl BootstrapError {
+    /// The code the refusal carries.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::KernelProbe(e) => e.code(),
+            Self::KernelTooOld { .. } => KRN_KERNEL_BELOW_FLOOR,
+            Self::TokenCreate { .. } => KRN_BPF_TOKEN_UNAVAILABLE,
+        }
+    }
 }
 
 /// Probe the kernel and create the BPF token, returning a

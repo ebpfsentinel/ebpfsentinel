@@ -21,6 +21,8 @@
 use std::fs;
 use std::path::Path;
 
+use domain::error_code::{ErrorCode, KRN_KERNEL_BELOW_FLOOR, KRN_KERNEL_VERSION_UNREADABLE};
+
 use super::capabilities::KernelVersion;
 
 /// Minimum kernel version required by the agent.
@@ -57,19 +59,33 @@ impl KernelFeatures {
 /// Error type emitted when the kernel fails the minimum-version check.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KernelProbeError {
-    #[error("failed to read /proc/sys/kernel/osrelease: {0}")]
+    #[error("failed to read /proc/sys/kernel/osrelease: {0}{see}", see = KRN_KERNEL_VERSION_UNREADABLE.see())]
     ReadOsRelease(String),
 
-    #[error("malformed kernel version string `{0}`")]
+    #[error("malformed kernel version string `{0}`{see}", see = KRN_KERNEL_VERSION_UNREADABLE.see())]
     ParseVersion(String),
 
-    #[error("kernel {found} is below the required minimum {required}. {upgrade}")]
+    #[error(
+        "kernel {found} is below the required minimum {required}. {upgrade}{see}",
+        see = KRN_KERNEL_BELOW_FLOOR.see()
+    )]
     BelowMinimum {
         found: String,
         required: String,
         /// What to install, for the distribution the release string names.
         upgrade: String,
     },
+}
+
+impl KernelProbeError {
+    /// The code the refusal carries.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::ReadOsRelease(_) | Self::ParseVersion(_) => KRN_KERNEL_VERSION_UNREADABLE,
+            Self::BelowMinimum { .. } => KRN_KERNEL_BELOW_FLOOR,
+        }
+    }
 }
 
 /// What to install to reach `target`, read off the kernel release string.

@@ -72,6 +72,15 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Emit the catalogue of error codes to JSON.
+    ///
+    /// Default output: `<workspace>/errors.json`, read by the documentation
+    /// to hold one page per code, and held to the catalogue by a test.
+    EmitErrors {
+        /// Output path. Defaults to `errors.json` at the workspace root.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Fail on an operation of the API that no command reaches and no
     /// exclusion names.
     ///
@@ -105,6 +114,7 @@ fn main() -> Result<()> {
         Commands::EbpfLoad { dir, dev_bound } => ebpf_load::run(dir, dev_bound),
         Commands::EmitOpenapi { output } => emit_openapi(output),
         Commands::EmitCapabilities { output } => emit_capabilities(output),
+        Commands::EmitErrors { output } => emit_errors(output),
         Commands::CliParity {
             openapi,
             client,
@@ -120,6 +130,15 @@ fn emit_capabilities(output: Option<PathBuf>) -> Result<()> {
     json.push('\n');
     std::fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
     println!("wrote the capability catalogue to {}", path.display());
+    Ok(())
+}
+
+fn emit_errors(output: Option<PathBuf>) -> Result<()> {
+    let path = output.unwrap_or_else(|| PathBuf::from("errors.json"));
+    let text = ebpfsentinel_agent::error_catalogue::render(domain::error_code::CATALOGUE)
+        .context("serialise the error catalogue to JSON")?;
+    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+    println!("wrote the error catalogue to {}", path.display());
     Ok(())
 }
 

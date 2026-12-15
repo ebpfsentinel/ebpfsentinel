@@ -1,0 +1,648 @@
+{
+  "errors": [
+    {
+      "area": "api",
+      "code": "API-001",
+      "retired": false,
+      "status": 401,
+      "title": "Authentication required"
+    },
+    {
+      "area": "api",
+      "code": "API-002",
+      "retired": false,
+      "status": 403,
+      "title": "Role does not allow this call"
+    },
+    {
+      "area": "api",
+      "code": "API-003",
+      "retired": false,
+      "status": 403,
+      "title": "Namespace outside the caller's scope"
+    },
+    {
+      "area": "api",
+      "code": "API-004",
+      "retired": false,
+      "status": 403,
+      "title": "Traffic outside the caller's namespaces"
+    },
+    {
+      "area": "api",
+      "code": "API-005",
+      "retired": false,
+      "status": 403,
+      "title": "Permission denied"
+    },
+    {
+      "area": "api",
+      "code": "API-006",
+      "retired": false,
+      "status": 429,
+      "title": "Too many requests"
+    },
+    {
+      "area": "api",
+      "code": "API-007",
+      "retired": false,
+      "status": 500,
+      "title": "Internal error"
+    },
+    {
+      "area": "api",
+      "code": "API-008",
+      "retired": false,
+      "status": 503,
+      "title": "Agent not ready"
+    },
+    {
+      "area": "api",
+      "code": "API-009",
+      "retired": false,
+      "status": 404,
+      "title": "Section not enabled on this agent"
+    },
+    {
+      "area": "api",
+      "code": "API-010",
+      "retired": false,
+      "status": 400,
+      "title": "Request refused by validation"
+    },
+    {
+      "area": "api",
+      "code": "API-011",
+      "retired": false,
+      "status": 400,
+      "title": "Malformed request"
+    },
+    {
+      "area": "api",
+      "code": "API-012",
+      "retired": false,
+      "status": 404,
+      "title": "Resource not found"
+    },
+    {
+      "area": "api",
+      "code": "API-013",
+      "retired": false,
+      "status": 404,
+      "title": "Rule not found"
+    },
+    {
+      "area": "api",
+      "code": "API-014",
+      "retired": false,
+      "status": 409,
+      "title": "Rule already exists"
+    },
+    {
+      "area": "api",
+      "code": "API-015",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid rule"
+    },
+    {
+      "area": "api",
+      "code": "API-016",
+      "retired": false,
+      "status": 404,
+      "title": "Alert not found"
+    },
+    {
+      "area": "api",
+      "code": "API-017",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid triage"
+    },
+    {
+      "area": "api",
+      "code": "API-018",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid status"
+    },
+    {
+      "area": "api",
+      "code": "API-019",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid severity"
+    },
+    {
+      "area": "api",
+      "code": "API-020",
+      "retired": false,
+      "status": 404,
+      "title": "Learning session not found"
+    },
+    {
+      "area": "api",
+      "code": "API-021",
+      "retired": false,
+      "status": 409,
+      "title": "Learning session already running"
+    },
+    {
+      "area": "api",
+      "code": "API-022",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid learning request"
+    },
+    {
+      "area": "api",
+      "code": "API-023",
+      "retired": false,
+      "status": 404,
+      "title": "Zone not found"
+    },
+    {
+      "area": "api",
+      "code": "API-024",
+      "retired": false,
+      "status": 404,
+      "title": "Zone policy not found"
+    },
+    {
+      "area": "api",
+      "code": "API-025",
+      "retired": false,
+      "status": 409,
+      "title": "Zone conflict"
+    },
+    {
+      "area": "api",
+      "code": "API-026",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid zone"
+    },
+    {
+      "area": "api",
+      "code": "API-027",
+      "retired": false,
+      "status": 404,
+      "title": "Gateway not found"
+    },
+    {
+      "area": "api",
+      "code": "API-028",
+      "retired": false,
+      "status": 409,
+      "title": "Gateway conflict"
+    },
+    {
+      "area": "api",
+      "code": "API-029",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid gateway identifier"
+    },
+    {
+      "area": "api",
+      "code": "API-030",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid routing policy"
+    },
+    {
+      "area": "api",
+      "code": "API-031",
+      "retired": false,
+      "status": 404,
+      "title": "Capture not found"
+    },
+    {
+      "area": "api",
+      "code": "API-032",
+      "retired": false,
+      "status": 409,
+      "title": "Capture conflict"
+    },
+    {
+      "area": "api",
+      "code": "API-033",
+      "retired": false,
+      "status": 404,
+      "title": "IPS rule not found"
+    },
+    {
+      "area": "api",
+      "code": "API-034",
+      "retired": false,
+      "status": 404,
+      "title": "Blacklist entry not found"
+    },
+    {
+      "area": "api",
+      "code": "API-035",
+      "retired": false,
+      "status": 400,
+      "title": "Blacklist entry refused"
+    },
+    {
+      "area": "api",
+      "code": "API-036",
+      "retired": false,
+      "status": 507,
+      "title": "Blacklist entry not installed"
+    },
+    {
+      "area": "api",
+      "code": "API-037",
+      "retired": false,
+      "status": 404,
+      "title": "Pattern not found"
+    },
+    {
+      "area": "api",
+      "code": "API-038",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid pattern"
+    },
+    {
+      "area": "api",
+      "code": "API-039",
+      "retired": false,
+      "status": 404,
+      "title": "Process not found"
+    },
+    {
+      "area": "api",
+      "code": "API-040",
+      "retired": false,
+      "status": 404,
+      "title": "Response not found"
+    },
+    {
+      "area": "api",
+      "code": "API-041",
+      "retired": false,
+      "status": 404,
+      "title": "Root not found"
+    },
+    {
+      "area": "api",
+      "code": "API-042",
+      "retired": false,
+      "status": 404,
+      "title": "Overlay entry not found"
+    },
+    {
+      "area": "api",
+      "code": "API-043",
+      "retired": false,
+      "status": 400,
+      "title": "Overlay target required"
+    },
+    {
+      "area": "api",
+      "code": "API-044",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid address"
+    },
+    {
+      "area": "api",
+      "code": "API-045",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid prefix"
+    },
+    {
+      "area": "api",
+      "code": "API-046",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid scope"
+    },
+    {
+      "area": "api",
+      "code": "API-047",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid window"
+    },
+    {
+      "area": "api",
+      "code": "API-048",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid trace request"
+    },
+    {
+      "area": "api",
+      "code": "API-049",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid policy identifier"
+    },
+    {
+      "area": "api",
+      "code": "API-050",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid nonce"
+    },
+    {
+      "area": "api",
+      "code": "API-051",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid manifests"
+    },
+    {
+      "area": "api",
+      "code": "API-052",
+      "retired": false,
+      "status": 400,
+      "title": "Invalid credential"
+    },
+    {
+      "area": "api",
+      "code": "API-053",
+      "retired": false,
+      "status": 400,
+      "title": "Enforcement failed"
+    },
+    {
+      "area": "api",
+      "code": "API-054",
+      "retired": false,
+      "status": 400,
+      "title": "External alias update refused"
+    },
+    {
+      "area": "api",
+      "code": "API-055",
+      "retired": false,
+      "status": 400,
+      "title": "Unknown format"
+    },
+    {
+      "area": "api",
+      "code": "API-056",
+      "retired": false,
+      "status": 400,
+      "title": "Workload not named"
+    },
+    {
+      "area": "api",
+      "code": "API-057",
+      "retired": false,
+      "status": 409,
+      "title": "Refresh in progress"
+    },
+    {
+      "area": "api",
+      "code": "API-058",
+      "retired": false,
+      "status": 409,
+      "title": "No configuration file"
+    },
+    {
+      "area": "api",
+      "code": "API-059",
+      "retired": false,
+      "status": 422,
+      "title": "Configuration document refused"
+    },
+    {
+      "area": "api",
+      "code": "API-060",
+      "retired": false,
+      "status": 409,
+      "title": "API writes refused by the configuration"
+    },
+    {
+      "area": "api",
+      "code": "API-061",
+      "retired": false,
+      "status": 409,
+      "title": "Conflict with the current state"
+    },
+    {
+      "area": "api",
+      "code": "API-062",
+      "retired": false,
+      "status": 422,
+      "title": "Request refused by a check"
+    },
+    {
+      "area": "api",
+      "code": "API-063",
+      "retired": false,
+      "status": 500,
+      "title": "Alert stream subscriber fell behind"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-001",
+      "retired": false,
+      "status": null,
+      "title": "Configuration file unreadable"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-002",
+      "retired": false,
+      "status": null,
+      "title": "File readable by anyone"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-003",
+      "retired": false,
+      "status": null,
+      "title": "Invalid YAML"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-004",
+      "retired": false,
+      "status": null,
+      "title": "Unknown configuration key"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-005",
+      "retired": false,
+      "status": null,
+      "title": "Value of the wrong type"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-006",
+      "retired": false,
+      "status": null,
+      "title": "Value refused by its key"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-007",
+      "retired": false,
+      "status": null,
+      "title": "Required key missing"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-008",
+      "retired": false,
+      "status": null,
+      "title": "Hot reload refused"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-009",
+      "retired": false,
+      "status": null,
+      "title": "Unknown configuration section"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-010",
+      "retired": false,
+      "status": null,
+      "title": "Section missing from the document"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-011",
+      "retired": false,
+      "status": null,
+      "title": "Masked value with nothing behind it"
+    },
+    {
+      "area": "configuration",
+      "code": "CFG-012",
+      "retired": false,
+      "status": null,
+      "title": "Configuration writes disabled"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-001",
+      "retired": false,
+      "status": null,
+      "title": "eBPF object unreadable"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-002",
+      "retired": false,
+      "status": null,
+      "title": "Helper missing on this kernel"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-003",
+      "retired": false,
+      "status": null,
+      "title": "Program refused by the verifier"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-004",
+      "retired": false,
+      "status": null,
+      "title": "Map creation refused"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-005",
+      "retired": false,
+      "status": null,
+      "title": "Attach refused"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-006",
+      "retired": false,
+      "status": null,
+      "title": "Kernel module not loaded"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-007",
+      "retired": false,
+      "status": null,
+      "title": "Unsigned program load refused"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-008",
+      "retired": false,
+      "status": null,
+      "title": "eBPF object malformed for this kernel"
+    },
+    {
+      "area": "ebpf",
+      "code": "EBPF-009",
+      "retired": false,
+      "status": null,
+      "title": "eBPF load failed"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-001",
+      "retired": false,
+      "status": null,
+      "title": "Kernel below the agent's floor"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-002",
+      "retired": false,
+      "status": null,
+      "title": "Kernel version unreadable"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-003",
+      "retired": false,
+      "status": null,
+      "title": "BPF token unavailable"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-004",
+      "retired": false,
+      "status": null,
+      "title": "BPF LSM not active"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-005",
+      "retired": false,
+      "status": null,
+      "title": "Capability not built into the kernel"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-006",
+      "retired": false,
+      "status": null,
+      "title": "Capability not probed on this host"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-007",
+      "retired": false,
+      "status": null,
+      "title": "Capability refused by the kernel"
+    },
+    {
+      "area": "kernel",
+      "code": "KRN-008",
+      "retired": false,
+      "status": null,
+      "title": "State directory held by another agent"
+    }
+  ]
+}

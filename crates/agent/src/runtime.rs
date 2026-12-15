@@ -1493,7 +1493,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("xdp-firewall load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("xdp-firewall", "degraded mode", &e);
                 services
                     .metrics
                     .set_ebpf_program_status("xdp_firewall", false);
@@ -1576,21 +1576,21 @@ pub async fn load_ebpf_programs(
                 tenant_subnet_mgr.add_v6_map(rl_loader.ebpf_mut());
                 // The SYN cookie path sits in the rate limiter's slot 0, and an
                 // empty slot sends every cookie-worthy SYN to DROP instead.
-                let syncookie_ok = match startup::try_load_xdp_ratelimit_syncookie(
-                    &ebpf_dir,
-                    &mut rl_loader,
-                ) {
-                    Ok(sc_loader) => {
-                        ebpf_state.add_loader(sc_loader);
-                        true
-                    }
-                    Err(e) => {
-                        warn!(
-                            "xdp-ratelimit-syncookie load failed (syncookie falls back to DROP): {e}"
-                        );
-                        false
-                    }
-                };
+                let syncookie_ok =
+                    match startup::try_load_xdp_ratelimit_syncookie(&ebpf_dir, &mut rl_loader) {
+                        Ok(sc_loader) => {
+                            ebpf_state.add_loader(sc_loader);
+                            true
+                        }
+                        Err(e) => {
+                            adapters::ebpf::load_failure::report(
+                                "xdp-ratelimit-syncookie",
+                                "syncookie falls back to DROP",
+                                &e,
+                            );
+                            false
+                        }
+                    };
                 publish_load_state(
                     services,
                     &mut program_status,
@@ -1601,7 +1601,7 @@ pub async fn load_ebpf_programs(
                 rl_reached
             }
             Err(e) => {
-                warn!("xdp-ratelimit load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("xdp-ratelimit", "degraded mode", &e);
                 publish_load_state(
                     services,
                     &mut program_status,
@@ -1651,7 +1651,11 @@ pub async fn load_ebpf_programs(
                     true
                 }
                 Err(e) => {
-                    warn!("xdp-firewall-reject load failed (REJECT falls back to DROP): {e}");
+                    adapters::ebpf::load_failure::report(
+                        "xdp-firewall-reject",
+                        "REJECT falls back to DROP",
+                        &e,
+                    );
                     false
                 }
             },
@@ -1718,7 +1722,7 @@ pub async fn load_ebpf_programs(
                 lb_reached
             }
             Err(e) => {
-                warn!("xdp-loadbalancer load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("xdp-loadbalancer", "degraded mode", &e);
                 false
             }
         }
@@ -1779,7 +1783,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("tc-ids load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("tc-ids", "degraded mode", &e);
                 false
             }
         }
@@ -1834,7 +1838,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("tc-threatintel load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("tc-threatintel", "degraded mode", &e);
                 false
             }
         }
@@ -1870,7 +1874,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("tc-dns load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("tc-dns", "degraded mode", &e);
                 false
             }
         }
@@ -1930,7 +1934,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("uprobe-dlp load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("uprobe-dlp", "degraded mode", &e);
                 false
             }
         }
@@ -1974,7 +1978,7 @@ pub async fn load_ebpf_programs(
                 }
             }
             Err(e) => {
-                warn!("cgroup-attribution load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("cgroup-attribution", "degraded mode", &e);
                 adapters::ebpf::attribution_attach::publish_status(
                     adapters::ebpf::AttributionStatus {
                         attached: false,
@@ -2030,7 +2034,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("tc-conntrack load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("tc-conntrack", "degraded mode", &e);
                 false
             }
         }
@@ -2077,7 +2081,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("tc-nat load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("tc-nat", "degraded mode", &e);
                 false
             }
         }
@@ -2111,7 +2115,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("tc-scrub load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("tc-scrub", "degraded mode", &e);
                 false
             }
         }
@@ -2148,7 +2152,7 @@ pub async fn load_ebpf_programs(
                 true
             }
             Err(e) => {
-                warn!("tc-qos load failed (degraded mode): {e}");
+                adapters::ebpf::load_failure::report("tc-qos", "degraded mode", &e);
                 services.cgroup_shaping.clear_maps();
                 false
             }
@@ -3417,7 +3421,7 @@ fn start_process_tracing(
             None
         }
         Err(e) => {
-            warn!("process tracing load failed (degraded mode): {e}");
+            adapters::ebpf::load_failure::report("tracepoint-process", "degraded mode", &e);
             adapters::ebpf::process_attach::publish_status(adapters::ebpf::ProcessTracingStatus {
                 attached: false,
                 tracepoints: Vec::new(),
