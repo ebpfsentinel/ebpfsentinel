@@ -5,9 +5,12 @@
 //! connection to a cluster address straight to one of its backends,
 //! `sendmsg4`/`sendmsg6` do the same for a datagram sent with an address on
 //! an unconnected UDP socket, `getpeername4`/`getpeername6` and
-//! `recvmsg4`/`recvmsg6` answer with the cluster address afterwards. The reverse hooks attach first, so no socket
-//! is ever translated before its peer can be read back as the address the
-//! task asked for.
+//! `recvmsg4`/`recvmsg6` answer with the cluster address afterwards. The
+//! reverse hooks attach first, so no socket is ever translated before its
+//! peer can be read back as the address the task asked for. Every hook goes
+//! at the head of its cgroup's chain, so the workload firewall and the
+//! attribution hooks judge the backend the connection really goes to, whether
+//! they attached before resolution or after it.
 //!
 //! The object is loaded with maps of its own, pinned nowhere and shared with
 //! no other object, so the links and maps exist only while the agent holds
@@ -185,11 +188,15 @@ impl ClusterIpAttacher {
             .program_fd(program)
             .ok_or_else(|| format!("program `{program}` is not in the loaded object"))?;
         match &self.warden {
-            Some(client) => {
-                crate::warden::attribution::attach_via_warden(client, prog_fd, cgroup, attach_type)
-                    .map_err(|e| e.to_string())
-            }
-            None => kfunc_attach::attach_cgroup(program, prog_fd, cgroup, attach_type)
+            Some(client) => crate::warden::attribution::attach_via_warden(
+                client,
+                prog_fd,
+                cgroup,
+                attach_type,
+                true,
+            )
+            .map_err(|e| e.to_string()),
+            None => kfunc_attach::attach_cgroup(program, prog_fd, cgroup, attach_type, true)
                 .map_err(|e| e.to_string()),
         }
     }

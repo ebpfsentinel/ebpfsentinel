@@ -556,11 +556,17 @@ pub fn attach_lsm(program: &str, prog_fd: RawFd) -> Result<OwnedFd, KfuncAttachE
 /// the returned fd: the agent exiting, crashing or being killed detaches the
 /// program, where a prog-attach would leave it on the cgroup until somebody
 /// detached it by hand.
+///
+/// `head` puts the program ahead of every program already on the hook
+/// (`BPF_F_BEFORE` with no relative program); otherwise it goes last. A hook
+/// that rewrites the destination goes at the head, so every program judging
+/// that address sees the rewritten one whatever the order of the attaches.
 pub fn attach_cgroup(
     program: &str,
     prog_fd: RawFd,
     cgroup_path: &str,
     attach_type: u32,
+    head: bool,
 ) -> Result<OwnedFd, KfuncAttachError> {
     let cgroup = std::fs::File::open(cgroup_path).map_err(|e| KfuncAttachError::CgroupOpen {
         path: cgroup_path.to_owned(),
@@ -572,6 +578,7 @@ pub fn attach_cgroup(
         cgroup.as_raw_fd(),
         cgroup_path,
         attach_type,
+        head,
     )?;
     info!(
         program,
@@ -589,6 +596,7 @@ fn cgroup_link_create(
     target_fd: RawFd,
     cgroup_path: &str,
     attach_type: u32,
+    head: bool,
 ) -> Result<OwnedFd, KfuncAttachError> {
     let mut attr = LinkCreateAttr {
         #[allow(clippy::cast_sign_loss)]
@@ -596,6 +604,7 @@ fn cgroup_link_create(
         #[allow(clippy::cast_sign_loss)]
         target_ifindex: target_fd as u32,
         attach_type,
+        flags: if head { BPF_F_BEFORE } else { 0 },
         ..Default::default()
     };
     // SAFETY: `attr` is a live `#[repr(C)]` local of exactly the size passed, laid out as the

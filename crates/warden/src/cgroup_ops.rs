@@ -85,6 +85,10 @@ pub const BPF_CGROUP_INET_SOCK_RELEASE: u32 = 34;
 /// not be general.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
+/// `BPF_F_BEFORE` from the multi-program attach API: with no relative program
+/// the link goes ahead of every program already on the hook.
+const BPF_F_BEFORE: u32 = 1 << 3;
+
 /// `union bpf_attr` for `BPF_LINK_CREATE` against a cgroup. Field offsets match
 /// the kernel UAPI: `prog_fd` (0), `target_fd` (4), `attach_type` (8),
 /// `flags` (12). The tail covers the largest union member so the kernel always
@@ -107,10 +111,14 @@ struct CgroupLinkAttr {
 /// object, and the kernel refuses a program whose type does not match the
 /// attach type - so the worst a compromised agent gets from this call is the
 /// attachment of a program it was already able to load.
+///
+/// `head` puts the program ahead of every program already on the hook
+/// (`BPF_F_BEFORE` with no relative program); otherwise it goes last.
 pub fn attach_cgroup_link(
     prog_fd: RawFd,
     cgroup_path: &str,
     attach_type: u32,
+    head: bool,
 ) -> Result<RawFd, String> {
     if !ALLOWED_ATTACH_TYPES.contains(&attach_type) {
         return Err(format!(
@@ -140,6 +148,7 @@ pub fn attach_cgroup_link(
         #[allow(clippy::cast_sign_loss)]
         target_fd: cgroup.as_raw_fd() as u32,
         attach_type,
+        link_flags: if head { BPF_F_BEFORE } else { 0 },
         ..Default::default()
     };
     // SAFETY: `attr` is a live, correctly sized `bpf_attr` prefix for `BPF_LINK_CREATE`, and
@@ -176,13 +185,14 @@ mod tests {
 
     #[test]
     fn a_path_outside_the_cgroup_hierarchy_is_refused_before_any_open() {
-        let err = attach_cgroup_link(3, "/etc", BPF_CGROUP_INET4_CONNECT).unwrap_err();
+        let err = attach_cgroup_link(3, "/etc", BPF_CGROUP_INET4_CONNECT, false).unwrap_err();
         assert!(err.contains("not under /sys/fs/cgroup"), "{err}");
     }
 
     #[test]
     fn a_relative_path_is_refused() {
-        let err = attach_cgroup_link(3, "sys/fs/cgroup", BPF_CGROUP_INET4_CONNECT).unwrap_err();
+        let err =
+            attach_cgroup_link(3, "sys/fs/cgroup", BPF_CGROUP_INET4_CONNECT, false).unwrap_err();
         assert!(err.contains("not under /sys/fs/cgroup"), "{err}");
     }
 
@@ -235,7 +245,7 @@ mod tests {
     fn an_attach_type_outside_the_allow_list_is_refused() {
         // 6 is BPF_CGROUP_DEVICE: a real cgroup attach type, and one this
         // product must never be able to ask the warden for.
-        let err = attach_cgroup_link(3, "/sys/fs/cgroup", 6).unwrap_err();
+        let err = attach_cgroup_link(3, "/sys/fs/cgroup", 6, false).unwrap_err();
         assert!(err.contains("not one this warden attaches"), "{err}");
     }
 }

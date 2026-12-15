@@ -31,6 +31,7 @@ pub fn attach_via_warden(
     prog_fd: RawFd,
     cgroup_path: &str,
     attach_type: u32,
+    head: bool,
 ) -> io::Result<OwnedFd> {
-    held(client).attach_cgroup(cgroup_path, attach_type, prog_fd)
+    held(client).attach_cgroup(cgroup_path, attach_type, head, prog_fd)
 }

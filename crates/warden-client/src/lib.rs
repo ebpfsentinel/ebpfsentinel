@@ -848,19 +848,22 @@ impl WardenClient {
 
     /// Ask the warden to attach the agent's cgroup-type `prog_fd` (handed over
     /// `SCM_RIGHTS`) to the cgroup directory at `cgroup_path` for
-    /// `attach_type`. Returns the link fd; the agent owns it and dropping it
-    /// detaches, so an agent that dies leaves no program on the cgroup.
+    /// `attach_type`, ahead of every program already there when `head`.
+    /// Returns the link fd; the agent owns it and dropping it detaches, so an
+    /// agent that dies leaves no program on the cgroup.
     #[cfg(feature = "fd-pass")]
     pub fn attach_cgroup(
         &mut self,
         cgroup_path: &str,
         attach_type: u32,
+        head: bool,
         prog_fd: std::os::fd::RawFd,
     ) -> io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::AsRawFd;
         self.send(&Command::AttachCgroup {
             cgroup_path: cgroup_path.to_owned(),
             attach_type,
+            head,
         })?;
         let sent = fd_pass::send_one_fd(self.stream.as_raw_fd(), prog_fd);
         self.classify("AttachCgroup", "sending the program fd to", sent)?;
@@ -1332,9 +1335,10 @@ impl ReconnectingClient {
         &mut self,
         cgroup_path: &str,
         attach_type: u32,
+        head: bool,
         prog_fd: std::os::fd::RawFd,
     ) -> io::Result<std::os::fd::OwnedFd> {
-        self.with_retry(|c| c.attach_cgroup(cgroup_path, attach_type, prog_fd))
+        self.with_retry(|c| c.attach_cgroup(cgroup_path, attach_type, head, prog_fd))
     }
 
     /// Pin a link through the warden, reconnecting if it bounced. A pin

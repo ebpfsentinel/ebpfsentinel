@@ -809,7 +809,8 @@ fn handle_conn_with_timeouts(
             Command::AttachCgroup {
                 cgroup_path,
                 attach_type,
-            } => serve_attach_cgroup(&mut writer, cgroup_path, *attach_type),
+                head,
+            } => serve_attach_cgroup(&mut writer, cgroup_path, *attach_type, *head),
             // `AttachTcxInNetns` answers the same way, with a pod's process and
             // one of its interfaces in place of a cgroup directory.
             Command::AttachTcxInNetns { pid, iface, egress } => {
@@ -964,7 +965,12 @@ fn serve_owned_link(
 /// link, then reply `FdReady` + the link fd. The warden closes its own copy of
 /// both fds - the link fd is dup'd into the agent by `SCM_RIGHTS` and the link
 /// keeps the program alive - so neither leaks.
-fn serve_attach_cgroup(writer: &mut UnixStream, cgroup_path: &str, attach_type: u32) -> bool {
+fn serve_attach_cgroup(
+    writer: &mut UnixStream,
+    cgroup_path: &str,
+    attach_type: u32,
+    head: bool,
+) -> bool {
     let prog_fd = recv_fd(writer.as_raw_fd());
     if prog_fd < 0 {
         return reply(
@@ -975,7 +981,7 @@ fn serve_attach_cgroup(writer: &mut UnixStream, cgroup_path: &str, attach_type: 
         )
         .is_ok();
     }
-    let result = cgroup_ops::attach_cgroup_link(prog_fd, cgroup_path, attach_type);
+    let result = cgroup_ops::attach_cgroup_link(prog_fd, cgroup_path, attach_type, head);
     // SAFETY: the fd arrived over `SCM_RIGHTS` for this one request and is owned here; nothing
     // uses it after this close.
     unsafe { libc::close(prog_fd) };
@@ -1399,6 +1405,7 @@ mod tests {
             &Command::AttachCgroup {
                 cgroup_path: "/sys/fs/cgroup".into(),
                 attach_type: 0,
+                head: false,
             },
         )
         .unwrap();

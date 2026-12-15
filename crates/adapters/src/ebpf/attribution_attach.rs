@@ -256,11 +256,15 @@ impl AttributionAttacher {
             return Ok(link);
         }
         let fd = match &self.warden {
-            Some(client) => {
-                crate::warden::attribution::attach_via_warden(client, prog_fd, cgroup, attach_type)
-                    .map_err(|e| e.to_string())
-            }
-            None => kfunc_attach::attach_cgroup(program, prog_fd, cgroup, attach_type)
+            Some(client) => crate::warden::attribution::attach_via_warden(
+                client,
+                prog_fd,
+                cgroup,
+                attach_type,
+                false,
+            )
+            .map_err(|e| e.to_string()),
+            None => kfunc_attach::attach_cgroup(program, prog_fd, cgroup, attach_type, false)
                 .map_err(|e| e.to_string()),
         }?;
         Ok(AttachedLink::new(program, cgroup, hook, fd))

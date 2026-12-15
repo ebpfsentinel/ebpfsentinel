@@ -942,6 +942,11 @@ pub enum Command {
         cgroup_path: String,
         /// The `enum bpf_attach_type` number to attach for.
         attach_type: u32,
+        /// Put the program ahead of every program already on the hook
+        /// (`BPF_F_BEFORE`) instead of after them. A hook that rewrites the
+        /// destination asks for it, so every program judging that address
+        /// sees the rewritten one whenever it was attached.
+        head: bool,
     },
     /// Scan `/proc` for SSL libraries mapped by any process and return one
     /// [`DlpTarget`] per unique `(dev, ino)`, with `SSL_write` / `SSL_read`
@@ -2342,6 +2347,7 @@ impl Command {
             Self::AttachCgroup {
                 cgroup_path: "cgroup".into(),
                 attach_type: 0,
+                head: false,
             },
             Self::DlpScan,
             Self::Extension {
@@ -2775,6 +2781,7 @@ mod tests {
             Command::AttachCgroup {
                 cgroup_path: "/sys/fs/cgroup".into(),
                 attach_type: 10,
+                head: true,
             },
             Command::DlpScan,
             Command::Extension {

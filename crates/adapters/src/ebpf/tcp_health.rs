@@ -494,12 +494,17 @@ impl TcpSendAttacher {
                 prog_fd,
                 cgroup,
                 BPF_CGROUP_SOCK_OPS,
+                false,
             )
             .map_err(|e| e.to_string()),
-            None => {
-                kfunc_attach::attach_cgroup(TCP_SEND_PROGRAM, prog_fd, cgroup, BPF_CGROUP_SOCK_OPS)
-                    .map_err(|e| e.to_string())
-            }
+            None => kfunc_attach::attach_cgroup(
+                TCP_SEND_PROGRAM,
+                prog_fd,
+                cgroup,
+                BPF_CGROUP_SOCK_OPS,
+                false,
+            )
+            .map_err(|e| e.to_string()),
         }
     }
 
