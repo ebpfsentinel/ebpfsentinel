@@ -3,13 +3,28 @@
 use crate::ebpf::event_reader::watch_ringbuf;
 use crate::ebpf::map_store::MapStore;
 use crate::ebpf::ringbuf_observer::{DrainTrigger, RingBufObserver};
-use aya::maps::{MapData, RingBuf};
+use aya::maps::{Array, MapData, RingBuf};
 use domain::common::agent_event::AgentEvent;
 use ebpf_common::dns::DnsEvent;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
+
+/// Tell tc-dns that it stands on both sides of every interface, so a response
+/// is flagged only when it answers a query it saw leave.
+///
+/// # Errors
+///
+/// The object carries no `DNS_QUERY_GATE` map, or the write was refused.
+pub fn require_seen_queries(ebpf: &mut dyn MapStore) -> anyhow::Result<()> {
+    let gate = ebpf
+        .take_map("DNS_QUERY_GATE")
+        .ok_or_else(|| anyhow::anyhow!("map 'DNS_QUERY_GATE' not found"))?;
+    let mut gate: Array<MapData, u32> = Array::try_from(gate)?;
+    gate.set(0, &1, 0)?;
+    Ok(())
+}
 
 /// Reads DNS events from the eBPF `DNS_EVENTS` `RingBuf`.
 ///

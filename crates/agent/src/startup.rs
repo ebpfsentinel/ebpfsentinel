@@ -3575,6 +3575,7 @@ pub async fn run(
             ("tc_scrub", scrub_ok, HookSide::Ingress),
             ("tc_qos_ingress", qos_ok, HookSide::Ingress),
             ("tc_ids", ids_ok && ids_egress, HookSide::Egress),
+            ("tc_dns", dns_ok, HookSide::Egress),
             ("tc_nat_egress", nat_ok, HookSide::Egress),
             ("tc_qos", qos_ok, HookSide::Egress),
         ];
@@ -6418,7 +6419,14 @@ pub fn try_load_tc_threatintel(
     Ok((loader, ti_mgr_opt, cfg_mgr_opt, ti_metrics_rdr, reader))
 }
 
-/// Load the TC DNS program: attach TC ingress, create DNS event reader.
+/// Load the TC DNS program: attach it on both sides of every interface,
+/// create the DNS event reader.
+///
+/// The ingress side reads the answers, the egress side sees the node's own
+/// queries leave. Once both stand on every interface, the program is told to
+/// flag only the responses that answer a query it saw; until then, or when
+/// an egress attach is refused, every response is taken as one, since an
+/// answer whose query could not be seen must not be lost.
 pub fn try_load_tc_dns(
     ebpf_dir: &str,
     config: &AgentConfig,
@@ -6429,6 +6437,21 @@ pub fn try_load_tc_dns(
 
     for iface in &config.agent.interfaces {
         attach_tc_auto(&mut loader, "tc_dns", iface, config.agent.attach_mode)?;
+    }
+    let mut queries_seen = true;
+    for iface in &config.agent.interfaces {
+        if let Err(e) =
+            attach_tc_egress_auto(&mut loader, "tc_dns", iface, config.agent.attach_mode)
+        {
+            warn!(
+                iface, error = %e,
+                "tc-dns not attached on egress: the node's queries go unseen, every DNS response is taken as answering one"
+            );
+            queries_seen = false;
+        }
+    }
+    if queries_seen {
+        adapters::ebpf::dns_event_reader::require_seen_queries(loader.ebpf_mut())?;
     }
 
     let dns_metrics_rdr = MetricsReader::new(loader.ebpf_mut(), "DNS_METRICS").ok();

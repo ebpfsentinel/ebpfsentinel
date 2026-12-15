@@ -2221,6 +2221,18 @@ impl EventDispatcher {
             return;
         };
 
+        // A response the kernel did not match to a query it saw leave is
+        // counted and goes no further: a datagram forged from port 53 must
+        // not decide which address a domain rule or the blocklist acts on.
+        if header.flags & ebpf_common::dns::DNS_FLAG_ANSWERS_SEEN_QUERY == 0 {
+            self.metrics.record_packet("dns", "unsolicited");
+            tracing::debug!(
+                transaction_id = response.transaction_id,
+                "DNS response answering no query seen, left out of the cache"
+            );
+            return;
+        }
+
         // Insert each answer record into DNS cache
         if let Some(ref cache_svc) = self.dns_cache_svc {
             for record in &response.answers {
@@ -4121,6 +4133,71 @@ mod tests {
 
         assert_eq!(observer.seen.lock().unwrap().len(), 1);
         assert!(alert_rx.try_recv().is_err());
+    }
+
+    /// A response for `name` answering one A record, 203.0.113.7.
+    fn dns_answer_payload(name: &str) -> Vec<u8> {
+        let mut payload = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        for label in name.split('.') {
+            payload.push(u8::try_from(label.len()).unwrap());
+            payload.extend_from_slice(label.as_bytes());
+        }
+        payload.extend_from_slice(&[0, 0, 1, 0, 1]);
+        // The answer: a pointer to the question name, A, IN, TTL 300, 4 bytes.
+        payload.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4, 203, 0, 113, 7]);
+        payload
+    }
+
+    fn dns_cache_dispatcher(
+        metrics: Arc<TestMetrics>,
+    ) -> (EventDispatcher, Arc<DnsCacheAppService>) {
+        let (alert_tx, _alert_rx) = mpsc::channel(10);
+        let cache = Arc::new(DnsCacheAppService::new(
+            domain::dns::entity::DnsCacheConfig {
+                max_entries: 100,
+                min_ttl_secs: 60,
+                purge_interval_secs: 30,
+            },
+            Arc::new(ports::test_utils::NoopMetrics),
+        ));
+        let dispatcher = make_dispatcher(make_service_with_rules(vec![]), metrics, alert_tx)
+            .with_dns_cache_svc(Arc::clone(&cache));
+        (dispatcher, cache)
+    }
+
+    fn dns_response_event(flags: u8) -> DnsEvent {
+        DnsEvent {
+            src_addr: [0x0808_0808, 0, 0, 0],
+            dst_addr: [0xC0A8_0001, 0, 0, 0],
+            src_port: 53,
+            dst_port: 40_000,
+            flags,
+            ..dns_query_event(ebpf_common::dns::DNS_DIRECTION_RESPONSE)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_answering_a_seen_query_feeds_the_cache() {
+        let (dispatcher, cache) = dns_cache_dispatcher(Arc::new(TestMetrics::new()));
+        dispatcher.dispatch_agent_event(AgentEvent::Dns {
+            header: dns_response_event(ebpf_common::dns::DNS_FLAG_ANSWERS_SEEN_QUERY),
+            payload: dns_answer_payload("api.example.com"),
+        });
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(cache.lookup_ip(&ip), vec!["api.example.com".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_response_answering_no_seen_query_is_counted_and_left_out_of_the_cache() {
+        let metrics = Arc::new(TestMetrics::new());
+        let (dispatcher, cache) = dns_cache_dispatcher(Arc::clone(&metrics));
+        dispatcher.dispatch_agent_event(AgentEvent::Dns {
+            header: dns_response_event(0),
+            payload: dns_answer_payload("api.example.com"),
+        });
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert!(cache.lookup_ip(&ip).is_empty());
+        assert_eq!(*metrics.last_action.lock().unwrap(), "unsolicited");
     }
 
     fn l7_event_to(dst_port: u16) -> PacketEvent {
