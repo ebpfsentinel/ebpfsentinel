@@ -407,7 +407,8 @@ pub struct ScrubConfig {
     /// Target TOS value for normalization (default 0 = best effort).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tos_value: Option<u8>,
-    /// Remove TCP timestamp option (kind=8, len=10) to prevent OS fingerprinting.
+    /// Remove the TCP timestamp option (kind=8, len=10) from SYN and SYN+ACK,
+    /// so it is never negotiated, to prevent OS fingerprinting.
     #[serde(default)]
     pub strip_tcp_timestamps: bool,
     /// Drop IPv4 fragments (MF set or non-zero fragment offset). Refusing

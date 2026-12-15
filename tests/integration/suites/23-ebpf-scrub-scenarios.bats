@@ -9,6 +9,7 @@
 #   - Configuration accessible via REST API
 #   - Fragmented packet handling
 #   - TCP timestamp strip and IPv6 hop-limit floor counted on real traffic
+#   - TCP timestamp strip kept to the handshake on a real transfer
 
 load '../lib/helpers'
 load '../lib/ebpf_helpers'
@@ -175,6 +176,56 @@ teardown_file() {
     after="$(ebpf_counter_above SCRUB_METRICS tcp_ts_stripped "$before")"
     [ "$after" -gt "$before" ] || {
         echo "tcp_ts_stripped stayed at ${before} after three SYNs with timestamps" >&2
+        return 1
+    }
+}
+
+# The program sits on ingress, so a connection the host opens has its SYN
+# leave with a timestamp and the namespace's SYN+ACK stripped on the way in.
+# The namespace end saw a timestamp on the SYN and puts one on every data
+# segment it sends; those are past the handshake and are left alone, so the
+# counter moves by the SYN+ACK and not by the megabyte behind it.
+@test "Scrub strips the timestamp of the handshake only, never of the data after it" {
+    require_root
+    require_tool ncat
+    [ "${EBPF_2VM_MODE:-false}" = "true" ] \
+        && env_skip "local lane: the namespace's TCP stack is the one set to send timestamps"
+
+    wait_for_ebpf_counters SCRUB_METRICS
+    local before after
+    before="$(ebpf_counter SCRUB_METRICS tcp_ts_stripped)"
+    before="${before:-0}"
+
+    ip netns exec "$EBPF_TEST_NS" sysctl -qw net.ipv4.tcp_timestamps=1
+    sysctl -qw net.ipv4.tcp_timestamps=1
+
+    local received="/tmp/scrub-ts-received-$$"
+    ip netns exec "$EBPF_TEST_NS" sh -c \
+        "head -c 1048576 /dev/zero | timeout 15 ncat -l --send-only $EBPF_NS_IP 9924" &
+    local listener=$!
+    sleep 1
+    timeout 15 ncat --recv-only "$EBPF_NS_IP" 9924 >"$received" 2>/dev/null || true
+    wait "$listener" 2>/dev/null || true
+
+    local bytes
+    bytes="$(stat -c %s "$received" 2>/dev/null || echo 0)"
+    rm -f "$received"
+    [ "$bytes" -eq 1048576 ] || {
+        echo "the host received ${bytes} of 1048576 bytes from the namespace" >&2
+        return 1
+    }
+
+    # The SYN+ACK is counted; wait for it, then give the data segments the
+    # same time to show up if they were stripped as well.
+    after="$(ebpf_counter_above SCRUB_METRICS tcp_ts_stripped "$before")"
+    [ "$after" -gt "$before" ] || {
+        echo "tcp_ts_stripped stayed at ${before}: the SYN+ACK kept its timestamp" >&2
+        return 1
+    }
+    sleep 3
+    after="$(ebpf_counter SCRUB_METRICS tcp_ts_stripped)"
+    [ "$((after - before))" -le 2 ] || {
+        echo "tcp_ts_stripped moved by $((after - before)) for one handshake: data segments were stripped" >&2
         return 1
     }
 }

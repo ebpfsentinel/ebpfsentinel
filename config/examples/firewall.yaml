@@ -727,5 +727,5 @@ firewall:
     strip_ecn: false            # Clear ECN bits in IP TOS / IPv6 Traffic Class
     normalize_tos: false        # Force TOS/DSCP to a specific value
     tos_value: 0                # Target TOS value when normalize_tos is enabled (default: 0)
-    strip_tcp_timestamps: true  # Remove TCP timestamp option (anti-fingerprint)
+    strip_tcp_timestamps: true  # Remove TCP timestamp option from the handshake (anti-fingerprint)
     drop_fragments: false       # Drop IPv4 fragments (closes a fragment-evasion vector)

@@ -579,29 +579,51 @@ fn scrub_on() -> ebpf_common::scrub::ScrubFlags {
     }
 }
 
-/// The timestamp option is overwritten with NOPs, the options around it are
-/// left alone, and the TCP checksum still verifies.
+/// On the handshake, SYN and SYN+ACK alike, the timestamp option is
+/// overwritten with NOPs, the options around it are left alone, and the TCP
+/// checksum still verifies.
 #[test]
 fn scrub_strips_the_tcp_timestamp_and_keeps_the_checksum_true() {
-    let packet = tcp_v4_with(0, 0, 0x10, &TS_OPTIONS);
     let flags = ebpf_common::scrub::ScrubFlags {
         strip_tcp_timestamps: 1,
         ..scrub_on()
     };
-    let Some((retval, out)) = scrub_run(flags, &packet) else {
-        return;
-    };
-    // A pass is handed on as `TCX_NEXT` (-1) so the chain keeps running.
-    assert_eq!(retval, u32::MAX, "a scrubbed segment is let through");
-    assert_eq!(&out[54..56], &[1, 1], "the leading NOPs are untouched");
-    assert_eq!(&out[56..66], &[1; 10], "the timestamp option became NOPs");
-    assert!(ipv4_tcp_verifies(&out, 14), "TCP checksum after the strip");
+    for (handshake, name) in [(0x02, "SYN"), (0x12, "SYN+ACK")] {
+        let packet = tcp_v4_with(0, 0, handshake, &TS_OPTIONS);
+        let Some((retval, out)) = scrub_run(flags, &packet) else {
+            return;
+        };
+        // A pass is handed on as `TCX_NEXT` (-1) so the chain keeps running.
+        assert_eq!(retval, u32::MAX, "a scrubbed {name} is let through");
+        assert_eq!(&out[54..56], &[1, 1], "the leading NOPs are untouched");
+        assert_eq!(&out[56..66], &[1; 10], "the {name} timestamp became NOPs");
+        assert!(ipv4_tcp_verifies(&out, 14), "TCP checksum after the strip");
 
-    // Off, the same segment leaves exactly as it came.
-    let Some((_, untouched)) = scrub_run(scrub_on(), &packet) else {
-        return;
+        // Off, the same segment leaves exactly as it came.
+        let Some((_, untouched)) = scrub_run(scrub_on(), &packet) else {
+            return;
+        };
+        assert_eq!(untouched, packet, "no timestamp strip unless configured");
+    }
+}
+
+/// Past the handshake the timestamp option stays: a connection that
+/// negotiated it, one already open when the scrubber started, has its
+/// segments without one dropped by the receiver (RFC 7323).
+#[test]
+fn scrub_leaves_the_tcp_timestamp_on_a_segment_past_the_handshake() {
+    let flags = ebpf_common::scrub::ScrubFlags {
+        strip_tcp_timestamps: 1,
+        ..scrub_on()
     };
-    assert_eq!(untouched, packet, "no timestamp strip unless configured");
+    for (established, name) in [(0x10, "ACK"), (0x18, "PSH+ACK"), (0x11, "FIN+ACK")] {
+        let packet = tcp_v4_with(0, 0, established, &TS_OPTIONS);
+        let Some((retval, out)) = scrub_run(flags, &packet) else {
+            return;
+        };
+        assert_eq!(retval, u32::MAX, "an {name} segment is let through");
+        assert_eq!(out, packet, "an {name} segment keeps its timestamp");
+    }
 }
 
 /// A hop limit below the floor is raised to it; one above it is not lowered.

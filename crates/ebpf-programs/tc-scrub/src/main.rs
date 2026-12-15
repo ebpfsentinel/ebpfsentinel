@@ -540,16 +540,24 @@ unsafe extern "C" fn scrub_opt_step(_index: u32, ctx: *mut c_void) -> i64 {
 /// Walk the TCP option area once via `bpf_loop`, applying both MSS clamping and
 /// timestamp stripping in a single pass.
 ///
-/// MSS clamp applies only to SYN packets when `cfg.max_mss > 0`; timestamp
-/// strip applies when `cfg.strip_tcp_timestamps != 0`.
+/// Both act on the handshake alone, SYN and SYN+ACK: the MSS clamp when
+/// `cfg.max_mss > 0`, the timestamp strip when `cfg.strip_tcp_timestamps != 0`.
+/// A timestamp option is agreed on the handshake (RFC 7323): taken off the
+/// SYN, it is never negotiated and no later segment carries one. Taken off a
+/// later segment of a connection that did negotiate it, one already open when
+/// the agent started, it makes the receiver drop that segment as RFC 7323
+/// tells it to, and the connection stalls.
 #[inline(never)]
 fn scrub_tcp_options(ctx: &mut TcContext, cfg: &ScrubFlags, l4_offset: usize) -> Result<(), ()> {
     let do_mss = cfg.max_mss > 0;
     let do_ts = cfg.strip_tcp_timestamps != 0;
 
-    // MSS clamp is SYN-only; read the flags byte (offset 13) once.
+    // Read the flags byte (offset 13) once: past the handshake there is
+    // nothing to do, and the option walk is not run at all.
     let flags: u8 = ctx.load(l4_offset + 13).map_err(|_| ())?;
-    let is_syn = flags & TCP_SYN != 0;
+    if flags & TCP_SYN == 0 {
+        return Ok(());
+    }
 
     // TCP data offset (header length in 32-bit words).
     let doff_byte: u8 = ctx.load(l4_offset + 12).map_err(|_| ())?;
@@ -567,7 +575,7 @@ fn scrub_tcp_options(ctx: &mut TcContext, cfg: &ScrubFlags, l4_offset: usize) ->
         scanned: 0,
         tcp_csum_offset: (l4_offset + 16) as u32,
         max_mss: cfg.max_mss,
-        mss_active: u8::from(do_mss && is_syn),
+        mss_active: u8::from(do_mss),
         do_ts: u8::from(do_ts),
     };
 

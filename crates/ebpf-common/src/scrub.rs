@@ -31,7 +31,10 @@ pub struct ScrubFlags {
     pub normalize_tos: u8,
     /// Target TOS value when `normalize_tos` is enabled (default 0 = best effort).
     pub tos_value: u8,
-    /// Remove TCP timestamp option (kind=8, len=10) by overwriting with NOP bytes.
+    /// Remove the TCP timestamp option (kind=8, len=10) from SYN and SYN+ACK
+    /// by overwriting it with NOP bytes, so it is never negotiated. Later
+    /// segments are left alone: one of a connection that did negotiate it
+    /// would be dropped by its receiver without the option.
     /// Prevents OS fingerprinting via TCP timestamp analysis. (0 = no, 1 = yes).
     pub strip_tcp_timestamps: u8,
     /// Drop IPv4 fragments (any packet with MF set or a non-zero fragment
