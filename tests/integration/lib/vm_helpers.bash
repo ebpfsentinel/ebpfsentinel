@@ -343,8 +343,20 @@ start_ebpf_agent() {
     # Kill stale agent on remote
     stop_ebpf_agent 2>/dev/null || true
 
+    # The remote data directory is one path for every suite, where the local
+    # lane gives each bats process its own: what an agent keeps there (the
+    # API writes it replays at start among them) belongs to the suite that
+    # wrote it, so a suite taking the directory over, or the same suite run
+    # again, starts it empty. Restarts within one run of a suite keep it,
+    # which is what a suite proving persistence reads.
+    local owner="${BATS_TEST_FILENAME:-$$} ${BATS_RUN_TMPDIR:-}"
+    if [ "$(_agent_ssh_sudo cat "${_REMOTE_DATA_DIR}/.suite" 2>/dev/null)" != "$owner" ]; then
+        _agent_ssh_sudo rm -rf "${_REMOTE_DATA_DIR}" 2>/dev/null || true
+    fi
+
     # Ensure remote directories exist
     _agent_ssh_sudo mkdir -p "${_REMOTE_CONFIG_DIR}" "${_REMOTE_DATA_DIR}" 2>/dev/null || true
+    printf '%s\n' "$owner" | _agent_ssh_sudo tee "${_REMOTE_DATA_DIR}/.suite" >/dev/null 2>&1 || true
     _agent_ssh_sudo chown vagrant:vagrant "${_REMOTE_CONFIG_DIR}" "${_REMOTE_DATA_DIR}" 2>/dev/null || true
 
     # Rewrite local data paths to remote data paths in the config before SCP
@@ -360,6 +372,19 @@ start_ebpf_agent() {
         return 1
     }
     rm -f "$rewritten_config"
+    # The databases a suite put in its local data directory (the synthetic
+    # GeoIP set among them) are read by the agent from the remote one, where
+    # the rewritten configuration points.
+    if [ -n "${DATA_DIR:-}" ] && [ -d "$DATA_DIR" ]; then
+        local db
+        for db in "$DATA_DIR"/*.mmdb; do
+            [ -f "$db" ] || continue
+            _agent_scp "$db" "${_REMOTE_DATA_DIR}/$(basename "$db")" || {
+                echo "Failed to scp $(basename "$db") to agent VM" >&2
+                return 1
+            }
+        done
+    fi
     # The agent runs in a child user namespace whose root maps onto 65534, the
     # id it drops to when started as root; files owned by any other uid (the
     # vagrant user that scp'd them) are unreadable there. Give the config + data
