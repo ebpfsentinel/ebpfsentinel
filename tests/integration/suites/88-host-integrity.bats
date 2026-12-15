@@ -213,7 +213,10 @@ _agent_xdp_link() {
     }
     [ "$(echo "$entry" | jq -r '.hook')" = "xdp" ]
     [ "$(echo "$body" | jq -r '.own_programs')" -gt 0 ]
-    [ "$(echo "$body" | jq '[.programs[] | select(.name == "xdp_firewall")] | length')" = "0" ]
+    [ "$(echo "$body" | jq '[.programs[] | select(.name == "xdp_firewall")] | length')" = "0" ] || {
+        echo "# the agent's own firewall listed as foreign: $(echo "$body" | jq -c .)" >&3
+        false
+    }
 }
 
 @test "with the BPF LSM active, a detach of the agent's XDP link is refused" {
