@@ -62,9 +62,9 @@ pub struct DnsEvent {
     pub dst_port: u16,
     /// Explicit padding so `cgroup_id` is 8-byte aligned.
     pub _padding: [u8; 4],
-    /// cgroup v2 ID from `bpf_get_current_cgroup_id`.
-    /// 0 = not available. TC programs run in softirq context, so this is
-    /// only populated for egress packets where the sending task is current.
+    /// cgroup v2 ID of the socket the skb carries (`bpf_skb_cgroup_id`).
+    /// 0 = not available: an ingress packet (a response) has no socket bound
+    /// yet when the classifier sees it, so only egress queries carry one.
     pub cgroup_id: u64,
 }
 

@@ -168,8 +168,8 @@ _restore_tenant_gate() {
 }
 
 # Create the probe cgroup and echo its id. The cgroup v2 id the kernel
-# reports to bpf_get_current_cgroup_id is the directory's inode number.
-# Attribution reads the cgroup v2 id of the emitting task. A host running the
+# reports to bpf_skb_cgroup_id is the directory's inode number.
+# Attribution reads the cgroup v2 id of the emitting socket. A host running the
 # legacy v1 hierarchy exposes no unified controller file and has no such id, so
 # nothing downstream can be attributed - the only genuine environment gap here.
 # Every cgroup call here goes through the agent-host helpers rather than
@@ -213,7 +213,7 @@ _remove_probe_cgroup() {
 
 # Dial the probe port a few times from inside the probe cgroup, on the agent
 # host. The request leg leaves through the inspected interface on egress, where
-# the sending task is still current, so tc-ids can read its cgroup.
+# the sending socket is still bound to the skb, so tc-ids can read its cgroup.
 _probe_from_cgroup() {
     local i
     for i in 1 2 3 4 5; do
@@ -634,6 +634,84 @@ teardown_file() {
 
     if [ "${after%%.*}" -ne "${before%%.*}" ]; then
         echo "tenant resolved from an unmapped cgroup (${before} → ${after})" >&2
+        return 1
+    fi
+}
+
+# Dial the agent's own address on the probe port from the traffic peer, so the
+# SYN crosses tc-ids on ingress. On the single-machine lane the client runs in
+# the test namespace but inside the probe cgroup: the host side of the veth
+# receives the segment in the client's own context, so the task current on
+# the CPU is a member of the mapped cgroup while the skb carries no socket of
+# this host. On the other lanes the client is the attacking VM and the agent
+# host keeps every CPU busy with tasks of the probe cgroup instead, so the
+# receive softirq interrupts one of them.
+_dial_agent_from_peer() {
+    local i
+    if _probe_remote_lane; then
+        for i in 1 2 3 4 5; do
+            (echo probe; sleep 0.1) | nc -w 1 "${EBPF_HOST_IP}" "${PROBE_PORT}" >/dev/null 2>&1 || true
+        done
+    else
+        for i in 1 2 3 4 5; do
+            _agent_sh "echo \$\$ > '${TENANT_CGROUP_DIR}/cgroup.procs' 2>/dev/null || exit 0; exec ip netns exec '${EBPF_TEST_NS}' sh -c '(echo probe; sleep 0.1) | nc -w 1 ${EBPF_HOST_IP} ${PROBE_PORT} >/dev/null 2>&1 || true'" || true
+        done
+    fi
+}
+
+_start_cgroup_spinners() {
+    _agent_sh "n=\$(nproc); i=0; while [ \$i -lt \$n ]; do sh -c 'echo \$\$ > ${TENANT_CGROUP_DIR}/cgroup.procs; exec timeout 40 sh -c \"while :; do :; done\"' </dev/null >/dev/null 2>&1 & i=\$((i + 1)); done" || true
+}
+
+_stop_cgroup_spinners() {
+    _agent_sh "for p in \$(cat '${TENANT_CGROUP_DIR}/cgroup.procs' 2>/dev/null); do kill \$p 2>/dev/null; done; true" || true
+}
+
+@test "ingress traffic never takes the tenant of the task the CPU happens to run" {
+    require_tool bpftool
+    require_tool jq
+    require_tool nc
+
+    local map_id
+    map_id="$(_tenant_cgroup_map_id)"
+    [ -n "${map_id}" ]
+
+    local cgroup_id
+    cgroup_id="$(_probe_cgroup_id)" ||
+        env_skip "cgroup v2 unified hierarchy not mounted"
+
+    _open_tenant_gate || {
+        echo "FW_EMPTY_FEATURES not found on tc-ids, the tenant lookup cannot be opened" >&2
+        _tenant_cgroup_cleanup "${map_id}" "${cgroup_id}"
+        return 1
+    }
+    # shellcheck disable=SC2046
+    _agent_map update "${map_id}" \
+        $(_le_hex "${cgroup_id}" 8) -- $(_le_hex "${TENANT_PROBE_ID}" 4)
+
+    # Let any resolution still in flight land before the snapshot.
+    sleep 12
+    local before
+    before="$(_cgroup_resolved_count)"
+
+    if _probe_remote_lane; then
+        _start_cgroup_spinners
+    fi
+    _dial_agent_from_peer
+    if _probe_remote_lane; then
+        _stop_cgroup_spinners
+    fi
+
+    # Two full metric poll intervals: enough for a resolution to surface if
+    # the datapath had read the interrupted task's cgroup.
+    sleep 25
+    local after
+    after="$(_cgroup_resolved_count)"
+
+    _tenant_cgroup_cleanup "${map_id}" "${cgroup_id}"
+
+    if [ "${after%%.*}" -ne "${before%%.*}" ]; then
+        echo "an inbound segment was given the tenant of the cgroup running on the CPU (${before} → ${after})" >&2
         return 1
     fi
 }

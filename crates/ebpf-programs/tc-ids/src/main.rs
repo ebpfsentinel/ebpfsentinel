@@ -12,10 +12,7 @@ use aya_ebpf::{
     bindings::TC_ACT_SHOT,
     bindings::{__sk_buff, BPF_F_INGRESS, BPF_F_RECOMPUTE_CSUM},
     btf_maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
-    helpers::{
-        bpf_get_current_cgroup_id, bpf_get_prandom_u32, bpf_get_smp_processor_id,
-        bpf_ktime_get_boot_ns, bpf_loop,
-    },
+    helpers::{bpf_get_prandom_u32, bpf_get_smp_processor_id, bpf_ktime_get_boot_ns, bpf_loop},
     macros::{btf_map, classifier},
     programs::TcContext,
 };
@@ -187,8 +184,10 @@ static TENANT_SUBNET_V6: LpmTrie<[u8; 16], u32, { MAX_TENANT_SUBNET_V6_LPM_ENTRI
 
 /// Cgroup-based tenant resolution: cgroup v2 id → tenant_id.
 /// Populated by userspace from the container resolver. Used as the
-/// lowest-priority fallback (after VLAN, interface, subnet) - only
-/// meaningful on egress where the current task owns the skb.
+/// lowest-priority fallback (after VLAN, interface, subnet), keyed by the
+/// cgroup of the socket the skb carries. That socket is bound on egress; on
+/// ingress, before the stack has looked one up, there is none and this
+/// fallback stays silent.
 #[btf_map]
 static TENANT_CGROUP_MAP: HashMap<u64, u32, 4096> = HashMap::new();
 
@@ -462,6 +461,7 @@ fn group_matches(rule_group_mask: u32, iface_groups: u32) -> bool {
 /// Priority: VLAN-based > interface-based > subnet (LPM) > default (0).
 #[inline(always)]
 unsafe fn resolve_tenant_id(
+    ctx: &TcContext,
     ifindex: u32,
     vlan_id: u16,
     src_ip: u32,
@@ -492,8 +492,10 @@ unsafe fn resolve_tenant_id(
                 return tid;
             }
         }
-        // Priority 4: Cgroup-based (egress only - cgroup_id is 0 in softirq)
-        let cgroup_id = bpf_get_current_cgroup_id();
+        // Priority 4: Cgroup-based, from the socket the skb carries. Never
+        // the current task's cgroup: a classifier also runs in softirq,
+        // where the current task is whichever one the interrupt landed on.
+        let cgroup_id = bpf_skb_cgroup_id(raw_skb(ctx) as *mut _);
         if cgroup_id != 0
             && let Some(&tid) = TENANT_CGROUP_MAP.get(&cgroup_id)
         {
@@ -509,6 +511,7 @@ unsafe fn resolve_tenant_id(
 /// Priority: VLAN-based > interface-based > subnet V6 (LPM) > default (0).
 #[inline(always)]
 unsafe fn resolve_tenant_id_v6(
+    ctx: &TcContext,
     ifindex: u32,
     vlan_id: u16,
     src_addr: &[u32; 4],
@@ -536,8 +539,9 @@ unsafe fn resolve_tenant_id_v6(
         if let Some(&tid) = TENANT_SUBNET_V6.get(&key) {
             return tid;
         }
-        // Priority 4: Cgroup-based (egress only)
-        let cgroup_id = bpf_get_current_cgroup_id();
+        // Priority 4: Cgroup-based, from the socket the skb carries (see
+        // the IPv4 resolver for why never the current task's).
+        let cgroup_id = bpf_skb_cgroup_id(raw_skb(ctx) as *mut _);
         if cgroup_id != 0
             && let Some(&tid) = TENANT_CGROUP_MAP.get(&cgroup_id)
         {
@@ -584,10 +588,12 @@ fn workload_scope_matches(ctx: &TcContext, rule_id: u32) -> bool {
 /// socket to the skb, so `bpf_skb_cgroup_id` returns the cgroup of the
 /// process that generated the packet - i.e. the container that opened the
 /// outbound connection. On ingress `skb->sk` is not yet set and this
-/// returns 0, in which case the current task's cgroup is tried as a
-/// best-effort fallback for locally-generated traffic.
+/// returns 0. The current task's cgroup is deliberately not tried instead:
+/// a classifier runs in softirq as often as in process context, and there
+/// the current task is whichever one the interrupt landed on, so its cgroup
+/// would attribute the packet to an unrelated container.
 ///
-/// Returns 0 when neither applies, in which case userspace leaves the
+/// Returns 0 when no socket is bound, in which case userspace leaves the
 /// alert un-enriched.
 #[inline(always)]
 unsafe fn resolve_skb_cgroup_id(ctx: &TcContext) -> u64 {
@@ -595,9 +601,8 @@ unsafe fn resolve_skb_cgroup_id(ctx: &TcContext) -> u64 {
         let from_skb = bpf_skb_cgroup_id(raw_skb(ctx) as *mut _);
         if from_skb != 0 {
             increment_metric(trace::tc(ctx), METRIC_CGROUP_ATTRIBUTED);
-            return from_skb;
         }
-        bpf_get_current_cgroup_id()
+        from_skb
     }
 }
 
@@ -909,9 +914,9 @@ fn process_ids_pattern(
         None => {
             let ifindex = unsafe { (*raw_skb(_ctx)).ifindex };
             let t = if (flags & FLAG_IPV6) != 0 {
-                unsafe { resolve_tenant_id_v6(ifindex, vlan_id, src_addr, gates, traced) }
+                unsafe { resolve_tenant_id_v6(_ctx, ifindex, vlan_id, src_addr, gates, traced) }
             } else {
-                unsafe { resolve_tenant_id(ifindex, vlan_id, src_addr[0], gates, traced) }
+                unsafe { resolve_tenant_id(_ctx, ifindex, vlan_id, src_addr[0], gates, traced) }
             };
             pktmeta::write_tenant(_ctx, t);
             t

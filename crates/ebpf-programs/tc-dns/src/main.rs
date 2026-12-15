@@ -1,11 +1,11 @@
 #![no_std]
 #![no_main]
 
-use aya_ebpf::helpers::generated::bpf_skb_load_bytes;
+use aya_ebpf::helpers::generated::{bpf_skb_cgroup_id, bpf_skb_load_bytes};
 use aya_ebpf::{
     bindings::TC_ACT_OK,
     btf_maps::{PerCpuArray, RingBuf},
-    helpers::{bpf_get_current_cgroup_id, bpf_ktime_get_boot_ns},
+    helpers::bpf_ktime_get_boot_ns,
     macros::{btf_map, classifier},
     programs::TcContext,
 };
@@ -259,6 +259,7 @@ struct DnsHeaderFields {
     direction: u8,
     flags: u8,
     vlan_id: u16,
+    cgroup_id: u64,
 }
 
 /// Emit a DNS record to the DNS_EVENTS RingBuf. Skips emission under
@@ -318,6 +319,13 @@ fn emit_dns_event(
         direction,
         flags,
         vlan_id,
+        // The cgroup of the socket the skb carries, bound on egress (the
+        // query a container sends) and absent on ingress (the response,
+        // before the stack has looked a socket up), where it reads 0. Never
+        // the current task's cgroup: this classifier also runs in softirq,
+        // where the current task is whichever one the interrupt landed on.
+        // SAFETY: `raw_skb` is the live context of this invocation.
+        cgroup_id: unsafe { bpf_skb_cgroup_id(raw_skb(ctx) as *mut _) },
     };
 
     // bpf_skb_load_bytes handles fragmented packets natively (via
@@ -358,9 +366,7 @@ unsafe fn write_dns_header(ptr: *mut DnsEvent, f: &DnsHeaderFields) {
         (*ptr).src_port = f.ports[0];
         (*ptr).dst_port = f.ports[1];
         (*ptr)._padding = [0; 4];
-        // Valid on egress queries where the current task owns the skb; 0 on
-        // ingress softirq (DNS responses).
-        (*ptr).cgroup_id = bpf_get_current_cgroup_id();
+        (*ptr).cgroup_id = f.cgroup_id;
     }
 }
 
