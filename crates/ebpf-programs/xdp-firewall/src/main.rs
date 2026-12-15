@@ -24,7 +24,7 @@ use ebpf_common::{
         LIMIT_HOLD_NO_RULE, LimitHold, LimitHoldKey, NfConnOffsets, OVERLOAD_SET_ID,
         SRC_COUNTER_FLAG_OVERLOADED, SrcCounterKey, SrcStateCounter,
     },
-    event::{EVENT_TYPE_FIREWALL, FLAG_IPV6, FLAG_VLAN, PacketEvent},
+    event::{EVENT_TYPE_FIREWALL, FLAG_FRAGMENT, FLAG_IPV6, FLAG_VLAN, PacketEvent},
     firewall::{
         ACTION_DROP, ACTION_LOG, ACTION_PASS, ACTION_REJECT, CT_MATCH_ESTABLISHED,
         CT_MATCH_INVALID, CT_MATCH_NEW, CT_MATCH_RELATED, DEFAULT_POLICY_DROP, DSCP_MARK_NONE,
@@ -48,6 +48,7 @@ use ebpf_common::{
         zone_pair_key,
     },
 };
+use ebpf_helpers::frag::{self, FRAG_FIRST, FRAG_LATER, FragPorts};
 use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due};
 use ebpf_helpers::kfuncs::{
     BpfCtOpts, CtTuple, kill_flow_via_xdp_ct, with_xdp_ct_lookup, xdp_frame_size, xdp_rx_hash,
@@ -60,7 +61,7 @@ use ebpf_helpers::net::{
 use ebpf_helpers::parse_vlan_tags;
 use ebpf_helpers::ringbuf::{avail_data, submit_flags};
 use ebpf_helpers::trace::{self, NO_RULE, fast_path, reason, stage};
-use ebpf_helpers::xdp::{ptr_at, ptr_at_mut, pull_past_first_buffer, skip_ipv6_ext_headers};
+use ebpf_helpers::xdp::{ipv6_chain_unpack, ptr_at, ptr_at_mut, pull_past_first_buffer};
 use ebpf_helpers::{copy_mac_asm, increment_metric, ringbuf_has_backpressure};
 use network_types::{
     eth::EthHdr,
@@ -70,7 +71,7 @@ use network_types::{
 };
 
 // ── Constants / types from ebpf-helpers ─────────────────────────────
-// Network constants, header structs, ptr_at, skip_ipv6_ext_headers,
+// Network constants, header structs, ptr_at, ipv6_chain_unpack,
 // byte helpers, and metric/ringbuf macros are imported from ebpf_helpers.
 
 // ── Per-user firewall capability note ───────────────────────────────
@@ -216,6 +217,16 @@ static FIREWALL_METRICS: PerCpuArray<u64, 9> = PerCpuArray::new();
 /// Per-CPU scratch slot the conntrack state is laundered through.
 #[btf_map]
 static CT_STATE_SCRATCH: PerCpuArray<u32, 1> = PerCpuArray::new();
+
+/// Per-CPU scratch slot the transport fields are laundered through.
+#[btf_map]
+static L4_SCRATCH: PerCpuArray<u64, 1> = PerCpuArray::new();
+
+/// The ports and protocol of the first fragment of each datagram in flight,
+/// so its later fragments, which carry no transport header, are decided on
+/// the same five-tuple.
+#[btf_map]
+static FW_FRAG_PORTS: FragPorts = FragPorts::new();
 
 /// Per-CPU scratch buffer for packet context shared across action/event helpers.
 /// Avoids passing 8+ arguments through inlined functions that would blow
@@ -1286,6 +1297,113 @@ fn try_xdp_firewall(ctx: &XdpContext, ctx_raw: *mut core::ffi::c_void) -> Result
     }
 }
 
+/// The smallest IPv4 header: a smaller IHL is not a packet the host accepts,
+/// and reading the transport header inside it would read the addresses.
+const IPV4_MIN_HDR_LEN: usize = 20;
+
+/// Drop a fragment shaped to hide its transport header from the rules: a
+/// first fragment too short to hold the TCP header, or a TCP fragment placed
+/// to overwrite the flags the first fragment carried (RFC 1858). The host
+/// would reassemble both into a packet no rule saw.
+#[inline(always)]
+fn drop_evasive_fragment(ctx_raw: *mut core::ffi::c_void) -> u32 {
+    increment_metric(ctx_raw, METRIC_DROPPED);
+    record(ctx_raw, ACTION_DROP, reason::MALFORMED, NO_RULE);
+    xdp_action::XDP_DROP
+}
+
+/// Set in what `frag_recall_v4` and `frag_recall_v6` return when the first
+/// fragment was seen; the transport protocol sits in bits 32 to 39, the
+/// source port in bits 16 to 31 and the destination port in bits 0 to 15.
+/// Without it every field is zero: a later fragment whose first was not seen
+/// matches no port rule.
+const FRAG_RECALLED: u64 = 1 << 40;
+
+#[inline(always)]
+fn frag_ports(src_port: u16, dst_port: u16) -> u32 {
+    (u32::from(src_port) << 16) | u32::from(dst_port)
+}
+
+#[inline(always)]
+fn frag_pack(first: Option<frag::FragPortsValue>) -> u64 {
+    match first {
+        Some(first) => {
+            FRAG_RECALLED
+                | (u64::from(first.protocol) << 32)
+                | (u64::from(first.src_port) << 16)
+                | u64::from(first.dst_port)
+        }
+        None => 0,
+    }
+}
+
+// The fragment key is 40 bytes: it is built in these frames of its own, so
+// it never sits in the frame of the packet path above the rule scan, whose
+// three frames share the 512-byte stack.
+
+#[inline(never)]
+fn frag_recall_v4(src_ip: u32, dst_ip: u32, id: u32, protocol: u8) -> u64 {
+    let key = frag::key([src_ip, 0, 0, 0], [dst_ip, 0, 0, 0], id, protocol);
+    frag_pack(frag::recall(&FW_FRAG_PORTS, &key))
+}
+
+#[inline(never)]
+fn frag_remember_v4(src_ip: u32, dst_ip: u32, id: u32, protocol: u8, ports: u32) {
+    let key = frag::key([src_ip, 0, 0, 0], [dst_ip, 0, 0, 0], id, protocol);
+    frag::remember(
+        &FW_FRAG_PORTS,
+        &key,
+        (ports >> 16) as u16,
+        ports as u16,
+        protocol,
+    );
+}
+
+/// The addresses and identification are read from the packet context, which the IPv6 path fills
+/// before it reads the ports. The IPv6 key carries protocol 0: a later
+/// fragment names no transport protocol.
+// Inline into `parse_l4_v6`, its only caller: one frame fewer on the
+// IPv6 path, whose frames share 512 bytes.
+#[inline(always)]
+fn frag_recall_v6() -> u64 {
+    let Some(pkt_ctx) = PKT_CTX.get_ptr(0) else {
+        return 0;
+    };
+    let key = unsafe {
+        frag::key(
+            (*pkt_ctx).src_addr,
+            (*pkt_ctx).dst_addr,
+            (*pkt_ctx).frag_id,
+            0,
+        )
+    };
+    frag_pack(frag::recall(&FW_FRAG_PORTS, &key))
+}
+
+// Inline into `parse_l4_v6`, its only caller: one frame fewer on the
+// IPv6 path, whose frames share 512 bytes.
+#[inline(always)]
+fn frag_remember_v6(protocol: u8, ports: u32) {
+    let Some(pkt_ctx) = PKT_CTX.get_ptr(0) else {
+        return;
+    };
+    let key = unsafe {
+        frag::key(
+            (*pkt_ctx).src_addr,
+            (*pkt_ctx).dst_addr,
+            (*pkt_ctx).frag_id,
+            0,
+        )
+    };
+    frag::remember(
+        &FW_FRAG_PORTS,
+        &key,
+        (ports >> 16) as u16,
+        ports as u16,
+        protocol,
+    );
+}
+
 /// IPv4 firewall processing: linear scan of FIREWALL_RULES array.
 ///
 /// `#[inline(never)]` ensures this function gets its own stack frame
@@ -1315,7 +1433,28 @@ fn process_firewall_v4(
 
     // ihl() returns the header length in bytes (already multiplied by 4)
     let ihl = unsafe { (*ipv4hdr).ihl() } as usize;
+    if ihl < IPV4_MIN_HDR_LEN {
+        return Err(());
+    }
     let l4_offset = l3_offset + ihl;
+
+    // Only the first fragment of a datagram carries its transport header.
+    let flags_offset = u16::from_be_bytes(unsafe { (*ipv4hdr).frags });
+    let frag_kind = frag::ipv4_fragment(flags_offset);
+    let flags = if frag_kind == FRAG_LATER {
+        flags | FLAG_FRAGMENT
+    } else {
+        flags
+    };
+    let frag_id = u32::from(u16::from_be_bytes(unsafe { (*ipv4hdr).id }));
+    if frag_kind == FRAG_LATER
+        && protocol == IpProto::Tcp
+        && frag::ipv4_fragment_offset(flags_offset) == 1
+    {
+        // A TCP fragment at offset eight bytes rewrites the flags of the
+        // header the first fragment carried (RFC 1858).
+        return Ok(drop_evasive_fragment(ctx_raw));
+    }
 
     // Parse L4 ports + TCP flags + ICMP type/code
     let mut tcp_flags: u8 = 0;
@@ -1323,6 +1462,17 @@ fn process_firewall_v4(
     let mut icmp_code: u8 = ICMP_WILDCARD;
 
     let (src_port, dst_port) = match protocol {
+        _ if frag_kind == FRAG_LATER => {
+            let first = frag_recall_v4(src_ip, dst_ip, frag_id, protocol as u8);
+            ((first >> 16) as u16, first as u16)
+        }
+        IpProto::Tcp
+            if frag_kind == FRAG_FIRST && unsafe { ptr_at::<TcpHdr>(ctx, l4_offset) }.is_err() =>
+        {
+            // A first fragment too short for the TCP header leaves its
+            // flags to a later fragment (RFC 1858).
+            return Ok(drop_evasive_fragment(ctx_raw));
+        }
         IpProto::Tcp => {
             let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_offset)? };
             // Extract TCP flags byte (offset 13 in TCP header).
@@ -1350,6 +1500,30 @@ fn process_firewall_v4(
         }
         _ => (0u16, 0u16),
     };
+    if frag_kind == FRAG_FIRST && !traced(ctx_raw) {
+        frag_remember_v4(
+            src_ip,
+            dst_ip,
+            frag_id,
+            protocol as u8,
+            frag_ports(src_port, dst_port),
+        );
+    }
+    let l4 = launder_l4(
+        u64::from(src_port)
+            | (u64::from(dst_port) << 16)
+            | (u64::from(tcp_flags) << 32)
+            | (u64::from(icmp_type) << 40)
+            | (u64::from(icmp_code) << 48)
+            | (u64::from(flags) << 56),
+    );
+    let (src_port, dst_port) = (l4 as u16, (l4 >> 16) as u16);
+    let (tcp_flags, icmp_type, icmp_code, flags) = (
+        (l4 >> 32) as u8,
+        (l4 >> 40) as u8,
+        (l4 >> 48) as u8,
+        (l4 >> 56) as u8,
+    );
 
     let src_addr = [src_ip, 0, 0, 0];
     let dst_addr = [dst_ip, 0, 0, 0];
@@ -2366,6 +2540,24 @@ fn launder_ct_state(state: u8) -> u8 {
     }
 }
 
+/// Pass the transport fields of an IPv4 packet through a per-CPU map slot, for
+/// the reason `launder_ct_state` gives: a later fragment takes its ports from
+/// memory and a first fragment may be cut short, so without it the verifier
+/// walks the rule scan once more for each way the ports were found. The
+/// IPv4 path packs source port, destination port, TCP flags, ICMP type and
+/// ICMP code from the low bits up with the packet flags in the top byte, the
+/// IPv6 path what `walk_v6` and `parse_l4_v6` return.
+#[inline(always)]
+fn launder_l4(packed: u64) -> u64 {
+    let Some(slot) = L4_SCRATCH.get_ptr_mut(0) else {
+        return packed;
+    };
+    unsafe {
+        *slot = packed;
+    }
+    L4_SCRATCH.get(0).copied().unwrap_or(packed)
+}
+
 /// Conntrack state the datapath could not determine.
 ///
 /// Every consumer already handles it: the rule matcher treats it as matching
@@ -2497,6 +2689,107 @@ fn live_lpm_action<A: Copy>(
     Some(next.action)
 }
 
+// Walked in a global function, verified once on its own: the rest of the
+// IPv6 path is walked once rather than once per chain of headers, and the
+// walk's state never sits in that path's frame.
+ebpf_helpers::ipv6_walk_fn!(fw_walk_v6);
+
+/// What `parse_l4_v6` returns when the transport header cannot be read.
+const L4_ERR: u32 = 1 << 31;
+/// The furthest an IPv6 transport header can start: the walk refuses a chain
+/// ending past `IPV6_EXT_MAX_OFFSET`, and the fixed header sits behind the
+/// Ethernet header and its VLAN tags.
+const L4_OFFSET_LIMIT: usize = 1024;
+
+/// What `parse_l4_v6` returns for a first fragment too short for the TCP
+/// header (RFC 1858).
+const L4_EVASIVE: u32 = 1 << 30;
+
+/// Read the transport header of an IPv6 packet whose context the caller has
+/// filled: ports and protocol go to the packet context, the TCP flags and the
+/// ICMPv6 type and code come back in bits 0 to 7, 8 to 15 and 16 to 23. A
+/// later fragment takes what its first fragment carried. Out of line: the
+/// IPv6 path, the frame below it and the one above share 512 bytes.
+#[inline(never)]
+fn parse_l4_v6(ctx_raw: *mut core::ffi::c_void, l4_offset: usize) -> u32 {
+    // The walk stops within `IPV6_EXT_MAX_OFFSET` of the fixed header, behind
+    // at most a few VLAN tags. Stated again for the verifier, which lost it
+    // with the laundering and grants no packet range to an offset that may
+    // reach 64 KiB.
+    if l4_offset > L4_OFFSET_LIMIT {
+        return L4_ERR;
+    }
+    let ctx_owned = XdpContext::new(ctx_raw.cast());
+    let ctx = &ctx_owned;
+    let Some(pkt_ctx) = PKT_CTX.get_ptr_mut(0) else {
+        return L4_ERR;
+    };
+    let mut next_hdr = unsafe { (*pkt_ctx).protocol };
+    let mut tcp_flags: u8 = 0;
+    let mut icmp_type: u8 = ICMP_WILDCARD;
+    let mut icmp_code: u8 = ICMP_WILDCARD;
+
+    let (src_port, dst_port) = if unsafe { (*pkt_ctx).frag } == FRAG_LATER {
+        let first = frag_recall_v6();
+        if first & FRAG_RECALLED != 0 {
+            next_hdr = (first >> 32) as u8;
+            unsafe { (*pkt_ctx).protocol = next_hdr };
+        }
+        ((first >> 16) as u16, first as u16)
+    } else if next_hdr == PROTO_TCP
+        && unsafe { (*pkt_ctx).frag } == FRAG_FIRST
+        && unsafe { ptr_at::<TcpHdr>(ctx, l4_offset) }.is_err()
+    {
+        // A first fragment too short for the TCP header leaves its flags
+        // to a later fragment (RFC 1858).
+        return L4_EVASIVE;
+    } else if next_hdr == PROTO_TCP {
+        let tcphdr: *const TcpHdr = match unsafe { ptr_at(ctx, l4_offset) } {
+            Ok(p) => p,
+            Err(()) => return L4_ERR,
+        };
+        let flags_ptr = unsafe { (tcphdr as *const u8).add(13) };
+        tcp_flags = unsafe { *flags_ptr };
+        (
+            u16_from_be_bytes(unsafe { (*tcphdr).source }),
+            u16_from_be_bytes(unsafe { (*tcphdr).dest }),
+        )
+    } else if next_hdr == PROTO_UDP {
+        let udphdr: *const UdpHdr = match unsafe { ptr_at(ctx, l4_offset) } {
+            Ok(p) => p,
+            Err(()) => return L4_ERR,
+        };
+        (
+            u16_from_be_bytes(unsafe { (*udphdr).src }),
+            u16_from_be_bytes(unsafe { (*udphdr).dst }),
+        )
+    } else if next_hdr == PROTO_ICMPV6 {
+        let icmphdr: *const IcmpHdr = match unsafe { ptr_at(ctx, l4_offset) } {
+            Ok(p) => p,
+            Err(()) => return L4_ERR,
+        };
+        icmp_type = unsafe { (*icmphdr).r#type };
+        icmp_code = unsafe { (*icmphdr).code };
+        (0u16, 0u16)
+    } else {
+        (0u16, 0u16)
+    };
+
+    // Store ports now that we have them.
+    unsafe {
+        (*pkt_ctx).src_port = src_port;
+        (*pkt_ctx).dst_port = dst_port;
+    }
+    if unsafe { (*pkt_ctx).frag } == FRAG_FIRST && !traced(ctx_raw) {
+        frag_remember_v6(next_hdr, frag_ports(src_port, dst_port));
+    }
+
+    // Laundered: the caller walks its rules once, not once per value.
+    launder_l4(u64::from(
+        u32::from(tcp_flags) | (u32::from(icmp_type) << 8) | (u32::from(icmp_code) << 16),
+    )) as u32
+}
+
 /// IPv6 firewall processing: linear scan of FIREWALL_RULES_V6 array.
 ///
 /// `#[inline(never)]` is critical here: it gives this function its own
@@ -2524,9 +2817,22 @@ fn process_firewall_v6(
     let traffic_class = ((vtcfl >> 20) & 0xFF) as u8;
     let dscp = traffic_class >> 2;
 
-    // Skip IPv6 extension headers to find the actual L4 protocol.
-    let (next_hdr, l4_offset) =
-        skip_ipv6_ext_headers(ctx, l3_offset + IPV6_HDR_LEN, raw_next_hdr).ok_or(())?;
+    // Skip IPv6 extension headers to find the actual L4 protocol. A later
+    // fragment stops the walk on its Fragment header: its transport header
+    // is in the first fragment, whose ports and protocol are recalled below.
+    let chain = fw_walk_v6(
+        ctx_raw.cast(),
+        (l3_offset + IPV6_HDR_LEN) as u32,
+        u32::from(raw_next_hdr),
+    );
+    let chain = ipv6_chain_unpack(chain).ok_or(())?;
+    let flags = if chain.frag == FRAG_LATER {
+        flags | FLAG_FRAGMENT
+    } else {
+        flags
+    };
+    let l4_offset = chain.l4_off;
+    let next_hdr = chain.proto;
 
     // Populate per-CPU packet context early so IPv6 addresses live off-stack.
     let pkt_ctx = PKT_CTX.get_ptr_mut(0).ok_or(())?;
@@ -2540,41 +2846,26 @@ fn process_firewall_v6(
         (*pkt_ctx).protocol = next_hdr;
         (*pkt_ctx).l3_offset = l3_offset as u16;
         (*pkt_ctx).l4_offset = l4_offset as u16;
+        // Kept off the stack: this frame and the two below it share 512
+        // bytes.
+        (*pkt_ctx).frag = chain.frag;
+        (*pkt_ctx).frag_id = chain.frag_id;
     }
 
-    // Parse L4 ports + TCP flags + ICMPv6 type/code
-    let mut tcp_flags: u8 = 0;
-    let mut icmp_type: u8 = ICMP_WILDCARD;
-    let mut icmp_code: u8 = ICMP_WILDCARD;
-
-    let (src_port, dst_port) = if next_hdr == PROTO_TCP {
-        let tcphdr: *const TcpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-        let flags_ptr = unsafe { (tcphdr as *const u8).add(13) };
-        tcp_flags = unsafe { *flags_ptr };
-        (
-            u16_from_be_bytes(unsafe { (*tcphdr).source }),
-            u16_from_be_bytes(unsafe { (*tcphdr).dest }),
-        )
-    } else if next_hdr == PROTO_UDP {
-        let udphdr: *const UdpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-        (
-            u16_from_be_bytes(unsafe { (*udphdr).src }),
-            u16_from_be_bytes(unsafe { (*udphdr).dst }),
-        )
-    } else if next_hdr == PROTO_ICMPV6 {
-        let icmphdr: *const IcmpHdr = unsafe { ptr_at(ctx, l4_offset)? };
-        icmp_type = unsafe { (*icmphdr).r#type };
-        icmp_code = unsafe { (*icmphdr).code };
-        (0u16, 0u16)
-    } else {
-        (0u16, 0u16)
-    };
-
-    // Store ports now that we have them.
-    unsafe {
-        (*pkt_ctx).src_port = src_port;
-        (*pkt_ctx).dst_port = dst_port;
+    // Parse L4 ports + TCP flags + ICMPv6 type/code, in a frame of its own.
+    let l4 = parse_l4_v6(ctx_raw, l4_offset);
+    if l4 & L4_ERR != 0 {
+        return Err(());
     }
+    if l4 & L4_EVASIVE != 0 {
+        return Ok(drop_evasive_fragment(ctx_raw));
+    }
+    let tcp_flags = l4 as u8;
+    let icmp_type = (l4 >> 8) as u8;
+    let icmp_code = (l4 >> 16) as u8;
+    let next_hdr = unsafe { (*pkt_ctx).protocol };
+    let src_port = unsafe { (*pkt_ctx).src_port };
+    let dst_port = unsafe { (*pkt_ctx).dst_port };
 
     // Read addresses from the off-stack context for local use.
     let src_addr = unsafe { (*pkt_ctx).src_addr };
@@ -3017,7 +3308,7 @@ fn apply_action(
 // (moved to xdp-firewall-reject)
 
 // ── Helpers ─────────────────────────────────────────────────────────
-// ptr_at, skip_ipv6_ext_headers imported from ebpf_helpers::xdp
+// ptr_at, ipv6_chain_unpack imported from ebpf_helpers::xdp
 
 // increment_metric! imported from ebpf_helpers
 
