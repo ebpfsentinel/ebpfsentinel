@@ -45,7 +45,10 @@ pub const NAT_METRIC_REVERSE_UNTRACKED: u32 = 9;
 pub const NAT_METRIC_XFRM_STEERED: u32 = 10;
 /// Packets wrapped with FOU/GUE encapsulation via `skb_set_fou_encap`.
 pub const NAT_METRIC_FOU_ENCAP: u32 = 11;
-pub const NAT_METRIC_COUNT: u32 = 12;
+/// Metric index: a packet dropped because a write into it failed after the
+/// decision to translate it, so it would have left half translated.
+pub const NAT_METRIC_REWRITE_DROPPED: u32 = 12;
+pub const NAT_METRIC_COUNT: u32 = 13;
 
 // ── NAT match flags ─────────────────────────────────────────────────
 
@@ -475,6 +478,32 @@ mod tests {
         assert_eq!(mem::size_of::<NatReverseValueV6>(), 20);
         assert_eq!(mem::offset_of!(NatReverseValueV6, addr), 0);
         assert_eq!(mem::offset_of!(NatReverseValueV6, port), 16);
+    }
+
+    #[test]
+    fn nat_metric_indices_are_distinct_and_inside_the_map() {
+        let indices = [
+            NAT_METRIC_SNAT_APPLIED,
+            NAT_METRIC_DNAT_APPLIED,
+            NAT_METRIC_MASQ_APPLIED,
+            NAT_METRIC_PORT_ALLOC_FAIL,
+            NAT_METRIC_ERRORS,
+            NAT_METRIC_TOTAL_SEEN,
+            NAT_METRIC_NPTV6_TRANSLATED,
+            NAT_METRIC_HAIRPIN_APPLIED,
+            NAT_METRIC_REVERSE_APPLIED,
+            NAT_METRIC_REVERSE_UNTRACKED,
+            NAT_METRIC_XFRM_STEERED,
+            NAT_METRIC_FOU_ENCAP,
+            NAT_METRIC_REWRITE_DROPPED,
+        ];
+        assert_eq!(indices.len(), NAT_METRIC_COUNT as usize);
+        for (i, &a) in indices.iter().enumerate() {
+            assert!(a < NAT_METRIC_COUNT, "metric {a} past the map");
+            for &b in &indices[i + 1..] {
+                assert_ne!(a, b, "NAT metrics {a} and {b} share a slot");
+            }
+        }
     }
 
     #[test]

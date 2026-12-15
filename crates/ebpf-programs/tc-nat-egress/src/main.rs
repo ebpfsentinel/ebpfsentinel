@@ -2,7 +2,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    bindings::TC_ACT_OK,
+    bindings::{TC_ACT_OK, TC_ACT_SHOT},
     btf_maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, lpm_trie::Key},
     cty::c_void,
     helpers::{bpf_l3_csum_replace, bpf_l4_csum_replace, bpf_loop, bpf_skb_store_bytes},
@@ -15,9 +15,10 @@ use ebpf_common::{
         NAT_MATCH_DST_IP, NAT_MATCH_DST_PORT, NAT_MATCH_PROTO, NAT_MATCH_SRC_IP, NAT_METRIC_COUNT,
         NAT_METRIC_ERRORS, NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED,
         NAT_METRIC_NPTV6_TRANSLATED, NAT_METRIC_PORT_ALLOC_FAIL, NAT_METRIC_REVERSE_APPLIED,
-        NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_SNAT_APPLIED, NAT_METRIC_TOTAL_SEEN,
-        NAT_METRIC_XFRM_STEERED, NAT_TYPE_MASQUERADE, NatReverseKeyV4, NatReverseKeyV6,
-        NatReverseValueV4, NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
+        NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_SNAT_APPLIED,
+        NAT_METRIC_TOTAL_SEEN, NAT_METRIC_XFRM_STEERED, NAT_TYPE_MASQUERADE, NatReverseKeyV4,
+        NatReverseKeyV6, NatReverseValueV4, NatReverseValueV6, NatRuleEntry, NatRuleEntryV6,
+        NptV6RuleEntry,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -184,10 +185,21 @@ pub fn tc_nat_egress(ctx: TcContext) -> i32 {
     trace::tc_record(&ctx, stage::NAT_EGRESS, reason::DEFAULT, 0, 0);
     let action = match try_nat_egress(&ctx) {
         Ok(action) => action,
-        Err(()) => {
+        Err(NatError::Parse) => {
             increment_metric(&ctx, NAT_METRIC_ERRORS);
             trace::tc_record(&ctx, stage::NAT_EGRESS, reason::MALFORMED, 0, 0);
             TC_ACT_OK
+        }
+        Err(NatError::Rewrite) => {
+            increment_metric(&ctx, NAT_METRIC_REWRITE_DROPPED);
+            trace::tc_record(
+                &ctx,
+                stage::NAT_EGRESS,
+                reason::REWRITE,
+                0,
+                NAT_METRIC_REWRITE_DROPPED,
+            );
+            TC_ACT_SHOT
         }
     };
     // Under TCX (kernel >= 6.6) returning TC_ACT_OK terminates the program
@@ -197,6 +209,35 @@ pub fn tc_nat_egress(ctx: TcContext) -> i32 {
 }
 
 // ptr_at, skip_ipv6_ext_headers imported from ebpf_helpers::tc
+
+/// Why a packet left the translation path early.
+enum NatError {
+    /// A header could not be read: the packet is not one this program
+    /// translates, and it goes on as it came.
+    Parse,
+    /// A write into the packet failed once the decision to translate it was
+    /// taken. The fields written before it carry the new values and the
+    /// others the old ones, a packet no peer can answer that may also expose
+    /// the address the rule hides, so it is dropped rather than sent on.
+    Rewrite,
+}
+
+/// A write into the packet failed part way through a translation.
+struct RewriteFailed;
+
+impl From<()> for NatError {
+    #[inline(always)]
+    fn from((): ()) -> Self {
+        NatError::Parse
+    }
+}
+
+impl From<RewriteFailed> for NatError {
+    #[inline(always)]
+    fn from(_: RewriteFailed) -> Self {
+        NatError::Rewrite
+    }
+}
 
 /// Count what the program did, unless the packet is a trace: a traced
 /// packet is translated in the copy the test run holds and nowhere else.
@@ -454,7 +495,7 @@ unsafe extern "C" fn scan_snat_rule_v6(index: u32, ctx: *mut c_void) -> i64 {
 // ── Processing ──────────────────────────────────────────────────────
 
 #[inline(always)]
-fn try_nat_egress(ctx: &TcContext) -> Result<i32, ()> {
+fn try_nat_egress(ctx: &TcContext) -> Result<i32, NatError> {
     // The parse the chain already holds, or this program's own if it is
     // first.
     let meta = pktmeta::resolve(ctx)?;
@@ -471,7 +512,7 @@ fn try_nat_egress(ctx: &TcContext) -> Result<i32, ()> {
 // #[inline(never)] gives IPv4 its own stack frame, preventing the combined v4+v6
 // stack from exceeding 512 bytes.
 #[inline(never)]
-fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i32, ()> {
+fn process_snat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i32, NatError> {
     // Nothing is loaded, so there is nothing to look up, and the headers this
     // function would parse are read for no reason. Without this gate a packet
     // on a deployment carrying no NAT rule still pays for two header reads, an
@@ -683,7 +724,7 @@ fn apply_xfrm_and_fou(ctx: &TcContext, scan: &SnatScanCtx) {
 
 /// IPv6 SNAT processing.
 #[inline(never)]
-fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i32, ()> {
+fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i32, NatError> {
     // Nothing is loaded on either IPv6 path, so the header this function would
     // parse is read for no reason. NPTv6 is checked here as well as SNAT
     // because both are reached from this one function, and both counts are
@@ -893,7 +934,11 @@ fn is_icmpv6_nd(ctx: &TcContext, l3_offset: usize, raw_protocol: u8) -> bool {
 /// Try NPTv6 prefix translation on egress (src rewrite: internal -> external).
 /// Returns `true` if a rule matched and translation was applied.
 #[inline(always)]
-fn try_nptv6_egress(ctx: &TcContext, l3_offset: usize, src_addr: &[u32; 4]) -> Result<bool, ()> {
+fn try_nptv6_egress(
+    ctx: &TcContext,
+    l3_offset: usize,
+    src_addr: &[u32; 4],
+) -> Result<bool, RewriteFailed> {
     let count = match NPTV6_RULE_COUNT.get(0) {
         Some(&c) if c > 0 => {
             if c > MAX_NPTV6_RULES {
@@ -946,7 +991,7 @@ fn apply_nptv6_src(
     l3_offset: usize,
     src_addr: &[u32; 4],
     rule: &NptV6RuleEntry,
-) -> Result<(), ()> {
+) -> Result<(), RewriteFailed> {
     // The packet is about to change under the programs behind this one;
     // drop the parse left in the control block so they read the rewritten
     // headers rather than the arriving ones.
@@ -993,7 +1038,7 @@ fn apply_nptv6_src(
         )
     };
     if ret != 0 {
-        return Err(());
+        return Err(RewriteFailed);
     }
 
     Ok(())
@@ -1047,7 +1092,7 @@ fn rewrite_src_ip(
     protocol: u8,
     old_ip: u32,
     new_ip: u32,
-) -> Result<(), ()> {
+) -> Result<(), RewriteFailed> {
     // The packet is about to change under the programs behind this one;
     // drop the parse left in the control block so they read the rewritten
     // headers rather than the arriving ones.
@@ -1071,7 +1116,7 @@ fn rewrite_src_ip(
         )
     };
     if ret != 0 {
-        return Err(());
+        return Err(RewriteFailed);
     }
 
     // Update IP header checksum (incremental).
@@ -1086,7 +1131,7 @@ fn rewrite_src_ip(
         )
     };
     if ret != 0 {
-        return Err(());
+        return Err(RewriteFailed);
     }
 
     // Update L4 checksum (TCP/UDP pseudo-header includes IP addresses).
@@ -1106,7 +1151,7 @@ fn rewrite_src_ip(
         )
     };
     if ret != 0 {
-        return Err(());
+        return Err(RewriteFailed);
     }
 
     Ok(())
@@ -1123,7 +1168,7 @@ fn rewrite_src_ip_v6(
     l4_csum_off: u32,
     old_addr: &[u32; 4],
     new_addr: &[u32; 4],
-) -> Result<(), ()> {
+) -> Result<(), RewriteFailed> {
     // The packet is about to change under the programs behind this one;
     // drop the parse left in the control block so they read the rewritten
     // headers rather than the arriving ones.
@@ -1143,7 +1188,7 @@ fn rewrite_src_ip_v6(
         )
     };
     if ret != 0 {
-        return Err(());
+        return Err(RewriteFailed);
     }
 
     if l4_csum_off == 0 {
@@ -1165,7 +1210,7 @@ fn rewrite_src_ip_v6(
                 )
             };
             if ret != 0 {
-                return Err(());
+                return Err(RewriteFailed);
             }
         }
         w += 1;
@@ -1182,7 +1227,7 @@ fn rewrite_src_port(
     protocol: u8,
     old_port: u16,
     new_port: u16,
-) -> Result<(), ()> {
+) -> Result<(), RewriteFailed> {
     // The packet is about to change under the programs behind this one;
     // drop the parse left in the control block so they read the rewritten
     // headers rather than the arriving ones.
@@ -1204,7 +1249,7 @@ fn rewrite_src_port(
         )
     };
     if ret != 0 {
-        return Err(());
+        return Err(RewriteFailed);
     }
 
     // Update L4 checksum.
@@ -1224,7 +1269,7 @@ fn rewrite_src_port(
         )
     };
     if ret != 0 {
-        return Err(());
+        return Err(RewriteFailed);
     }
 
     Ok(())

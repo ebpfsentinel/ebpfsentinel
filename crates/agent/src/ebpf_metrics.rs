@@ -416,6 +416,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (9, "reverse_untracked"),
             (10, "xfrm_steered"),
             (11, "fou_encap"),
+            (12, "rewrite_dropped"),
         ],
         "SCRUB_METRICS" => &[
             (0, "packets"),

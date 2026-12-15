@@ -247,6 +247,7 @@ teardown_file() {
 
 NAT_DNAT_APPLIED_LABELS='{interface="NAT_METRICS",action="dnat_applied"}'
 NAT_REVERSE_APPLIED_LABELS='{interface="NAT_METRICS",action="reverse_applied"}'
+NAT_REWRITE_DROPPED_LABELS='{interface="NAT_METRICS",action="rewrite_dropped"}'
 
 # _nat_echo_listener <udp|tcp> <port> <outfile>
 # Starts a python3 listener on the host address that writes the first
@@ -305,9 +306,10 @@ _require_local_client() {
 
     local out="${DATA_DIR}/redirect-udp.out"
     local marker="redirect-udp-$$"
-    local before reverse_before
+    local before reverse_before dropped_before
     before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_DNAT_APPLIED_LABELS")" || true
     reverse_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REVERSE_APPLIED_LABELS")" || true
+    dropped_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
     _nat_echo_listener udp 18094 "$out"
     sleep 1
 
@@ -344,6 +346,11 @@ for _ in range(3):
     [ -n "$after" ]
     after="$(wait_for_metric ebpfsentinel_packets_total "$(( ${reverse_before:-0} + 1 ))" 30 "$NAT_REVERSE_APPLIED_LABELS")"
     [ -n "$after" ]
+    # A packet whose rewrite failed part way is dropped and counted; none of
+    # this flow's packets may be among them.
+    local dropped_after
+    dropped_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
+    [ "${dropped_after:-0}" = "${dropped_before:-0}" ]
 }
 
 @test "redirect rule carries a TCP connection to the translated port both ways" {
@@ -354,13 +361,14 @@ for _ in range(3):
 
     local out="${DATA_DIR}/redirect-tcp.out"
     local marker="redirect-tcp-$$"
-    local before reverse_before ct_failed_before
+    local before reverse_before dropped_before ct_failed_before
     # A translated flow that also carries a conntrack entry for its original
     # tuple collides with the one netfilter creates for the translated tuple,
     # and TCP drops the packet where UDP resolves the clash.
     ct_failed_before="$(_ct_insert_failed)"
     before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_DNAT_APPLIED_LABELS")" || true
     reverse_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REVERSE_APPLIED_LABELS")" || true
+    dropped_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
     _nat_echo_listener tcp 18096 "$out"
     sleep 1
 
@@ -391,4 +399,7 @@ c.close()
     after="$(wait_for_metric ebpfsentinel_packets_total "$(( ${reverse_before:-0} + 3 ))" 30 "$NAT_REVERSE_APPLIED_LABELS")"
     [ -n "$after" ]
     [ "$(_ct_insert_failed)" = "$ct_failed_before" ]
+    local dropped_after
+    dropped_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
+    [ "${dropped_after:-0}" = "${dropped_before:-0}" ]
 }
