@@ -453,22 +453,36 @@ c.close()
 # ip_forward; reverse-path filtering would refuse them for the same reason.
 
 NAT_HAIRPIN_APPLIED_LABELS='{interface="NAT_METRICS",action="hairpin_applied"}'
+NAT_PORT_EXHAUSTED_LABELS='{interface="NAT_METRICS",action="port_exhausted"}'
+
+# _hairpin_sysctls_on / _hairpin_sysctls_off
+# Let the host take and forward packets carrying its own address as source,
+# then put back what it had. A test reads its result before switching off,
+# and asserts after, so a failed assertion never leaves the host changed.
+_hairpin_sysctls_on() {
+    local iface="$EBPF_VETH_HOST"
+    HAIRPIN_SAVED="$(sysctl -n net.ipv4.ip_forward) $(sysctl -n "net.ipv4.conf.${iface}.accept_local") $(sysctl -n net.ipv4.conf.all.rp_filter) $(sysctl -n "net.ipv4.conf.${iface}.rp_filter")"
+    sysctl -qw net.ipv4.ip_forward=1
+    sysctl -qw "net.ipv4.conf.${iface}.accept_local=1"
+    sysctl -qw net.ipv4.conf.all.rp_filter=0
+    sysctl -qw "net.ipv4.conf.${iface}.rp_filter=0"
+}
+
+_hairpin_sysctls_off() {
+    local iface="$EBPF_VETH_HOST" forward accept rp_all rp_dev
+    read -r forward accept rp_all rp_dev <<<"$HAIRPIN_SAVED"
+    sysctl -qw "net.ipv4.ip_forward=${forward}"
+    sysctl -qw "net.ipv4.conf.${iface}.accept_local=${accept}"
+    sysctl -qw "net.ipv4.conf.all.rp_filter=${rp_all}"
+    sysctl -qw "net.ipv4.conf.${iface}.rp_filter=${rp_dev}"
+}
 
 @test "hairpin rule with a port change returns the reply from the address and port the client sent to" {
     require_root
     _require_local_client
     require_tool python3
 
-    local iface="$EBPF_VETH_HOST"
-    local saved_forward saved_local saved_rp_all saved_rp_dev
-    saved_forward="$(sysctl -n net.ipv4.ip_forward)"
-    saved_local="$(sysctl -n "net.ipv4.conf.${iface}.accept_local")"
-    saved_rp_all="$(sysctl -n net.ipv4.conf.all.rp_filter)"
-    saved_rp_dev="$(sysctl -n "net.ipv4.conf.${iface}.rp_filter")"
-    sysctl -qw net.ipv4.ip_forward=1
-    sysctl -qw "net.ipv4.conf.${iface}.accept_local=1"
-    sysctl -qw net.ipv4.conf.all.rp_filter=0
-    sysctl -qw "net.ipv4.conf.${iface}.rp_filter=0"
+    _hairpin_sysctls_on
 
     local marker="hairpin-udp-$$"
     local before dropped_before
@@ -501,10 +515,7 @@ for _ in range(3):
     break
 ' "$marker" "$EBPF_HOST_IP" "$EBPF_NS_IP")" || true
 
-    sysctl -qw "net.ipv4.ip_forward=${saved_forward}"
-    sysctl -qw "net.ipv4.conf.${iface}.accept_local=${saved_local}"
-    sysctl -qw "net.ipv4.conf.all.rp_filter=${saved_rp_all}"
-    sysctl -qw "net.ipv4.conf.${iface}.rp_filter=${saved_rp_dev}"
+    _hairpin_sysctls_off
 
     echo "seen: ${seen}" >&2
     if [ -z "$seen" ]; then
@@ -521,4 +532,73 @@ for _ in range(3):
     local dropped_after
     dropped_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REWRITE_DROPPED_LABELS")" || true
     [ "${dropped_after:-0}" = "${dropped_before:-0}" ]
+}
+
+@test "hairpin rule gives two clients on the same source port two flows and each its own reply" {
+    require_root
+    _require_local_client
+    require_tool python3
+
+    # A second client address in the same namespace, on the same link.
+    local second="10.200.0.3"
+    ip netns exec "$EBPF_TEST_NS" ip addr add "${second}/${EBPF_SUBNET}" dev "$EBPF_VETH_NS" 2>/dev/null || true
+    _hairpin_sysctls_on
+
+    local marker="hairpin-pair-$$"
+    local before exhausted_before
+    before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_HAIRPIN_APPLIED_LABELS")" || true
+    exhausted_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_PORT_EXHAUSTED_LABELS")" || true
+
+    # Both clients bind the same port. Prints the two peers the server saw,
+    # then what each client got back and from where.
+    local seen
+    seen="$(ip netns exec "$EBPF_TEST_NS" python3 -c '
+import socket, sys
+marker, host, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+srv.bind((first, 18098))
+srv.settimeout(2)
+clients = []
+for name, addr in (("a", first), ("b", second)):
+    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c.bind((addr, 40123))
+    c.settimeout(2)
+    clients.append((name, c))
+peers = set()
+for name, c in clients:
+    c.sendto(("%s-%s" % (marker, name)).encode(), (host, 18097))
+    try:
+        data, peer = srv.recvfrom(2048)
+    except socket.timeout:
+        continue
+    peers.add(peer)
+    srv.sendto(data, peer)
+print("server-peers=%d" % len(peers))
+for p in sorted(peers):
+    print("server-peer=%s:%d" % p)
+for name, c in clients:
+    try:
+        echo, back = c.recvfrom(2048)
+        print("client-%s=%s:%d %s" % ((name,) + back + (echo.decode(),)))
+    except socket.timeout:
+        print("client-%s=nothing" % name)
+' "$marker" "$EBPF_HOST_IP" "$EBPF_NS_IP" "$second")" || true
+
+    _hairpin_sysctls_off
+    ip netns exec "$EBPF_TEST_NS" ip addr del "${second}/${EBPF_SUBNET}" dev "$EBPF_VETH_NS" 2>/dev/null || true
+
+    echo "seen: ${seen}" >&2
+    # The server sees two flows, both from the hairpin address.
+    echo "$seen" | grep -qx "server-peers=2"
+    [ "$(echo "$seen" | grep -c "^server-peer=${EBPF_HOST_IP}:")" = "2" ]
+    # Each client gets its own datagram back, from where it sent it.
+    echo "$seen" | grep -qx "client-a=${EBPF_HOST_IP}:18097 ${marker}-a"
+    echo "$seen" | grep -qx "client-b=${EBPF_HOST_IP}:18097 ${marker}-b"
+
+    local after
+    after="$(wait_for_metric ebpfsentinel_packets_total "$(( ${before:-0} + 4 ))" 30 "$NAT_HAIRPIN_APPLIED_LABELS")"
+    [ -n "$after" ]
+    local exhausted_after
+    exhausted_after="$(get_metrics_value ebpfsentinel_packets_total "$NAT_PORT_EXHAUSTED_LABELS")" || true
+    [ "${exhausted_after:-0}" = "${exhausted_before:-0}" ]
 }

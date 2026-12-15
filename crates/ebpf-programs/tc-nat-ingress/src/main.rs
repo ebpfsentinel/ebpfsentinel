@@ -17,10 +17,10 @@ use ebpf_common::{
         MAX_NAT_RULES_V6, MAX_NPTV6_RULES, NAT_MATCH_DST_IP, NAT_MATCH_DST_PORT, NAT_MATCH_PROTO,
         NAT_MATCH_SRC_IP, NAT_MATCH_XFRM, NAT_METRIC_COUNT, NAT_METRIC_DNAT_APPLIED,
         NAT_METRIC_ERRORS, NAT_METRIC_HAIRPIN_APPLIED, NAT_METRIC_NPTV6_TRANSLATED,
-        NAT_METRIC_PORT_ALLOC_FAIL, NAT_METRIC_REVERSE_APPLIED, NAT_METRIC_REVERSE_UNTRACKED,
-        NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_TOTAL_SEEN, NAT_TYPE_DNAT, NAT_TYPE_ONETOONE,
-        NAT_TYPE_REDIRECT, NatReverseKeyV4, NatReverseKeyV6, NatReverseValueV4, NatReverseValueV6,
-        NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
+        NAT_METRIC_PORT_ALLOC_FAIL, NAT_METRIC_PORT_EXHAUSTED, NAT_METRIC_REVERSE_APPLIED,
+        NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_TOTAL_SEEN,
+        NAT_TYPE_DNAT, NAT_TYPE_ONETOONE, NAT_TYPE_REDIRECT, NatReverseKeyV4, NatReverseKeyV6,
+        NatReverseValueV4, NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
     },
     tenant::{MAX_TENANT_SUBNET_LPM_ENTRIES, MAX_TENANT_SUBNET_V6_LPM_ENTRIES},
 };
@@ -52,6 +52,17 @@ const IPV4_DST_OFFSET: usize = 16;
 const IPV4_CSUM_OFFSET: usize = 10;
 /// Offset of dst_addr within IPv6 header.
 const IPV6_DST_OFFSET: usize = 24;
+
+/// `BPF_NOEXIST`: insert only when the key is absent.
+const BPF_NOEXIST: u64 = 1;
+/// Source ports tried for one hairpinned flow before it is dropped.
+const HAIRPIN_PORT_PROBES: u32 = 8;
+/// Lowest source port a hairpinned flow is moved to when its own is held.
+const HAIRPIN_PORT_FLOOR: u32 = 1024;
+/// Number of ports from `HAIRPIN_PORT_FLOOR` to 65535.
+const HAIRPIN_PORT_SPAN: u32 = 65536 - HAIRPIN_PORT_FLOOR;
+/// Returned by `hairpin_source_port` when no candidate port is free.
+const NO_PORT: u32 = 0x1_0000;
 
 /// BPF_F_RECOMPUTE_CSUM flag (unused for raw csum replace).
 const BPF_F_RECOMPUTE_CSUM: u64 = 1;
@@ -655,6 +666,11 @@ fn process_dnat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
         if hp_val.orig_dst_port != src_port {
             rewrite_src_port(ctx, l4_offset, protocol, src_port, hp_val.orig_dst_port)?;
         }
+        // The flow may have been moved off the client's port when another
+        // client held it.
+        if hp_val.orig_src_port != dst_port {
+            rewrite_dst_port(ctx, l4_offset, protocol, dst_port, hp_val.orig_src_port)?;
+        }
         increment_metric(ctx, NAT_METRIC_HAIRPIN_APPLIED);
         trace::tc_record(
             ctx,
@@ -748,7 +764,38 @@ fn process_dnat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
                 if (src_ip & hcfg.internal_mask) == hcfg.internal_subnet
                     && (new_dst_ip & hcfg.internal_mask) == hcfg.internal_subnet
                 {
-                    // SNAT: rewrite source to firewall internal IP.
+                    let hp_val = HairpinCtValue {
+                        orig_src_ip: src_ip,
+                        orig_dst_ip: dst_ip, // pre-DNAT destination (external IP)
+                        orig_src_port: src_port,
+                        orig_dst_port: dst_port, // pre-DNAT destination port
+                    };
+                    let probe = HairpinProbe {
+                        snat_ip: hcfg.hairpin_snat_ip,
+                        server_ip: new_dst_ip,
+                        server_port: new_dst_port,
+                        protocol,
+                        claim: u8::from(!trace::tc(ctx)),
+                    };
+                    // Every client leaves from the one hairpin address, so
+                    // two clients on the same port would reach the server as
+                    // one flow and the later would take the earlier's replies.
+                    let hp_port = hairpin_source_port(&probe, &hp_val);
+                    if hp_port == NO_PORT {
+                        increment_metric(ctx, NAT_METRIC_PORT_EXHAUSTED);
+                        trace::tc_record(
+                            ctx,
+                            stage::NAT_INGRESS,
+                            reason::REWRITE,
+                            0,
+                            NAT_METRIC_PORT_EXHAUSTED,
+                        );
+                        return Ok(TC_ACT_SHOT);
+                    }
+                    let hp_port = hp_port as u16;
+
+                    // SNAT: rewrite source to firewall internal IP, and to the
+                    // port the reverse mapping was claimed under.
                     rewrite_src_ip(
                         ctx,
                         l3_offset,
@@ -757,25 +804,8 @@ fn process_dnat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
                         src_ip,
                         hcfg.hairpin_snat_ip,
                     )?;
-
-                    // Store reverse mapping so return traffic can be restored.
-                    // Key is the post-rewrite 5-tuple: (hairpin_snat_ip, new_dst_ip,
-                    // src_port, new_dst_port, protocol).
-                    let post_key = normalize_key_v4(
-                        hcfg.hairpin_snat_ip,
-                        new_dst_ip,
-                        src_port,
-                        new_dst_port,
-                        protocol,
-                    );
-                    let hp_val = HairpinCtValue {
-                        orig_src_ip: src_ip,
-                        orig_dst_ip: dst_ip, // pre-DNAT destination (external IP)
-                        orig_src_port: src_port,
-                        orig_dst_port: dst_port, // pre-DNAT destination port
-                    };
-                    if !trace::tc(ctx) {
-                        let _ = NAT_HAIRPIN_CT.insert(&post_key, &hp_val, 0);
+                    if hp_port != src_port {
+                        rewrite_src_port(ctx, l4_offset, protocol, src_port, hp_port)?;
                     }
 
                     increment_metric(ctx, NAT_METRIC_HAIRPIN_APPLIED);
@@ -816,6 +846,84 @@ fn process_dnat_v4(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
     }
 
     Ok(TC_ACT_OK)
+}
+
+/// The post-translation tuple of a hairpinned flow, less its source port.
+#[repr(C)]
+struct HairpinProbe {
+    snat_ip: u32,
+    server_ip: u32,
+    server_port: u16,
+    protocol: u8,
+    /// Non-zero to record the port claimed; zero for a traced packet, which
+    /// writes no map.
+    claim: u8,
+}
+
+/// The source port a hairpinned flow leaves from, or `NO_PORT`.
+///
+/// The client's own port comes first, then `HAIRPIN_PORT_PROBES - 1` others
+/// spread from the client's address and port, so the same flow lands on the
+/// same candidates on every packet. A candidate already recorded for this
+/// flow is taken back; otherwise the first free one is claimed with
+/// `BPF_NOEXIST`, so a flow never overwrites another's reverse mapping. The
+/// whole list is read before claiming, so a flow moved off its port does not
+/// move back when the entry that pushed it ages out of the table.
+#[inline(never)]
+fn hairpin_source_port(probe: &HairpinProbe, owner: &HairpinCtValue) -> u32 {
+    let client_port = owner.orig_src_port;
+    let spread = owner.orig_src_ip.wrapping_mul(0x9E37_79B1)
+        ^ u32::from(client_port).wrapping_mul(0x85EB_CA6B);
+    let mut free = NO_PORT;
+    for i in 0..HAIRPIN_PORT_PROBES {
+        let port = if i == 0 {
+            client_port
+        } else {
+            (HAIRPIN_PORT_FLOOR + spread.wrapping_add(i) % HAIRPIN_PORT_SPAN) as u16
+        };
+        let key = normalize_key_v4(
+            probe.snat_ip,
+            probe.server_ip,
+            port,
+            probe.server_port,
+            probe.protocol,
+        );
+        // SAFETY: the value is read once here and not kept past this
+        // iteration; a concurrent update can at worst make the comparison
+        // miss, which costs a probe, never a wrong mapping.
+        match unsafe { NAT_HAIRPIN_CT.get(&key) } {
+            Some(held) => {
+                if *held == *owner {
+                    return u32::from(port);
+                }
+            }
+            None => {
+                if free == NO_PORT {
+                    free = u32::from(port);
+                }
+            }
+        }
+    }
+    if free == NO_PORT || probe.claim == 0 {
+        return free;
+    }
+    let key = normalize_key_v4(
+        probe.snat_ip,
+        probe.server_ip,
+        free as u16,
+        probe.server_port,
+        probe.protocol,
+    );
+    if NAT_HAIRPIN_CT.insert(&key, owner, BPF_NOEXIST).is_ok() {
+        return free;
+    }
+    // Another CPU claimed the port between the read and the insert; it is
+    // ours only if that was a packet of this same flow.
+    // SAFETY: as above, the value is compared and dropped at once.
+    match unsafe { NAT_HAIRPIN_CT.get(&key) } {
+        Some(held) if *held == *owner => free,
+        _ => NO_PORT,
+    }
 }
 
 /// IPv6 DNAT processing.

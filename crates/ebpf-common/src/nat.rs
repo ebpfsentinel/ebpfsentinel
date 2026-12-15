@@ -52,7 +52,11 @@ pub const NAT_METRIC_REWRITE_DROPPED: u32 = 12;
 /// device, dropped because `skb_set_xfrm_info` failed: it would otherwise
 /// have left in clear on the plain route.
 pub const NAT_METRIC_XFRM_FAILED: u32 = 13;
-pub const NAT_METRIC_COUNT: u32 = 14;
+/// Metric index: a new flow dropped because every source port it could be
+/// given was held by another flow. Taking one over would send the other
+/// flow's replies to this one.
+pub const NAT_METRIC_PORT_EXHAUSTED: u32 = 14;
+pub const NAT_METRIC_COUNT: u32 = 15;
 
 // ── NAT match flags ─────────────────────────────────────────────────
 
@@ -505,6 +509,7 @@ mod tests {
             NAT_METRIC_FOU_ENCAP,
             NAT_METRIC_REWRITE_DROPPED,
             NAT_METRIC_XFRM_FAILED,
+            NAT_METRIC_PORT_EXHAUSTED,
         ];
         assert_eq!(indices.len(), NAT_METRIC_COUNT as usize);
         for (i, &a) in indices.iter().enumerate() {
