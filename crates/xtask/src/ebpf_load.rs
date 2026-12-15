@@ -230,7 +230,7 @@ fn optional_programs(object: &str) -> &'static [&'static str] {
 const WORKLOAD_FIREWALL_OBJECT: &str = "cgroup-workload-firewall";
 
 /// Of the optional programs in `object`, the ones this kernel must take: the
-/// guard's `bpf` program written for the arity the running kernel's BTF gives
+/// socket join of the attribution object, the guard's `bpf` program written for the arity the running kernel's BTF gives
 /// the hook, and the labelled workload builds once the BTF gave their offsets
 /// and declares the kfunc they call (`labelled_ready`). Where that BTF is
 /// unreadable nothing is required, and the agent would fall back for the same
@@ -242,6 +242,11 @@ fn required_here(object: &str, labelled_ready: bool) -> Vec<&'static str> {
             .map(|layout| vec![layout.cmd_program])
             .unwrap_or_default(),
         WORKLOAD_FIREWALL_OBJECT if labelled_ready => LABELLED_PROGRAMS.to_vec(),
+        // The agent loads the join on its own so a kernel refusing the cookie
+        // helper to `sock_ops` costs the join alone, but every kernel from the
+        // floor up grants it: a refusal here is the program's, as when it
+        // outgrew the verifier's instruction budget and only this hook went.
+        "cgroup-attribution" => vec![ATTRIBUTION_JOIN_HOOK],
         _ => Vec::new(),
     }
 }
