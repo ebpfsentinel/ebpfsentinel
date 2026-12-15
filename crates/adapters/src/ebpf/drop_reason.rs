@@ -3,8 +3,9 @@
 //!
 //! Everything the program needs to know about the running kernel is read
 //! from its BTF before the hook attaches: where `sk_buff` keeps its device
-//! and its input interface, where `net_device` keeps its index and its name,
-//! and which value of `enum skb_drop_reason` is the first one that means a
+//! and its input interface, where `net_device` keeps its index, its name and
+//! the node that links it into its namespace's device list (which tells a
+//! device from the queue pointer sharing its word), and which value of `enum skb_drop_reason` is the first one that means a
 //! drop. The reason names come from the same enumeration, so a kernel that
 //! adds a reason is counted under that reason's own name.
 //!
@@ -154,13 +155,18 @@ pub fn resolve_from_btf() -> Result<(DropReasonConfig, ReasonNames), String> {
         .ok_or_else(|| format!("`enum {DROP_ENUM}` has no `{FIRST_DROP}`"))?;
     let skb = vmlinux_struct_member_offsets("sk_buff", &["dev", "skb_iif", "sk"])
         .map_err(|e| format!("`struct sk_buff` could not be read: {e}"))?;
-    let dev = vmlinux_struct_member_offsets("net_device", &["ifindex", "name"])
+    let dev = vmlinux_struct_member_offsets("net_device", &["ifindex", "name", "dev_list"])
         .map_err(|e| format!("`struct net_device` could not be read: {e}"))?;
+    let list = vmlinux_struct_member_offsets("list_head", &["prev"])
+        .map_err(|e| format!("`struct list_head` could not be read: {e}"))?;
     let (Some(skb_dev), Some(skb_iif), Some(skb_sk)) = (skb[0], skb[1], skb[2]) else {
         return Err("`struct sk_buff` has no `dev`, no `skb_iif` or no `sk`".to_owned());
     };
-    let (Some(dev_ifindex), Some(dev_name)) = (dev[0], dev[1]) else {
-        return Err("`struct net_device` has no `ifindex` or no `name`".to_owned());
+    let (Some(dev_ifindex), Some(dev_name), Some(dev_list)) = (dev[0], dev[1], dev[2]) else {
+        return Err("`struct net_device` has no `ifindex`, no `name` or no `dev_list`".to_owned());
+    };
+    let Some(list_prev) = list[0] else {
+        return Err("`struct list_head` has no `prev`".to_owned());
     };
     let socket = socket_layout()?;
     Ok((
@@ -176,6 +182,8 @@ pub fn resolve_from_btf() -> Result<(DropReasonConfig, ReasonNames), String> {
             cgrp_data_cgroup: socket[2],
             cgroup_kn: socket[3],
             kn_id: socket[4],
+            dev_list,
+            list_prev,
         },
         names,
     ))

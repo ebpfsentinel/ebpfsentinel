@@ -13,6 +13,10 @@
 #     graph's range is refused rather than clamped.
 #   * Datagrams sent to a port nothing listens on are counted by the kernel
 #     drop counter as NO_SOCKET on the interface they arrived on.
+#   * Fragments of a datagram that never completes, freed out of the
+#     reassembly tree when it expires, are counted on the interface they
+#     arrived on, by name or by index, never under a label read off the tree
+#     node that shares its word with the packet's device.
 #   * The same requests are counted per service, side and outcome, with
 #     their durations, on the metrics endpoint.
 #   * Plain HTTP spoken to 8443, a port that promises TLS, raises one
@@ -275,6 +279,61 @@ PY
         false
     }
     [ "$(get_metrics_value ebpfsentinel_kernel_drops_uncounted_total)" = "0" ]
+}
+
+@test "fragments freed out of an expired reassembly are counted on the interface they arrived on" {
+    local ns_index
+    ns_index="$(ip netns exec "$EBPF_TEST_NS" cat "/sys/class/net/${EBPF_VETH_NS}/ifindex")"
+    [ -n "$ns_index" ]
+    # The namespace gives an incomplete datagram one second instead of
+    # thirty before it frees what it holds.
+    ip netns exec "$EBPF_TEST_NS" sysctl -qw net.ipv4.ipfrag_time=1
+
+    local timeouts='[.drops[] | select(.reason == "FRAG_REASM_TIMEOUT") | .packets] | add // 0'
+    local before
+    before="$(api_get /api/v1/ebpf/drop-reasons | jq "$timeouts")"
+
+    # Three fragments of one datagram with its middle missing: the queue
+    # holds them in its tree until it expires. IP_NODEFRAG keeps the host's
+    # own conntrack from gathering them on the way out.
+    python3 - "$EBPF_HOST_IP" "$EBPF_NS_IP" <<'PY'
+import socket, struct, sys
+src, dst = (socket.inet_aton(a) for a in sys.argv[1:3])
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+s.setsockopt(socket.IPPROTO_IP, 22, 1)  # IP_NODEFRAG
+for ident in range(0x5a00, 0x5a10):
+    for offset_units, more in ((0, 1), (6, 1), (12, 0)):
+        payload = b"f" * 48
+        flags = (0x2000 if more else 0) | offset_units
+        header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), ident,
+                             flags, 64, socket.IPPROTO_UDP, 0, src, dst)
+        if offset_units != 6:
+            s.sendto(header + payload, (sys.argv[2], 0))
+PY
+
+    local i now=0 body=""
+    for i in $(seq 1 30); do
+        body="$(api_get /api/v1/ebpf/drop-reasons)"
+        now="$(echo "$body" | jq "$timeouts")"
+        [ "$now" -ge $((before + 16)) ] && break
+        sleep 0.5
+    done
+    ip netns exec "$EBPF_TEST_NS" sysctl -qw net.ipv4.ipfrag_time=30
+    [ "$now" -ge $((before + 16)) ] || {
+        echo "# FRAG_REASM_TIMEOUT went from ${before} to ${now}: ${body}" >&3
+        false
+    }
+    # Every expired fragment is labelled with the receiving device: its name
+    # where the kernel handed the packet its device back, the index it
+    # arrived on where the word still held a tree pointer.
+    local stray
+    stray="$(echo "$body" | jq -r --arg name "$EBPF_VETH_NS" --arg index "if${ns_index}" \
+        '[.drops[] | select(.reason == "FRAG_REASM_TIMEOUT")
+          | select(.interface != $name and .interface != $index) | .interface] | join(",")')"
+    [ -z "$stray" ] || {
+        echo "# fragments counted under labels no device carries: ${stray}: ${body}" >&3
+        false
+    }
 }
 
 @test "a listener is reported with its binary, reachable or closed by the rule that names it" {

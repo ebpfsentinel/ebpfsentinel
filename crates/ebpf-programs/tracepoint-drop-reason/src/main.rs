@@ -178,9 +178,8 @@ fn key_of(reason: u32, skb: u64, config: &DropReasonConfig) -> DropReasonKey {
     if skb == 0 {
         return key;
     }
-    let dev_at = (skb + u64::from(config.skb_dev)) as *const u64;
-    let dev = unsafe { bpf_probe_read_kernel(dev_at) }.unwrap_or(0);
-    if dev != 0 {
+    let dev = read_u64(skb + u64::from(config.skb_dev));
+    if dev != 0 && is_listed_device(dev, config) {
         let ifindex_at = (dev + u64::from(config.dev_ifindex)) as *const i32;
         if let Ok(ifindex) = unsafe { bpf_probe_read_kernel(ifindex_at) } {
             key.ifindex = ifindex as u32;
@@ -194,6 +193,24 @@ fn key_of(reason: u32, skb: u64, config: &DropReasonConfig) -> DropReasonKey {
     let iif_at = (skb + u64::from(config.skb_iif)) as *const i32;
     key.ifindex = unsafe { bpf_probe_read_kernel(iif_at) }.map_or(0, |iif| iif as u32);
     key
+}
+
+/// Whether the word read at `sk_buff.dev` is a device the kernel lists.
+///
+/// That word is shared with the tree node of the queues a packet can wait
+/// in (TCP out of order, IP reassembly, time-ordered qdiscs) and with UDP's
+/// `dev_scratch`, so on a packet freed from one of them it is a pointer to
+/// another packet or a length. A registered device sits in its namespace's
+/// device list, whose next node points back at it; a stray word passes that
+/// test only by an accident no counter is worth, and a fault reads as 0.
+#[inline(always)]
+fn is_listed_device(dev: u64, config: &DropReasonConfig) -> bool {
+    let node = dev + u64::from(config.dev_list);
+    let next = read_u64(node);
+    if next == 0 {
+        return false;
+    }
+    read_u64(next + u64::from(config.list_prev)) == node
 }
 
 #[cfg(not(test))]

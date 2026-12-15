@@ -13,10 +13,19 @@
 //! packet was not dropped or was consumed normally - is handed in through the
 //! configuration rather than compiled in.
 //!
-//! The same goes for the two structure reads that find the interface: the
-//! offsets of `sk_buff.dev`, `sk_buff.skb_iif` and `net_device.ifindex` come
-//! from the running kernel's BTF, and a program handed no configuration
-//! counts nothing rather than reading at a guessed offset.
+//! The same goes for the structure reads that find the interface: the
+//! offsets of `sk_buff.dev`, `sk_buff.skb_iif`, `net_device.ifindex` and
+//! `net_device.dev_list` come from the running kernel's BTF, and a program
+//! handed no configuration counts nothing rather than reading at a guessed
+//! offset.
+//!
+//! `sk_buff.dev` shares its word with the red-black tree node a packet uses
+//! while it waits in the TCP out-of-order queue, an IP reassembly queue or a
+//! time-ordered qdisc, and with UDP's `dev_scratch`. A packet freed out of
+//! one of those carries a tree pointer or a length where its device would
+//! be, so the program takes the word for a device only when that device is
+//! linked into its namespace's device list both ways, and otherwise counts
+//! the packet under the index it arrived on.
 //!
 //! While somebody investigates one workload's drops, its cgroup is written
 //! into a watch set and each drop whose socket sits in a watched cgroup is
@@ -114,6 +123,11 @@ pub struct DropReasonConfig {
     pub cgroup_kn: u32,
     /// Byte offset of `kernfs_node.id`.
     pub kn_id: u32,
+    /// Byte offset of `net_device.dev_list`, the node linking a registered
+    /// device into its namespace's list.
+    pub dev_list: u32,
+    /// Byte offset of `list_head.prev`.
+    pub list_prev: u32,
 }
 
 #[cfg(feature = "userspace")]
@@ -144,7 +158,7 @@ mod tests {
     #[test]
     fn the_key_and_the_configuration_carry_no_implicit_padding() {
         assert_eq!(mem::size_of::<DropReasonKey>(), 24);
-        assert_eq!(mem::size_of::<DropReasonConfig>(), 44);
+        assert_eq!(mem::size_of::<DropReasonConfig>(), 52);
         assert_eq!(mem::size_of::<DropWorkloadKey>(), 16);
     }
 
