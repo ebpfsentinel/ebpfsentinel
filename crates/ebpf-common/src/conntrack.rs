@@ -91,6 +91,39 @@ pub const CT_STATE_FIN_WAIT: u8 = 6;
 pub const CT_STATE_CLOSE_WAIT: u8 = 7;
 pub const CT_STATE_TIME_WAIT: u8 = 8;
 
+/// Direction of the tuple a kernel conntrack lookup matched, as the lookup
+/// writes it back into `bpf_ct_opts.dir`: the packet travels the way the
+/// connection's first packet did.
+pub const CT_DIR_ORIGINAL: u8 = 0;
+/// The packet travels against the connection's first packet: it answers it.
+pub const CT_DIR_REPLY: u8 = 1;
+
+/// The state of a packet from the `nf_conn.status` of its kernel entry and the
+/// direction its tuple matched, as netfilter's own `ctinfo` would read it.
+///
+/// A confirmed entry only says that one packet was let through. A packet in
+/// the original direction is established once the other side has answered
+/// (`IPS_SEEN_REPLY`), so a flow seen one way only, a spoofed stream or a
+/// scan retrying its probe, stays new and is judged by the rules and the
+/// default policy rather than waved through. A packet in the reply direction
+/// answers a connection the host let through, so it is established before
+/// netfilter has marked the reply as seen: that first reply reaches XDP before
+/// the stack sets the bit.
+#[must_use]
+pub const fn ct_state_from_status(status: u64, dir: u8) -> u8 {
+    if status & IPS_DYING != 0 {
+        CT_STATE_INVALID
+    } else if status & IPS_EXPECTED != 0 {
+        CT_STATE_RELATED
+    } else if status & IPS_SEEN_REPLY != 0 {
+        CT_STATE_ESTABLISHED
+    } else if dir == CT_DIR_REPLY && status & IPS_CONFIRMED != 0 {
+        CT_STATE_ESTABLISHED
+    } else {
+        CT_STATE_NEW
+    }
+}
+
 // ── Connection flags ─────────────────────────────────────────────────
 
 pub const CT_FLAG_SEEN_REPLY: u8 = 0x01;
@@ -495,6 +528,53 @@ unsafe impl aya::Pod for LimitHold {}
 mod tests {
     use super::*;
     use core::mem;
+
+    // ── Kernel status to packet state ──────────────────────────────
+
+    #[test]
+    fn a_flow_seen_one_way_stays_new() {
+        assert_eq!(
+            ct_state_from_status(IPS_CONFIRMED, CT_DIR_ORIGINAL),
+            CT_STATE_NEW
+        );
+        assert_eq!(ct_state_from_status(0, CT_DIR_ORIGINAL), CT_STATE_NEW);
+    }
+
+    #[test]
+    fn a_flow_answered_is_established_both_ways() {
+        let status = IPS_CONFIRMED | IPS_SEEN_REPLY;
+        assert_eq!(
+            ct_state_from_status(status, CT_DIR_ORIGINAL),
+            CT_STATE_ESTABLISHED
+        );
+        assert_eq!(
+            ct_state_from_status(status, CT_DIR_REPLY),
+            CT_STATE_ESTABLISHED
+        );
+    }
+
+    #[test]
+    fn the_first_reply_is_established_before_the_stack_marks_it() {
+        assert_eq!(
+            ct_state_from_status(IPS_CONFIRMED, CT_DIR_REPLY),
+            CT_STATE_ESTABLISHED
+        );
+        // An entry not yet confirmed is not one the host let through.
+        assert_eq!(ct_state_from_status(0, CT_DIR_REPLY), CT_STATE_NEW);
+    }
+
+    #[test]
+    fn dying_and_expected_entries_keep_their_state() {
+        let answered = IPS_CONFIRMED | IPS_SEEN_REPLY;
+        assert_eq!(
+            ct_state_from_status(answered | IPS_DYING, CT_DIR_REPLY),
+            CT_STATE_INVALID
+        );
+        assert_eq!(
+            ct_state_from_status(IPS_CONFIRMED | IPS_EXPECTED, CT_DIR_ORIGINAL),
+            CT_STATE_RELATED
+        );
+    }
 
     // ── Per-source counter key ─────────────────────────────────────
 

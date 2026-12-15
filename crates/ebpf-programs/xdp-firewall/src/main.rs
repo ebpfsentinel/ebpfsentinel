@@ -21,9 +21,9 @@ use aya_ebpf::{
 use ebpf_common::{
     conntrack::{
         CT_LIMIT_HOLD_MAX, CT_SRC_COUNTER_MAX, CT_STATE_ESTABLISHED, CT_STATE_NEW,
-        CT_STATE_RELATED, ConnTrackConfig, IPS_CONFIRMED, IPS_DYING, IPS_EXPECTED, IPS_SEEN_REPLY,
-        LIMIT_HOLD_NO_RULE, LimitHold, LimitHoldKey, NfConnOffsets, SRC_COUNTER_FLAG_OVERLOADED,
-        SrcCounterKey, SrcStateCounter,
+        CT_STATE_RELATED, ConnTrackConfig, LIMIT_HOLD_NO_RULE, LimitHold, LimitHoldKey,
+        NfConnOffsets, SRC_COUNTER_FLAG_OVERLOADED, SrcCounterKey, SrcStateCounter,
+        ct_state_from_status,
     },
     event::{EVENT_TYPE_FIREWALL, FLAG_FRAGMENT, FLAG_IPV6, FLAG_VLAN, PacketEvent},
     firewall::{
@@ -1821,8 +1821,10 @@ fn process_firewall_v4(
 
     // No explicit rule matched. ESTABLISHED/RELATED flows were already granted
     // passage by conntrack, so they bypass the default policy: a default-deny
-    // must not tear down live connections that no longer match any rule. Only
-    // NEW/unknown flows fall through to the default policy.
+    // must not tear down live connections that no longer match any rule. A
+    // flow is established only once the other side answered, so a stream seen
+    // one way is NEW here. Only NEW/unknown flows fall through to the default
+    // policy.
     if ct_state == CT_STATE_ESTABLISHED || ct_state == CT_STATE_RELATED {
         increment_metric(ctx_raw, METRIC_PASSED);
         record(ctx_raw, ACTION_PASS, reason::ESTABLISHED, NO_RULE);
@@ -2576,8 +2578,13 @@ fn conntrack_lookup_v6(
     } else {
         BpfCtOpts::udp()
     };
-    unsafe { with_xdp_ct_lookup(ctx_raw, tuple, &mut opts, |ct| read_kernel_ct_state(ct)) }
-        .unwrap_or(0xFF)
+    let status =
+        unsafe { with_xdp_ct_lookup(ctx_raw, tuple, &mut opts, |ct| read_kernel_ct_status(ct)) };
+    // The lookup wrote back which way the packet's tuple matched.
+    match status {
+        Some(Some(status)) => ct_state_from_status(status, opts.dir),
+        _ => 0xFF,
+    }
 }
 
 /// Pass the conntrack state through a per-CPU map slot so the verifier stops
@@ -2662,26 +2669,32 @@ fn kernel_ct_lookup_v4(
     } else {
         BpfCtOpts::udp()
     };
-    unsafe { with_xdp_ct_lookup(ctx_raw, tuple, &mut opts, |ct| read_kernel_ct_state(ct)) }
-        .unwrap_or(0xFF)
+    let status =
+        unsafe { with_xdp_ct_lookup(ctx_raw, tuple, &mut opts, |ct| read_kernel_ct_status(ct)) };
+    // The lookup wrote back which way the packet's tuple matched.
+    match status {
+        Some(Some(status)) => ct_state_from_status(status, opts.dir),
+        _ => 0xFF,
+    }
 }
 
 /// Read `nf_conn->status` via `bpf_probe_read_kernel` at runtime
-/// BTF-resolved offset. Maps kernel `IPS_*` status bits to domain
-/// `CT_STATE_*` constants used by the firewall rule matcher.
+/// BTF-resolved offset, `None` when it cannot be read. The caller maps it to
+/// the `CT_STATE_*` constants the rule matcher reads, with the direction the
+/// lookup matched.
 #[inline(always)]
-fn read_kernel_ct_state(ct: *mut ebpf_helpers::kfuncs::nf_conn) -> u8 {
+fn read_kernel_ct_status(ct: *mut ebpf_helpers::kfuncs::nf_conn) -> Option<u64> {
     let offsets = match CT_NF_CONN_OFFSETS.get(0) {
         Some(o) if o.valid != 0 => o,
-        _ => return 0xFF, // offsets not populated
+        _ => return None, // offsets not populated
     };
     let base = ct as *const u8;
     let mut status: u64 = 0;
-    // A failed probe read leaves `status` at 0, which every branch below reads
-    // as "no IPS_* bit set" and so reports as a brand-new connection. That is a
-    // fabricated answer: a stale BTF offset or an unmapped page would silently
-    // downgrade an established flow to NEW and change which rules match. Report
-    // the unknown sentinel instead and let the caller decide.
+    // A failed probe read leaves `status` at 0, which reads as "no IPS_* bit
+    // set" and so as a brand-new connection. That is a fabricated answer: a
+    // stale BTF offset or an unmapped page would silently downgrade an
+    // established flow to NEW and change which rules match. Report nothing
+    // instead, which the caller turns into the unknown sentinel.
     let read = unsafe {
         bpf_probe_read_kernel(
             &raw mut status as *mut core::ffi::c_void,
@@ -2690,18 +2703,9 @@ fn read_kernel_ct_state(ct: *mut ebpf_helpers::kfuncs::nf_conn) -> u8 {
         )
     };
     if read < 0 {
-        return 0xFF;
+        return None;
     }
-    // Map kernel IPS_* flags → domain CT_STATE_* constants.
-    if status & IPS_DYING != 0 {
-        3 // CT_STATE_INVALID
-    } else if status & IPS_EXPECTED != 0 {
-        CT_STATE_RELATED
-    } else if status & (IPS_CONFIRMED | IPS_SEEN_REPLY) != 0 {
-        CT_STATE_ESTABLISHED
-    } else {
-        CT_STATE_NEW
-    }
+    Some(status)
 }
 
 /// Perform IPv6 LPM trie lookup for source and destination CIDRs.
@@ -3099,8 +3103,10 @@ fn process_firewall_v6(
 
     // No explicit rule matched. ESTABLISHED/RELATED flows were already granted
     // passage by conntrack, so they bypass the default policy: a default-deny
-    // must not tear down live connections that no longer match any rule. Only
-    // NEW/unknown flows fall through to the default policy.
+    // must not tear down live connections that no longer match any rule. A
+    // flow is established only once the other side answered, so a stream seen
+    // one way is NEW here. Only NEW/unknown flows fall through to the default
+    // policy.
     if ct_state == CT_STATE_ESTABLISHED || ct_state == CT_STATE_RELATED {
         increment_metric(ctx_raw, METRIC_PASSED);
         record(ctx_raw, ACTION_PASS, reason::ESTABLISHED, NO_RULE);

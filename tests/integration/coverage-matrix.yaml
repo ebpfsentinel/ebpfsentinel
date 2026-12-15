@@ -270,6 +270,7 @@ suite_profiles:
   "182": nightly
   "183": datapath
   "184": nightly
+  "185": datapath
   # 10, 134, 159, 160 and 181 start a minikube node, 72 an LXC container, 75 a libvirt
   # guest, 130, 131 and 166 Podman, containerd and CRI-O: the VM lane provisions
   # them. 133 builds xtask to hand every object to both loaders.
@@ -293,11 +294,11 @@ coverage:
   # ── eBPF programs (17) ──────────────────────────────────────────
   - kind: ebpf_program
     feature: xdp-firewall
-    suites: ["11", "24", "26", "perf/04", "40", "67", "69", "184"]
+    suites: ["11", "24", "26", "perf/04", "40", "67", "69", "184", "185"]
     topology: 2vm
     kernel_min: "6.18"
     profile: datapath
-    notes: "L3/L4 stateful firewall (XDP); XDP-drop CPU savings measured in perf/04; amplification ports denied in 40; a port Docker publishes refused before its DNAT in 69; a later fragment judged by the ports its first fragment carried in 184"
+    notes: "L3/L4 stateful firewall (XDP); XDP-drop CPU savings measured in perf/04; amplification ports denied in 40; a port Docker publishes refused before its DNAT in 69; a later fragment judged by the ports its first fragment carried in 184; a flow established only once answered, a one-way flow refused by the default policy in 185"
 
   - kind: ebpf_program
     feature: xdp-firewall-reject
