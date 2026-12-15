@@ -69,7 +69,7 @@ fn format_zone_policy(policy: ZonePolicy) -> &'static str {
 /// to be read as `deny`, which is the opposite of what the caller asked for.
 fn parse_zone_action(action: &str) -> Result<ZonePolicy, ApiError> {
     ZonePolicy::parse(action).ok_or(ApiError::BadRequest {
-        code: "ZONE_INVALID",
+        code: domain::error_code::ZONE_INVALID,
         message: format!(
             "unknown policy '{action}', expected one of: {}",
             ZonePolicy::WORDS
@@ -80,19 +80,19 @@ fn parse_zone_action(action: &str) -> Result<ZonePolicy, ApiError> {
 fn map_zone_error(err: &ZoneError) -> ApiError {
     match err {
         ZoneError::NotFound { id } => ApiError::NotFound {
-            code: "ZONE_NOT_FOUND",
+            code: domain::error_code::ZONE_NOT_FOUND,
             message: format!("zone not found: {id}"),
         },
         ZoneError::PairNotFound { from, to } => ApiError::NotFound {
-            code: "ZONE_POLICY_NOT_FOUND",
+            code: domain::error_code::ZONE_POLICY_NOT_FOUND,
             message: format!("zone policy not found: {from} -> {to}"),
         },
         ZoneError::Duplicate { id } => ApiError::Conflict {
-            code: "ZONE_CONFLICT",
+            code: domain::error_code::ZONE_CONFLICT,
             message: format!("duplicate zone: {id}"),
         },
         ZoneError::Invalid { reason } => ApiError::BadRequest {
-            code: "ZONE_INVALID",
+            code: domain::error_code::ZONE_INVALID,
             message: reason.clone(),
         },
     }
@@ -148,7 +148,7 @@ pub async fn zone_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ZoneStatusResponse>, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Zone service not enabled".to_string(),
     })?;
     let svc = zone.read().await;
@@ -177,7 +177,7 @@ pub async fn list_zones(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<ZoneResponse>>, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Zone service not enabled".to_string(),
     })?;
     let svc = zone.read().await;
@@ -211,7 +211,7 @@ pub async fn list_zone_policies(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<ZonePolicyResponse>>, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Zone service not enabled".to_string(),
     })?;
     let svc = zone.read().await;
@@ -246,7 +246,7 @@ pub async fn create_zone(
     Json(req): Json<CreateZoneRequest>,
 ) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Zone service not enabled".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::Zones).await?;
@@ -313,7 +313,7 @@ pub async fn delete_zone(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Zone service not enabled".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::Zones).await?;
@@ -346,7 +346,7 @@ pub async fn create_zone_policy(
     Json(req): Json<CreateZonePolicyRequest>,
 ) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Zone service not enabled".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::ZonePolicies).await?;
@@ -400,11 +400,11 @@ pub async fn delete_zone_policy(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let zone = state.zone_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Zone service not enabled".to_string(),
     })?;
     let (from, to) = id.split_once("__").ok_or(ApiError::BadRequest {
-        code: "INVALID_POLICY_ID",
+        code: domain::error_code::INVALID_POLICY_ID,
         message: "policy id must be of the form '{from}__{to}'".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::ZonePolicies).await?;
@@ -443,7 +443,7 @@ mod tests {
         let err = parse_zone_action("pass").unwrap_err();
         match err {
             ApiError::BadRequest { code, ref message } => {
-                assert_eq!(code, "ZONE_INVALID");
+                assert_eq!(code, domain::error_code::ZONE_INVALID);
                 assert!(message.contains("pass"), "{message}");
                 assert!(message.contains("permit"), "{message}");
             }

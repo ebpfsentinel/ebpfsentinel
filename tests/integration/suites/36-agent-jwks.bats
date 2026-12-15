@@ -106,7 +106,7 @@ mint_token() {
     local status="${body##*$'\n'}"
     body="${body%$'\n'*}"
     [ "$status" = "401" ]
-    assert_error_body "$body" AUTHENTICATION_REQUIRED
+    assert_error_body "$body" API-001
     # jwks_refresh_on_unknown_kid is off: the refusal comes from the cached
     # set, and the endpoint is not asked again.
     local fetches_after
@@ -125,5 +125,5 @@ mint_token() {
     local status="${body##*$'\n'}"
     body="${body%$'\n'*}"
     [ "$status" = "401" ]
-    assert_error_body "$body" AUTHENTICATION_REQUIRED
+    assert_error_body "$body" API-001
 }

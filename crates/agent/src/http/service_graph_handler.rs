@@ -176,12 +176,12 @@ pub async fn service_graph(
     let minutes = params.minutes.unwrap_or(DEFAULT_MINUTES);
     if !(1..=GRAPH_MINUTES).contains(&minutes) {
         return Err(ApiError::BadRequest {
-            code: "INVALID_WINDOW",
+            code: domain::error_code::INVALID_WINDOW,
             message: format!("minutes must be between 1 and {GRAPH_MINUTES}"),
         });
     }
     let meter = state.service_graph.load_full().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "the L7 dispatcher is not running on this node".to_string(),
     })?;
     // The round trips are polled on the boot clock, while an L7 event has its

@@ -87,7 +87,7 @@ pub async fn flow_export_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<FlowExportStatusResponse>, ApiError> {
     let handle = state.flow_export.load_full().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Flow export not enabled".to_string(),
     })?;
     let stats = handle.table_stats();

@@ -507,7 +507,7 @@ pub async fn list_alerts(
     let min_severity = match params.min_severity.as_deref() {
         None => None,
         Some(word) => Some(parse_severity(word).ok_or_else(|| ApiError::BadRequest {
-            code: "INVALID_SEVERITY",
+            code: domain::error_code::INVALID_SEVERITY,
             message: format!("min_severity must be one of low|medium|high|critical, got {word:?}"),
         })?),
     };
@@ -605,7 +605,7 @@ pub async fn get_alert(
     })?;
 
     let alert = alert.ok_or(ApiError::NotFound {
-        code: "ALERT_NOT_FOUND",
+        code: domain::error_code::ALERT_NOT_FOUND,
         message: format!("alert {id} not found"),
     })?;
 
@@ -643,7 +643,7 @@ impl TriageFilter {
             None => None,
             Some(word) => Some(
                 AlertStatus::parse(word).ok_or_else(|| ApiError::BadRequest {
-                    code: "INVALID_STATUS",
+                    code: domain::error_code::INVALID_STATUS,
                     message: format!("unknown status {word}"),
                 })?,
             ),
@@ -707,7 +707,7 @@ fn triage_change(
         None => None,
         Some(word) => Some(
             AlertStatus::parse(word).ok_or_else(|| ApiError::BadRequest {
-                code: "INVALID_STATUS",
+                code: domain::error_code::INVALID_STATUS,
                 message: format!("unknown status {word}"),
             })?,
         ),
@@ -727,7 +727,7 @@ fn triage_change(
         }),
     };
     change.validate().map_err(|e| ApiError::BadRequest {
-        code: "INVALID_TRIAGE",
+        code: domain::error_code::INVALID_TRIAGE,
         message: e.to_string(),
     })?;
     Ok(change)
@@ -821,7 +821,7 @@ pub fn apply_triage(
             message: format!("alert triage failed: {e}"),
         })?
         .ok_or(ApiError::NotFound {
-            code: "ALERT_NOT_FOUND",
+            code: domain::error_code::ALERT_NOT_FOUND,
             message: format!("alert {id} not found"),
         })?;
     let detail = triage_detail(&id, &change);
@@ -879,7 +879,7 @@ pub fn apply_bulk_triage(
 ) -> Result<(BulkTriageResponse, Vec<String>), ApiError> {
     if body.ids.is_empty() || body.ids.len() > MAX_BULK {
         return Err(ApiError::BadRequest {
-            code: "INVALID_TRIAGE",
+            code: domain::error_code::INVALID_TRIAGE,
             message: format!("name between 1 and {MAX_BULK} alerts"),
         });
     }
@@ -950,7 +950,7 @@ pub async fn mark_false_positive(
     })?;
 
     let alert = alert.ok_or(ApiError::NotFound {
-        code: "ALERT_NOT_FOUND",
+        code: domain::error_code::ALERT_NOT_FOUND,
         message: format!("alert {id} not found"),
     })?;
 
@@ -1087,7 +1087,7 @@ pub fn partition_admitted(
 ) -> Result<(Vec<String>, Vec<String>), ApiError> {
     if ids.len() > MAX_BULK {
         return Err(ApiError::BadRequest {
-            code: "INVALID_TRIAGE",
+            code: domain::error_code::INVALID_TRIAGE,
             message: format!("name between 1 and {MAX_BULK} alerts"),
         });
     }
@@ -1112,7 +1112,7 @@ impl StreamFilters {
         )
         .map_err(|e| match e {
             FilterError::InvalidSeverity { value } => ApiError::BadRequest {
-                code: "INVALID_SEVERITY",
+                code: domain::error_code::INVALID_SEVERITY,
                 message: format!(
                     "severity_min must be one of low|medium|high|critical, got {value:?}"
                 ),

@@ -114,7 +114,7 @@ call() {
     body="${body%$'\n'*}"
     [ "$status" = "401" ] || { echo "status ${status}: ${body}" >&2; return 1; }
     assert_error_body "$body"
-    echo "$body" | jq -e '.error.message | contains("post-quantum half of the token is missing")' >/dev/null || {
+    echo "$body" | jq -e '.detail | contains("post-quantum half of the token is missing")' >/dev/null || {
         echo "the refusal does not name the missing half: ${body}" >&2
         return 1
     }
@@ -135,7 +135,7 @@ call() {
     status="${body##*$'\n'}"
     body="${body%$'\n'*}"
     [ "$status" = "401" ] || { echo "status ${status}: ${body}" >&2; return 1; }
-    echo "$body" | jq -e '.error.message | contains("post-quantum half of the token does not verify")' >/dev/null || {
+    echo "$body" | jq -e '.detail | contains("post-quantum half of the token does not verify")' >/dev/null || {
         echo "the refusal does not say the cosignature does not verify: ${body}" >&2
         return 1
     }

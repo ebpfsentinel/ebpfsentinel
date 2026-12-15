@@ -606,7 +606,7 @@ _triage_alert_id() {
     body="$(api_patch "/api/v1/alerts/suite-25-no-such-alert/triage" '{"status":"acknowledged"}')"
     _load_http_status
     [ "${HTTP_STATUS}" = "404" ] || { echo "missing alert answered ${HTTP_STATUS}: ${body}" >&2; return 1; }
-    echo "${body}" | grep -q 'ALERT_NOT_FOUND'
+    echo "${body}" | grep -q 'API-016'
 
     body="$(api_post "/api/v1/alerts/triage" '{"ids":[],"status":"resolved"}')"
     _load_http_status

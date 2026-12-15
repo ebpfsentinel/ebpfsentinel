@@ -141,7 +141,7 @@ first_alert_id() {
     local doc="${DATA_DIR}/ids-unrooted.yaml"
     printf 'enabled: true\n' >"$doc"
     cli "$AGENT_BIN" config set ids --file "$doc"
-    refused "SECTION_MISSING"
+    refused "CFG-010"
 }
 
 @test "config check answers valid and writes nothing" {
@@ -160,7 +160,8 @@ first_alert_id() {
     local doc="${DATA_DIR}/rules-check.yaml"
     printf 'firewall:\n  rules:\n    - id: cli-chk\n      priority: high\n      action: deny\n' >"$doc"
     cli "$AGENT_BIN" config check firewall.rules --file "$doc"
-    refused "INVALID_CONFIG"
+    refused "CFG-005"
+    grep -qF "https://docs.ebpfsentinel.io/errors/CFG-005" <<<"$CLI_OUT"
     reads '.valid == false and .errors[0].line == 4 and .errors[0].column == 17'
 }
 
@@ -209,7 +210,7 @@ first_alert_id() {
 
 @test "alerts triage with nothing to change is refused" {
     cli "$AGENT_BIN" alerts triage "$(first_alert_id)"
-    refused "INVALID_TRIAGE"
+    refused "API-017"
 }
 
 @test "alerts mark-fp marks the alert" {
@@ -222,7 +223,7 @@ first_alert_id() {
 
 @test "alerts mark-fp on an unknown alert is refused" {
     cli "$AGENT_BIN" alerts mark-fp no-such-alert
-    refused "ALERT_NOT_FOUND"
+    refused "API-016"
 }
 
 @test "audit logs pages the trail" {
@@ -332,7 +333,7 @@ first_alert_id() {
 
 @test "ips set-mode on an unknown rule is refused" {
     cli "$AGENT_BIN" ips set-mode no-such-rule --mode block
-    refused "RULE_NOT_FOUND"
+    refused "API-013"
 }
 
 @test "ddos status counts the fixture policy" {
@@ -431,7 +432,7 @@ first_alert_id() {
     ok
     reads '(.actions | type == "array") and (.active_count | type == "number")'
     cli "$AGENT_BIN" responses revoke no-such-action
-    refused "RESPONSE_NOT_FOUND"
+    refused "API-040"
 }
 
 # ── DNS and domains ────────────────────────────────────────────────
@@ -503,7 +504,7 @@ first_alert_id() {
     cli "$AGENT_BIN" nat nptv6 delete cli-npt
     ok
     cli "$AGENT_BIN" nat nptv6 delete cli-npt
-    refused "RULE_NOT_FOUND"
+    refused "API-013"
 }
 
 @test "routing gateway add, list and delete round trip" {
@@ -667,7 +668,7 @@ first_alert_id() {
     ok
     reads '.captures | type == "array"'
     cli "$AGENT_BIN" capture stop no-such-capture
-    refused "CAPTURE_NOT_FOUND"
+    refused "API-031"
 }
 
 @test "geoip status answers and lookup names a missing database" {

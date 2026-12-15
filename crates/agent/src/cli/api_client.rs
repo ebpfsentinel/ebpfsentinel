@@ -1282,11 +1282,24 @@ pub struct EbpfStatusResponse {
 pub struct EbpfProgramStatus {
     pub name: String,
     pub loaded: bool,
+    /// Code of the last failure of a program that is not loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// The page that code names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// The failure as the loader worded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One attach the kernel refused, and what is standing in the way.
 #[derive(Deserialize, Serialize)]
 pub struct EbpfAttachBlockEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
     pub program: String,
     pub interface: String,
     pub reason: String,
@@ -2876,6 +2889,18 @@ pub struct KernelFeaturesResponse {
     /// Absent from an agent that predates the degraded-program list.
     #[serde(default)]
     pub weakened_rules: Option<Vec<WeakenedRuleEntry>>,
+    /// Absent from an agent that predates the coded load failures.
+    #[serde(default)]
+    pub load_failures: Option<Vec<LoadFailureEntry>>,
+}
+
+/// The last load failure of one program, with its code and page.
+#[derive(Deserialize, Serialize)]
+pub struct LoadFailureEntry {
+    pub program: String,
+    pub error_code: String,
+    pub doc: String,
+    pub error: String,
 }
 
 /// A program running with an optional kfunc call neutralized.
@@ -3315,6 +3340,9 @@ pub struct ConfigCheck {
 #[derive(Deserialize, Serialize)]
 pub struct ConfigCheckIssue {
     pub code: String,
+    /// The page that explains the code, the problem's `type`.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -3327,11 +3355,6 @@ pub struct ConfigCheckIssue {
 /// The body of a `422`: the refusal and its reasons.
 #[derive(Deserialize)]
 struct UnprocessableBody {
-    error: UnprocessableDetail,
-}
-
-#[derive(Deserialize)]
-struct UnprocessableDetail {
     #[serde(default)]
     errors: Vec<ConfigCheckIssue>,
 }
@@ -3389,15 +3412,25 @@ pub struct ActivateCredentialResponse {
     pub secret: String,
 }
 
+/// The agent's refusal: an RFC 9457 problem.
 #[derive(Deserialize)]
 struct ApiErrorBody {
-    error: ApiErrorDetail,
+    code: String,
+    detail: String,
+    /// The page that explains the code.
+    #[serde(rename = "type", default)]
+    doc: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ApiErrorDetail {
-    code: String,
-    message: String,
+impl ApiErrorBody {
+    /// The refusal as one line: what was refused, its code and status, and
+    /// the page that explains it.
+    fn said(&self, status: reqwest::StatusCode) -> String {
+        match &self.doc {
+            Some(doc) => format!("{} ({}): {status} (see {doc})", self.detail, self.code),
+            None => format!("{} ({}): {status}", self.detail, self.code),
+        }
+    }
 }
 
 /// The address a request is sent to. An IPv6 literal such as `::1` goes in
@@ -3784,7 +3817,7 @@ impl ApiClient {
         }
         let status = resp.status();
         if let Ok(body) = resp.json::<ApiErrorBody>().await {
-            bail!("{} ({}): {}", body.error.message, body.error.code, status);
+            bail!("{}", body.said(status));
         }
         bail!("request failed with status {status}");
     }
@@ -5286,7 +5319,7 @@ impl ApiClient {
                 resp.json().await.context("failed to parse response body")?;
             return Ok(ConfigCheck {
                 valid: false,
-                errors: body.error.errors,
+                errors: body.errors,
             });
         }
         handle_response(resp).await
@@ -5586,7 +5619,7 @@ impl SseStream {
 async fn stream_error_message(resp: reqwest::Response) -> String {
     let status = resp.status();
     match resp.json::<ApiErrorBody>().await {
-        Ok(body) => body.error.message,
+        Ok(body) => body.detail,
         Err(_) => format!("request failed with status {status}"),
     }
 }
@@ -5682,7 +5715,7 @@ async fn handle_response<T: serde::de::DeserializeOwned>(
     }
     let status = resp.status();
     if let Ok(body) = resp.json::<ApiErrorBody>().await {
-        bail!("{} ({}): {}", body.error.message, body.error.code, status);
+        bail!("{}", body.said(status));
     }
     bail!("request failed with status {status}");
 }
@@ -5702,7 +5735,7 @@ async fn handle_attestation_response<T: serde::de::DeserializeOwned>(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if let Ok(body) = serde_json::from_str::<ApiErrorBody>(&text) {
-        bail!("{} ({}): {}", body.error.message, body.error.code, status);
+        bail!("{}", body.said(status));
     }
     if let Ok(refusal) = serde_json::from_str::<AttestationRefusalBody>(&text) {
         bail!("{} ({status})", refusal.reason);
@@ -5716,7 +5749,7 @@ async fn handle_delete(resp: reqwest::Response) -> anyhow::Result<()> {
     }
     let status = resp.status();
     if let Ok(body) = resp.json::<ApiErrorBody>().await {
-        bail!("{} ({}): {}", body.error.message, body.error.code, status);
+        bail!("{}", body.said(status));
     }
     bail!("request failed with status {status}");
 }
@@ -6207,10 +6240,11 @@ mod tests {
             (
                 StatusCode::NOT_FOUND,
                 axum::Json(serde_json::json!({
-                    "error": {
-                        "code": "SERVICE_NOT_AVAILABLE",
-                        "message": "Conntrack event stream not enabled",
-                    }
+                    "type": "https://docs.ebpfsentinel.io/errors/API-009",
+                    "title": "Section not enabled on this agent",
+                    "status": 404,
+                    "code": "API-009",
+                    "detail": "Conntrack event stream not enabled",
                 })),
             )
         }
@@ -6236,7 +6270,11 @@ mod tests {
             (
                 StatusCode::UNAUTHORIZED,
                 axum::Json(serde_json::json!({
-                    "error": { "code": "UNAUTHORIZED", "message": "Authentication required" }
+                    "type": "https://docs.ebpfsentinel.io/errors/API-001",
+                    "title": "Authentication required",
+                    "status": 401,
+                    "code": "API-001",
+                    "detail": "Authentication required",
                 })),
             )
         }

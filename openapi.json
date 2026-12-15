@@ -32,7 +32,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -42,7 +42,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -81,7 +81,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -91,7 +91,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -151,7 +151,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -161,7 +161,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -171,7 +171,7 @@
           "503": {
             "description": "This agent cannot be stopped through the API",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -374,7 +374,7 @@
           "400": {
             "description": "Unknown parameter, or a severity or status it cannot read",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -384,7 +384,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -394,7 +394,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -404,7 +404,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -414,7 +414,7 @@
           "503": {
             "description": "Alert store not configured",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -488,7 +488,7 @@
           "400": {
             "description": "Invalid filter parameter",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -498,7 +498,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -508,7 +508,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -518,7 +518,7 @@
           "503": {
             "description": "Alert stream not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -576,7 +576,7 @@
           "400": {
             "description": "No IDs, too many IDs, or an invalid change",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -586,7 +586,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -596,7 +596,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -606,7 +606,7 @@
           "503": {
             "description": "Alert store not configured",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -656,7 +656,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -666,7 +666,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -676,7 +676,7 @@
           "404": {
             "description": "Alert not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -686,7 +686,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -696,7 +696,7 @@
           "503": {
             "description": "Alert store not configured",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -755,7 +755,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -765,7 +765,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -775,7 +775,7 @@
           "404": {
             "description": "Alert not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -785,7 +785,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -795,7 +795,7 @@
           "503": {
             "description": "Service not available on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -864,7 +864,7 @@
           "400": {
             "description": "Unknown status, empty change, or a value past its ceiling",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -874,7 +874,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -884,7 +884,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -894,7 +894,7 @@
           "404": {
             "description": "Alert not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -904,7 +904,7 @@
           "503": {
             "description": "Alert store not configured",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -943,7 +943,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -953,7 +953,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -963,7 +963,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1033,7 +1033,7 @@
           "400": {
             "description": "Invalid content or alias is not External",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1043,7 +1043,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1053,7 +1053,7 @@
           "403": {
             "description": "Insufficient permissions: needs the admin role",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1063,7 +1063,7 @@
           "404": {
             "description": "Alias service not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1073,7 +1073,7 @@
           "500": {
             "description": "The kernel IP set refused the content; the previous content stays",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1131,7 +1131,7 @@
           "400": {
             "description": "A field is not base64",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1141,7 +1141,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1151,7 +1151,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1161,7 +1161,7 @@
           "500": {
             "description": "The TPM call did not complete",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1220,7 +1220,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1230,7 +1230,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1240,7 +1240,7 @@
           "500": {
             "description": "The TPM call did not complete",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1324,7 +1324,7 @@
           "400": {
             "description": "The nonce is not 64 hexadecimal characters",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1334,7 +1334,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1344,7 +1344,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1354,7 +1354,7 @@
           "500": {
             "description": "The TPM call did not complete",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1505,7 +1505,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1515,7 +1515,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1525,7 +1525,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1535,7 +1535,7 @@
           "503": {
             "description": "Audit store not configured",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1598,7 +1598,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1608,7 +1608,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1618,7 +1618,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1628,7 +1628,7 @@
           "503": {
             "description": "Rule change store not configured",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1667,7 +1667,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1677,7 +1677,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1687,7 +1687,7 @@
           "503": {
             "description": "Service not available on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1745,7 +1745,7 @@
           "400": {
             "description": "Invalid request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1755,7 +1755,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1765,7 +1765,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1775,7 +1775,7 @@
           "409": {
             "description": "Another capture is already running",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1785,7 +1785,7 @@
           "503": {
             "description": "Service not available on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1844,7 +1844,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1854,7 +1854,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1864,7 +1864,7 @@
           "404": {
             "description": "Capture not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1874,7 +1874,7 @@
           "503": {
             "description": "Service not available on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1913,7 +1913,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1923,7 +1923,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1988,7 +1988,7 @@
           "400": {
             "description": "Unknown section",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -1998,7 +1998,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2008,7 +2008,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2089,7 +2089,7 @@
           "400": {
             "description": "Neither an entry, a section nor `all=true` named (`OVERLAY_TARGET_REQUIRED`), an unknown section (`UNKNOWN_SECTION`), or the reload refused the result (`RELOAD_REFUSED`) and the entries were put back",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2099,7 +2099,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2109,7 +2109,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2119,7 +2119,7 @@
           "404": {
             "description": "No such entry",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2129,7 +2129,7 @@
           "503": {
             "description": "The agent has no overlay store",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2175,9 +2175,9 @@
             }
           },
           "400": {
-            "description": "The file is refused, by the checks start-up runs (`INVALID_CONFIG`) or by the reload itself (`RELOAD_REFUSED`); the running configuration stays",
+            "description": "The file is refused, by the checks start-up runs (its `CFG` code) or by the reload itself (`RELOAD_REFUSED`); the running configuration stays",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2187,7 +2187,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2197,7 +2197,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2207,7 +2207,7 @@
           "500": {
             "description": "Failed to trigger reload",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2274,9 +2274,9 @@
             }
           },
           "400": {
-            "description": "Malformed section, malformed YAML, a mask with no value behind it (`UNRESOLVED_MASK`), a configuration start-up would refuse (`INVALID_CONFIG`), or one the reload refused (`RELOAD_REFUSED`)",
+            "description": "Malformed section, malformed YAML, a mask with no value behind it (`CFG-011`), a configuration start-up would refuse (its `CFG` code), or one the reload refused (`RELOAD_REFUSED`)",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2286,7 +2286,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2296,7 +2296,7 @@
           "403": {
             "description": "Configuration writes are not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2306,7 +2306,7 @@
           "500": {
             "description": "The file could not be read or replaced",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2344,7 +2344,7 @@
         ],
         "responses": {
           "200": {
-            "description": "JSON Schema (draft 2020-12) of the section, with the definitions it refers to under `$defs`; a section whose content the agent does not read is the schema that accepts anything",
+            "description": "JSON Schema (draft 2020-12) of the section, with the definitions it refers to under `$defs` and, under `x-error-codes`, the configuration code and page a refusal by each keyword carries; a section whose content the agent does not read is the schema that accepts anything",
             "content": {
               "application/json": {
                 "schema": {
@@ -2356,7 +2356,7 @@
           "400": {
             "description": "Malformed section name",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2366,7 +2366,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2376,7 +2376,7 @@
           "404": {
             "description": "No section of the configuration has this name (`UNKNOWN_SECTION`)",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2446,7 +2446,7 @@
           "400": {
             "description": "Malformed section name",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2456,7 +2456,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2466,7 +2466,7 @@
           "403": {
             "description": "The caller may not write the configuration",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2476,7 +2476,7 @@
           "404": {
             "description": "No section of the configuration has this name (`UNKNOWN_SECTION`)",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2486,7 +2486,7 @@
           "409": {
             "description": "This agent was not started from a configuration file (`NO_CONFIG_FILE`)",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2494,9 +2494,9 @@
             }
           },
           "422": {
-            "description": "The section is refused; `error.errors` lists each reason (`INVALID_YAML`, `SECTION_MISSING`, `UNRESOLVED_MASK`, `INVALID_SECTION`, `INVALID_CONFIG`) with its `path`, `line` and `column` where known",
+            "description": "The section is refused; `errors` lists each reason with its `CFG` code and `type` page (`CFG-003` YAML, `CFG-004` unknown key, `CFG-005` wrong type, `CFG-006` refused value, `CFG-007` missing key, `CFG-009` section, `CFG-010` section missing, `CFG-011` mask) with its `path`, `line` and `column` where known",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2506,7 +2506,7 @@
           "500": {
             "description": "The file could not be read",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2560,7 +2560,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2570,7 +2570,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2580,7 +2580,7 @@
           "404": {
             "description": "Conntrack not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2590,7 +2590,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2626,7 +2626,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2636,7 +2636,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2646,7 +2646,7 @@
           "404": {
             "description": "Conntrack event stream not enabled, which is what a host answers when the poller has no table to read: neither `/proc/net/nf_conntrack` nor a ctnetlink dump this agent is allowed to make. A kernel built without `CONFIG_NF_CONNTRACK_PROCFS` still streams where ctnetlink answers, so the missing proc file is not on its own the reason",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2694,7 +2694,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2704,7 +2704,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2714,7 +2714,7 @@
           "404": {
             "description": "Conntrack not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2724,7 +2724,7 @@
           "500": {
             "description": "The table could not be flushed",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2763,7 +2763,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2773,7 +2773,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2783,7 +2783,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2822,7 +2822,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2832,7 +2832,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2874,7 +2874,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2884,7 +2884,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2894,7 +2894,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2948,7 +2948,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2958,7 +2958,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -2968,7 +2968,7 @@
           "404": {
             "description": "DDoS protection not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3010,7 +3010,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3020,7 +3020,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3030,7 +3030,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3086,7 +3086,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3096,7 +3096,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3106,7 +3106,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3116,7 +3116,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3168,7 +3168,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3178,7 +3178,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3188,7 +3188,7 @@
           "404": {
             "description": "Policy not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3227,7 +3227,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3237,7 +3237,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3247,7 +3247,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3289,7 +3289,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3299,7 +3299,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3309,7 +3309,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3348,7 +3348,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3358,7 +3358,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3368,7 +3368,7 @@
           "404": {
             "description": "DLP not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3378,7 +3378,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3417,7 +3417,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3427,7 +3427,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3437,7 +3437,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3479,7 +3479,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3489,7 +3489,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3499,7 +3499,7 @@
           "503": {
             "description": "DNS not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3584,7 +3584,7 @@
           "400": {
             "description": "Invalid request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3594,7 +3594,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3604,7 +3604,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3614,7 +3614,7 @@
           "503": {
             "description": "DNS not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3660,7 +3660,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3670,7 +3670,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3680,7 +3680,7 @@
           "503": {
             "description": "DNS not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3719,7 +3719,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3729,7 +3729,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3739,7 +3739,7 @@
           "503": {
             "description": "DNS not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3778,7 +3778,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3788,7 +3788,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3846,7 +3846,7 @@
           "400": {
             "description": "Invalid domain pattern",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3856,7 +3856,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3866,7 +3866,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3876,7 +3876,7 @@
           "503": {
             "description": "DNS blocklist not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3935,7 +3935,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3945,7 +3945,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3955,7 +3955,7 @@
           "404": {
             "description": "Domain not found in blocklist",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -3965,7 +3965,7 @@
           "503": {
             "description": "DNS blocklist not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4051,7 +4051,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4061,7 +4061,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4071,7 +4071,7 @@
           "503": {
             "description": "Domain reputation not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4111,7 +4111,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4121,7 +4121,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4131,7 +4131,7 @@
           "404": {
             "description": "No pod inventory on this node: Kubernetes enrichment is off or the agent was built without it",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4170,7 +4170,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4180,7 +4180,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4219,7 +4219,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4229,7 +4229,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4268,7 +4268,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4278,7 +4278,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4288,7 +4288,7 @@
           "404": {
             "description": "The link watcher does not run on this agent, so no guest device is watched",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4327,7 +4327,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4337,7 +4337,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4376,7 +4376,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4386,7 +4386,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4425,7 +4425,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4435,7 +4435,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4474,7 +4474,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4484,7 +4484,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4523,7 +4523,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4533,7 +4533,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4572,7 +4572,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4582,7 +4582,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4621,7 +4621,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4631,7 +4631,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4670,7 +4670,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4680,7 +4680,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4722,7 +4722,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4732,7 +4732,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4788,7 +4788,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4798,7 +4798,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4808,7 +4808,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4818,7 +4818,7 @@
           "409": {
             "description": "Duplicate rule",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4870,7 +4870,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4880,7 +4880,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4890,7 +4890,7 @@
           "404": {
             "description": "Rule not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4932,7 +4932,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4942,7 +4942,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -4998,7 +4998,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5008,7 +5008,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5018,7 +5018,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5028,7 +5028,7 @@
           "409": {
             "description": "Duplicate rule",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5038,7 +5038,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5090,7 +5090,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5100,7 +5100,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5110,7 +5110,7 @@
           "404": {
             "description": "Rule not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5149,7 +5149,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5159,7 +5159,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5169,7 +5169,7 @@
           "500": {
             "description": "The kernel counters could not be read",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5208,7 +5208,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5218,7 +5218,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5228,7 +5228,7 @@
           "503": {
             "description": "The workload firewall is not loaded",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5267,7 +5267,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5277,7 +5277,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5287,7 +5287,7 @@
           "503": {
             "description": "The workload firewall is not loaded",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5390,7 +5390,7 @@
           "400": {
             "description": "No workload named",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5400,7 +5400,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5410,7 +5410,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5420,7 +5420,7 @@
           "404": {
             "description": "No such task in the process table",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5430,7 +5430,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5440,7 +5440,7 @@
           "503": {
             "description": "The workload firewall is not loaded",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5479,7 +5479,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5489,7 +5489,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5499,7 +5499,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5509,7 +5509,7 @@
           "503": {
             "description": "The workload firewall is not loaded",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5548,7 +5548,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5558,7 +5558,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5568,7 +5568,7 @@
           "404": {
             "description": "Flow export not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5618,7 +5618,7 @@
           "400": {
             "description": "Invalid IP address",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5628,7 +5628,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5638,7 +5638,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5648,7 +5648,7 @@
           "404": {
             "description": "GeoIP not available",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5687,7 +5687,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5697,7 +5697,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5736,7 +5736,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5746,7 +5746,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5785,7 +5785,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5795,7 +5795,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5834,7 +5834,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5844,7 +5844,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5883,7 +5883,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5893,7 +5893,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5932,7 +5932,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5942,7 +5942,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5984,7 +5984,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -5994,7 +5994,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6004,7 +6004,7 @@
           "404": {
             "description": "IDS not available",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6043,7 +6043,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6053,7 +6053,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6063,7 +6063,7 @@
           "404": {
             "description": "IDS not available",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6102,7 +6102,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6112,7 +6112,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6122,7 +6122,7 @@
           "404": {
             "description": "IDS not available",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6164,7 +6164,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6174,7 +6174,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6231,7 +6231,7 @@
           "400": {
             "description": "Invalid IP address or blacklist full",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6241,7 +6241,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6251,7 +6251,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6261,7 +6261,7 @@
           "507": {
             "description": "The datapath refused the host route; the entry was not added",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6313,7 +6313,7 @@
           "400": {
             "description": "Invalid IP address",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6323,7 +6323,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6333,7 +6333,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6343,7 +6343,7 @@
           "404": {
             "description": "IP not in blacklist",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6385,7 +6385,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6395,7 +6395,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6437,7 +6437,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6447,7 +6447,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6516,7 +6516,7 @@
           "400": {
             "description": "Invalid mode",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6526,7 +6526,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6536,7 +6536,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6546,7 +6546,7 @@
           "404": {
             "description": "Rule not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6588,7 +6588,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6598,7 +6598,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6608,7 +6608,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6664,7 +6664,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6674,7 +6674,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6684,7 +6684,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6694,7 +6694,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6744,7 +6744,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6754,7 +6754,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6764,7 +6764,7 @@
           "404": {
             "description": "Not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6814,7 +6814,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6824,7 +6824,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6834,7 +6834,7 @@
           "404": {
             "description": "Not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6873,7 +6873,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6883,7 +6883,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6893,7 +6893,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6932,7 +6932,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6942,7 +6942,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -6952,7 +6952,7 @@
           "404": {
             "description": "VIP announcer not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7008,7 +7008,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7018,7 +7018,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7028,7 +7028,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7038,7 +7038,7 @@
           "404": {
             "description": "VIP announcer not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7077,7 +7077,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7087,7 +7087,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7097,7 +7097,7 @@
           "404": {
             "description": "VIP announcer not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7156,7 +7156,7 @@
           "400": {
             "description": "Node is not elected, or the grant is too long",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7166,7 +7166,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7176,7 +7176,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7186,7 +7186,7 @@
           "404": {
             "description": "VIP announcer not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7228,7 +7228,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7238,7 +7238,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7248,7 +7248,7 @@
           "404": {
             "description": "Learning mode is turned off on this node",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7304,7 +7304,7 @@
           "400": {
             "description": "A scope or a duration the node cannot honour",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7314,7 +7314,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7324,7 +7324,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7334,7 +7334,7 @@
           "404": {
             "description": "Learning mode is turned off on this node",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7344,7 +7344,7 @@
           "409": {
             "description": "A window is already open",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7394,7 +7394,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7404,7 +7404,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7414,7 +7414,7 @@
           "404": {
             "description": "No such window, or learning mode is off",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7464,7 +7464,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7474,7 +7474,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7484,7 +7484,7 @@
           "404": {
             "description": "No such window, or learning mode is off",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7534,7 +7534,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7544,7 +7544,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7554,7 +7554,7 @@
           "404": {
             "description": "No such window, or learning mode is off",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7604,7 +7604,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7614,7 +7614,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7624,7 +7624,7 @@
           "404": {
             "description": "No such window, or learning mode is off",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7634,7 +7634,7 @@
           "503": {
             "description": "Docker enrichment is off, or the Docker socket did not answer",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7693,7 +7693,7 @@
           "400": {
             "description": "The window was already closed",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7703,7 +7703,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7713,7 +7713,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7723,7 +7723,7 @@
           "404": {
             "description": "No such window, or learning mode is off",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7762,7 +7762,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7772,7 +7772,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7814,7 +7814,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7824,7 +7824,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7834,7 +7834,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7890,7 +7890,7 @@
           "400": {
             "description": "Invalid rule",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7900,7 +7900,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7910,7 +7910,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7920,7 +7920,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7972,7 +7972,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7982,7 +7982,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -7992,7 +7992,7 @@
           "404": {
             "description": "Rule not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8034,7 +8034,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8044,7 +8044,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8054,7 +8054,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8093,7 +8093,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8103,7 +8103,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8113,7 +8113,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8172,7 +8172,7 @@
           "400": {
             "description": "The manifests are not namespaced NetworkPolicy objects",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8182,7 +8182,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8192,7 +8192,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8202,7 +8202,7 @@
           "404": {
             "description": "Network policy or connection tracking is off on this node",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8212,7 +8212,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8265,7 +8265,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8275,7 +8275,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8285,7 +8285,7 @@
           "503": {
             "description": "The process table is not running",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8337,7 +8337,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8347,7 +8347,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8357,7 +8357,7 @@
           "404": {
             "description": "No such process in the table",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8367,7 +8367,7 @@
           "503": {
             "description": "The process table is not running",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8409,7 +8409,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8419,7 +8419,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8475,7 +8475,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8485,7 +8485,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8495,7 +8495,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8505,7 +8505,7 @@
           "409": {
             "description": "Duplicate classifier",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8557,7 +8557,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8567,7 +8567,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8577,7 +8577,7 @@
           "404": {
             "description": "Classifier not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8619,7 +8619,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8629,7 +8629,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8685,7 +8685,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8695,7 +8695,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8705,7 +8705,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8715,7 +8715,7 @@
           "409": {
             "description": "Duplicate pipe",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8767,7 +8767,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8777,7 +8777,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8787,7 +8787,7 @@
           "404": {
             "description": "Pipe not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8829,7 +8829,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8839,7 +8839,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8895,7 +8895,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8905,7 +8905,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8915,7 +8915,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8925,7 +8925,7 @@
           "409": {
             "description": "Duplicate queue",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8977,7 +8977,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8987,7 +8987,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -8997,7 +8997,7 @@
           "404": {
             "description": "Queue not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9036,7 +9036,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9046,7 +9046,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9056,7 +9056,7 @@
           "404": {
             "description": "Shaping service not available",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9095,7 +9095,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9105,7 +9105,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9147,7 +9147,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9157,7 +9157,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9213,7 +9213,7 @@
           "400": {
             "description": "Validation error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9223,7 +9223,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9233,7 +9233,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9243,7 +9243,7 @@
           "409": {
             "description": "Duplicate rule",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9295,7 +9295,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9305,7 +9305,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9315,7 +9315,7 @@
           "404": {
             "description": "Rule not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9354,7 +9354,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9364,7 +9364,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9374,7 +9374,7 @@
           "503": {
             "description": "Service not available on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9432,7 +9432,7 @@
           "400": {
             "description": "Invalid request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9442,7 +9442,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9452,7 +9452,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9462,7 +9462,7 @@
           "503": {
             "description": "Service not available on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9521,7 +9521,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9531,7 +9531,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9541,7 +9541,7 @@
           "404": {
             "description": "Action not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9551,7 +9551,7 @@
           "503": {
             "description": "Service not available on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9593,7 +9593,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9603,7 +9603,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9613,7 +9613,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9669,7 +9669,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9679,7 +9679,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9689,7 +9689,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9699,7 +9699,7 @@
           "409": {
             "description": "Gateway conflict",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9709,7 +9709,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9761,7 +9761,7 @@
           "400": {
             "description": "Invalid request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9771,7 +9771,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9781,7 +9781,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9791,7 +9791,7 @@
           "404": {
             "description": "Gateway not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9801,7 +9801,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9840,7 +9840,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9850,7 +9850,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9860,7 +9860,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9902,7 +9902,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9912,7 +9912,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9922,7 +9922,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9961,7 +9961,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9971,7 +9971,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -9981,7 +9981,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10036,7 +10036,7 @@
           "400": {
             "description": "Window out of range",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10046,7 +10046,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10056,7 +10056,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10066,7 +10066,7 @@
           "404": {
             "description": "The L7 dispatcher is not running",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10104,7 +10104,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10114,7 +10114,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10152,7 +10152,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10162,7 +10162,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10200,7 +10200,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10210,7 +10210,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10249,7 +10249,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10259,7 +10259,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10323,7 +10323,7 @@
           "400": {
             "description": "A format other than `cyclonedx` or `spdx` (`UNKNOWN_FORMAT`)",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10333,7 +10333,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10343,7 +10343,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10353,7 +10353,7 @@
           "404": {
             "description": "No root of the last sweep was read through this process (`ROOT_NOT_FOUND`)",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10363,7 +10363,7 @@
           "503": {
             "description": "The package inventory is off",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10405,7 +10405,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10415,7 +10415,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10473,7 +10473,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10483,7 +10483,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10493,7 +10493,7 @@
           "409": {
             "description": "A feed refresh is already running",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10503,7 +10503,7 @@
           "503": {
             "description": "Threat intel feeds not enabled",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10545,7 +10545,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10555,7 +10555,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10594,7 +10594,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10604,7 +10604,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10646,7 +10646,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10656,7 +10656,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10710,7 +10710,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10720,7 +10720,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10759,7 +10759,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10769,7 +10769,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10779,7 +10779,7 @@
           "404": {
             "description": "The L7 dispatcher is not running on this node",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10818,7 +10818,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10828,7 +10828,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10887,7 +10887,7 @@
           "400": {
             "description": "The request does not describe one packet, or the workload has no address",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10897,7 +10897,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10907,7 +10907,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10917,7 +10917,7 @@
           "404": {
             "description": "No eBPF program is loaded on this node",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10927,7 +10927,7 @@
           "500": {
             "description": "Internal error",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10937,7 +10937,7 @@
           "503": {
             "description": "The kernel refused to run the programs",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10979,7 +10979,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10989,7 +10989,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -10999,7 +10999,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11055,7 +11055,7 @@
           "400": {
             "description": "Invalid zone",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11065,7 +11065,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11075,7 +11075,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11085,7 +11085,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11095,7 +11095,7 @@
           "409": {
             "description": "Zone conflict",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11137,7 +11137,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11147,7 +11147,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11157,7 +11157,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11213,7 +11213,7 @@
           "400": {
             "description": "Invalid policy",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11223,7 +11223,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11233,7 +11233,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11243,7 +11243,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11295,7 +11295,7 @@
           "400": {
             "description": "Invalid policy id",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11305,7 +11305,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11315,7 +11315,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11325,7 +11325,7 @@
           "404": {
             "description": "Zone policy not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11364,7 +11364,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11374,7 +11374,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11384,7 +11384,7 @@
           "404": {
             "description": "Feature not enabled on this agent",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11436,7 +11436,7 @@
           "401": {
             "description": "Authentication required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11446,7 +11446,7 @@
           "403": {
             "description": "Insufficient permissions",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -11456,7 +11456,7 @@
           "404": {
             "description": "Zone not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
                 }
@@ -12109,12 +12109,21 @@
         "type": "object",
         "description": "One attach the kernel refused, and what is standing in the way.",
         "required": [
+          "error_code",
+          "doc",
           "program",
           "interface",
           "reason",
           "nested_xdp"
         ],
         "properties": {
+          "doc": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string",
+            "description": "Always `EBPF-005`, with the page that explains a refused attach."
+          },
           "interface": {
             "type": "string"
           },
@@ -12544,6 +12553,20 @@
             ],
             "description": "Why not, as a word to match on: `not_declared`, `lsm_inactive`,\n`not_probed` or `refused`. Absent when active.\n`not_probed` says nothing about the kernel."
           },
+          "doc": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page that explains the cause and its fix. Absent when active."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error code of the cause, such as `KRN-004`. Absent when active."
+          },
           "fallback": {
             "type": "string",
             "description": "What runs where it is absent."
@@ -12674,13 +12697,14 @@
         "type": "object",
         "description": "One reason a configuration document is refused, placed in the document\nwhere that can be known.",
         "required": [
+          "type",
           "code",
           "message"
         ],
         "properties": {
           "code": {
             "type": "string",
-            "description": "Machine-readable reason (e.g. `INVALID_YAML`, `INVALID_CONFIG`)."
+            "description": "The error code of the reason, such as `CFG-004`."
           },
           "column": {
             "type": [
@@ -12708,6 +12732,10 @@
               "null"
             ],
             "description": "The key the reason is about, dotted from the document root, with a\nlist index in brackets (e.g. `firewall.rules[2].action`)."
+          },
+          "type": {
+            "type": "string",
+            "description": "The page that explains the reason and its fix."
           }
         }
       },
@@ -14819,25 +14847,22 @@
       },
       "ErrorBody": {
         "type": "object",
+        "description": "An RFC 9457 problem: every error response of the API, served as\n`application/problem+json`.",
         "required": [
-          "error"
-        ],
-        "properties": {
-          "error": {
-            "$ref": "#/components/schemas/ErrorDetail"
-          }
-        }
-      },
-      "ErrorDetail": {
-        "type": "object",
-        "required": [
-          "code",
-          "message"
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code"
         ],
         "properties": {
           "code": {
             "type": "string",
-            "description": "Machine-readable error code (e.g. `RULE_NOT_FOUND`)."
+            "description": "The stable error code, such as `API-013`."
+          },
+          "detail": {
+            "type": "string",
+            "description": "What was refused this time, in a sentence."
           },
           "errors": {
             "type": "array",
@@ -14846,9 +14871,19 @@
             },
             "description": "Each thing a checked document is refused for, when the refusal is a\ncheck that found more than one place to point at."
           },
-          "message": {
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The HTTP status of the response.",
+            "minimum": 0
+          },
+          "title": {
             "type": "string",
-            "description": "Human-readable description of the error."
+            "description": "The catalogue title of the code: one fixed line, never the variable\ntext."
+          },
+          "type": {
+            "type": "string",
+            "description": "The page that explains the code and its fix."
           }
         }
       },
@@ -16767,7 +16802,8 @@
           "kfunc_features",
           "capabilities",
           "degraded_programs",
-          "weakened_rules"
+          "weakened_rules",
+          "load_failures"
         ],
         "properties": {
           "attribution": {
@@ -16809,6 +16845,13 @@
           "kfunc_features": {
             "$ref": "#/components/schemas/KfuncFeaturesReport",
             "description": "Kernel facts a shipped program rests on, each with the program it\nserves, which is attached only where this host confirmed the fact."
+          },
+          "load_failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LoadFailureEntry"
+            },
+            "description": "The last load failure of each program that failed, with its code and\nthe page that fixes it. Empty where every program asked for loaded."
           },
           "load_mode": {
             "type": "string",
@@ -18195,6 +18238,30 @@
             "format": "int32",
             "description": "UDP listeners, whose use is not counted.",
             "minimum": 0
+          }
+        }
+      },
+      "LoadFailureEntry": {
+        "type": "object",
+        "description": "The last failure of one program, with its code and the page that fixes it.",
+        "required": [
+          "program",
+          "error_code",
+          "doc",
+          "error"
+        ],
+        "properties": {
+          "doc": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string"
+          },
+          "program": {
+            "type": "string"
           }
         }
       },
@@ -20298,6 +20365,27 @@
           "loaded"
         ],
         "properties": {
+          "doc": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page that code names."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The failure as the loader worded it."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Code of the last failure of a program that is not loaded, absent for\none that is or that nobody asked for."
+          },
           "loaded": {
             "type": "boolean"
           },

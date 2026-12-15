@@ -170,7 +170,7 @@ pub async fn get_ebpf_coverage(
         .verdicts()
         .await
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "no pod inventory on this node: Kubernetes enrichment is off, its client \
                       did not build, or the agent was built without Kubernetes support"
                 .to_string(),

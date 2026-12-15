@@ -129,11 +129,11 @@ pub fn write_role(method: &str, path: &str) -> WriteRole {
 pub fn require_write_role(claims: &JwtClaims, needed: WriteRole) -> Result<(), ApiError> {
     match (claims.role(), needed) {
         (Role::Viewer, _) => Err(ApiError::Forbidden {
-            code: "INSUFFICIENT_ROLE",
+            code: domain::error_code::INSUFFICIENT_ROLE,
             message: "viewer role cannot perform write operations".to_string(),
         }),
         (Role::Operator, WriteRole::Admin) => Err(ApiError::Forbidden {
-            code: "INSUFFICIENT_ROLE",
+            code: domain::error_code::INSUFFICIENT_ROLE,
             message: "this write changes the whole node and requires the admin role".to_string(),
         }),
         _ => Ok(()),
@@ -173,7 +173,7 @@ pub fn require_namespace_write(claims: &JwtClaims, scope: &Scope) -> Result<(), 
 
     if role == Role::Viewer {
         return Err(ApiError::Forbidden {
-            code: "INSUFFICIENT_ROLE",
+            code: domain::error_code::INSUFFICIENT_ROLE,
             message: "viewer role cannot perform write operations".to_string(),
         });
     }
@@ -185,7 +185,7 @@ pub fn require_namespace_write(claims: &JwtClaims, scope: &Scope) -> Result<(), 
     // Operator: check scope
     match scope {
         Scope::Global | Scope::Interface(_) => Err(ApiError::Forbidden {
-            code: "INSUFFICIENT_ROLE",
+            code: domain::error_code::INSUFFICIENT_ROLE,
             message: "global and interface scopes require admin role".to_string(),
         }),
         Scope::Namespace(ns) => {
@@ -193,7 +193,7 @@ pub fn require_namespace_write(claims: &JwtClaims, scope: &Scope) -> Result<(), 
                 Ok(())
             } else {
                 Err(ApiError::Forbidden {
-                    code: "NAMESPACE_FORBIDDEN",
+                    code: domain::error_code::NAMESPACE_FORBIDDEN,
                     message: format!("access denied for namespace '{ns}'"),
                 })
             }
@@ -221,7 +221,7 @@ pub fn require_namespace_traffic<S: BuildHasher>(
     };
     let Some(networks) = namespaces.get(ns) else {
         return Err(ApiError::Forbidden {
-            code: "NAMESPACE_TRAFFIC_FORBIDDEN",
+            code: domain::error_code::NAMESPACE_TRAFFIC_FORBIDDEN,
             message: format!(
                 "namespace '{ns}' declares no CIDR under namespaces, so an operator rule \
                  cannot be bounded to it"
@@ -232,7 +232,7 @@ pub fn require_namespace_traffic<S: BuildHasher>(
         Ok(())
     } else {
         Err(ApiError::Forbidden {
-            code: "NAMESPACE_TRAFFIC_FORBIDDEN",
+            code: domain::error_code::NAMESPACE_TRAFFIC_FORBIDDEN,
             message: format!(
                 "the rule must match a source or destination address inside the CIDRs of \
                  namespace '{ns}', without negation or alias"
@@ -281,7 +281,7 @@ mod tests {
         assert!(matches!(
             err,
             ApiError::Forbidden {
-                code: "INSUFFICIENT_ROLE",
+                code: domain::error_code::INSUFFICIENT_ROLE,
                 ..
             }
         ));
@@ -336,7 +336,7 @@ mod tests {
         assert!(matches!(
             err,
             ApiError::Forbidden {
-                code: "INSUFFICIENT_ROLE",
+                code: domain::error_code::INSUFFICIENT_ROLE,
                 ..
             }
         ));
@@ -377,7 +377,7 @@ mod tests {
         assert!(matches!(
             err,
             ApiError::Forbidden {
-                code: "INSUFFICIENT_ROLE",
+                code: domain::error_code::INSUFFICIENT_ROLE,
                 ..
             }
         ));
@@ -391,7 +391,7 @@ mod tests {
         assert!(matches!(
             err,
             ApiError::Forbidden {
-                code: "INSUFFICIENT_ROLE",
+                code: domain::error_code::INSUFFICIENT_ROLE,
                 ..
             }
         ));
@@ -412,7 +412,7 @@ mod tests {
         assert!(matches!(
             err,
             ApiError::Forbidden {
-                code: "NAMESPACE_FORBIDDEN",
+                code: domain::error_code::NAMESPACE_FORBIDDEN,
                 ..
             }
         ));
@@ -507,7 +507,7 @@ mod tests {
             assert!(matches!(
                 err,
                 ApiError::Forbidden {
-                    code: "NAMESPACE_TRAFFIC_FORBIDDEN",
+                    code: domain::error_code::NAMESPACE_TRAFFIC_FORBIDDEN,
                     ..
                 }
             ));

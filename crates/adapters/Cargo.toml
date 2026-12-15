@@ -32,6 +32,7 @@ tonic = { workspace = true }
 hyper-util = { workspace = true }
 tonic-health = { workspace = true }
 tonic-reflection = { workspace = true }
+tonic-types = { workspace = true }
 prost = { workspace = true }
 tonic-prost = { workspace = true }
 tokio-stream = { workspace = true }

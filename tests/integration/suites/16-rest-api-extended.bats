@@ -330,8 +330,8 @@ teardown_file() {
     local body
     body="$(api_put /api/v1/config/conntrack '{"yaml":"conntrack: [unterminated"}')"
     assert_http_status "400" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "INVALID_YAML"' >/dev/null || {
-        echo "expected INVALID_YAML: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-003"' >/dev/null || {
+        echo "expected CFG-003: ${body}" >&2
         return 1
     }
 }
@@ -342,8 +342,8 @@ teardown_file() {
     local body
     body="$(api_put /api/v1/config/conntrack '{"yaml":"nat:\n  enabled: true\n"}')"
     assert_http_status "400" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "SECTION_MISSING"' >/dev/null || {
-        echo "expected SECTION_MISSING: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-010"' >/dev/null || {
+        echo "expected CFG-010: ${body}" >&2
         return 1
     }
 }
@@ -356,8 +356,8 @@ teardown_file() {
     long="$(printf 'x%.0s' {1..65})"
     body="$(api_put "/api/v1/config/${long}" '{"yaml":"conntrack:\n  enabled: true\n"}')"
     assert_http_status "400" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "INVALID_SECTION"' >/dev/null || {
-        echo "expected INVALID_SECTION: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-009"' >/dev/null || {
+        echo "expected CFG-009: ${body}" >&2
         return 1
     }
 }
@@ -370,8 +370,8 @@ teardown_file() {
     body="$(api_put /api/v1/config/conntrack \
         '{"yaml":"conntrack:\n  enabled: not-a-boolean\n"}' --max-time 30)"
     assert_http_status "400" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "INVALID_CONFIG"' >/dev/null || {
-        echo "expected INVALID_CONFIG: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-005"' >/dev/null || {
+        echo "expected CFG-005: ${body}" >&2
         return 1
     }
 
@@ -389,8 +389,8 @@ teardown_file() {
         '{"yaml":"firewall:\n  rules:\n    - id: it-eth9\n      priority: 10\n      action: deny\n      scope:\n        interface: it-absent9\n"}' \
         --max-time 30)"
     assert_http_status "400" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "INVALID_CONFIG"' >/dev/null || {
-        echo "expected INVALID_CONFIG: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-006"' >/dev/null || {
+        echo "expected CFG-006: ${body}" >&2
         return 1
     }
 
@@ -449,8 +449,8 @@ teardown_file() {
         '{"yaml":"threatintel:\n  feeds:\n    - id: it-feed\n      name: it-feed\n      url: https://elsewhere.example.com/***\n      enabled: false\n"}' \
         --max-time 30)"
     assert_http_status "400" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "UNRESOLVED_MASK"' >/dev/null || {
-        echo "expected UNRESOLVED_MASK: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-011"' >/dev/null || {
+        echo "expected CFG-011: ${body}" >&2
         return 1
     }
 
@@ -493,10 +493,11 @@ teardown_file() {
         '{"yaml":"firewall:\n  rules:\n    - id: it-chk\n      priority: high\n      action: deny\n"}' \
         --max-time 30)"
     assert_http_status "422" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "INVALID_CONFIG"
-                          and .error.errors[0].path == "firewall.rules[0].priority"
-                          and .error.errors[0].line == 4
-                          and .error.errors[0].column == 17' >/dev/null || {
+    echo "$body" | jq -e '.code == "CFG-005"
+                          and .errors[0].type == "https://docs.ebpfsentinel.io/errors/CFG-005"
+                          and .errors[0].path == "firewall.rules[0].priority"
+                          and .errors[0].line == 4
+                          and .errors[0].column == 17' >/dev/null || {
         echo "expected the refusal placed at line 4, column 17: ${body}" >&2
         return 1
     }
@@ -511,9 +512,9 @@ teardown_file() {
     local body
     body="$(api_post /api/v1/config/conntrack/validate '{"yaml":"conntrack: [unterminated"}')"
     assert_http_status "422" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.errors[0].code == "INVALID_YAML"
-                          and (.error.errors[0].line | type == "number")' >/dev/null || {
-        echo "expected INVALID_YAML with a line: ${body}" >&2
+    echo "$body" | jq -e '.errors[0].code == "CFG-003"
+                          and (.errors[0].line | type == "number")' >/dev/null || {
+        echo "expected CFG-003 with a line: ${body}" >&2
         return 1
     }
 }
@@ -522,14 +523,14 @@ teardown_file() {
     local body
     body="$(api_post /api/v1/config/no_such_section/validate '{"yaml":"no_such_section: {}\n"}')"
     assert_http_status "404" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "UNKNOWN_SECTION"' >/dev/null || {
-        echo "expected UNKNOWN_SECTION: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-009"' >/dev/null || {
+        echo "expected CFG-009: ${body}" >&2
         return 1
     }
     body="$(api_get /api/v1/config/no_such_section/schema)"
     assert_http_status "404" "$HTTP_STATUS"
-    echo "$body" | jq -e '.error.code == "UNKNOWN_SECTION"' >/dev/null || {
-        echo "expected UNKNOWN_SECTION: ${body}" >&2
+    echo "$body" | jq -e '.code == "CFG-009"' >/dev/null || {
+        echo "expected CFG-009: ${body}" >&2
         return 1
     }
 }

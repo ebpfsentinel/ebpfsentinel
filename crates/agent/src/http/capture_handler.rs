@@ -126,7 +126,7 @@ pub async fn start_capture(
         .any(|b| b.is_ascii_control() && b != b' ')
     {
         return Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: "BPF filter contains invalid control characters".to_string(),
         });
     }
@@ -135,7 +135,7 @@ pub async fn start_capture(
     if interface != "any" {
         if interface.is_empty() || interface.len() > 15 {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("interface name must be 1-15 characters, got '{interface}'"),
             });
         }
@@ -144,7 +144,7 @@ pub async fn start_capture(
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':')
         {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("interface name contains invalid characters: '{interface}'"),
             });
         }
@@ -170,7 +170,7 @@ pub async fn start_capture(
         engine
             .start(session.clone())
             .map_err(|e| ApiError::Conflict {
-                code: "CAPTURE_CONFLICT",
+                code: domain::error_code::CAPTURE_CONFLICT,
                 message: e,
             })?
     };
@@ -270,7 +270,7 @@ pub async fn stop_capture(
 
     let mut engine = capture_engine.write().await;
     let session = engine.stop(&id).ok_or(ApiError::NotFound {
-        code: "CAPTURE_NOT_FOUND",
+        code: domain::error_code::CAPTURE_NOT_FOUND,
         message: format!("capture '{id}' not found"),
     })?;
 

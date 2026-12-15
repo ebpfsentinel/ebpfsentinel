@@ -4945,6 +4945,15 @@ pub async fn cmd_ebpf_status(client: &ApiClient, output: OutputFormat) -> Result
         }
         table.print();
         println!("\n{} program(s) reported.", status.programs.len());
+        for prog in status.programs.iter().filter(|p| !p.loaded) {
+            if let (Some(code), Some(doc)) = (&prog.error_code, &prog.doc) {
+                println!(
+                    "{} [{code}] {} (see {doc})",
+                    prog.name,
+                    prog.error.as_deref().unwrap_or("not loaded")
+                );
+            }
+        }
     }
 
     if status.attach_blocked.is_empty() {
@@ -5942,6 +5951,13 @@ fn print_lsm_blocks(resp: &crate::cli::api_client::KernelFeaturesResponse) {
         }
         (None, _) => println!("\nDegraded programs\n  Not reported by this agent."),
     }
+    if let Some(failures) = resp.load_failures.as_deref().filter(|f| !f.is_empty()) {
+        println!("\nPrograms not loaded");
+        for f in failures {
+            println!("  {:<22} [{}] {}", f.program, f.error_code, f.error);
+            println!("    See: {}", f.doc);
+        }
+    }
 }
 
 /// Print the programs running without an optional kfunc call, and the
@@ -6508,7 +6524,11 @@ fn print_config_check(section: &str, check: &ConfigCheck) {
             _ => String::new(),
         };
         let path = issue.path.as_deref().unwrap_or(section);
-        println!("  {path}{place}: {} [{}]", issue.message, issue.code);
+        let link = issue
+            .doc
+            .as_deref()
+            .map_or_else(String::new, |doc| format!(" (see {doc})"));
+        println!("  {path}{place}: {} [{}]{link}", issue.message, issue.code);
     }
 }
 

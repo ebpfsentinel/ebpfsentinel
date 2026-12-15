@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::http::{HeaderMap, Request, Response, header};
+use domain::error_code::AUTHENTICATION_REQUIRED;
 use ports::secondary::auth_provider::{AuthProvider, COSIGNATURE_HEADER};
-use tonic::Status;
 use tonic::body::Body;
 use tonic::server::NamedService;
 use tower::{Layer, Service};
+
+use crate::grpc::coded_status;
 
 /// Tower layer that authenticates gRPC requests with an [`AuthProvider`].
 ///
@@ -86,7 +88,9 @@ where
 
         Box::pin(async move {
             let Some(token) = token else {
-                return Ok(Status::unauthenticated(
+                return Ok(coded_status(
+                    tonic::Code::Unauthenticated,
+                    AUTHENTICATION_REQUIRED,
                     "authentication required: provide Bearer token or x-api-key",
                 )
                 .into_http());
@@ -96,7 +100,12 @@ where
                 .await
             {
                 Ok(_) => inner.call(req).await,
-                Err(e) => Ok(Status::unauthenticated(e.to_string()).into_http()),
+                Err(e) => Ok(coded_status(
+                    tonic::Code::Unauthenticated,
+                    AUTHENTICATION_REQUIRED,
+                    e.to_string(),
+                )
+                .into_http()),
             }
         })
     }
@@ -258,6 +267,16 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst), "inner must NOT be called");
         // gRPC UNAUTHENTICATED = 16
         assert_eq!(grpc_status(&resp), Some(16));
+        let status = tonic::Status::from_header_map(resp.headers()).expect("a gRPC status");
+        let info = tonic_types::StatusExt::get_error_details(&status)
+            .error_info()
+            .cloned()
+            .expect("the refusal carries an ErrorInfo");
+        assert_eq!(info.reason, "API-001");
+        assert_eq!(
+            info.metadata.get("doc").map(String::as_str),
+            Some("https://docs.ebpfsentinel.io/errors/API-001")
+        );
     }
 
     #[tokio::test]

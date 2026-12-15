@@ -88,11 +88,11 @@ pub async fn geoip_lookup(
     Query(query): Query<GeoIpLookupQuery>,
 ) -> Result<Json<GeoIpLookupResponse>, ApiError> {
     let port = state.geoip_port.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "GeoIP lookup not available".to_string(),
     })?;
     let ip: IpAddr = query.ip.parse().map_err(|_| ApiError::BadRequest {
-        code: "INVALID_IP",
+        code: domain::error_code::INVALID_IP,
         message: format!("invalid IP address: {}", query.ip),
     })?;
     let info = port.lookup(&ip);

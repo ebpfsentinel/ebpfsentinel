@@ -690,7 +690,7 @@ impl AppState {
         self.cgroup_shaping
             .as_ref()
             .ok_or(super::error::ApiError::NotFound {
-                code: "SERVICE_NOT_AVAILABLE",
+                code: domain::error_code::SERVICE_NOT_AVAILABLE,
                 message: "per-workload shaping is not available".to_string(),
             })
     }
@@ -700,7 +700,7 @@ impl AppState {
         self.qos_service
             .as_ref()
             .ok_or(super::error::ApiError::NotFound {
-                code: "SERVICE_NOT_AVAILABLE",
+                code: domain::error_code::SERVICE_NOT_AVAILABLE,
                 message: "QoS service is not enabled".to_string(),
             })
     }

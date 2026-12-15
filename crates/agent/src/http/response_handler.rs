@@ -84,7 +84,7 @@ pub async fn create_response_action(
 ) -> Result<(StatusCode, Json<ResponseActionResponse>), ApiError> {
     let action_type =
         ResponseActionType::parse(&req.action).ok_or_else(|| ApiError::BadRequest {
-            code: "INVALID_REQUEST",
+            code: domain::error_code::INVALID_REQUEST,
             message: format!(
                 "unknown action type: '{}'. Expected block_ip or throttle_ip",
                 req.action
@@ -96,7 +96,7 @@ pub async fn create_response_action(
         .trim()
         .parse()
         .map_err(|_| ApiError::BadRequest {
-            code: "INVALID_REQUEST",
+            code: domain::error_code::INVALID_REQUEST,
             message: format!(
                 "invalid target: '{}'. Expected a single host address, e.g. '1.2.3.4'",
                 req.target
@@ -104,7 +104,7 @@ pub async fn create_response_action(
         })?;
 
     let ttl_secs = parse_ttl(&req.ttl).ok_or_else(|| ApiError::BadRequest {
-        code: "INVALID_REQUEST",
+        code: domain::error_code::INVALID_REQUEST,
         message: format!(
             "invalid TTL format: '{}'. Expected e.g. '1h', '30m', '3600s'",
             req.ttl
@@ -145,7 +145,7 @@ pub async fn create_response_action(
     let max_ttl_secs = response_engine.read().await.max_ttl_secs();
     if ttl_secs > max_ttl_secs {
         return Err(ApiError::BadRequest {
-            code: "INVALID_REQUEST",
+            code: domain::error_code::INVALID_REQUEST,
             message: format!("TTL {ttl_secs}s exceeds maximum {max_ttl_secs}s"),
         });
     }
@@ -258,7 +258,7 @@ pub async fn revoke_response_action(
     let action = {
         let mut engine = response_engine.write().await;
         engine.revoke(&id).ok_or(ApiError::NotFound {
-            code: "RESPONSE_NOT_FOUND",
+            code: domain::error_code::RESPONSE_NOT_FOUND,
             message: format!("response action '{id}' not found or already revoked"),
         })?
     };
@@ -305,7 +305,7 @@ async fn record_then_enforce(
         .await
         .add(action.clone())
         .map_err(|e| ApiError::BadRequest {
-            code: "INVALID_REQUEST",
+            code: domain::error_code::INVALID_REQUEST,
             message: e,
         })?;
     write_down(store, action);
@@ -339,19 +339,19 @@ async fn enforce(
                 Duration::from_secs(action.ttl_secs),
             )
             .map_err(|e| ApiError::BadRequest {
-                code: "ENFORCEMENT_FAILED",
+                code: domain::error_code::ENFORCEMENT_FAILED,
                 message: format!("blacklisting {target} failed: {e}"),
             }),
         ResponseActionType::ThrottleIp => {
             let policy =
                 throttle_policy(action, target).map_err(|message| ApiError::BadRequest {
-                    code: "INVALID_REQUEST",
+                    code: domain::error_code::INVALID_REQUEST,
                     message,
                 })?;
             let mut rl = ratelimit_service.write().await;
             rl.add_containment(policy)
                 .map_err(|e| ApiError::BadRequest {
-                    code: "ENFORCEMENT_FAILED",
+                    code: domain::error_code::ENFORCEMENT_FAILED,
                     message: format!("throttling {target} failed: {e}"),
                 })
         }

@@ -248,7 +248,7 @@ pub async fn tpm_quote(
         Ok(nonce) => nonce,
         Err(why) => {
             return ApiError::BadRequest {
-                code: "INVALID_NONCE",
+                code: domain::error_code::INVALID_NONCE,
                 message: why,
             }
             .into_response();
@@ -330,7 +330,7 @@ pub async fn activate_credential(
         Ok(fields) => fields,
         Err(message) => {
             return ApiError::BadRequest {
-                code: "INVALID_CREDENTIAL",
+                code: domain::error_code::INVALID_CREDENTIAL,
                 message,
             }
             .into_response();
@@ -555,7 +555,7 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "nonce {nonce}");
-            assert_eq!(body["error"]["code"], "INVALID_NONCE");
+            assert_eq!(body["code"], "API-050");
         }
         assert!(tpm.nonces.lock().unwrap().is_empty());
     }
@@ -669,7 +669,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"]["code"], "INVALID_CREDENTIAL");
+        assert_eq!(body["code"], "API-052");
     }
 
     #[test]

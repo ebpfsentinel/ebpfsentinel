@@ -211,7 +211,7 @@ pub async fn nat_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<NatStatusResponse>, ApiError> {
     let nat = state.nat_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "NAT not enabled".to_string(),
     })?;
     let svc = nat.read().await;
@@ -239,7 +239,7 @@ pub async fn list_nat_rules(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<NatRuleResponse>>, ApiError> {
     let nat = state.nat_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "NAT not enabled".to_string(),
     })?;
     // A rule scoped to one interface group does not translate everywhere, so
@@ -313,7 +313,7 @@ pub async fn list_nptv6_rules(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<NptV6RuleResponse>>, ApiError> {
     let nat = state.nat_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "NAT not enabled".to_string(),
     })?;
     let group_bits = state.config.read().await.interface_group_bitmasks();
@@ -356,7 +356,7 @@ pub async fn create_nptv6_rule(
     Json(req): Json<CreateNptV6RuleRequest>,
 ) -> Result<Response, ApiError> {
     let nat = state.nat_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "NAT not enabled".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::NatNptv6Rules).await?;
@@ -365,14 +365,14 @@ pub async fn create_nptv6_rule(
         req.internal_prefix
             .parse()
             .map_err(|e| ApiError::BadRequest {
-                code: "INVALID_PREFIX",
+                code: domain::error_code::INVALID_PREFIX,
                 message: format!("invalid internal_prefix: {e}"),
             })?;
     let external_prefix: std::net::Ipv6Addr =
         req.external_prefix
             .parse()
             .map_err(|e| ApiError::BadRequest {
-                code: "INVALID_PREFIX",
+                code: domain::error_code::INVALID_PREFIX,
                 message: format!("invalid external_prefix: {e}"),
             })?;
 
@@ -387,7 +387,7 @@ pub async fn create_nptv6_rule(
 
     let mut svc = nat.write().await;
     svc.add_nptv6_rule(rule).map_err(|e| ApiError::BadRequest {
-        code: "INVALID_RULE",
+        code: domain::error_code::INVALID_RULE,
         message: e.to_string(),
     })?;
     drop(svc);
@@ -445,13 +445,13 @@ pub async fn delete_nptv6_rule(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let nat = state.nat_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "NAT not enabled".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::NatNptv6Rules).await?;
     let mut svc = nat.write().await;
     svc.remove_nptv6_rule(&id).map_err(|e| ApiError::NotFound {
-        code: "RULE_NOT_FOUND",
+        code: domain::error_code::RULE_NOT_FOUND,
         message: e.to_string(),
     })?;
     drop(svc);

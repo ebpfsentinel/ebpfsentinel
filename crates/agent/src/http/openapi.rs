@@ -75,7 +75,7 @@ use super::zone_handler;
             Most endpoints require authentication via JWT Bearer token or API key.",
         license(name = "AGPL-3.0-only", identifier = "AGPL-3.0-only"),
     ),
-    modifiers(&SecurityAddon, &WriteLifetimeAddon),
+    modifiers(&SecurityAddon, &WriteLifetimeAddon, &ProblemAddon),
     paths(
         // Health
         health_handler::healthz,
@@ -270,7 +270,6 @@ use super::zone_handler;
     components(schemas(
         // Error
         error::ErrorBody,
-        error::ErrorDetail,
         error::ConfigIssue,
         // Health
         health_handler::HealthResponse,
@@ -400,6 +399,7 @@ use super::zone_handler;
         ops_handler::AttachBlockEntry,
         ops_handler::EbpfStatusResponse,
         ops_handler::ProgramStatus,
+        ops_handler::LoadFailureEntry,
         ops_handler::KernelFeaturesResponse,
         ops_handler::ProgramTypeSupport,
         ops_handler::HelperSupportEntry,
@@ -679,6 +679,49 @@ impl Modify for WriteLifetimeAddon {
     }
 }
 
+/// Serve every refusal documented with the error body under the media type
+/// the agent answers it with, `application/problem+json`.
+pub struct ProblemAddon;
+
+impl ProblemAddon {
+    fn is_problem(content: &RefOr<utoipa::openapi::Content>) -> bool {
+        matches!(content, RefOr::T(c) if matches!(&c.schema, Some(RefOr::Ref(r)) if r.ref_location.ends_with("/ErrorBody")))
+    }
+}
+
+impl Modify for ProblemAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        for item in openapi.paths.paths.values_mut() {
+            let operations = [
+                item.get.as_mut(),
+                item.put.as_mut(),
+                item.post.as_mut(),
+                item.delete.as_mut(),
+                item.patch.as_mut(),
+            ];
+            for operation in operations.into_iter().flatten() {
+                for (status, response) in &mut operation.responses.responses {
+                    if status.starts_with('2') {
+                        continue;
+                    }
+                    let RefOr::T(response) = response else {
+                        continue;
+                    };
+                    let Some(content) = response.content.shift_remove("application/json") else {
+                        continue;
+                    };
+                    let media = if Self::is_problem(&content) {
+                        super::error::PROBLEM_JSON
+                    } else {
+                        "application/json"
+                    };
+                    response.content.insert(media.to_string(), content);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod write_lifetime_tests {
     use super::*;
@@ -730,5 +773,24 @@ mod write_lifetime_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod problem_tests {
+    use super::*;
+
+    /// A refusal documented with the error body is a problem document, so
+    /// a generated client reads it under the media type the agent sends.
+    #[test]
+    fn a_refusal_is_documented_as_a_problem() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).expect("the document serialises");
+        let refusal =
+            &spec["paths"]["/api/v1/firewall/rules/{id}"]["delete"]["responses"]["404"]["content"];
+        assert!(
+            refusal.get(super::super::error::PROBLEM_JSON).is_some(),
+            "{refusal}"
+        );
+        assert!(refusal.get("application/json").is_none(), "{refusal}");
     }
 }

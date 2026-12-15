@@ -500,8 +500,8 @@ _zone_forward_teardown() {
         return 1
     }
 
-    echo "${body}" | jq -e '.error.code == "ZONE_INVALID" or .code == "ZONE_INVALID"' >/dev/null || {
-        echo "refusal did not name ZONE_INVALID: ${body}" >&2
+    echo "${body}" | jq -e '.code == "API-026"' >/dev/null || {
+        echo "refusal did not name API-026: ${body}" >&2
         return 1
     }
 }

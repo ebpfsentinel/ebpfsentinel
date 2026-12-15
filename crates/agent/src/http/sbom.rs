@@ -343,7 +343,7 @@ pub async fn get_sbom(
 ) -> Result<Json<Value>, ApiError> {
     let name = query.format.as_deref().unwrap_or("cyclonedx");
     let format = SbomFormat::parse(name).ok_or_else(|| ApiError::BadRequest {
-        code: "UNKNOWN_FORMAT",
+        code: domain::error_code::UNKNOWN_FORMAT,
         message: format!("no bill of materials format named {name}: cyclonedx or spdx"),
     })?;
     let service =
@@ -357,7 +357,7 @@ pub async fn get_sbom(
     bill_of_materials(&report.sweep, report.scanned_at_ns, pid, format)
         .map(Json)
         .ok_or_else(|| ApiError::NotFound {
-            code: "ROOT_NOT_FOUND",
+            code: domain::error_code::ROOT_NOT_FOUND,
             message: format!("no root of the last sweep was read through process {pid}"),
         })
 }

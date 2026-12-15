@@ -146,7 +146,7 @@ pub async fn get_guests(
         .guest_inventory
         .load_full()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "the link watcher does not run on this agent: no TC program is loaded, \
                       or the pod profile attaches inside the pods instead"
                 .to_string(),

@@ -56,7 +56,7 @@ impl TryFrom<ScopeBody> for LearningScope {
                     .map(|s| {
                         WorkloadSelector::new(s.exe, s.unit, s.cgroup, s.container).map_err(|e| {
                             ApiError::BadRequest {
-                                code: "INVALID_SCOPE",
+                                code: domain::error_code::INVALID_SCOPE,
                                 message: e.to_string(),
                             }
                         })
@@ -302,7 +302,7 @@ fn learning(
         .learning_service
         .load_full()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "learning mode is turned off on this node".to_string(),
         })
 }
@@ -310,15 +310,15 @@ fn learning(
 fn learning_error(err: &LearningError) -> ApiError {
     match err {
         LearningError::AlreadyRunning { .. } => ApiError::Conflict {
-            code: "LEARNING_ALREADY_RUNNING",
+            code: domain::error_code::LEARNING_ALREADY_RUNNING,
             message: err.to_string(),
         },
         LearningError::Unknown { .. } | LearningError::NotRunning => ApiError::NotFound {
-            code: "LEARNING_NOT_FOUND",
+            code: domain::error_code::LEARNING_NOT_FOUND,
             message: err.to_string(),
         },
         _ => ApiError::BadRequest {
-            code: "INVALID_LEARNING_REQUEST",
+            code: domain::error_code::INVALID_LEARNING_REQUEST,
             message: err.to_string(),
         },
     }
@@ -402,7 +402,7 @@ pub async fn get_learning(
     let progress = service
         .progress(Some(&id), now_ns())
         .ok_or(ApiError::NotFound {
-            code: "LEARNING_NOT_FOUND",
+            code: domain::error_code::LEARNING_NOT_FOUND,
             message: format!("no learning window with id '{id}'"),
         })?;
     Ok(Json(session_response(progress)))
@@ -460,11 +460,11 @@ pub async fn get_learning_policy(
     let service = learning(&state)?;
     let now = now_ns();
     let document = service.policy(Some(&id), now).ok_or(ApiError::NotFound {
-        code: "LEARNING_NOT_FOUND",
+        code: domain::error_code::LEARNING_NOT_FOUND,
         message: format!("no learning window with id '{id}'"),
     })?;
     let progress = service.progress(Some(&id), now).ok_or(ApiError::NotFound {
-        code: "LEARNING_NOT_FOUND",
+        code: domain::error_code::LEARNING_NOT_FOUND,
         message: format!("no learning window with id '{id}'"),
     })?;
     Ok(Json(LearningPolicyResponse {
@@ -512,7 +512,7 @@ pub async fn get_learning_segmentation(
         })?;
     let now = now_ns();
     let not_found = || ApiError::NotFound {
-        code: "LEARNING_NOT_FOUND",
+        code: domain::error_code::LEARNING_NOT_FOUND,
         message: format!("no learning window with id '{id}'"),
     };
     let document = service
@@ -552,7 +552,7 @@ pub async fn get_learning_edges(
     let service = learning(&state)?;
     let now = now_ns();
     let not_found = || ApiError::NotFound {
-        code: "LEARNING_NOT_FOUND",
+        code: domain::error_code::LEARNING_NOT_FOUND,
         message: format!("no learning window with id '{id}'"),
     };
     let session = service.session(&id).ok_or_else(not_found)?;
@@ -650,7 +650,9 @@ mod tests {
         )
         .expect("the body parses");
         let err = LearningScope::try_from(request.scope).expect_err("a selector names something");
-        assert!(matches!(err, ApiError::BadRequest { code, .. } if code == "INVALID_SCOPE"));
+        assert!(
+            matches!(err, ApiError::BadRequest { code, .. } if code == domain::error_code::INVALID_SCOPE)
+        );
     }
 
     #[test]

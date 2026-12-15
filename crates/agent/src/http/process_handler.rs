@@ -365,7 +365,7 @@ pub async fn get_process(
     // carry is a pid that is gone and not a lookup that failed. Its entry
     // survives only as somebody's ancestor, which is where it is shown.
     let entry = svc.get(pid).ok_or_else(|| ApiError::NotFound {
-        code: "process_not_found",
+        code: domain::error_code::PROCESS_NOT_FOUND,
         message: format!("no process {pid} in the table"),
     })?;
     let mut body = entry_response(&entry);

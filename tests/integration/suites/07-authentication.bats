@@ -67,7 +67,7 @@ get_token() {
     local body
     body="$(api_get /api/v1/firewall/rules)"
     assert_http_status "401"
-    assert_error_body "$body" AUTHENTICATION_REQUIRED
+    assert_error_body "$body" API-001
 }
 
 @test "valid admin token returns 200" {
@@ -81,14 +81,14 @@ get_token() {
     local body
     body="$(api_get /api/v1/firewall/rules -H "Authorization: Bearer $(get_token expired)")"
     assert_http_status "401"
-    assert_error_body "$body" AUTHENTICATION_REQUIRED
+    assert_error_body "$body" API-001
 }
 
 @test "garbage token returns 401" {
     local body
     body="$(api_get /api/v1/firewall/rules -H "Authorization: Bearer this.is.garbage")"
     assert_http_status "401"
-    assert_error_body "$body" AUTHENTICATION_REQUIRED
+    assert_error_body "$body" API-001
 }
 
 @test "viewer can read (GET rules returns 200)" {

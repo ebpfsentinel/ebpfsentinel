@@ -223,9 +223,9 @@ async fn pushed_alias_content_is_refused_with_a_code_the_caller_can_read() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "SET_EXTERNAL_FAILED");
+    assert_eq!(body["code"], "API-054");
     assert!(
-        body["error"]["message"]
+        body["detail"]
             .as_str()
             .unwrap()
             .contains("not of type External"),
@@ -240,7 +240,7 @@ async fn pushed_alias_content_is_refused_with_a_code_the_caller_can_read() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "INVALID_IP");
+    assert_eq!(body["code"], "API-044");
 }
 
 #[tokio::test]
@@ -248,7 +248,7 @@ async fn alias_routes_answer_not_found_without_the_service() {
     let router = router_of(base_state());
     let (status, body) = call(&router, "GET", "/api/v1/aliases/status", "").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "SERVICE_NOT_AVAILABLE");
+    assert_eq!(body["code"], "API-009");
 }
 
 // ── GeoIP ─────────────────────────────────────────────────────────
@@ -318,7 +318,7 @@ async fn geoip_lookup_refuses_what_is_not_an_address_and_answers_without_a_datab
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "INVALID_IP");
+    assert_eq!(body["code"], "API-044");
 
     let (status, body) = call(
         &router_of(base_state()),
@@ -328,7 +328,7 @@ async fn geoip_lookup_refuses_what_is_not_an_address_and_answers_without_a_datab
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "SERVICE_NOT_AVAILABLE");
+    assert_eq!(body["code"], "API-009");
 }
 
 // ── Routing ───────────────────────────────────────────────────────
@@ -403,11 +403,11 @@ async fn a_removed_gateway_takes_its_route_with_it() {
 
     let (status, body) = call(&router, "DELETE", "/api/v1/routing/gateways/0", "").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "GATEWAY_NOT_FOUND");
+    assert_eq!(body["code"], "API-027");
 
     let (status, body) = call(&router, "DELETE", "/api/v1/routing/gateways/wan1", "").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "INVALID_GATEWAY_ID");
+    assert_eq!(body["code"], "API-029");
 }
 
 // ── One body per handler group ────────────────────────────────────
@@ -830,9 +830,10 @@ async fn a_refused_section_names_the_key_with_its_line_and_column() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["error"]["code"], "INVALID_CONFIG");
-    let issue = &body["error"]["errors"][0];
-    assert_eq!(issue["code"], "INVALID_CONFIG");
+    assert_eq!(body["code"], "CFG-005");
+    let issue = &body["errors"][0];
+    assert_eq!(issue["code"], "CFG-005");
+    assert_eq!(issue["type"], "https://docs.ebpfsentinel.io/errors/CFG-005");
     assert_eq!(issue["path"], "firewall.rules[0].priority", "{issue}");
     assert_eq!(issue["line"], 4, "{issue}");
     assert_eq!(issue["column"], 17, "{issue}");
@@ -856,8 +857,8 @@ async fn a_section_that_is_not_yaml_is_refused_at_its_line() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let issue = &body["error"]["errors"][0];
-    assert_eq!(issue["code"], "INVALID_YAML");
+    let issue = &body["errors"][0];
+    assert_eq!(issue["code"], "CFG-003");
     assert!(issue["line"].as_u64().is_some(), "{issue}");
 }
 
@@ -873,11 +874,11 @@ async fn a_section_the_configuration_does_not_have_is_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"]["code"], "UNKNOWN_SECTION");
+    assert_eq!(body["code"], "CFG-009");
 
     let (status, body) = call(&router, "GET", "/api/v1/config/no_such_section/schema", "").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"]["code"], "UNKNOWN_SECTION");
+    assert_eq!(body["code"], "CFG-009");
 
     let (status, body) = call(
         &router,
@@ -900,7 +901,7 @@ async fn a_check_with_no_file_to_check_in_is_a_conflict() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["code"], "NO_CONFIG_FILE");
+    assert_eq!(body["code"], "API-058");
 }
 
 #[tokio::test]
@@ -970,7 +971,7 @@ async fn a_check_needs_the_role_a_write_needs_and_the_schema_is_a_read() {
     let (status, bytes) = send(&router, req).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["error"]["code"], "INSUFFICIENT_ROLE");
+    assert_eq!(body["code"], "API-002");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), ON_DISK);
     assert_eq!(names_in(dir.path()), vec!["agent.yaml".to_string()]);
 

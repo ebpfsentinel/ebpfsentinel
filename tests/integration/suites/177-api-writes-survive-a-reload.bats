@@ -17,7 +17,7 @@
 #     at once: the API rule is gone, the file rule is back.
 #   * `ebpfsentinel-agent config overlay list` prints what the route answers.
 #   * With `agent.api_writes: refuse` the same write is refused with 409
-#     API_WRITES_REFUSED, and nothing is written.
+#     API-060, and nothing is written.
 #
 # Requires: root, kernel >= 6.18, jq.
 
@@ -182,8 +182,8 @@ _listed() {
         echo "# expected 409, got ${HTTP_STATUS}: ${body}" >&3
         false
     }
-    [ "$(echo "$body" | jq -r '.error.code')" = "API_WRITES_REFUSED" ]
-    echo "$body" | jq -r '.error.message' | grep -q 'agent.api_writes'
+    [ "$(echo "$body" | jq -r '.code')" = "API-060" ]
+    echo "$body" | jq -r '.detail' | grep -q 'agent.api_writes'
     ! _listed rl-api-refused
     [ "$(api_get /api/v1/config/overlay | jq '.entries | length')" = "0" ]
 }

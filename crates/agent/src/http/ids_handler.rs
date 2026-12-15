@@ -206,7 +206,7 @@ pub async fn ids_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<IdsStatusResponse>, ApiError> {
     let svc_arc = state.ids_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "IDS service is not enabled".to_string(),
     })?;
     let svc = svc_arc.load();
@@ -236,7 +236,7 @@ pub async fn list_ids_rules(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<IdsRuleResponse>>, ApiError> {
     let svc_arc = state.ids_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "IDS service is not enabled".to_string(),
     })?;
     // A rule scoped to one interface group inspects that slice and nothing
@@ -295,7 +295,7 @@ pub async fn suricata_report(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<SuricataReportResponse>, ApiError> {
     let svc_arc = state.ids_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "IDS service is not enabled".to_string(),
     })?;
     let svc = svc_arc.load();

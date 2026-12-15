@@ -61,7 +61,7 @@ pub async fn alias_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<AliasStatusResponse>, ApiError> {
     let alias = state.alias_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Alias service not enabled".to_string(),
     })?;
     let svc = alias.read().await;
@@ -98,7 +98,7 @@ pub async fn set_external_alias_content(
     Json(body): Json<ExternalAliasContent>,
 ) -> Result<Json<ExternalAliasContentResponse>, ApiError> {
     let alias_svc = state.alias_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Alias service not enabled".to_string(),
     })?;
 
@@ -106,7 +106,7 @@ pub async fn set_external_alias_content(
     let mut ips = Vec::with_capacity(body.ips.len());
     for s in &body.ips {
         let ip = infrastructure::config::parse_cidr(s).map_err(|_| ApiError::BadRequest {
-            code: "INVALID_IP",
+            code: domain::error_code::INVALID_IP,
             message: format!("invalid IP/CIDR: {s}"),
         })?;
         ips.push(ip);
@@ -118,7 +118,7 @@ pub async fn set_external_alias_content(
             message: e.to_string(),
         },
         _ => ApiError::BadRequest {
-            code: "SET_EXTERNAL_FAILED",
+            code: domain::error_code::SET_EXTERNAL_FAILED,
             message: e.to_string(),
         },
     })?;

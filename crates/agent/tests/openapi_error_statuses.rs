@@ -90,7 +90,7 @@ fn the_scanner_sees_a_status_left_out() {
     let source = r#"
 #[utoipa::path(get, path = "/x", responses((status = 200, description = "ok")))]
 pub async fn handler(State(s): State<Arc<AppState>>) -> Result<Json<()>, ApiError> {
-    let _ = ApiError::NotFound { code: "X", message: String::new() };
+    let _ = ApiError::NotFound { code: error_code::NOT_FOUND, message: String::new() };
     Ok(Json(()))
 }
 "#;

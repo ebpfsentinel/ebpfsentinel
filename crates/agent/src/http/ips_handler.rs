@@ -170,7 +170,7 @@ pub async fn patch_ips_rule_mode(
     Json(req): Json<PatchRuleModeRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let new_mode = parse_domain_mode(&req.mode).map_err(|e| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: format!("invalid mode: {e}"),
     })?;
 
@@ -258,7 +258,7 @@ pub async fn patch_ips_rule_mode(
     match rule {
         Some(resp) => Ok((StatusCode::OK, Json(resp))),
         None => Err(ApiError::NotFound {
-            code: "IPS_RULE_NOT_FOUND",
+            code: domain::error_code::IPS_RULE_NOT_FOUND,
             message: format!("Rule {id} not found"),
         }),
     }
@@ -325,7 +325,7 @@ pub async fn add_ips_blacklist(
     Json(req): Json<AddBlacklistRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ip = IpAddr::from_str(req.ip.trim()).map_err(|_| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: format!("invalid IP address: {}", req.ip),
     })?;
     let reason = req
@@ -367,11 +367,11 @@ pub async fn add_ips_blacklist(
 fn blacklist_refusal(err: &IpsError) -> ApiError {
     match err {
         IpsError::EnforcementFailed(_) => ApiError::InsufficientStorage {
-            code: "BLACKLIST_NOT_INSTALLED",
+            code: domain::error_code::BLACKLIST_NOT_INSTALLED,
             message: err.to_string(),
         },
         _ => ApiError::BadRequest {
-            code: "IPS_BLACKLIST_ERROR",
+            code: domain::error_code::IPS_BLACKLIST_ERROR,
             message: err.to_string(),
         },
     }
@@ -400,7 +400,7 @@ pub async fn delete_ips_blacklist(
     Path(ip_str): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ip = IpAddr::from_str(ip_str.trim()).map_err(|_| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: format!("invalid IP address: {ip_str}"),
     })?;
 
@@ -409,7 +409,7 @@ pub async fn delete_ips_blacklist(
         .load()
         .remove_from_blacklist(ip)
         .map_err(|e| ApiError::NotFound {
-            code: "IPS_BLACKLIST_ENTRY_NOT_FOUND",
+            code: domain::error_code::IPS_BLACKLIST_ENTRY_NOT_FOUND,
             message: e.to_string(),
         })?;
 
@@ -484,7 +484,7 @@ mod tests {
         assert!(matches!(
             refused,
             ApiError::InsufficientStorage {
-                code: "BLACKLIST_NOT_INSTALLED",
+                code: domain::error_code::BLACKLIST_NOT_INSTALLED,
                 ..
             }
         ));

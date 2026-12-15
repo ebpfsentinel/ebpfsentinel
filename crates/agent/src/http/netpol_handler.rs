@@ -129,18 +129,18 @@ pub async fn replay_netpol(
     Json(body): Json<NetpolReplayRequest>,
 ) -> Result<Json<NetpolReplayResponse>, ApiError> {
     let replay = state.netpol_replay.load_full().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "network policy is not read on this node: it is off, its hooks did not \
                   attach, or the agent was built without Kubernetes support"
             .to_string(),
     })?;
     let ct = state.conntrack_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Conntrack not enabled".to_string(),
     })?;
     if !ct.read().await.enabled() {
         return Err(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "connection tracking is off, so there are no flows to replay".to_string(),
         });
     }
@@ -162,7 +162,7 @@ pub async fn replay_netpol(
         replay
             .replay(&manifests, &connections)
             .map_err(|e| ApiError::BadRequest {
-                code: "INVALID_MANIFESTS",
+                code: domain::error_code::INVALID_MANIFESTS,
                 message: e.to_string(),
             })
     })

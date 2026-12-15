@@ -162,7 +162,7 @@ pub async fn ddos_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DdosStatusResponse>, ApiError> {
     let ddos = state.ddos_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DDoS protection not enabled".to_string(),
     })?;
     let svc = ddos.load();
@@ -192,7 +192,7 @@ pub async fn ddos_attacks(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<DdosAttackResponse>>, ApiError> {
     let ddos = state.ddos_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DDoS protection not enabled".to_string(),
     })?;
     let svc = ddos.load();
@@ -224,7 +224,7 @@ pub async fn ddos_history(
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<DdosAttackResponse>>, ApiError> {
     let ddos = state.ddos_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DDoS protection not enabled".to_string(),
     })?;
     let svc = ddos.load();
@@ -254,7 +254,7 @@ pub async fn list_ddos_policies(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<DdosPolicyResponse>>, ApiError> {
     let ddos = state.ddos_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DDoS protection not enabled".to_string(),
     })?;
     let svc = ddos.load();
@@ -302,7 +302,7 @@ pub async fn create_ddos_policy(
     let after_json = serde_json::to_string(&policy).ok();
 
     let ddos = state.ddos_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DDoS protection not enabled".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::DdosPolicies).await?;
@@ -361,7 +361,7 @@ pub async fn delete_ddos_policy(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ddos = state.ddos_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DDoS protection not enabled".to_string(),
     })?;
 
@@ -445,7 +445,7 @@ fn parse_attack_type(s: &str) -> Result<DdosAttackType, ApiError> {
         "ack_flood" | "ackflood" => Ok(DdosAttackType::AckFlood),
         "volumetric" => Ok(DdosAttackType::Volumetric),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!(
                 "invalid attack_type '{s}': expected syn_flood, udp_amplification, icmp_flood, \
                  rst_flood, fin_flood, ack_flood, or volumetric"
@@ -460,7 +460,7 @@ fn parse_mitigation_action(s: &str) -> Result<DdosMitigationAction, ApiError> {
         "throttle" => Ok(DdosMitigationAction::Throttle),
         "block" => Ok(DdosMitigationAction::Block),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid mitigation_action '{s}': expected alert, throttle, or block"),
         }),
     }
@@ -480,7 +480,7 @@ fn parse_create_request(req: CreateDdosPolicyRequest) -> Result<DdosPolicy, ApiE
 
     if req.detection_threshold_pps == 0 {
         return Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: "detection_threshold_pps must be > 0".to_string(),
         });
     }

@@ -17,7 +17,7 @@ pub fn validate_string_length(
 ) -> Result<(), ApiError> {
     if value.len() > max_len {
         return Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!(
                 "{field_name} exceeds maximum length of {max_len} characters (got {})",
                 value.len()

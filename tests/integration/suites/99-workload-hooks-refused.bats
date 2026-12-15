@@ -140,7 +140,7 @@ _workload_status() {
     local body
     body="$(api_post /api/v1/config/reload '{}' --max-time 30 2>/dev/null)" || true
     [ "$(cat "$_HTTP_STATUS_FILE")" = "400" ] || { echo "# ${body}" >&3; false; }
-    [ "$(jq -r '.error.code' <<<"$body")" = "INVALID_CONFIG" ] || { echo "# ${body}" >&3; false; }
+    [ "$(jq -r '.code' <<<"$body")" = "CFG-006" ] || { echo "# ${body}" >&3; false; }
     grep -q "nothing enforcing it" <<<"$body" || { echo "# ${body}" >&3; false; }
 
     run api_get /healthz

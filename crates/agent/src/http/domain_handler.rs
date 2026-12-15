@@ -189,7 +189,7 @@ pub async fn add_to_blocklist(
     blocklist
         .add_pattern(&body.domain)
         .map_err(|e| ApiError::BadRequest {
-            code: "INVALID_PATTERN",
+            code: domain::error_code::INVALID_PATTERN,
             message: e,
         })?;
     let lifetime = keep_put(
@@ -241,7 +241,7 @@ pub async fn remove_from_blocklist(
     blocklist
         .remove_pattern(&domain)
         .map_err(|e| ApiError::NotFound {
-            code: "PATTERN_NOT_FOUND",
+            code: domain::error_code::PATTERN_NOT_FOUND,
             message: e,
         })?;
     let lifetime = keep_remove(OverlaySection::DnsBlocklist, &domain, claims.as_ref());

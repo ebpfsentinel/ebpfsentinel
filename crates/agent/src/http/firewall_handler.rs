@@ -224,7 +224,7 @@ fn parse_mode(s: Option<&str>) -> Result<RuleMode, ApiError> {
         None | Some("enforce") => Ok(RuleMode::Enforce),
         Some("shadow") => Ok(RuleMode::Shadow),
         Some(other) => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid mode '{other}': expected enforce|shadow"),
         }),
     }
@@ -237,7 +237,7 @@ fn parse_action(s: &str) -> Result<FirewallAction, ApiError> {
         "log" => Ok(FirewallAction::Log),
         "reject" | "reset" => Ok(FirewallAction::Reject),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid action '{s}': expected allow|deny|log|reject"),
         }),
     }
@@ -250,7 +250,7 @@ fn parse_protocol(s: &str) -> Result<Protocol, ApiError> {
         "icmp" => Ok(Protocol::Icmp),
         "any" | "*" => Ok(Protocol::Any),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid protocol '{s}': expected tcp|udp|icmp|any"),
         }),
     }
@@ -260,7 +260,7 @@ fn parse_scope(s: &str) -> Result<Scope, ApiError> {
     // The length and character rules are the domain's, so a value refused
     // here is refused in a configuration file by the same code.
     Scope::parse(s).map_err(|e| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: e.to_string(),
     })
 }
@@ -288,7 +288,7 @@ impl CreateRuleRequest {
             .map(parse_cidr)
             .transpose()
             .map_err(|e| ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid src_ip: {e}"),
             })?;
 
@@ -298,7 +298,7 @@ impl CreateRuleRequest {
             .map(parse_cidr)
             .transpose()
             .map_err(|e| ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid dst_ip: {e}"),
             })?;
 
@@ -312,7 +312,7 @@ impl CreateRuleRequest {
             .map(domain::firewall::entity::parse_mac_address)
             .transpose()
             .map_err(|e| ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid src_mac: {e}"),
             })?;
         let dst_mac = self
@@ -321,7 +321,7 @@ impl CreateRuleRequest {
             .map(domain::firewall::entity::parse_mac_address)
             .transpose()
             .map_err(|e| ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid dst_mac: {e}"),
             })?;
 
@@ -1239,7 +1239,7 @@ fn resolve_workload(
         };
         let Some(entry) = table.get(pid) else {
             return Err(ApiError::NotFound {
-                code: "PROCESS_NOT_FOUND",
+                code: domain::error_code::PROCESS_NOT_FOUND,
                 message: format!("no task {pid} in the process table"),
             });
         };
@@ -1273,7 +1273,7 @@ fn facts_from_query(
         && resolved.container_name.is_none()
     {
         return Err(ApiError::BadRequest {
-            code: "WORKLOAD_NOT_NAMED",
+            code: domain::error_code::WORKLOAD_NOT_NAMED,
             message: "name the workload with pid, exe, unit, container_id or container_name"
                 .to_string(),
         });
@@ -1747,7 +1747,7 @@ mod tests {
         assert!(matches!(
             refused,
             Err(ApiError::BadRequest {
-                code: "WORKLOAD_NOT_NAMED",
+                code: domain::error_code::WORKLOAD_NOT_NAMED,
                 ..
             })
         ));

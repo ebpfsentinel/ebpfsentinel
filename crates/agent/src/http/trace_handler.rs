@@ -101,7 +101,7 @@ fn label<T: Serialize>(value: &T) -> String {
 
 fn parse_request(body: TraceRequestBody) -> Result<TraceRequest, ApiError> {
     let bad = |message: String| ApiError::BadRequest {
-        code: "INVALID_TRACE",
+        code: domain::error_code::INVALID_TRACE,
         message,
     };
     let ip = |field: &str, raw: &str| {
@@ -177,7 +177,7 @@ fn trace_response(report: &TraceReport) -> TraceResponse {
 fn trace_error(error: &TraceError) -> ApiError {
     match error {
         TraceError::Invalid(_) | TraceError::Workload { .. } => ApiError::BadRequest {
-            code: "INVALID_TRACE",
+            code: domain::error_code::INVALID_TRACE,
             message: error.to_string(),
         },
         TraceError::Unavailable(_) => ApiError::ServiceUnavailable {
@@ -217,7 +217,7 @@ pub async fn trace_packet(
     Json(body): Json<TraceRequestBody>,
 ) -> Result<Json<TraceResponse>, ApiError> {
     let tracer = state.datapath_trace.load_full().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "no eBPF program is loaded on this node, so there is nothing to trace".to_string(),
     })?;
     let request = parse_request(body)?;

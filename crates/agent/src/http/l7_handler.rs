@@ -117,7 +117,7 @@ fn parse_action(s: &str) -> Result<FirewallAction, ApiError> {
         "log" => Ok(FirewallAction::Log),
         "reject" | "reset" => Ok(FirewallAction::Reject),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid action '{s}': expected allow|deny|log|reject"),
         }),
     }
@@ -131,7 +131,7 @@ fn build_domain_matcher(
         .map(DomainMatcher::new)
         .transpose()
         .map_err(|e| ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid {field} pattern: {e}"),
         })
 }
@@ -162,7 +162,7 @@ fn build_matcher(req: &CreateL7RuleRequest) -> Result<L7Matcher, ApiError> {
             is_smb2: req.is_smb2,
         }),
         other => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid protocol '{other}': expected http|tls|grpc|smtp|ftp|smb"),
         }),
     }
@@ -198,7 +198,7 @@ impl CreateL7RuleRequest {
             .map(parse_cidr)
             .transpose()
             .map_err(|e| ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid src_ip: {e}"),
             })?;
 
@@ -208,7 +208,7 @@ impl CreateL7RuleRequest {
             .map(parse_cidr)
             .transpose()
             .map_err(|e| ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid dst_ip: {e}"),
             })?;
 

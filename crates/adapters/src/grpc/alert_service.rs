@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use domain::alert::entity::Alert;
 use domain::common::entity::Severity;
+use domain::error_code::STREAM_SUBSCRIBER_BEHIND;
 use ports::secondary::metrics_port::MetricsPort;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -201,10 +202,14 @@ impl AlertStreamServiceImpl {
 
 /// The status a lagging subscriber's stream ends with.
 fn missed_alerts_status(missed: u64) -> Status {
-    Status::data_loss(format!(
-        "this subscriber fell behind the alert stream and missed {missed} alerts; \
-         subscribe again and backfill from GET /api/v1/alerts"
-    ))
+    super::coded_status(
+        tonic::Code::DataLoss,
+        STREAM_SUBSCRIBER_BEHIND,
+        format!(
+            "this subscriber fell behind the alert stream and missed {missed} alerts; \
+             subscribe again and backfill from GET /api/v1/alerts"
+        ),
+    )
 }
 
 #[tonic::async_trait]
@@ -685,6 +690,16 @@ mod tests {
         let status = stream.next().await.unwrap().unwrap_err();
         assert_eq!(status.code(), tonic::Code::DataLoss);
         assert!(status.message().contains("missed 3 alerts"));
+        let info = tonic_types::StatusExt::get_error_details(&status)
+            .error_info()
+            .cloned()
+            .expect("the refusal carries an ErrorInfo");
+        assert_eq!(info.reason, "API-063");
+        assert_eq!(info.domain, "docs.ebpfsentinel.io");
+        assert_eq!(
+            info.metadata.get("doc").map(String::as_str),
+            Some("https://docs.ebpfsentinel.io/errors/API-063")
+        );
 
         let encoded = metrics.encode();
         assert!(

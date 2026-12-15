@@ -11,7 +11,7 @@
 #   * The warden's measurement log replays PCR 13 from zero; restarting the
 #     agent on the same TPM resumes the log, which moves the PCR and still
 #     replays it.
-#   * A nonce of the wrong length is refused with 400 `INVALID_NONCE`.
+#   * A nonce of the wrong length is refused with 400 `API-050`.
 #   * The enrolment names the AK by its public area, an EK of template L-1
 #     or L-2, and a credential `tpm2_makecredential` seals to that EK and AK
 #     name is activated back to its secret, by the API and by the CLI.
@@ -194,12 +194,12 @@ capability_active() {
     [ "$n" -gt "$resume" ]
 }
 
-@test "a nonce of the wrong length is refused with INVALID_NONCE" {
+@test "a nonce of the wrong length is refused with API-050" {
     local body
     body="$(api_get "/api/v1/attestation/quote?nonce=00ff")"
     _load_http_status
     [ "$HTTP_STATUS" = "400" ]
-    [ "$(jq -r .error.code <<<"$body")" = "INVALID_NONCE" ]
+    [ "$(jq -r .code <<<"$body")" = "API-050" ]
 }
 
 @test "a credential sealed to the enrolled EK and AK name is activated back to its secret" {

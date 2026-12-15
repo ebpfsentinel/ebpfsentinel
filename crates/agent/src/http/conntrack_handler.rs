@@ -90,7 +90,7 @@ pub async fn conntrack_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ConnTrackStatusResponse>, ApiError> {
     let ct = state.conntrack_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Conntrack not enabled".to_string(),
     })?;
     let svc = ct.read().await;
@@ -123,7 +123,7 @@ pub async fn list_connections(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<ConnectionResponse>>, ApiError> {
     let ct = state.conntrack_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Conntrack not enabled".to_string(),
     })?;
     // The read reaches the proc file, a `conntrack` dump or the warden, all of
@@ -176,7 +176,7 @@ pub async fn flush_connections(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let ct = state.conntrack_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Conntrack not enabled".to_string(),
     })?;
     let ct = Arc::clone(ct);
@@ -234,7 +234,7 @@ pub async fn conntrack_events(
         .conntrack_event_tx
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "Conntrack event stream not enabled".to_string(),
         })?;
     let rx = tx.subscribe();

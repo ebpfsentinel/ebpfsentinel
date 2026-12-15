@@ -467,7 +467,7 @@ pub async fn create_qos_pipe(
         "both" | "all" => QosDirection::Both,
         _ => {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!(
                     "invalid direction '{}': expected ingress, egress, or both",
                     req.direction
@@ -478,7 +478,7 @@ pub async fn create_qos_pipe(
 
     if !(0.0..=100.0).contains(&req.loss_pct) {
         return Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid loss_pct '{}': expected 0.0 to 100.0", req.loss_pct),
         });
     }

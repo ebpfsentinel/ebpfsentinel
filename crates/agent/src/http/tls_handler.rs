@@ -442,7 +442,7 @@ pub async fn tls_posture(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TlsPostureResponse>, ApiError> {
     let meter = state.crypto_posture.load_full().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "the L7 dispatcher is not running on this node".to_string(),
     })?;
     Ok(Json(posture_response(&meter.reading())))

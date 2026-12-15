@@ -249,7 +249,7 @@ mod tests {
 
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], "AUTHENTICATION_REQUIRED");
+        assert_eq!(json["code"], "API-001");
     }
 
     /// The key a fresh install has is the one the agent drew for itself, and

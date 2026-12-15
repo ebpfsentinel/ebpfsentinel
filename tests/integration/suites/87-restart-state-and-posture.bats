@@ -341,7 +341,7 @@ YAML
         echo "# replay answered ${HTTP_STATUS} with network policy off: ${body}" >&3
         false
     }
-    assert_contains "$body" "SERVICE_NOT_AVAILABLE"
+    assert_contains "$body" "API-009"
     assert_contains "$body" "network policy is not read on this node"
 
     # The command says the same and exits non-zero.

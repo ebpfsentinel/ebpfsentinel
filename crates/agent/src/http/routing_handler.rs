@@ -101,18 +101,18 @@ pub struct RouteResponse {
 fn map_routing_error(err: &RoutingError) -> ApiError {
     match err {
         RoutingError::GatewayNotFound { id } => ApiError::NotFound {
-            code: "GATEWAY_NOT_FOUND",
+            code: domain::error_code::GATEWAY_NOT_FOUND,
             message: format!("gateway {id} not found"),
         },
         RoutingError::DuplicateGateway { .. } | RoutingError::Full { .. } => ApiError::Conflict {
-            code: "GATEWAY_CONFLICT",
+            code: domain::error_code::GATEWAY_CONFLICT,
             message: err.to_string(),
         },
         RoutingError::NoHealthyGateway => ApiError::ServiceUnavailable {
             message: err.to_string(),
         },
         RoutingError::InvalidPolicy { .. } => ApiError::BadRequest {
-            code: "INVALID_ROUTE_POLICY",
+            code: domain::error_code::INVALID_ROUTE_POLICY,
             message: err.to_string(),
         },
     }
@@ -138,7 +138,7 @@ pub async fn routing_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<RoutingStatusResponse>, ApiError> {
     let routing = state.routing_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Routing not enabled".to_string(),
     })?;
     let svc = routing.read().await;
@@ -166,7 +166,7 @@ pub async fn list_gateways(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<GatewayResponse>>, ApiError> {
     let routing = state.routing_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Routing not enabled".to_string(),
     })?;
     let svc = routing.read().await;
@@ -201,7 +201,7 @@ pub async fn create_gateway(
     Json(req): Json<CreateGatewayRequest>,
 ) -> Result<Response, ApiError> {
     let routing = state.routing_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Routing not enabled".to_string(),
     })?;
     refuse_if_file_only(&state, OverlaySection::RoutingGateways).await?;
@@ -306,11 +306,11 @@ pub async fn delete_gateway(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let routing = state.routing_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Routing not enabled".to_string(),
     })?;
     let gateway_id: u8 = id.parse().map_err(|_| ApiError::BadRequest {
-        code: "INVALID_GATEWAY_ID",
+        code: domain::error_code::INVALID_GATEWAY_ID,
         message: format!("invalid gateway id: {id}"),
     })?;
     refuse_if_file_only(&state, OverlaySection::RoutingGateways).await?;
@@ -349,7 +349,7 @@ pub async fn list_routes(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<RouteResponse>>, ApiError> {
     let routing = state.routing_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Routing not enabled".to_string(),
     })?;
     let svc = routing.read().await;
@@ -422,7 +422,7 @@ pub async fn list_route_policies(
 ) -> Result<Json<RoutePoliciesResponse>, ApiError> {
     use domain::routing::policy::RouteAction;
     let routing = state.routing_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "Routing not enabled".to_string(),
     })?;
     let svc = routing.read().await;

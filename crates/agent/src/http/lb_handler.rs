@@ -240,7 +240,7 @@ pub async fn lb_status(
         .loadbalancer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "Load balancer not enabled".to_string(),
         })?;
     let svc = lb.read().await;
@@ -271,7 +271,7 @@ pub async fn list_lb_services(
         .loadbalancer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "Load balancer not enabled".to_string(),
         })?;
     let svc = lb.read().await;
@@ -307,7 +307,7 @@ pub async fn get_lb_service(
         .loadbalancer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "Load balancer not enabled".to_string(),
         })?;
     let svc = lb.read().await;
@@ -316,7 +316,7 @@ pub async fn get_lb_service(
         .iter()
         .find(|s| s.id.0 == id)
         .ok_or(ApiError::NotFound {
-            code: "NOT_FOUND",
+            code: domain::error_code::NOT_FOUND,
             message: format!("service '{id}' not found"),
         })?;
 
@@ -401,7 +401,7 @@ pub async fn create_lb_service(
         .loadbalancer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "Load balancer not enabled".to_string(),
         })?;
     refuse_if_file_only(&state, OverlaySection::LbServices).await?;
@@ -460,7 +460,7 @@ pub async fn delete_lb_service(
         .loadbalancer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "Load balancer not enabled".to_string(),
         })?;
 
@@ -615,7 +615,7 @@ pub async fn list_lb_vips(
         .vip_announcer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "VIP announcer not enabled".to_string(),
         })?;
     let svc = svc.read().await;
@@ -644,7 +644,7 @@ pub async fn get_lb_vip_bgp(
         .vip_announcer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "VIP announcer not enabled".to_string(),
         })?;
     let svc = svc.read().await;
@@ -709,13 +709,13 @@ pub async fn apply_lb_announce(
         .vip_announcer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "VIP announcer not enabled".to_string(),
         })?;
     refuse_if_file_only(&state, OverlaySection::LbAnnounce).await?;
     let mut guard = svc.write().await;
     guard.configure(cfg).map_err(|e| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: e.to_string(),
     })?;
     let status = snapshot_status(&guard)?;
@@ -773,7 +773,7 @@ pub async fn grant_lb_vip_speaker(
         .vip_announcer_service
         .as_ref()
         .ok_or(ApiError::NotFound {
-            code: "SERVICE_NOT_AVAILABLE",
+            code: domain::error_code::SERVICE_NOT_AVAILABLE,
             message: "VIP announcer not enabled".to_string(),
         })?;
     let mut guard = svc.write().await;
@@ -781,7 +781,7 @@ pub async fn grant_lb_vip_speaker(
     guard
         .grant(req.seconds, Instant::now())
         .map_err(|e| ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: e.to_string(),
         })?;
     let speaking = guard.is_speaker();
@@ -851,7 +851,7 @@ fn parse_announce_role(s: &str) -> Result<AnnounceRole, ApiError> {
         "standby" | "passive" | "backup" => Ok(AnnounceRole::Standby),
         "elected" => Ok(AnnounceRole::Elected),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!(
                 "invalid announce role '{s}': expected disabled, primary, standby, or elected"
             ),
@@ -868,7 +868,7 @@ fn parse_vip_announce_request(req: LbVipAnnounceRequest) -> Result<VipAnnounceCo
         validate_string_length("vip.name", &v.name, MAX_SHORT_STRING_LENGTH)?;
         validate_string_length("vip.addr", &v.addr, MAX_SHORT_STRING_LENGTH)?;
         let addr: std::net::IpAddr = v.addr.parse().map_err(|_| ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid vip address '{}'", v.addr),
         })?;
         vips.push(Vip { name: v.name, addr });
@@ -879,7 +879,7 @@ fn parse_vip_announce_request(req: LbVipAnnounceRequest) -> Result<VipAnnounceCo
         vips,
     };
     cfg.validate().map_err(|e| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: e.to_string(),
     })?;
     Ok(cfg)
@@ -893,7 +893,7 @@ fn parse_protocol(s: &str) -> Result<LbProtocol, ApiError> {
         "udp" => Ok(LbProtocol::Udp),
         "tls_passthrough" | "tls" => Ok(LbProtocol::TlsPassthrough),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid protocol '{s}': expected tcp, udp, or tls_passthrough"),
         }),
     }
@@ -907,7 +907,7 @@ fn parse_algorithm(s: &str) -> Result<LbAlgorithm, ApiError> {
         "least_conn" | "leastconn" => Ok(LbAlgorithm::LeastConn),
         "maglev" => Ok(LbAlgorithm::Maglev),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!(
                 "invalid algorithm '{s}': expected round_robin, weighted, ip_hash, least_conn, or maglev"
             ),
@@ -920,7 +920,7 @@ fn parse_mode(s: &str) -> Result<LbForwardingMode, ApiError> {
         "dnat" => Ok(LbForwardingMode::Dnat),
         "l2dsr" | "l2_dsr" | "dsr" => Ok(LbForwardingMode::L2Dsr),
         _ => Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid mode '{s}': expected dnat or l2dsr"),
         }),
     }
@@ -972,7 +972,7 @@ fn parse_create_request(req: CreateLbServiceRequest) -> Result<LbService, ApiErr
 
     if req.listen_port == 0 {
         return Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: "listen_port must be > 0".to_string(),
         });
     }
@@ -982,7 +982,7 @@ fn parse_create_request(req: CreateLbServiceRequest) -> Result<LbService, ApiErr
         Some(addr) => {
             validate_string_length("listen_addr", addr, MAX_SHORT_STRING_LENGTH)?;
             Some(addr.parse().map_err(|_| ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid listen_addr: {addr}"),
             })?)
         }
@@ -990,7 +990,7 @@ fn parse_create_request(req: CreateLbServiceRequest) -> Result<LbService, ApiErr
 
     if req.backends.is_empty() {
         return Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: "at least one backend is required".to_string(),
         });
     }
@@ -1001,19 +1001,19 @@ fn parse_create_request(req: CreateLbServiceRequest) -> Result<LbService, ApiErr
         validate_string_length("backend.addr", &be.addr, MAX_SHORT_STRING_LENGTH)?;
 
         let addr: std::net::IpAddr = be.addr.parse().map_err(|_| ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid backend address '{}'", be.addr),
         })?;
 
         if be.port == 0 {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("backend '{}' port must be > 0", be.id),
             });
         }
         if be.weight == 0 {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("backend '{}' weight must be > 0", be.id),
             });
         }
@@ -1046,7 +1046,7 @@ fn parse_create_request(req: CreateLbServiceRequest) -> Result<LbService, ApiErr
     };
     // Enforce the l2dsr same-segment invariant before the engine sees it.
     service.validate().map_err(|e| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: e.to_string(),
     })?;
     Ok(service)
@@ -1070,7 +1070,7 @@ fn parse_health_check(req: &CreateLbHealthCheckRequest) -> Result<HealthCheck, A
         "icmp" => HealthCheckProto::Icmp,
         other => {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("health_check.protocol '{other}' is not one of: tcp, icmp"),
             });
         }
@@ -1083,14 +1083,14 @@ fn parse_health_check(req: &CreateLbHealthCheckRequest) -> Result<HealthCheck, A
     ] {
         if value == 0 {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("health_check.{field} must be > 0"),
             });
         }
     }
     if req.timeout_secs > req.interval_secs {
         return Err(ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!(
                 "health_check.timeout_secs ({}) must not exceed interval_secs ({})",
                 req.timeout_secs, req.interval_secs

@@ -231,7 +231,7 @@ pub async fn refresh_feeds(
         .is_err()
     {
         return Err(ApiError::Conflict {
-            code: "REFRESH_IN_PROGRESS",
+            code: domain::error_code::REFRESH_IN_PROGRESS,
             message: "a threat intel feed refresh is already running".to_string(),
         });
     }
@@ -406,7 +406,9 @@ mod tests {
         assert!(flag.load(Ordering::SeqCst), "the fetch slot is claimed");
 
         match refresh_feeds(State(Arc::clone(&state)), None).await {
-            Err(ApiError::Conflict { code, .. }) => assert_eq!(code, "REFRESH_IN_PROGRESS"),
+            Err(ApiError::Conflict { code, .. }) => {
+                assert_eq!(code, domain::error_code::REFRESH_IN_PROGRESS);
+            }
             _ => panic!("a second caller must not queue a second fetch"),
         }
     }

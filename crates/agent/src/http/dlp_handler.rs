@@ -70,7 +70,7 @@ pub async fn dlp_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DlpStatusResponse>, ApiError> {
     let dlp = state.dlp_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DLP not enabled".to_string(),
     })?;
     let svc = dlp.load();
@@ -99,7 +99,7 @@ pub async fn list_dlp_patterns(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<DlpPatternResponse>>, ApiError> {
     let dlp = state.dlp_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DLP not enabled".to_string(),
     })?;
     let svc = dlp.load();
@@ -227,7 +227,7 @@ pub async fn dlp_scope(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DlpScopeResponse>, ApiError> {
     let dlp = state.dlp_service.as_ref().ok_or(ApiError::NotFound {
-        code: "SERVICE_NOT_AVAILABLE",
+        code: domain::error_code::SERVICE_NOT_AVAILABLE,
         message: "DLP not enabled".to_string(),
     })?;
     let enabled = dlp.load().enabled();

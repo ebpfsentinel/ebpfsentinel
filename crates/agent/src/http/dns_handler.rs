@@ -182,7 +182,7 @@ pub async fn list_dns_cache(
     let entries = if let Some(ref ip_str) = params.ip {
         // Reverse lookup
         let ip: IpAddr = ip_str.parse().map_err(|_| ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid IP address: {ip_str}"),
         })?;
         let domains = cache.lookup_ip(&ip);

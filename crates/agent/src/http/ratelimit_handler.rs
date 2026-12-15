@@ -249,7 +249,7 @@ fn parse_request(req: CreateRateLimitRuleRequest) -> Result<RateLimitPolicy, Api
         "pass" | "allow" => RateLimitAction::Pass,
         _ => {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!("invalid action '{}': expected drop or pass", req.action),
             });
         }
@@ -262,7 +262,7 @@ fn parse_request(req: CreateRateLimitRuleRequest) -> Result<RateLimitPolicy, Api
         "leaky_bucket" | "leakybucket" => RateLimitAlgorithm::LeakyBucket,
         _ => {
             return Err(ApiError::BadRequest {
-                code: "VALIDATION_ERROR",
+                code: domain::error_code::VALIDATION_ERROR,
                 message: format!(
                     "invalid algorithm '{}': expected token_bucket, fixed_window, sliding_window, or leaky_bucket",
                     req.algorithm
@@ -273,7 +273,7 @@ fn parse_request(req: CreateRateLimitRuleRequest) -> Result<RateLimitPolicy, Api
 
     let src_ip =
         infrastructure::config::parse_cidr(&req.src_ip).map_err(|e| ApiError::BadRequest {
-            code: "VALIDATION_ERROR",
+            code: domain::error_code::VALIDATION_ERROR,
             message: format!("invalid CIDR: {e}"),
         })?;
 
@@ -292,7 +292,7 @@ fn parse_request(req: CreateRateLimitRuleRequest) -> Result<RateLimitPolicy, Api
     // Surface the source-address rules (single host, IPv4, not the default
     // entry) as a 400 rather than a 500 from the engine.
     policy.validate().map_err(|e| ApiError::BadRequest {
-        code: "VALIDATION_ERROR",
+        code: domain::error_code::VALIDATION_ERROR,
         message: e.to_string(),
     })?;
 

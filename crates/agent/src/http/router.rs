@@ -7,7 +7,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Request};
 use axum::http::StatusCode;
 use axum::http::header::HeaderValue;
 use axum::middleware;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
 use governor::clock::{Clock, DefaultClock};
 use governor::state::keyed::DefaultKeyedStateStore;
@@ -222,12 +222,18 @@ async fn write_rate_limit(
         Err(not_until) => {
             let wait = not_until.wait_time_from(DefaultClock::default().now());
             let retry_after = wait.as_secs().max(1).to_string();
-            (
+            let mut response = super::error::problem(
                 StatusCode::TOO_MANY_REQUESTS,
-                [(axum::http::header::RETRY_AFTER, retry_after)],
-                "Too Many Requests",
-            )
-                .into_response()
+                domain::error_code::TOO_MANY_REQUESTS,
+                format!("too many requests from this address, retry in {retry_after}s"),
+                Vec::new(),
+            );
+            if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+            response
         }
     }
 }
@@ -510,7 +516,10 @@ pub fn build_router(
         }
     };
 
-    let router = public_routes.merge(metrics_routes).merge(api_routes);
+    let router = public_routes
+        .merge(metrics_routes)
+        .merge(api_routes)
+        .layer(middleware::from_fn(super::error::problem_for_bare_errors));
 
     let router = if swagger_ui {
         router.merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
