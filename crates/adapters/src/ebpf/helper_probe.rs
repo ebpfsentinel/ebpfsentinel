@@ -338,7 +338,6 @@ pub const REQUIREMENTS: &[ObjectRequirements] = &[
         &[
             BPF_FUNC_clone_redirect,
             BPF_FUNC_csum_diff,
-            BPF_FUNC_get_current_cgroup_id,
             BPF_FUNC_get_prandom_u32,
             BPF_FUNC_get_smp_processor_id,
             BPF_FUNC_get_socket_cookie,
@@ -355,8 +354,8 @@ pub const REQUIREMENTS: &[ObjectRequirements] = &[
     tc(
         "tc-dns",
         &[
-            BPF_FUNC_get_current_cgroup_id,
             BPF_FUNC_ktime_get_boot_ns,
+            BPF_FUNC_skb_cgroup_id,
             BPF_FUNC_skb_load_bytes,
         ],
         true,
