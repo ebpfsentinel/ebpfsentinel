@@ -65,6 +65,10 @@ services:
     depends_on:
       warden-policy:
         condition: service_completed_successfully
+    # /proc/sys is read-only in a container, so the always-on SYN cookies
+    # SYN protection needs (net.ipv4.tcp_syncookies=2) are set on the host,
+    # and only where ddos.enabled and ddos.syn_protection.enabled are both
+    # true: the warden's own write fails here and is logged.
     network_mode: host
     environment:
       EBPFSENTINEL_HOST_PROC: /host/proc
