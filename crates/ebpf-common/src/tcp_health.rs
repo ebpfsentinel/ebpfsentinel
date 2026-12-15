@@ -152,7 +152,7 @@ pub fn send_sampled(cookie: u64, one_in: u32) -> bool {
     if one_in <= 1 {
         return true;
     }
-    (cookie.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % u64::from(one_in) == 0
+    (cookie.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32).is_multiple_of(u64::from(one_in))
 }
 
 /// `AF_INET`, as `sock_common.skc_family` holds it.

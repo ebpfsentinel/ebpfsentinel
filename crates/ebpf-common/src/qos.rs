@@ -708,20 +708,18 @@ fn qos_refill_shared<W: QosWord>(
         return;
     }
     let elapsed = now_ns - prev;
-    let earned = if ns_per_byte == 0 {
-        burst
-    } else {
-        let earned = elapsed / ns_per_byte;
-        if earned < burst {
+    let earned = match elapsed.checked_div(ns_per_byte) {
+        // A free rate refills the whole bucket.
+        None => burst,
+        Some(earned) if earned < burst => {
             let fraction = elapsed % ns_per_byte;
             if fraction != 0 {
                 bucket.stamp.fetch_add(fraction.wrapping_neg());
             }
             earned
-        } else {
-            // A full bucket forfeits the time beyond it, fraction included.
-            burst
         }
+        // A full bucket forfeits the time beyond it, fraction included.
+        Some(_) => burst,
     };
     if earned == 0 {
         return;

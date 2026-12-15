@@ -115,9 +115,7 @@ pub const fn ct_state_from_status(status: u64, dir: u8) -> u8 {
         CT_STATE_INVALID
     } else if status & IPS_EXPECTED != 0 {
         CT_STATE_RELATED
-    } else if status & IPS_SEEN_REPLY != 0 {
-        CT_STATE_ESTABLISHED
-    } else if dir == CT_DIR_REPLY && status & IPS_CONFIRMED != 0 {
+    } else if status & IPS_SEEN_REPLY != 0 || (dir == CT_DIR_REPLY && status & IPS_CONFIRMED != 0) {
         CT_STATE_ESTABLISHED
     } else {
         CT_STATE_NEW

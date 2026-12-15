@@ -231,7 +231,7 @@ mod tests {
     fn the_drop_line_is_the_one_every_other_ring_uses() {
         // ebpf_helpers::ringbuf::backpressure_threshold: three quarters.
         assert_eq!(DNS_BACKLOG_CEILING * 4, DNS_RING_BYTES * 3);
-        assert!(DNS_QUERY_BACKLOG_CEILING < DNS_BACKLOG_CEILING);
+        const { assert!(DNS_QUERY_BACKLOG_CEILING < DNS_BACKLOG_CEILING) };
     }
 
     #[test]

@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn a_passed_mirror_copy_has_a_slot_of_its_own() {
         // Inside the array the kernel sizes from the count.
-        assert!(IDS_METRIC_MIRROR_COPIES_PASSED < IDS_METRIC_COUNT);
+        const { assert!(IDS_METRIC_MIRROR_COPIES_PASSED < IDS_METRIC_COUNT) };
         for other in [
             IDS_METRIC_MATCHED,
             IDS_METRIC_DROPPED,
