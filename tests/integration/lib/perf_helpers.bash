@@ -408,14 +408,28 @@ _node_exec() {
 
 # _node_cpu_ticks
 # Echo "user nice system idle iowait irq softirq steal" summed over every CPU.
+# The reading crosses ssh in two-machine mode, and a lab vNIC can drop its
+# carrier for seconds under a flood: a reading that does not come back whole is
+# tried again, and after five tries the window fails rather than subtracting
+# an empty reading as zeros.
 _node_cpu_ticks() {
-    _node_exec "awk '\$1 == \"cpu\" {print \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9; exit}' /proc/stat"
+    local ticks try
+    for try in 1 2 3 4 5; do
+        ticks="$(_node_exec "awk '\$1 == \"cpu\" {print \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9; exit}' /proc/stat" 2>/dev/null)" || true
+        if [[ "$ticks" =~ ^[0-9]+( [0-9]+){7}$ ]]; then
+            echo "$ticks"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "no whole /proc/stat reading from the measured node after five tries" >&2
+    return 1
 }
 
 # node_cpu_begin
 # Start a CPU window on the measured node; node_cpu_end closes it.
 node_cpu_begin() {
-    NODE_CPU_T0="$(_node_cpu_ticks)"
+    NODE_CPU_T0="$(_node_cpu_ticks)" || return 1
     NODE_CPU_W0="$(date +%s.%N)"
 }
 
@@ -424,7 +438,11 @@ node_cpu_begin() {
 # over it in total, user, system and softirq (one core fully busy = 1.0).
 node_cpu_end() {
     local t1 w1 hz ncpu
-    t1="$(_node_cpu_ticks)"
+    [ -n "${NODE_CPU_T0:-}" ] || {
+        echo "node_cpu_end without a whole opening reading" >&2
+        return 1
+    }
+    t1="$(_node_cpu_ticks)" || return 1
     w1="$(date +%s.%N)"
     hz="$(_node_exec 'getconf CLK_TCK')"
     ncpu="$(_node_exec 'nproc')"
