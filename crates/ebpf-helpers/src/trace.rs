@@ -32,8 +32,8 @@ use aya_ebpf::maps::Array;
 use aya_ebpf::programs::{TcContext, XdpContext};
 
 pub use ebpf_common::trace::{
-    NO_RULE, TC_TRACE_MARK, TC_VERDICT_MAGIC, XDP_COUNT_OFF, XDP_RECORDS_OFF,
-    XDP_TRACE_MAGIC, XDP_TRACE_META_LEN, XDP_TRACE_RECORDS, fast_path, reason, stage,
+    NO_RULE, TC_TRACE_MARK, TC_VERDICT_MAGIC, XDP_COUNT_OFF, XDP_RECORDS_OFF, XDP_TRACE_MAGIC,
+    XDP_TRACE_META_LEN, XDP_TRACE_RECORDS, fast_path, reason, stage,
 };
 
 /// Whether this XDP invocation is a trace.

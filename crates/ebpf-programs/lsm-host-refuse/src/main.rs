@@ -35,7 +35,7 @@ use ebpf_common::host_refuse::{
     HOST_REFUSE_UID_IN, HOST_REFUSE_UID_NOT_IN, HostRefuseAlgKey, HostRefuseCgroupKey,
     HostRefuseConfig, HostRefuseEvent, HostRefuseKey, HostRefuseValue, fs_type_key,
 };
-use ebpf_helpers::atomic::{NEST_SLOTS, add, fetch_add};
+use ebpf_helpers::atomic::{NEST_SLOTS, claim_slot, release_slot};
 use ebpf_helpers::gate::{
     EventGate, EventGateDepth, NestedEventGateScratch, nested_flow_event_due,
 };
@@ -87,7 +87,8 @@ pub struct AlgScratch {
 #[btf_map]
 static HOST_REFUSE_SCRATCH: PerCpuArray<AlgScratch, { NEST_SLOTS as usize }> = PerCpuArray::new();
 
-/// How many runs on this CPU hold a slot of [`HOST_REFUSE_SCRATCH`]. A hook
+/// Which slots of [`HOST_REFUSE_SCRATCH`] runs on this CPU hold, one bit
+/// each. A hook
 /// here can be preempted by another task entering it on the same CPU, so
 /// each run reads the algorithm into a slot of its own.
 #[btf_map]
@@ -258,16 +259,14 @@ fn with_scratch<R>(body: impl FnOnce(u32) -> R) -> R {
     let Some(depth) = HOST_REFUSE_DEPTH.get_ptr_mut(0) else {
         return body(NEST_SLOTS);
     };
-    // SAFETY: `depth` is this CPU's depth word, a live aligned `u64` of a
+    // SAFETY: `depth` is this CPU's slot word, a live aligned `u64` of a
     // per-CPU map value only this function writes.
-    let level = unsafe { fetch_add(depth, 1) };
-    let out = body(if level < u64::from(NEST_SLOTS) {
-        level as u32
-    } else {
-        NEST_SLOTS
-    });
-    // SAFETY: as above; adding the two's complement of one gives it back.
-    unsafe { add(depth, u64::MAX) };
+    let slot = unsafe { claim_slot(depth) };
+    let out = body(slot.unwrap_or(NEST_SLOTS));
+    if let Some(slot) = slot {
+        // SAFETY: as above, and `slot` was claimed just now.
+        unsafe { release_slot(depth, slot) };
+    }
     out
 }
 
@@ -1235,7 +1234,8 @@ static HOST_REFUSE_EVENT_GATE: EventGate = EventGate::new();
 #[btf_map]
 static HOST_REFUSE_EVENT_GATE_SLOT: NestedEventGateScratch = NestedEventGateScratch::new();
 
-/// How many runs on this CPU hold a slot of [`HOST_REFUSE_EVENT_GATE_SLOT`].
+/// Which slots of [`HOST_REFUSE_EVENT_GATE_SLOT`] runs on this CPU hold, one
+/// bit each.
 #[btf_map]
 static HOST_REFUSE_EVENT_GATE_DEPTH: EventGateDepth = EventGateDepth::new();
 

@@ -151,6 +151,37 @@ pub unsafe fn or(at: *mut u64, mask: u64) {
     }
 }
 
+/// Set the bits of `mask` in the word at `at` and return what it held
+/// before.
+///
+/// # Safety
+/// `at` points at a live, aligned `u64` of a map value.
+#[inline(always)]
+pub unsafe fn fetch_or(at: *mut u64, mask: u64) -> u64 {
+    #[cfg(target_arch = "bpf")]
+    {
+        let mut v = mask;
+        // SAFETY: the caller hands a live aligned word; the instruction
+        // reads and writes only that word.
+        unsafe {
+            core::arch::asm!(
+                "{v} = atomic_fetch_or((u64 *)({at} + 0), {v})",
+                at = in(reg) at,
+                v = inout(reg) v,
+                options(nostack),
+            );
+        }
+        v
+    }
+    #[cfg(not(target_arch = "bpf"))]
+    // SAFETY: the caller hands a live aligned word.
+    unsafe {
+        let was = *at;
+        *at = was | mask;
+        was
+    }
+}
+
 /// Keep only the bits of `mask` in the word at `at`.
 ///
 /// # Safety
@@ -180,36 +211,66 @@ pub unsafe fn and(at: *mut u64, mask: u64) {
 /// and that one preempted in turn.
 pub const NEST_SLOTS: u32 = 4;
 
-/// Run `body` with the level of this run among the runs of the same program
-/// on this CPU, or answer `overflow` past [`NEST_SLOTS`].
+/// Take a free scratch slot from the per-CPU word at `slots`, one bit per
+/// slot held, or `None` when all [`NEST_SLOTS`] are held.
 ///
 /// A program that is not an XDP or tc one runs with migration disabled but
 /// preemption allowed, so a per-CPU scratch value it fills and reads back
 /// can be overwritten in between by another task entering the same hook on
-/// the same CPU. The level, taken from the per-CPU word at `depth` by one
-/// atomic instruction and given back the same way, picks a slot no other
-/// live run holds.
+/// the same CPU. Runs on one CPU need not end in the reverse order they
+/// started: a run preempted by a second may finish first, and a counter of
+/// live runs would then hand a third the slot the second still holds. Each
+/// slot is a bit set by one atomic instruction, so a run owns exactly the
+/// bit it found clear, whatever the others do.
 ///
 /// # Safety
-/// `depth` points at a live, aligned `u64` of a per-CPU map value that
-/// nothing but this function writes.
+/// `slots` points at a live, aligned `u64` of a per-CPU map value that
+/// nothing but [`claim_slot`] and [`release_slot`] writes.
 #[inline(always)]
-pub unsafe fn nested<R>(depth: *mut u64, overflow: R, body: impl FnOnce(u32) -> R) -> R {
-    // SAFETY: the caller hands the live aligned depth word.
-    let level = unsafe { fetch_add(depth, 1) };
-    let out = if level < u64::from(NEST_SLOTS) {
-        body(level as u32)
-    } else {
-        overflow
+pub unsafe fn claim_slot(slots: *mut u64) -> Option<u32> {
+    let mut slot = 0;
+    while slot < NEST_SLOTS {
+        let bit = 1_u64 << slot;
+        // SAFETY: the caller hands the live aligned slot word. Setting a
+        // bit another run holds leaves it as it was.
+        if unsafe { fetch_or(slots, bit) } & bit == 0 {
+            return Some(slot);
+        }
+        slot += 1;
+    }
+    None
+}
+
+/// Give back a slot [`claim_slot`] handed out.
+///
+/// # Safety
+/// As [`claim_slot`], and `slot` is one this run claimed from `slots`.
+#[inline(always)]
+pub unsafe fn release_slot(slots: *mut u64, slot: u32) {
+    // SAFETY: as the caller states; only this run's bit is cleared.
+    unsafe { and(slots, !(1_u64 << slot)) };
+}
+
+/// Run `body` with a scratch slot no other live run of the same program on
+/// this CPU holds, or answer `overflow` when all [`NEST_SLOTS`] are held.
+///
+/// # Safety
+/// As [`claim_slot`].
+#[inline(always)]
+pub unsafe fn nested<R>(slots: *mut u64, overflow: R, body: impl FnOnce(u32) -> R) -> R {
+    // SAFETY: as the caller states.
+    let Some(slot) = (unsafe { claim_slot(slots) }) else {
+        return overflow;
     };
-    // SAFETY: as above; adding the two's complement of one gives it back.
-    unsafe { add(depth, u64::MAX) };
+    let out = body(slot);
+    // SAFETY: as above, and `slot` was claimed just now.
+    unsafe { release_slot(slots, slot) };
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{NEST_SLOTS, compare_exchange, nested};
+    use super::{NEST_SLOTS, claim_slot, compare_exchange, nested, release_slot};
 
     #[test]
     fn compare_exchange_moves_only_from_the_expected_value() {
@@ -238,10 +299,29 @@ mod tests {
 
     #[test]
     fn a_run_past_the_last_slot_answers_the_overflow() {
-        let mut depth = u64::from(NEST_SLOTS);
+        let mut depth = (1_u64 << NEST_SLOTS) - 1;
         // SAFETY: a live local word.
         let level = unsafe { nested(&raw mut depth, u32::MAX, |level| level) };
         assert_eq!(level, u32::MAX);
-        assert_eq!(depth, u64::from(NEST_SLOTS));
+        assert_eq!(depth, (1_u64 << NEST_SLOTS) - 1);
+    }
+
+    #[test]
+    fn a_run_ending_out_of_order_never_hands_a_held_slot_to_the_next() {
+        let mut slots = 0_u64;
+        let w = &raw mut slots;
+        // SAFETY: a live local word, written by these two alone.
+        unsafe {
+            let a = claim_slot(w);
+            let b = claim_slot(w);
+            assert_eq!((a, b), (Some(0), Some(1)));
+            // A finishes while B, which preempted it, still runs.
+            release_slot(w, 0);
+            let c = claim_slot(w);
+            assert_eq!(c, Some(0), "the third takes A's slot, not B's");
+            release_slot(w, 1);
+            release_slot(w, 0);
+        }
+        assert_eq!(slots, 0);
     }
 }

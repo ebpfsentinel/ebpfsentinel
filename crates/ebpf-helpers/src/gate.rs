@@ -63,7 +63,8 @@ pub type EventGateScratch = PerCpuArray<EventGateSlot, 1>;
 /// may hold at once (see [`crate::atomic::nested`]).
 pub type NestedEventGateScratch = PerCpuArray<EventGateSlot, { NEST_SLOTS as usize }>;
 
-/// How many runs on this CPU hold a slot of a [`NestedEventGateScratch`].
+/// Which slots of a [`NestedEventGateScratch`] runs on this CPU hold, one bit
+/// each.
 pub type EventGateDepth = PerCpuArray<u64, 1>;
 
 /// Whether the event the slot describes is due; records it when it is.
@@ -150,7 +151,7 @@ pub fn nested_flow_event_due(
             )
         }
     };
-    // SAFETY: `depth` is this CPU's depth word, written by `nested` alone.
+    // SAFETY: `depth` is this CPU's slot word, written by `nested` alone.
     unsafe { nested(depth, true, due) }
 }
 
