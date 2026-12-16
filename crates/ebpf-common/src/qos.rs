@@ -684,6 +684,16 @@ const fn as_credit(bytes: u64) -> i64 {
     }
 }
 
+/// The credit a bucket must hold to pass a packet costing `cost`: the cost
+/// itself, or the whole burst for a packet larger than the bucket can ever
+/// hold. A segmentation-offloaded packet of 64 KiB under a 16 KiB burst
+/// passes once the bucket is full and leaves it owing the rest, so the rate
+/// holds over time instead of the packet never passing.
+#[inline(always)]
+const fn payable(cost: i64, burst: i64) -> i64 {
+    if cost > burst { burst } else { cost }
+}
+
 /// Refill a bucket for the time since its stamp at `ns_per_byte`, capped at
 /// `burst`, safe against every other CPU refilling and charging it at once.
 ///
@@ -761,7 +771,7 @@ pub fn qos_charge_shared<W: QosWord>(
     if queue_cfg.ns_per_byte != 0 {
         qos_refill_shared(queue, now_ns, queue_cfg.ns_per_byte, queue_cfg.burst_bytes);
         let had = queue.tokens.fetch_add(take) as i64;
-        if had >= cost {
+        if had >= payable(cost, as_credit(queue_cfg.burst_bytes)) {
             // Within its share: the pipe is charged too and may owe, at
             // most one burst. What would go past that is given back.
             let pipe_had = pipe.tokens.fetch_add(take) as i64;
@@ -785,7 +795,7 @@ pub fn qos_charge_shared<W: QosWord>(
     }
 
     let pipe_had = pipe.tokens.fetch_add(take) as i64;
-    if pipe_had >= cost {
+    if pipe_had >= payable(cost, pipe_burst) {
         return QosCharged {
             verdict: QosCharge::Borrow,
             left: pipe_had - cost,
@@ -807,7 +817,8 @@ pub fn qos_charge_shared<W: QosWord>(
 /// on credit the pipe still holds, which exists only when some queue is
 /// sending under its share, so a saturated pipe splits by weight and an idle
 /// queue's share goes to whoever is sending. Over any interval the pipe
-/// passes its rate plus at most two bursts, its own and the debt.
+/// passes its rate plus its own burst plus the debt, which is one burst or
+/// one packet larger than the burst (a GSO aggregate), whichever is more.
 ///
 /// A queue whose `ns_per_byte` is zero owns no share, so every packet of it
 /// borrows. Both states are refilled and stamped whatever the verdict, so a
@@ -1056,6 +1067,60 @@ mod tests {
         )
         .verdict;
         assert_eq!(verdict, QosCharge::Drop, "a pipe in debt lends nothing");
+    }
+
+    #[test]
+    fn a_packet_larger_than_the_burst_passes_on_a_full_bucket_and_leaves_a_debt() {
+        let pipe_cfg = pipe_cfg();
+        let queue = queue_cfg(1, 1);
+        let big = BURST * 4;
+        let mut pipe = QosPipeState {
+            tokens: BURST as i64,
+            last_refill_ns: 1_000,
+        };
+        let verdict = qos_charge(
+            &mut pipe,
+            &pipe_cfg,
+            &mut queue_state(0),
+            &queue,
+            1_000,
+            big,
+        )
+        .verdict;
+        assert_eq!(
+            verdict,
+            QosCharge::Borrow,
+            "a full pipe pays an oversized packet"
+        );
+        assert_eq!(pipe.tokens, BURST as i64 - big as i64);
+        let verdict = qos_charge(
+            &mut pipe,
+            &pipe_cfg,
+            &mut queue_state(0),
+            &queue,
+            1_000,
+            PACKET,
+        )
+        .verdict;
+        assert_eq!(
+            verdict,
+            QosCharge::Drop,
+            "the debt is paid before anything else passes"
+        );
+        let mut pipe = QosPipeState {
+            tokens: BURST as i64 - 1,
+            last_refill_ns: 1_000,
+        };
+        let verdict = qos_charge(
+            &mut pipe,
+            &pipe_cfg,
+            &mut queue_state(0),
+            &queue,
+            1_000,
+            big,
+        )
+        .verdict;
+        assert_eq!(verdict, QosCharge::Drop, "short of a full bucket it waits");
     }
 
     fn queue_state(tokens: u64) -> QosQueueState {
