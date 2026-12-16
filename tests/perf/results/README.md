@@ -31,6 +31,31 @@ Mpps for the agent) were taken before the second file and lost to the set;
 the interleaved rounds are the comparison, the laptop host under the VMs
 moves a lane by up to 20 percent between runs.
 
+## `2026-12-16-firewall-fixed-rate.json`
+
+`tests/perf/14-baseline-firewall.bats` on the two-machine lane, the attacker
+VM sending to the agent VM: 10, 1000 and 10000 exact rules, traffic on the
+last rule and on no rule, 64 and 1518 byte frames, offered at the lane's
+ceiling. That ceiling is low, 50 to 56 thousand packets a second, so the file
+reads the CPU a side spends at one rate rather than how far it goes; the
+flood suites above answer that.
+
+**What to quote.** The CPU the agent VM spends follows the rule count only
+for the iptables chain: 0.03 to 0.04 core at 10 rules, 0.27 to 0.73 at 1000
+and 10000. The agent stays between 0.05 and 0.09 core at every count, the
+nftables set between 0.02 and 0.04: both look a rule up in a table, so a
+thousand times more rules costs them nothing measurable. At this rate the
+set spends less than the agent; the gap closes and reverses under the flood
+of `2026-12-16-firewall-saturation.json`, where the agent's per packet cost
+is the lower of the two. Every side dropped the last rule's traffic and
+passed the unmatched before it was timed.
+
+**What failed.** Three agent cells sent well under the ceiling (6265, 29351
+and 30275 packets a second): the rate is read at the sender, whose NAT
+interface dropped its carrier during those windows, so they say nothing
+about the agent. The helper that reaches the agent VM retries a connection
+lost that way instead of failing the run.
+
 ## `2026-12-16-ratelimit-saturation.json`
 
 `tests/perf/18-ratelimit-saturation.bats` on the local lane, same VM: 250
