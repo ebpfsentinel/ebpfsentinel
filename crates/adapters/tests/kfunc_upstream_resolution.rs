@@ -28,7 +28,6 @@ const KFUNC_OBJECTS: &[&str] = &[
     "xdp-firewall",
     "xdp-ratelimit",
     "xdp-loadbalancer",
-    "tc-ids",
 ];
 
 /// `BPF_JMP | BPF_CALL`.
