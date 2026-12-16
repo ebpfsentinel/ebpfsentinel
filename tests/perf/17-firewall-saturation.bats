@@ -54,6 +54,7 @@
 FIXTURE_DIR="${BATS_TEST_DIRNAME}/fixtures"
 load '../integration/lib/helpers'
 load '../integration/lib/ebpf_helpers'
+load 'fixtures/saturation/saturation'
 
 RESULT_FILE="${RESULT_FILE:-/tmp/ebpfsentinel-firewall-saturation.json}"
 SIDES="${SAT_SIDES:-agent nft-set nft-list iptables none}"
@@ -63,7 +64,7 @@ WINDOW="${SAT_WINDOW_S:-5}"
 THREADS="${SAT_THREADS:-4}"
 SETTLE="${SAT_SETTLE_S:-25}"
 FIRST_PORT=20000
-IFACE=vh0
+IFACE="$SAT_IFACE"
 
 setup_file() {
     require_root
@@ -82,24 +83,13 @@ setup_file() {
     : > "$RESULT_FILE"
 
     bash "${FIXTURE_DIR}/saturation/veth-lane.sh" up
-    _clear_all
+    sat_clear
 }
 
 teardown_file() {
-    _clear_all 2>/dev/null || true
+    sat_clear 2>/dev/null || true
     bash "${FIXTURE_DIR}/saturation/veth-lane.sh" down 2>/dev/null || true
     rm -rf "${DATA_DIR:-}"
-}
-
-# _clear_all - no agent, no pinned hook, no ruleset.
-_clear_all() {
-    stop_ebpf_agent >/dev/null 2>&1 || true
-    env -u EBPFSENTINEL_WARDEN_SOCK /tmp/ebpfsentinel-agent-staged uninstall >/dev/null 2>&1 || true
-    ip link set dev "$IFACE" xdp off 2>/dev/null || true
-    nft delete table inet baseline 2>/dev/null || true
-    iptables -D INPUT -i "$IFACE" -j BASELINE 2>/dev/null || true
-    iptables -F BASELINE 2>/dev/null || true
-    iptables -X BASELINE 2>/dev/null || true
 }
 
 # _agent_config <count> - the agent's configuration holding the rules.
@@ -146,35 +136,21 @@ _src_range() {
 }
 
 @test "each side holding the same rules is flooded until it stops keeping up, its verdict read at the UDP layer" {
-    local side count sources hit w run rates soft busy passed received cell
+    local side count sources hit run passed received cell
     for count in $COUNTS; do
         hit=$(( FIRST_PORT + count - 1 ))
         for side in $SIDES; do
-            _clear_all
+            sat_clear
             _load "$side" "$count" || {
                 echo "${side} with ${count} rules did not load" >&2
                 return 1
             }
             for sources in $SOURCES; do
-                rates=() soft=() busy=() passed=0 received=0
-                for w in 1 2 3; do
-                    # shellcheck disable=SC2046
-                    run=$(bash "${FIXTURE_DIR}/saturation/flood.sh" "$THREADS" "$WINDOW" 64 "$hit" $(_src_range "$sources") 2>/dev/null)
-                    rates+=("$(jq '.rx_pps' <<<"$run")")
-                    soft+=("$(jq '.softirq_share' <<<"$run")")
-                    busy+=("$(jq '.busy' <<<"$run")")
-                    passed=$(( passed + $(jq '.passed' <<<"$run") ))
-                    received=$(( received + $(jq '.received' <<<"$run") ))
-                done
-                cell="$(jq -cn --arg side "$side" --argjson count "$count" --arg sources "$sources" \
-                    --argjson rates "$(printf '%s\n' "${rates[@]}" | jq -sc .)" \
-                    --argjson soft "$(printf '%s\n' "${soft[@]}" | jq -sc .)" \
-                    --argjson busy "$(printf '%s\n' "${busy[@]}" | jq -sc .)" \
-                    --argjson passed "$passed" --argjson received "$received" \
-                    '{kind: "cell", side: $side, rules: $count, sources: $sources,
-                      rx_pps: ($rates | sort | .[1]), windows_pps: $rates,
-                      softirq_share: ($soft | sort | .[1]), busy: ($busy | sort | .[1]),
-                      received: $received, passed: $passed}')"
+                # shellcheck disable=SC2046
+                run="$(sat_cell "$THREADS" "$WINDOW" "$hit" $(_src_range "$sources"))"
+                passed="$(jq '.passed' <<<"$run")" received="$(jq '.received' <<<"$run")"
+                cell="$(jq -c --arg side "$side" --argjson count "$count" --arg sources "$sources" \
+                    '{kind: "cell", side: $side, rules: $count, sources: $sources} + .' <<<"$run")"
                 printf '%s\n' "$cell" >> "$RESULT_FILE"
                 echo "# ${cell}" >&3
                 [ "$received" -gt 0 ]
@@ -192,7 +168,7 @@ _src_range() {
             done
         done
     done
-    _clear_all
+    sat_clear
 }
 
 @test "the agent drops faster than every other side at every rule count and source mix" {
