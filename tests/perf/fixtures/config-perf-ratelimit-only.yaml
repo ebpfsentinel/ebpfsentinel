@@ -30,8 +30,8 @@ ratelimit:
   default_rate: 1000000
   default_burst: 2000000
   default_algorithm: token_bucket
-  # A rule limits one exact source address; the whole traffic is held
-  # to default_rate and default_burst above.
+  # A rule limits one exact source address; every source without one is
+  # held, each on its own, to default_rate and default_burst above.
   rules: []
 
 threatintel:
