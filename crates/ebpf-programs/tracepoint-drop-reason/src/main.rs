@@ -21,10 +21,9 @@ use aya_ebpf::{
     programs::RawTracePointContext,
 };
 use ebpf_common::drop_reason::{
-    DROP_IFNAME_LEN, DROP_METRIC_COUNT, DROP_METRIC_COUNTED, DROP_METRIC_KEYS_FULL,
-    DROP_METRIC_TC_EGRESS, DROP_METRIC_TC_INGRESS, DROP_METRIC_UNCONFIGURED, DROP_REASON_MAX_KEYS,
-    DROP_WATCH_MAX, DROP_WORKLOAD_MAX_KEYS, DropReasonConfig, DropReasonKey, DropWorkloadKey,
-    counted_reason,
+    DROP_METRIC_COUNT, DROP_METRIC_COUNTED, DROP_METRIC_KEYS_FULL, DROP_METRIC_TC_EGRESS,
+    DROP_METRIC_TC_INGRESS, DROP_METRIC_UNCONFIGURED, DROP_REASON_MAX_KEYS, DROP_WATCH_MAX,
+    DROP_WORKLOAD_MAX_KEYS, DropReasonConfig, DropReasonKey, DropWorkloadKey, counted_reason,
 };
 use ebpf_helpers::increment_metric;
 
@@ -72,7 +71,7 @@ static DROP_METRICS: PerCpuArray<u64, { DROP_METRIC_COUNT as usize }> = PerCpuAr
 /// A packet was freed. `TP_PROTO(skb, location, reason, rx_sk)`.
 #[raw_tracepoint(tracepoint = "kfree_skb")]
 pub fn drop_reason_kfree_skb(ctx: RawTracePointContext) -> i32 {
-    let Some(config) = DROP_CONFIG.get(0).copied() else {
+    let Some(config) = DROP_CONFIG.get(0) else {
         return 0;
     };
     if config.first_drop == 0 {
@@ -86,7 +85,7 @@ pub fn drop_reason_kfree_skb(ctx: RawTracePointContext) -> i32 {
     let reason = counted_reason(reason);
     let skb = ctx.arg::<u64>(0);
     if DROP_WATCHING.get(0).is_some_and(|n| *n != 0) {
-        count_workload(reason, skb, ctx.arg::<u64>(3), &config);
+        count_workload(reason, skb, ctx.arg::<u64>(3), config);
     }
     // A tc verdict is counted in its own slot, without its interface: under
     // a flood the agent's own tc programs drop every packet, and a hash
@@ -99,7 +98,7 @@ pub fn drop_reason_kfree_skb(ctx: RawTracePointContext) -> i32 {
         increment_metric!(DROP_METRICS, DROP_METRIC_TC_EGRESS);
         return 0;
     }
-    let key = key_of(reason, skb, &config);
+    let key = key_of(reason, skb, config);
     if let Some(count) = DROP_COUNTS.get_ptr_mut(&key) {
         // Per-CPU value: no other CPU writes this slot.
         unsafe { *count += 1 };
@@ -181,31 +180,38 @@ fn read_u64(at: u64) -> u64 {
 /// The pair a dropped packet is counted under: its device's index and name
 /// when it still has a device, the index it arrived on otherwise, and 0 when
 /// neither can be read.
+///
+/// The key is assembled as three words, reason and index in the first and
+/// the name in the other two, so the name is zeroed or read in two stores
+/// rather than cleared byte by byte before it is overwritten.
 #[inline(always)]
 fn key_of(reason: u32, skb: u64, config: &DropReasonConfig) -> DropReasonKey {
-    let mut key = DropReasonKey {
-        reason,
-        ifindex: 0,
-        name: [0; DROP_IFNAME_LEN],
-    };
-    if skb == 0 {
-        return key;
-    }
-    let dev = read_u64(skb + u64::from(config.skb_dev));
-    if dev != 0 && is_listed_device(dev, config) {
-        let ifindex_at = (dev + u64::from(config.dev_ifindex)) as *const i32;
-        if let Ok(ifindex) = unsafe { bpf_probe_read_kernel(ifindex_at) } {
-            key.ifindex = ifindex as u32;
-            let name_at = (dev + u64::from(config.dev_name)) as *const [u8; DROP_IFNAME_LEN];
-            if let Ok(name) = unsafe { bpf_probe_read_kernel(name_at) } {
-                key.name = name;
+    let mut words = [u64::from(reason), 0, 0];
+    if skb != 0 {
+        let dev = read_u64(skb + u64::from(config.skb_dev));
+        let ifindex_at = (dev + u64::from(config.dev_ifindex)) as *const u32;
+        match (dev != 0 && is_listed_device(dev, config))
+            .then(|| unsafe { bpf_probe_read_kernel(ifindex_at) }.ok())
+            .flatten()
+        {
+            Some(ifindex) => {
+                words[0] |= u64::from(ifindex) << 32;
+                let name_at = (dev + u64::from(config.dev_name)) as *const [u64; 2];
+                if let Ok(name) = unsafe { bpf_probe_read_kernel(name_at) } {
+                    words[1] = name[0];
+                    words[2] = name[1];
+                }
             }
-            return key;
+            None => {
+                let iif_at = (skb + u64::from(config.skb_iif)) as *const u32;
+                let iif = unsafe { bpf_probe_read_kernel(iif_at) }.unwrap_or(0);
+                words[0] |= u64::from(iif) << 32;
+            }
         }
     }
-    let iif_at = (skb + u64::from(config.skb_iif)) as *const i32;
-    key.ifindex = unsafe { bpf_probe_read_kernel(iif_at) }.map_or(0, |iif| iif as u32);
-    key
+    // Same size, and `DropReasonKey` is `repr(C)` with `reason` then
+    // `ifindex` then the name, which a little-endian word lays out as above.
+    unsafe { core::mem::transmute::<[u64; 3], DropReasonKey>(words) }
 }
 
 /// Whether the word read at `sk_buff.dev` is a device the kernel lists.
