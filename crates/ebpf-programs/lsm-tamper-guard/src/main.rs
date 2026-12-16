@@ -33,9 +33,9 @@ use ebpf_common::tamper_guard::{
     TAMPER_GUARD_KIND_SIGNAL, TAMPER_GUARD_KIND_UNLINK, TAMPER_GUARD_KIND_UNMOUNT,
     TAMPER_GUARD_MAX_INODES, TAMPER_GUARD_MAX_TASKS, TAMPER_GUARD_METRIC_CHECKED,
     TAMPER_GUARD_METRIC_COUNT, TAMPER_GUARD_METRIC_EVENT_LOST, TAMPER_GUARD_METRIC_REFUSED,
-    TAMPER_GUARD_METRIC_WINDOW, TAMPER_GUARD_MS_CHANGES, TAMPER_GUARD_NAME_BYTES,
-    TAMPER_GUARD_PID_NS_LEVELS, TAMPER_GUARD_PTRACE_MODE_ATTACH, TAMPER_GUARD_REFUSAL,
-    TAMPER_GUARD_UPID_SIZE, TamperGuardConfig, TamperGuardEvent, TamperGuardInode,
+    TAMPER_GUARD_METRIC_WINDOW, TAMPER_GUARD_NAME_BYTES, TAMPER_GUARD_PID_NS_LEVELS,
+    TAMPER_GUARD_PTRACE_MODE_ATTACH, TAMPER_GUARD_REFUSAL, TAMPER_GUARD_UPID_SIZE,
+    TamperGuardConfig, TamperGuardEvent, TamperGuardInode, tamper_guard_mount_places_nothing,
     tamper_guard_signal_bit,
 };
 use ebpf_helpers::increment_metric;
@@ -218,8 +218,8 @@ pub fn tamper_guard_umount(ctx: LsmContext) -> i32 {
 /// *path, const char *type, unsigned long flags, void *data)`
 ///
 /// A new mount, a bind or an old-style move whose destination is a protected
-/// path. A remount or a propagation change places nothing over the path and
-/// is let through.
+/// path. A remount, or a propagation change that is not also a bind, places
+/// nothing over the path and is let through.
 #[lsm(hook = "sb_mount")]
 pub fn tamper_guard_mount(ctx: LsmContext) -> i32 {
     let previous: i32 = ctx.arg(5);
@@ -230,7 +230,7 @@ pub fn tamper_guard_mount(ctx: LsmContext) -> i32 {
         return 0;
     };
     let flags: u64 = ctx.arg(3);
-    if flags & TAMPER_GUARD_MS_CHANGES != 0 {
+    if tamper_guard_mount_places_nothing(flags) {
         return 0;
     }
     let path: *const u8 = ctx.arg(1);

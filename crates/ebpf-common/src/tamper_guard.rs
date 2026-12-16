@@ -99,9 +99,24 @@ pub const TAMPER_GUARD_KIND_MOUNT: u8 = 6;
 /// An unmount of a protected mount was refused.
 pub const TAMPER_GUARD_KIND_UNMOUNT: u8 = 7;
 
-/// `MS_REMOUNT` and the propagation flags of `mount(2)`: a call carrying
-/// one changes an existing mount and places nothing over a path.
-pub const TAMPER_GUARD_MS_CHANGES: u64 = 0x20 | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+/// `MS_REMOUNT` of `mount(2)`.
+pub const TAMPER_GUARD_MS_REMOUNT: u64 = 0x20;
+/// `MS_BIND` of `mount(2)`.
+pub const TAMPER_GUARD_MS_BIND: u64 = 0x1000;
+/// The propagation flags of `mount(2)`: `MS_UNBINDABLE`, `MS_PRIVATE`,
+/// `MS_SLAVE`, `MS_SHARED`.
+pub const TAMPER_GUARD_MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+
+/// Whether a `mount(2)` call carrying `flags` only changes an existing mount
+/// and places nothing over its path. The kernel reads the flags in a fixed
+/// order: a remount first, with or without `MS_BIND`, then `MS_BIND`, and
+/// only then the propagation flags, so a bind carrying a propagation flag is
+/// still a bind.
+#[must_use]
+pub const fn tamper_guard_mount_places_nothing(flags: u64) -> bool {
+    flags & TAMPER_GUARD_MS_REMOUNT != 0
+        || (flags & TAMPER_GUARD_MS_PROPAGATION != 0 && flags & TAMPER_GUARD_MS_BIND == 0)
+}
 
 /// Metric index: decisions about a protected object.
 pub const TAMPER_GUARD_METRIC_CHECKED: u32 = 0;
@@ -238,6 +253,31 @@ mod tests {
         assert_eq!(mem::offset_of!(TamperGuardConfig, valid), 8);
         assert_eq!(mem::offset_of!(TamperGuardConfig, sb_dev), 64);
         assert_eq!(mem::offset_of!(TamperGuardConfig, vfsmount_root), 76);
+    }
+
+    #[test]
+    fn a_bind_carrying_a_propagation_flag_still_places_a_mount() {
+        const MS_PRIVATE: u64 = 1 << 18;
+        const MS_SHARED: u64 = 1 << 20;
+        assert!(!tamper_guard_mount_places_nothing(TAMPER_GUARD_MS_BIND));
+        assert!(!tamper_guard_mount_places_nothing(
+            TAMPER_GUARD_MS_BIND | MS_PRIVATE
+        ));
+        assert!(!tamper_guard_mount_places_nothing(
+            TAMPER_GUARD_MS_BIND | MS_SHARED | 0x4000
+        ));
+        assert!(!tamper_guard_mount_places_nothing(0));
+    }
+
+    #[test]
+    fn a_remount_or_a_bare_propagation_change_places_nothing() {
+        const MS_PRIVATE: u64 = 1 << 18;
+        assert!(tamper_guard_mount_places_nothing(TAMPER_GUARD_MS_REMOUNT));
+        assert!(tamper_guard_mount_places_nothing(
+            TAMPER_GUARD_MS_REMOUNT | TAMPER_GUARD_MS_BIND
+        ));
+        assert!(tamper_guard_mount_places_nothing(MS_PRIVATE));
+        assert!(tamper_guard_mount_places_nothing(MS_PRIVATE | 0x4000));
     }
 
     #[test]

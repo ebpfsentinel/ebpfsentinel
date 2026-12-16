@@ -86,21 +86,24 @@ _guard_armed() {
 }
 
 # _errno_of <action> <pid> - the errno the attempt failed with, 0 when it
-# went through. Actions: signal-<n>, open-mem, bind-over (the argument is
-# the path), lazy-umount (the argument is the mount point).
+# went through. Actions: signal-<n>, open-mem, bind-over and
+# bind-private-over (the argument is the path, the second also carries
+# MS_PRIVATE, which the kernel reads after MS_BIND), lazy-umount (the
+# argument is the mount point).
 _errno_of() {
     python3 - "$1" "$2" <<'PY'
 import ctypes, os, sys
 action, arg = sys.argv[1], sys.argv[2]
 libc = ctypes.CDLL(None, use_errno=True)
-MS_BIND, MNT_DETACH = 0x1000, 0x2
+MS_BIND, MS_PRIVATE, MNT_DETACH = 0x1000, 1 << 18, 0x2
 try:
     if action.startswith("signal-"):
         os.kill(int(arg), int(action.split("-", 1)[1]))
     elif action == "open-mem":
         os.close(os.open(f"/proc/{int(arg)}/mem", os.O_RDONLY))
-    elif action == "bind-over":
-        if libc.mount(b"/dev/null", arg.encode(), None, MS_BIND, None) != 0:
+    elif action in ("bind-over", "bind-private-over"):
+        flags = MS_BIND | (MS_PRIVATE if action == "bind-private-over" else 0)
+        if libc.mount(b"/dev/null", arg.encode(), None, flags, None) != 0:
             raise OSError(ctypes.get_errno(), "mount")
         libc.umount2(arg.encode(), MNT_DETACH)
     elif action == "lazy-umount":
@@ -164,6 +167,8 @@ _require_armed() {
 @test "binding a file over the configuration is refused with EPERM through either mount call" {
     _require_armed
     [ "$(_errno_of bind-over "$PREPARED_CONFIG")" = "1" ]
+    # A propagation flag beside MS_BIND is still a bind to the kernel.
+    [ "$(_errno_of bind-private-over "$PREPARED_CONFIG")" = "1" ]
     # util-linux mounts through open_tree and move_mount where it can.
     run mount --bind /dev/null "$PREPARED_CONFIG"
     [ "$status" -ne 0 ]
