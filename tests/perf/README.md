@@ -15,6 +15,7 @@ tests/perf/
 ├── BENCHMARK-RESULTS.md           # methodology + recorded resource-consumption numbers
 ├── measure-footprint.sh           # memory per configuration: maps, RSS, steady cgroup, startup peak (run from the host)
 ├── fixtures/                      # perf-only agent configs
+│   ├── baselines/                 # rulesets of what buyers already run, each citing the upstream page it follows
 │   ├── bpf-qdisc/                 # benchmark-only BPF qdiscs perf/09 builds on the agent VM, and its traffic runner
 │   ├── xdp-frags/                 # perf/10's agent-side reader: snapshots and BPF_PROG_TEST_RUN timing
 │   ├── tx-timestamps/             # perf/12's agent-side iperf3 sender with its CPU and bpf_stats readings
@@ -45,6 +46,10 @@ fixtures live here; there is no separate Vagrant box.
 | `11-tamper-guard-verified-insns` | instructions the verifier walks per lsm-tamper-guard program, now and before the cgroup file name comparison moved to `bpf_strcmp`, on one kernel | local |
 | `12-tcp-tx-timestamp-cost` | throughput and CPU per write of a TCP sender with `tcp_health` off, with it on and `send_latency` off, and with both on; small writes and bulk writes; sock_ops runs and ns per write | 2VM |
 | `13-xdp-tc-meta-handoff` | the parse XDP made handed to the tc ingress chain through the packet's metadata (`bpf_dynptr_from_skb_meta`) against today's parse in the first tc program handed on in `skb->cb`; ns per packet, pps, CPU, and whether the metadata reaches tc on vmxnet3 and veth, tagged or not | 2VM |
+| `14-baseline-firewall` | the firewall, with its audit trail off and on, against iptables (nft backend and legacy) and nftables (a rule per port, a set, a set with conntrack off): node CPU at each grid rate in 64 and 1518-byte frames, 10 to 10 000 rules, traffic on the last rule and on none; load time, time to add one rule, memory held; equal verdicts proved first | 2VM (pktgen) |
+| `15-baseline-ratelimit` | the per-source rate limit against iptables `hashlimit` (nft backend and legacy) and an nftables dynamic set (with conntrack and without): what one source offered four times its rate lets through as one flow and as many, node CPU at each grid rate from 1 and 1 000 sources, load time, memory held; one flow held to its rate proved first | 2VM (pktgen) |
+| `16-baseline-loadbalancer` | the L4 load balancer (dnat, round robin) against IPVS (`-m -s rr`), nftables DNAT (`numgen inc`, the kube-proxy shape) and HAProxy (`mode tcp`, a full proxy): new connections a second with p99 latency, requests a second on kept connections, TCP throughput, node CPU above idle, load time, memory held; thirty connections completed and spread over three backends proved first. A control side, IPVS with GRO and TSO off, shows what forwarding one frame at a time costs on its own; the node's transmit rings are raised to the driver maximum for every side. Run through `scripts/run-in-3vm.sh --suite perf/16` | 3VM (wrk, iperf3) |
+| `17-firewall-saturation` | the firewall against nftables (a set, a rule per port) and iptables holding the same 1 000 and 10 000 port rules, flooded through a veth pair with four queues until each stops keeping up: packets a second dropped with many sources and with one, softirq and busy shares of the node; every side's verdict read from Udp NoPorts, and a side with nothing loaded as the reference | local (pktgen, veth) |
 
 Remaining per-feature datapath suites - **L4 LB** (forwarded, 3VM) and **L7**
 (HTTP via `run_http_bench`) - are planned alongside these; they need the 3VM
@@ -406,6 +411,10 @@ In `../integration/lib/`:
   after a side is loaded.
 - `probe_verdicts <dst> <port>...` and `assert_same_verdicts` prove both
   sides decided every probe alike before any timing counts.
+- `udp_verdict <dport>` sends a short paced UDP run and reads the node's UDP
+  counters: pass when nine in ten arrived, drop when one in ten or fewer did.
+  Side-neutral, since a packet XDP drops and one netfilter drops never reach
+  the UDP layer; the firewall comparison proves its verdicts with it.
 - `grid_pps <share> <frame>` and `median3` give a cell's rate and the median
   of its three windows.
 
