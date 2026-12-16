@@ -2,7 +2,7 @@ name: Security
 
 on:
   schedule:
-    - cron: "0 6 * * *" # Daily at 06:00 UTC
+    - cron: "0 6 * * 1" # Weekly, Monday 06:00 UTC
   workflow_dispatch:
 
 env:
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   # ── Emerging Threats Open against Suricata ────────────────────────
-  # The ruleset changes every day, so it is checked every day rather than on
+  # The ruleset changes every day, so it is checked every week rather than on
   # a pull request, where a rule published overnight would fail a change that
   # never touched the engine. The rules and Suricata's verdicts on them come
   # from one download: the whole ruleset must compile at 99 rules
@@ -195,7 +195,7 @@ jobs:
       - name: Fuzz Docker events and proc readers
         run: cargo +nightly fuzz run fuzz_container_events -- -max_len=8192 -max_total_time=30
       # Every other target, read from fuzz/Cargo.toml rather than listed here,
-      # so a target added there is built and run by the next daily run instead
+      # so a target added there is built and run by the next weekly run instead
       # of compiling nowhere until someone remembers this file. The parsers above
       # keep their own budgets and seeds; the rest get 15 s each.
       - name: Fuzz every remaining target

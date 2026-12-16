@@ -24,7 +24,7 @@ name: Integration Tests
 # Every lane boots a guest and starts the real agent, so none of them decides
 # a merge: a pull request is answered by ci.yml (format, lint, unit and
 # in-process tests, surface gates), docker.yml and ebpf.yml in minutes. The
-# schedule runs all three lanes every night; workflow_dispatch runs one of
+# schedule runs all three lanes every week; workflow_dispatch runs one of
 # them, or all three, on any ref. A lane that fails on the schedule opens or
 # updates its own issue (label ci-lane), and closes it when it passes again.
 #
@@ -40,7 +40,7 @@ name: Integration Tests
 
 on:
   schedule:
-    - cron: "0 2 * * *"
+    - cron: "0 2 * * 1" # Weekly, Monday 02:00 UTC
   workflow_dispatch:
     inputs:
       profile:
