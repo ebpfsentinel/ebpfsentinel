@@ -153,9 +153,10 @@ pub fn host_refuse_socket_bind(ctx: LsmContext) -> i32 {
 /// peer without a `connect`: the address they carry is decided as a connect
 /// to it. `msg_name` is the first member of `msghdr` and holds the kernel's
 /// copy of the address by the time the hook runs. A send on a connected
-/// socket names no address; while a rule decides `connect` it is decided as
-/// a connect to the socket's peer, since the task sending may not be the one
-/// that connected.
+/// socket names no address, and a connected TCP socket ignores the one it is
+/// given; while a rule decides `connect` either is decided as a connect to
+/// the socket's peer, since the task sending may not be the one that
+/// connected.
 #[lsm(hook = "socket_sendmsg")]
 pub fn host_refuse_socket_sendmsg(ctx: LsmContext) -> i32 {
     let previous: i32 = ctx.arg(3);
@@ -173,9 +174,24 @@ pub fn host_refuse_socket_sendmsg(ctx: LsmContext) -> i32 {
         }
         return held_socket(config, sock, HOST_REFUSE_HOOK_CONNECT);
     };
-    let protocol = read_ptr(sock, config.socket_sk)
+    let sk = read_ptr(sock, config.socket_sk);
+    let protocol = sk
         .and_then(|sk| read_value::<u16>(sk, config.sock_protocol))
         .map_or(0, |p| p as u8);
+    // A connected TCP socket sends to its peer whatever address the call
+    // names, so an allowed address passed beside it would hide the real
+    // peer. A TCP socket has a peer port from its connect until it is
+    // disconnected; without one the address is a Fast Open connect.
+    if protocol == HOST_REFUSE_IPPROTO_TCP
+        && sk
+            .and_then(|sk| read_value::<u16>(sk, config.sk_dport))
+            .is_some_and(|port| port != 0)
+    {
+        if config.decide_connected == 0 {
+            return 0;
+        }
+        return held_socket(config, sock, HOST_REFUSE_HOOK_CONNECT);
+    }
     let judge = |level| match address_act(
         address,
         HOST_REFUSE_HOOK_CONNECT,
