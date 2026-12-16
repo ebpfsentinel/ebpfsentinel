@@ -14,15 +14,16 @@ use core::ffi::c_void;
 use ebpf_common::dlp::{
     DLP_DIRECTION_READ, DLP_DIRECTION_WRITE, DLP_FLOW_FAMILY_IPV4, DLP_FLOW_FAMILY_IPV6,
     DLP_FLOW_PROTOCOL_TCP, DLP_FLOW_SOURCE_CORRELATED, DLP_FLOW_SOURCE_KERNEL_SOCKET,
-    DLP_MAX_EXCERPT, DLP_METRIC_COUNT, DLP_METRIC_ERRORS, DLP_METRIC_EVENTS_DROPPED,
-    DLP_METRIC_KTLS_EVENTS, DLP_METRIC_KTLS_SUPPRESSED, DLP_METRIC_KTLS_UNREADABLE,
-    DLP_METRIC_OUT_OF_SCOPE, DLP_METRIC_OVER_BUDGET, DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN,
-    DLP_METRIC_WRITE_EVENTS, DLP_PROCESS_BUDGET_MAX_TASKS, DLP_RECORD_MAX,
-    DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS, DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT,
-    DLP_TASK_SOCKET_MAX_TASKS, DlpCapturedRange, DlpEvent, DlpEventSmall, DlpProcessBudget,
-    DlpRecordHeader, DlpSocket, DlpTaskSocket, KtlsIterOffsets, SockOffsets, SslExArgs,
-    SslReadArgs, dlp_budget_admit, dlp_captured_range, dlp_captured_recently, dlp_ex_buf_len,
-    dlp_ex_len, dlp_ktls_send_covered, dlp_task_socket_at,
+    DLP_IOVEC_SIZE, DLP_KTLS_IOVEC_SEGMENTS, DLP_MAX_EXCERPT, DLP_METRIC_COUNT, DLP_METRIC_ERRORS,
+    DLP_METRIC_EVENTS_DROPPED, DLP_METRIC_KTLS_EVENTS, DLP_METRIC_KTLS_SUPPRESSED,
+    DLP_METRIC_KTLS_UNREADABLE, DLP_METRIC_OUT_OF_SCOPE, DLP_METRIC_OVER_BUDGET,
+    DLP_METRIC_READ_EVENTS, DLP_METRIC_TOTAL_SEEN, DLP_METRIC_WRITE_EVENTS,
+    DLP_PROCESS_BUDGET_MAX_TASKS, DLP_RECORD_MAX, DLP_SCOPE_ANCESTOR_LEVELS, DLP_SCOPE_MAX_CGROUPS,
+    DLP_SCOPE_MODE_WORKLOADS, DLP_SMALL_EXCERPT, DLP_TASK_SOCKET_MAX_TASKS, DlpCapturedRange,
+    DlpEvent, DlpEventSmall, DlpProcessBudget, DlpRecordHeader, DlpSocket, DlpTaskSocket,
+    KtlsIterOffsets, SockOffsets, SslExArgs, SslReadArgs, dlp_budget_admit, dlp_captured_range,
+    dlp_captured_recently, dlp_ex_buf_len, dlp_ex_len, dlp_iovec_take, dlp_ktls_send_covered,
+    dlp_task_socket_at,
 };
 use ebpf_helpers::increment_metric;
 use ebpf_helpers::kfuncs::BpfDynptr;
@@ -75,7 +76,7 @@ static GO_READ_ARGS: LruHashMap<[u64; 2], SslReadArgs, 10240> = LruHashMap::new(
 /// thread, so sharing one map by `pid_tgid` would have the kernel probe
 /// overwrite the arguments the uprobe saved for its own return.
 #[btf_map]
-static KTLS_READ_ARGS: LruHashMap<u64, SslReadArgs, 10240> = LruHashMap::new();
+static KTLS_READ_ARGS: LruHashMap<u64, KtlsIter, 10240> = LruHashMap::new();
 
 /// The user bytes each thread's last probed TLS write scanned, recorded by
 /// `ssl_write` and `ssl_write_ex_entry` once their arguments are known valid.
@@ -662,6 +663,25 @@ struct KtlsBuf {
     len: u64,
 }
 
+/// What a kernel TLS message iterator holds of user memory: one flat buffer,
+/// or an array of `struct iovec` starting at the segment the iterator sits on.
+/// Stored as it is between the entry and the return of a receive, because the
+/// kernel decrypts into the user pages only once the call has run.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KtlsIter {
+    /// The flat buffer, or the address of the current `struct iovec`.
+    base: u64,
+    /// Bytes of the first run (the buffer or the current segment) the
+    /// iterator already consumed.
+    skip: u64,
+    /// Bytes the call moves at most.
+    count: u64,
+    /// 1 when `base` is an iovec array, 0 when it is the buffer itself.
+    vectored: u8,
+    _pad: [u8; 7],
+}
+
 /// Record the user bytes a library uprobe scanned, or is about to scan at
 /// its return, on this thread.
 #[inline(always)]
@@ -930,21 +950,21 @@ fn task_socket() -> DlpSocket {
     dlp_task_socket_at(&entry, now)
 }
 
-/// Resolve the user-space plaintext run a `struct msghdr`'s iterator points at.
+/// Resolve the user memory a `struct msghdr`'s iterator points at.
 ///
 /// `Ok(None)` is an iterator this probe deliberately does not read: a kernel
 /// vector or a page/folio queue, which is what `sendfile` and `splice` produce
-/// and which carries no single user buffer to excerpt. Those are counted as
+/// and which carries no user buffer to excerpt. Those are counted as
 /// unreadable rather than treated as an error, because nothing went wrong.
 ///
 /// Every field is addressed through the offsets userspace resolved from the
 /// running kernel's BTF. `__ubuf_iovec` and `__iov` share one union slot, so
 /// `iov_union` is read once and interpreted by the iterator kind: the flat user
-/// buffer itself for `ITER_UBUF`, or a kernel pointer to the current `struct
-/// iovec` for `ITER_IOVEC`. `iov_offset` is how much of the run the kernel has
-/// already consumed, so it is added to the base in both cases.
+/// buffer itself for `ITER_UBUF`, or a pointer to the current `struct iovec`
+/// for `ITER_IOVEC`, the segments after it following at the ABI stride.
+/// `iov_offset` is how much of the first run the kernel has already consumed.
 #[inline(always)]
-fn ktls_iter_buf(msg: u64) -> Result<Option<KtlsBuf>, ()> {
+fn ktls_iter(msg: u64) -> Result<Option<KtlsIter>, ()> {
     let offsets = match KTLS_ITER_OFFSETS.get(0) {
         Some(o) if o.valid != 0 => o,
         _ => return Err(()),
@@ -956,38 +976,235 @@ fn ktls_iter_buf(msg: u64) -> Result<Option<KtlsBuf>, ()> {
     let union_slot = read_kernel_u64(iter + u64::from(offsets.iov_union))?;
     let count = read_kernel_u64(iter + u64::from(offsets.count))?;
 
-    if iter_type == offsets.iter_ubuf {
-        // `count` is the same field as `__ubuf_iovec.iov_len` and is what is
-        // left to transfer, so it needs no further subtraction.
-        if union_slot == 0 || count == 0 {
+    // `count` is what is left to transfer; for `ITER_UBUF` it is the same
+    // field as `__ubuf_iovec.iov_len`, so it needs no further subtraction.
+    let vectored = if iter_type == offsets.iter_ubuf {
+        0
+    } else if iter_type == offsets.iter_iovec {
+        1
+    } else {
+        return Ok(None);
+    };
+    if union_slot == 0 || count == 0 || count > i32::MAX as u64 {
+        return Ok(None);
+    }
+    Ok(Some(KtlsIter {
+        base: union_slot,
+        skip: iov_offset,
+        count,
+        vectored,
+        _pad: [0; 7],
+    }))
+}
+
+/// The `index`-th user run of an iterator, at most `remaining` bytes long.
+/// A flat buffer has one run; an iovec array has one per segment, the first
+/// entered `skip` bytes in. `None` once the iterator has no run at `index`;
+/// a run of zero length is a segment with nothing to move, and the walk goes
+/// on past it.
+#[inline(always)]
+fn ktls_run(iter: &KtlsIter, index: u64, remaining: u64) -> Result<Option<KtlsBuf>, ()> {
+    let skip = if index == 0 { iter.skip } else { 0 };
+    if iter.vectored == 0 {
+        if index != 0 {
             return Ok(None);
         }
         return Ok(Some(KtlsBuf {
-            base: union_slot + iov_offset,
-            len: count,
+            base: iter.base + skip,
+            len: remaining,
         }));
     }
+    let offsets = match KTLS_ITER_OFFSETS.get(0) {
+        Some(o) if o.valid != 0 => o,
+        _ => return Err(()),
+    };
+    let segment = iter.base + index * DLP_IOVEC_SIZE;
+    let seg_base = read_kernel_u64(segment + u64::from(offsets.iovec_base))?;
+    let seg_len = read_kernel_u64(segment + u64::from(offsets.iovec_len))?;
+    let len = dlp_iovec_take(seg_len, skip, remaining);
+    if seg_base == 0 {
+        return Ok(Some(KtlsBuf { base: 0, len }));
+    }
+    Ok(Some(KtlsBuf {
+        base: seg_base + skip,
+        len,
+    }))
+}
 
-    if iter_type == offsets.iter_iovec {
-        if union_slot == 0 || count == 0 {
-            return Ok(None);
+/// Excerpt the user runs of a kernel TLS call that moved `moved` bytes.
+///
+/// A call over one run (a flat buffer, or a single `struct iovec`, which is
+/// how a TLS library hands its record to the kernel) is one event like any
+/// other, and a send stands down for the bytes a library uprobe on this
+/// thread already scanned. A call over several runs (`writev`, `readv`,
+/// `sendmsg` with a vector) is one whole record of its runs laid end to end,
+/// so a secret split across two segments is still one run of text for the
+/// scanner.
+#[inline(always)]
+fn ktls_emit(iter: &KtlsIter, moved: u64, direction: u8, socket: DlpSocket) {
+    let first = match ktls_run(iter, 0, moved) {
+        Ok(Some(buf)) if buf.base != 0 => buf,
+        _ => {
+            increment_metric(DLP_METRIC_KTLS_UNREADABLE);
+            return;
         }
-        // Only the segment the iterator currently sits on is excerpted; the
-        // DLP scanner works on a contiguous run and a second segment is a
-        // separate event's worth of bytes.
-        let seg_base = read_kernel_u64(union_slot + u64::from(offsets.iovec_base))?;
-        let seg_len = read_kernel_u64(union_slot + u64::from(offsets.iovec_len))?;
-        if seg_base == 0 || seg_len <= iov_offset {
-            return Ok(None);
+    };
+    if first.len >= moved {
+        if first.len == 0 || first.len > i32::MAX as u64 {
+            return;
         }
-        let remaining = seg_len - iov_offset;
-        return Ok(Some(KtlsBuf {
-            base: seg_base + iov_offset,
-            len: if remaining < count { remaining } else { count },
-        }));
+        if direction == DLP_DIRECTION_WRITE && ktls_send_covered(&first) {
+            increment_metric(DLP_METRIC_KTLS_SUPPRESSED);
+            return;
+        }
+        emit_dlp_event(first.base as *const u8, first.len as u32, direction, socket);
+    } else {
+        if !in_scope() {
+            increment_metric(DLP_METRIC_OUT_OF_SCOPE);
+            return;
+        }
+        if !within_process_budget() {
+            increment_metric(DLP_METRIC_OVER_BUDGET);
+            return;
+        }
+        if !emit_ktls_runs(iter, moved, direction, socket) {
+            return;
+        }
+    }
+    if direction == DLP_DIRECTION_WRITE {
+        increment_metric(DLP_METRIC_WRITE_EVENTS);
+    } else {
+        increment_metric(DLP_METRIC_READ_EVENTS);
+    }
+    increment_metric(DLP_METRIC_KTLS_EVENTS);
+}
+
+/// One whole-record event holding the runs of a vectored kernel TLS call end
+/// to end, up to `DLP_KTLS_IOVEC_SEGMENTS` runs and the record cap (the
+/// configured whole-record size, or the bounded excerpt when that is off).
+///
+/// The reader takes the record's length as the excerpt's, so the reservation
+/// is exactly the bytes written: a first pass sums the runs, the second reads
+/// them. A run that cannot be read discards the event (counted as an error)
+/// rather than sending a hole; bytes in runs past the bound are counted as
+/// unreadable. Returns whether an event was sent.
+///
+/// The dynptr is created and consumed in this one frame, as in
+/// `emit_dlp_record`, and the kernel checks every read against its size.
+#[inline(never)]
+fn emit_ktls_runs(iter: &KtlsIter, moved: u64, direction: u8, flow: DlpSocket) -> bool {
+    let limit = match DLP_RECORD_BYTES.get(0) {
+        Some(l) => u64::from(*l),
+        None => 0,
+    };
+    let cap = if limit > DLP_MAX_EXCERPT as u64 {
+        if limit > u64::from(DLP_RECORD_MAX) {
+            u64::from(DLP_RECORD_MAX)
+        } else {
+            limit
+        }
+    } else {
+        DLP_MAX_EXCERPT as u64
+    };
+
+    let mut walked: u64 = 0;
+    let mut index: u64 = 0;
+    while index < DLP_KTLS_IOVEC_SEGMENTS && walked < moved {
+        match ktls_run(iter, index, moved - walked) {
+            Ok(Some(run)) => walked += run.len,
+            Ok(None) | Err(()) => break,
+        }
+        index += 1;
+    }
+    if walked < moved {
+        increment_metric(DLP_METRIC_KTLS_UNREADABLE);
+    }
+    let len = if walked < cap { walked } else { cap } as u32;
+    if len == 0 {
+        return false;
     }
 
-    Ok(None)
+    let header_len = size_of::<DlpRecordHeader>() as u32;
+    let pid_tgid = current_pid_tgid();
+    let mut header = DlpRecordHeader {
+        pid: pid_tgid as u32,
+        tgid: (pid_tgid >> 32) as u32,
+        // SAFETY: helper with no argument, callable from any probe.
+        timestamp_ns: unsafe { bpf_ktime_get_boot_ns() },
+        // SAFETY: helper with no argument; kprobes run in process context.
+        cgroup_id: unsafe { bpf_get_current_cgroup_id() },
+        data_len: len,
+        direction,
+        _padding: [0; 3],
+        flow,
+    };
+    let mut record = BpfDynptr::uninit();
+    let rec = (&raw mut record).cast::<bpf_dynptr>();
+    let events = core::ptr::from_ref(&EVENTS).cast_mut().cast::<c_void>();
+    // SAFETY: as in `emit_dlp_record`: `events` is the ring buffer definition
+    // the loader patches into its fd, `rec` an uninitialised slot here.
+    let reserved =
+        unsafe { generated::bpf_ringbuf_reserve_dynptr(events, header_len + len, 0, rec) };
+    if reserved != 0 {
+        // SAFETY: a reserved dynptr is released on every path, a failed
+        // reservation included.
+        unsafe { generated::bpf_ringbuf_discard_dynptr(rec, 0) };
+        increment_metric(DLP_METRIC_EVENTS_DROPPED);
+        return false;
+    }
+
+    let mut written: u32 = 0;
+    let mut left = moved;
+    let mut index: u64 = 0;
+    while index < DLP_KTLS_IOVEC_SEGMENTS && written < len {
+        let run = match ktls_run(iter, index, left) {
+            Ok(Some(run)) => run,
+            Ok(None) | Err(()) => break,
+        };
+        index += 1;
+        left -= run.len;
+        if run.len == 0 {
+            continue;
+        }
+        let room = u64::from(len - written);
+        let take = if run.len < room { run.len } else { room };
+        // SAFETY: the kernel checks `header_len + written + take` against
+        // the dynptr's size and reads the user page without faulting; a
+        // null base fails the read like any unmapped address.
+        let read = unsafe {
+            ebpf_helpers::kfuncs::bpf_probe_read_user_dynptr(
+                (&raw mut record),
+                u64::from(header_len + written),
+                take,
+                run.base as *const c_void,
+            )
+        };
+        if read != 0 {
+            written = 0;
+            break;
+        }
+        written += take as u32;
+    }
+    // SAFETY: `rec` is the dynptr reserved above; `header` is a live stack
+    // value of `header_len` bytes, written at offset 0.
+    let header_written = unsafe {
+        generated::bpf_dynptr_write(
+            rec,
+            0,
+            (&raw mut header).cast::<c_void>(),
+            u64::from(header_len),
+            0,
+        )
+    };
+    if written != len || header_written != 0 {
+        // SAFETY: `rec` was reserved above and not yet released.
+        unsafe { generated::bpf_ringbuf_discard_dynptr(rec, 0) };
+        increment_metric(DLP_METRIC_ERRORS);
+        return false;
+    }
+    // SAFETY: `rec` was reserved above and not yet released.
+    unsafe { generated::bpf_ringbuf_submit_dynptr(rec, submit_flags(avail_data(&EVENTS))) };
+    true
 }
 
 #[inline(always)]
@@ -1014,10 +1231,10 @@ fn try_ktls_sendmsg(ctx: &ProbeContext) -> Result<(), ()> {
         return Ok(());
     }
 
-    let buf = match ktls_iter_buf(msg) {
-        Ok(Some(buf)) => buf,
-        // Either the offsets were never pushed or the iterator holds no single
-        // user buffer. Both leave this call unread, and neither is an error;
+    let iter = match ktls_iter(msg) {
+        Ok(Some(iter)) => iter,
+        // Either the offsets were never pushed or the iterator holds no user
+        // buffer. Both leave this call unread, and neither is an error;
         // inside a probed write it is that write's own bytes, already scanned.
         Ok(None) | Err(()) => {
             if ktls_send_recently_captured() {
@@ -1031,23 +1248,7 @@ fn try_ktls_sendmsg(ctx: &ProbeContext) -> Result<(), ()> {
 
     // Stand down only for the very bytes a library uprobe scanned: a send of
     // anything else, inside the window or not, is read here.
-    if ktls_send_covered(&buf) {
-        increment_metric(DLP_METRIC_KTLS_SUPPRESSED);
-        return Ok(());
-    }
-
-    if buf.len == 0 || buf.len > i32::MAX as u64 {
-        return Ok(());
-    }
-
-    emit_dlp_event(
-        buf.base as *const u8,
-        buf.len as u32,
-        DLP_DIRECTION_WRITE,
-        socket,
-    );
-    increment_metric(DLP_METRIC_WRITE_EVENTS);
-    increment_metric(DLP_METRIC_KTLS_EVENTS);
+    ktls_emit(&iter, iter.count, DLP_DIRECTION_WRITE, socket);
     Ok(())
 }
 
@@ -1083,27 +1284,18 @@ fn try_ktls_recvmsg_entry(ctx: &ProbeContext) -> Result<(), ()> {
         return Ok(());
     }
 
-    let buf = match ktls_iter_buf(msg) {
-        Ok(Some(buf)) => buf,
-        // Either the offsets were never pushed or the iterator holds no single
-        // user buffer. Both leave this call unread, and neither is an error.
+    let iter = match ktls_iter(msg) {
+        Ok(Some(iter)) => iter,
+        // Either the offsets were never pushed or the iterator holds no user
+        // buffer. Both leave this call unread, and neither is an error.
         Ok(None) | Err(()) => {
             increment_metric(DLP_METRIC_KTLS_UNREADABLE);
             return Ok(());
         }
     };
 
-    if buf.len == 0 || buf.len > i32::MAX as u64 {
-        return Ok(());
-    }
-
     let pid_tgid = bpf_get_current_pid_tgid();
-    let args = SslReadArgs {
-        buf_ptr: buf.base,
-        buf_len: buf.len as u32,
-        _padding: 0,
-    };
-    let _ = KTLS_READ_ARGS.insert(&pid_tgid, &args, 0);
+    let _ = KTLS_READ_ARGS.insert(&pid_tgid, &iter, 0);
     match socket {
         Some(socket) => {
             let _ = KTLS_READ_SOCKET.insert(&pid_tgid, &socket, 0);
@@ -1118,8 +1310,8 @@ fn try_ktls_recvmsg_entry(ctx: &ProbeContext) -> Result<(), ()> {
 #[inline(always)]
 fn try_ktls_recvmsg_ret(ctx: &RetProbeContext) -> Result<(), ()> {
     let pid_tgid = bpf_get_current_pid_tgid();
-    let args_ptr = KTLS_READ_ARGS.get_ptr(&pid_tgid).ok_or(())?;
-    let args = unsafe { *args_ptr };
+    let iter_ptr = KTLS_READ_ARGS.get_ptr(&pid_tgid).ok_or(())?;
+    let iter = unsafe { *iter_ptr };
     let _ = KTLS_READ_ARGS.remove(&pid_tgid);
 
     let socket = match KTLS_READ_SOCKET.get_ptr(&pid_tgid) {
@@ -1133,20 +1325,13 @@ fn try_ktls_recvmsg_ret(ctx: &RetProbeContext) -> Result<(), ()> {
         return Ok(());
     }
 
-    let actual_len = if (ret as u32) < args.buf_len {
-        ret as u32
+    // The kernel decrypted `ret` bytes into the runs, in order.
+    let moved = if (ret as u64) < iter.count {
+        ret as u64
     } else {
-        args.buf_len
+        iter.count
     };
-
-    emit_dlp_event(
-        args.buf_ptr as *const u8,
-        actual_len,
-        DLP_DIRECTION_READ,
-        socket,
-    );
-    increment_metric(DLP_METRIC_READ_EVENTS);
-    increment_metric(DLP_METRIC_KTLS_EVENTS);
+    ktls_emit(&iter, moved, DLP_DIRECTION_READ, socket);
     Ok(())
 }
 

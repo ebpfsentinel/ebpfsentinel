@@ -30,8 +30,10 @@ pub const DLP_METRIC_KTLS_EVENTS: u32 = 5;
 /// library already captured the same plaintext in the same syscall.
 pub const DLP_METRIC_KTLS_SUPPRESSED: u32 = 6;
 /// Metric index: kernel TLS calls the probe could not read - the BTF offsets
-/// were never pushed, or the message iterator is one of the kinds that carries
-/// no single user buffer (kernel vectors from `sendfile` and `splice`).
+/// were never pushed, the message iterator is one of the kinds that carries
+/// no user buffer (kernel vectors from `sendfile` and `splice`), or a
+/// vectored call held more than `DLP_KTLS_IOVEC_SEGMENTS` segments and the
+/// rest went unread.
 pub const DLP_METRIC_KTLS_UNREADABLE: u32 = 7;
 /// Metric index: plaintext left in the kernel because the calling task's cgroup
 /// is outside the configured DLP scope. A node agent sees every container's
@@ -165,6 +167,29 @@ pub const fn dlp_ktls_send_covered(
 #[inline(always)]
 pub const fn dlp_captured_recently(range: &DlpCapturedRange, now: u64) -> bool {
     range.end > range.start && now >= range.at_ns && now - range.at_ns < DLP_KTLS_SUPPRESS_WINDOW_NS
+}
+
+/// Segments of one vectored kernel TLS call (`writev`, `sendmsg` or
+/// `recvmsg` with several `struct iovec`) the probes excerpt. Each segment is
+/// an event of its own, so the bound is also how many events one call may
+/// spend of its process's budget; the bytes past it are counted as unreadable.
+pub const DLP_KTLS_IOVEC_SEGMENTS: u64 = 8;
+
+/// Size of `struct iovec` (a pointer and a `size_t`), fixed by the 64-bit
+/// user ABI: the stride between two segments of a vectored iterator.
+pub const DLP_IOVEC_SIZE: u64 = 16;
+
+/// Bytes of one `struct iovec` segment a kernel TLS call transfers: the
+/// segment's length past the `skip` bytes the iterator already consumed,
+/// capped at the `remaining` bytes the call still moves. A segment the
+/// iterator has fully consumed transfers nothing.
+#[inline(always)]
+pub const fn dlp_iovec_take(seg_len: u64, skip: u64, remaining: u64) -> u64 {
+    if seg_len <= skip {
+        return 0;
+    }
+    let left = seg_len - skip;
+    if left < remaining { left } else { remaining }
 }
 
 /// Flow provenance: the event carries no socket, so nothing is known about
@@ -1239,6 +1264,19 @@ mod tests {
         assert!(!dlp_ktls_send_covered(&wrapping, u64::MAX - 1, 1, 2_000));
         assert!(!dlp_captured_recently(&wrapping, 2_000));
         assert_eq!(DlpCapturedRange::default().end, 0);
+    }
+
+    #[test]
+    fn iovec_take_skips_what_the_iterator_consumed_and_caps_at_the_call() {
+        // First segment, partly consumed.
+        assert_eq!(dlp_iovec_take(100, 40, 1_000), 60);
+        // A segment longer than what the call still moves.
+        assert_eq!(dlp_iovec_take(100, 0, 30), 30);
+        // A consumed or empty segment transfers nothing.
+        assert_eq!(dlp_iovec_take(40, 40, 1_000), 0);
+        assert_eq!(dlp_iovec_take(0, 0, 1_000), 0);
+        assert_eq!(dlp_iovec_take(100, 0, 0), 0);
+        assert_eq!(DLP_IOVEC_SIZE, 16);
     }
 
     #[test]

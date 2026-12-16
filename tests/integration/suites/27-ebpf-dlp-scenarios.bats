@@ -551,6 +551,54 @@ PY
     fi
 }
 
+@test "a secret split across the segments of one vectored kernel TLS send is read whole" {
+    require_root
+    command -v python3 &>/dev/null || soft_skip "python3 not installed"
+    modprobe tls 2>/dev/null || true
+    grep -qw tls /proc/modules 2>/dev/null || soft_skip "kernel TLS module not loaded"
+
+    # One sendmsg() of two iovecs on a socket switched to kernel TLS by hand,
+    # the SSN cut between them: neither segment matches on its own, so an
+    # alert means the probe read every segment and laid them end to end.
+    local since
+    since="$(date +%s%N)"
+    local outcome
+    outcome="$(timeout 10 python3 - <<'PY' 2>/dev/null
+import socket, struct, time
+SOL_TLS, TLS_TX, TCP_ULP = 282, 1, 31
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+raw = socket.create_connection(listener.getsockname(), timeout=3)
+peer, _ = listener.accept()
+try:
+    raw.setsockopt(socket.IPPROTO_TCP, TCP_ULP, b"tls")
+    # TLS 1.2, AES-GCM-128: version, cipher, iv[8], key[16], salt[4], rec_seq[8].
+    info = struct.pack("<HH", 0x0303, 51) + bytes(8) + bytes(range(16)) + bytes(4) + bytes(8)
+    raw.setsockopt(SOL_TLS, TLS_TX, info)
+except OSError:
+    print("no-ktls")
+    raise SystemExit
+raw.sendmsg([b"Employee SSN: 321-", b"54-9876 split across two segments\n"])
+print("sent")
+time.sleep(3)
+PY
+)" || outcome=""
+    [ "$outcome" = "no-ktls" ] && soft_skip "this kernel refused a hand-made kernel TLS socket"
+    [ "$outcome" = "sent" ] || soft_skip "the client did not get as far as sending"
+    sleep 2
+
+    local count
+    count="$(api_get "/api/v1/alerts?component=dlp&from=${since}&limit=200" 2>/dev/null \
+        | jq '[(.alerts // .)[] | select(.flow_source == "kernel_socket")] | length' 2>/dev/null)" || count=0
+    if [ "${count:-0}" -lt 1 ]; then
+        echo "flow sources: $(_dlp_flow_sources_since "$since")"
+        scrape_metrics "http://${AGENT_HOST}:${AGENT_HTTP_PORT}/metrics" 2>/dev/null \
+            | grep -E 'DLP_METRICS|ebpfsentinel_dlp_scans' | head -20 || true
+        return 1
+    fi
+}
+
 # ── Socket attribution: the join, and what happens without it ──
 #
 # Two writers fill the task-socket map and the alert says which one the
