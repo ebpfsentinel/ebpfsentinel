@@ -21,6 +21,8 @@ use aya_ebpf::{
     helpers::bpf_ktime_get_boot_ns,
 };
 
+use core::ptr::read_volatile;
+
 use crate::atomic::{exchange, fetch_add};
 
 /// Token bucket state, keyed by the (folded) source address.
@@ -132,7 +134,8 @@ pub const REJECT_GLOBAL_PER_WINDOW: u64 = 200;
 /// The first CPU to see a window past its end opens the next one; a CPU
 /// racing it counts its reply against whichever window it reads, which can
 /// misplace a reply or two around the boundary and never lets a window run
-/// unbounded. A trace reads the budget as the next live packet would find
+/// unbounded. Once the window is spent a packet only reads the entry. A
+/// trace reads the budget as the next live packet would find
 /// it and spends nothing.
 #[inline(always)]
 pub fn reject_global_allowed(map: &Array<RejectGlobal, 1>, traced: bool) -> bool {
@@ -147,8 +150,12 @@ pub fn reject_global_allowed(map: &Array<RejectGlobal, 1>, traced: bool) -> bool
     unsafe {
         let start = (*budget).window_start_ns;
         let window_over = now.saturating_sub(start) >= REJECT_GLOBAL_WINDOW_NS;
-        if traced {
-            return window_over || (*budget).sent < REJECT_GLOBAL_PER_WINDOW;
+        let open =
+            window_over || read_volatile(&raw const (*budget).sent) < REJECT_GLOBAL_PER_WINDOW;
+        // A spent window refuses on a read: a flood past the budget writes
+        // nothing to the entry every CPU shares.
+        if traced || !open {
+            return open;
         }
         // The first CPU to move the window on starts the new one's count.
         if window_over && exchange(&raw mut (*budget).window_start_ns, now) == start {
