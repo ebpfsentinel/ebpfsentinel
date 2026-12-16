@@ -3317,6 +3317,8 @@ fn apply_action(
             // The first drop of a flow collapses its conntrack entry, and no
             // later packet of it reaches netfilter to bring it back, so the
             // lookup is paid once a second per flow rather than per packet.
+            // Under a flood of new flows the gate's budget defers it to a
+            // later second; the drop itself never waits on it.
             if traced(ctx_raw) || !first_this_second {
                 return Ok(xdp_action::XDP_DROP);
             }
@@ -3461,7 +3463,7 @@ fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) -> bool
             detail: 0,
         };
         (*slot).now_ns = bpf_ktime_get_boot_ns();
-        event_due(&FW_EVENT_GATE, &*slot)
+        event_due(&FW_EVENT_GATE, &mut *slot)
     };
     if !due {
         return false;

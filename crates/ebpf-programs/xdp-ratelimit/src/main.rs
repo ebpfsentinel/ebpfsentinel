@@ -2892,7 +2892,7 @@ fn emit_ratelimit_event(
             detail: 0,
         };
         (*slot).now_ns = bpf_ktime_get_boot_ns();
-        event_due(&RL_EVENT_GATE, &*slot)
+        event_due(&RL_EVENT_GATE, &mut *slot)
     };
     if !due {
         return;

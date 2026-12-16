@@ -9,10 +9,15 @@
 //! for.
 //!
 //! The map is per CPU, so a flow spread over several queues is reported once
-//! a second per CPU, with no shared state between them. A flow evicted from
-//! the LRU is reported again on its next packet, which is what a flood of
-//! more distinct flows than the map holds costs; the ring buffer's
-//! backpressure still bounds it.
+//! a second per CPU, with no shared state between them.
+//!
+//! A flood whose every packet is a new flow (a source port or address that
+//! changes per packet) gets nothing from a per-flow gate: each packet is the
+//! first of its flow. A budget of [`EVENT_BUDGET_PER_SEC`] events a second
+//! per CPU bounds it. Once spent, the gate answers no without touching the
+//! map, so the flood also stops paying an LRU insert per packet; a flow
+//! refused then is reported on its first packet of a later second. The
+//! packet counters stay exact either way.
 
 use aya_ebpf::{
     btf_maps::{LruPerCpuHashMap, PerCpuArray},
@@ -24,8 +29,12 @@ use crate::atomic::{NEST_SLOTS, nested};
 /// Flows tracked per CPU.
 pub const EVENT_GATE_ENTRIES: usize = 4096;
 
-/// Shortest time between two events of one flow and verdict.
+/// Shortest time between two events of one flow and verdict, and the length
+/// of the window the budget counts in.
 pub const EVENT_GATE_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// Events one CPU sends a second, whatever the number of flows behind them.
+pub const EVENT_BUDGET_PER_SEC: u32 = 256;
 
 /// A flow and the verdict reported for it.
 #[repr(C)]
@@ -43,14 +52,20 @@ pub struct EventGateKey {
     pub detail: u32,
 }
 
-/// The key being checked and the time it is checked at. It lives in a
-/// per-CPU map rather than on the stack: the programs calling the gate sit
-/// near the verifier's 512-byte stack limit.
+/// The key being checked and the time it is checked at, and this CPU's
+/// budget. It lives in a per-CPU map rather than on the stack: the programs
+/// calling the gate sit near the verifier's 512-byte stack limit. A caller
+/// writes `key` and `now_ns` and leaves the budget fields to the gate.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EventGateSlot {
     pub key: EventGateKey,
     pub now_ns: u64,
+    /// When the current budget window opened.
+    pub window_ns: u64,
+    /// Events sent since then.
+    pub spent: u32,
+    pub _pad: u32,
 }
 
 /// The gate's map, one per program: the last time each flow was reported.
@@ -69,7 +84,13 @@ pub type EventGateDepth = PerCpuArray<u64, 1>;
 
 /// Whether the event the slot describes is due; records it when it is.
 #[inline(always)]
-pub fn event_due(gate: &EventGate, slot: &EventGateSlot) -> bool {
+pub fn event_due(gate: &EventGate, slot: &mut EventGateSlot) -> bool {
+    if slot.now_ns.wrapping_sub(slot.window_ns) >= EVENT_GATE_INTERVAL_NS {
+        slot.window_ns = slot.now_ns;
+        slot.spent = 0;
+    } else if slot.spent >= EVENT_BUDGET_PER_SEC {
+        return false;
+    }
     if let Some(last) = gate.get_ptr_mut(&slot.key) {
         // SAFETY: the pointer comes from a successful lookup in a per-CPU
         // map, so it addresses this CPU's slot, which nothing else writes
@@ -80,11 +101,12 @@ pub fn event_due(gate: &EventGate, slot: &EventGateSlot) -> bool {
             }
             *last = slot.now_ns;
         }
-        return true;
+    } else {
+        // A full map evicts its least recently used flow, so an insert only
+        // fails on an allocation failure, and the event then goes out anyway.
+        let _ = gate.insert(&slot.key, &slot.now_ns, 0);
     }
-    // A full map evicts its least recently used flow, so an insert only
-    // fails on an allocation failure, and the event then goes out anyway.
-    let _ = gate.insert(&slot.key, &slot.now_ns, 0);
+    slot.spent += 1;
     true
 }
 
@@ -185,6 +207,6 @@ unsafe fn slot_due(
             detail,
         };
         (*slot).now_ns = bpf_ktime_get_boot_ns();
-        event_due(gate, &*slot)
+        event_due(gate, &mut *slot)
     }
 }
