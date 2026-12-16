@@ -521,11 +521,30 @@ pub fn workload_skb_ingress(ctx: SkBuffContext) -> i32 {
         return SKB_DROP;
     }
     capture(&ctx, WORKLOAD_DNS_RESPONSE);
-    let verdict = admit(&ctx);
-    if verdict == SKB_DROP {
-        return verdict;
+    // The pod's policy and the peer rules read the same headers: they are
+    // parsed once, and only for a socket one of the two names. Both answers
+    // are held as scalars rather than an `Option` or a struct behind a
+    // reference: the compiler spills the bytes of a `None` it never wrote,
+    // which the verifier refuses as an uninitialised read. A cgroup no policy
+    // isolates carries no flag, and one no peer rule names carries no
+    // target, the value the agent writes to clear it.
+    let cgroup = unsafe { bpf_skb_cgroup_id(raw_skb(&ctx)) };
+    let (slot, flags) = netpol_target(cgroup, NETPOL_FLAG_INGRESS_ISOLATED)
+        .map_or((0, 0), |target| (target.slot, target.flags));
+    let peers = unsafe { WORKLOAD_PEER_TARGETS.get(&cgroup) }.map_or(0, |targets| *targets);
+    if flags == 0 && peers == 0 {
+        return SKB_PASS;
     }
-    peer_ingress(&ctx)
+    let Some(packet) = packet(&ctx) else {
+        return SKB_PASS;
+    };
+    if flags != 0 && admit(&ctx, cgroup, slot, flags, &packet) == SKB_DROP {
+        return SKB_DROP;
+    }
+    if peers == 0 {
+        return SKB_PASS;
+    }
+    peer_ingress(&ctx, cgroup, peers, &packet)
 }
 
 // ── DNS capture ─────────────────────────────────────────────────────
@@ -1364,6 +1383,10 @@ fn inside(network: &[u32; 4], prefix_len: u8, addr: &[u32; 4]) -> bool {
 
 /// Whether the policy table `slot` opens `port` of `protocol` towards or
 /// from `addr` in `direction`.
+///
+/// Inlined: it takes six arguments, one past what a BPF call passes in
+/// registers.
+#[inline(always)]
 fn netpol_open(
     slot: u16,
     v6: bool,
@@ -1627,13 +1650,12 @@ fn remember_reply(ctx: &SkBuffContext) {
 /// sent comes back through the reply window. Every other packet is decided
 /// on its own: a protocol without ports, or one whose headers could not be
 /// walked, is let in only by a rule opening every protocol to its peer.
-fn admit(ctx: &SkBuffContext) -> i32 {
-    let cgroup = unsafe { bpf_skb_cgroup_id(raw_skb(ctx)) };
-    let Some(target) = netpol_target(cgroup, NETPOL_FLAG_INGRESS_ISOLATED) else {
-        return SKB_PASS;
-    };
-    let Some(packet) = packet(ctx) else {
-        return SKB_PASS;
+#[inline(never)]
+fn admit(ctx: &SkBuffContext, cgroup: u64, slot: u16, flags: u8, packet: &Packet) -> i32 {
+    let target = NetpolCgroup {
+        slot,
+        flags,
+        _pad: [0; 5],
     };
     let mut local_port = 0u16;
     let mut reply_port = None;
@@ -1643,19 +1665,19 @@ fn admit(ctx: &SkBuffContext) -> i32 {
     {
         let (Ok(sport), Ok(dport)) = (ctx.load::<u16>(packet.l4), ctx.load::<u16>(packet.l4 + 2))
         else {
-            return ingress_verdict(&target, &packet, PROTO_UNWALKED, 0);
+            return ingress_verdict(&target, packet, PROTO_UNWALKED, 0);
         };
         local_port = u16::from_be(dport);
         if packet.protocol == IPPROTO_TCP {
             let Ok(flags) = ctx.load::<u8>(packet.l4 + 13) else {
-                return ingress_verdict(&target, &packet, PROTO_UNWALKED, 0);
+                return ingress_verdict(&target, packet, PROTO_UNWALKED, 0);
             };
             if flags & TCP_SYN == 0 || flags & TCP_ACK != 0 {
                 return SKB_PASS;
             }
         } else if packet.protocol == IPPROTO_SCTP {
             let Ok(chunk) = ctx.load::<u8>(packet.l4 + 12) else {
-                return ingress_verdict(&target, &packet, PROTO_UNWALKED, 0);
+                return ingress_verdict(&target, packet, PROTO_UNWALKED, 0);
             };
             if chunk != SCTP_INIT {
                 return SKB_PASS;
@@ -1664,7 +1686,7 @@ fn admit(ctx: &SkBuffContext) -> i32 {
             reply_port = Some(u16::from_be(sport));
         }
     } else {
-        reply_port = echo_id(ctx, &packet, echo_reply(packet.v6));
+        reply_port = echo_id(ctx, packet, echo_reply(packet.v6));
     }
     if let Some(port) = reply_port {
         let key = NetpolReplyKey {
@@ -1687,7 +1709,7 @@ fn admit(ctx: &SkBuffContext) -> i32 {
             return SKB_PASS;
         }
     }
-    ingress_verdict(&target, &packet, packet.protocol, local_port)
+    ingress_verdict(&target, packet, packet.protocol, local_port)
 }
 
 /// Whether the rules open `protocol` and `local_port` to the packet's source,
@@ -1720,14 +1742,8 @@ fn ingress_verdict(target: &NetpolCgroup, packet: &Packet, protocol: u8, local_p
 /// belongs to a connection that was already let in. The slots offered here
 /// are the ones userspace computed as decidable at this end, so walking them
 /// in order gives the same first match the source would have found.
-fn peer_ingress(ctx: &SkBuffContext) -> i32 {
-    let cgroup = unsafe { bpf_skb_cgroup_id(raw_skb(ctx)) };
-    let Some(targets) = (unsafe { WORKLOAD_PEER_TARGETS.get(&cgroup) }).copied() else {
-        return SKB_PASS;
-    };
-    let Some(packet) = packet(ctx) else {
-        return SKB_PASS;
-    };
+#[inline(never)]
+fn peer_ingress(ctx: &SkBuffContext, cgroup: u64, targets: u64, packet: &Packet) -> i32 {
     if packet.protocol != IPPROTO_TCP {
         return SKB_PASS;
     }
@@ -1741,7 +1757,7 @@ fn peer_ingress(ctx: &SkBuffContext) -> i32 {
         return SKB_PASS;
     };
     let local_port = u16::from_be(dport);
-    let (addr, family) = peer_words(&packet);
+    let (addr, family) = peer_words(packet);
     let key = WorkloadPeerKey {
         addr,
         family,
