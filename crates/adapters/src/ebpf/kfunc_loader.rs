@@ -3041,7 +3041,7 @@ mod tests {
     }
 
     #[test]
-    fn the_built_lsm_object_names_its_five_hooks() {
+    fn the_built_lsm_object_names_its_six_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/bpfel-unknown-none/release/lsm-exec-network"
@@ -3059,7 +3059,8 @@ mod tests {
                 "socket_connect",
                 "socket_create",
                 "socket_recvmsg",
-                "socket_sendmsg"
+                "socket_sendmsg",
+                "task_prctl"
             ]
         );
     }
@@ -3102,7 +3103,7 @@ mod tests {
     }
 
     #[test]
-    fn the_built_write_refusal_object_names_both_its_hooks() {
+    fn the_built_write_refusal_object_names_its_three_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/bpfel-unknown-none/release/lsm-write-refusal"
@@ -3113,11 +3114,11 @@ mod tests {
         };
         let mut hooks: Vec<String> = lsm_hooks(&elf).expect("parse").into_values().collect();
         hooks.sort();
-        assert_eq!(hooks, vec!["file_open", "path_truncate"]);
+        assert_eq!(hooks, vec!["file_open", "path_truncate", "task_prctl"]);
     }
 
     #[test]
-    fn the_built_host_refuse_object_names_its_twelve_hooks() {
+    fn the_built_host_refuse_object_names_its_fourteen_hooks() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/bpfel-unknown-none/release/lsm-host-refuse"
@@ -3143,7 +3144,8 @@ mod tests {
                 "socket_bind",
                 "socket_connect",
                 "socket_sendmsg",
-                "task_fix_setuid"
+                "task_fix_setuid",
+                "task_prctl"
             ]
         );
     }
