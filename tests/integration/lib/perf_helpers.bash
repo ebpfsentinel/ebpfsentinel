@@ -397,7 +397,10 @@ calc_latency_increase_us() {
 # Run a shell command on the measured node.
 _node_exec() {
     if [ "${EBPF_2VM_MODE:-false}" = "true" ]; then
-        _agent_ssh_sudo "$1"
+        # ssh joins its arguments into one remote line, so the whole command
+        # goes quoted to one root shell: a list or a pipe runs as root
+        # throughout, not just its first word.
+        _agent_ssh_sudo sh -c "$(printf '%q' "$1")"
     else
         sudo sh -c "$1"
     fi
@@ -555,4 +558,38 @@ grid_pps() {
 # The median of three numbers.
 median3() {
     printf '%s\n' "$@" | sort -g | sed -n 2p
+}
+
+# node_udp_delivered
+# UDP datagrams the node's stack has taken in, to a socket or to a closed
+# port: what neither XDP nor netfilter dropped before the UDP layer.
+node_udp_delivered() {
+    _node_exec "awk '\$1 == \"Udp:\" && \$2 ~ /^[0-9]+\$/ {print \$2 + \$3 + \$4; exit}' /proc/net/snmp"
+}
+
+# udp_verdict <dport> [pps] [seconds]
+# Send <pps> UDP packets a second (default 1000) to <dport> for <seconds>
+# (default 2) and echo "<dport>:pass" when nine in ten reached the node's UDP
+# layer, "<dport>:drop" when one in ten or fewer did, "<dport>:partial"
+# otherwise. Side-neutral: a packet XDP drops and one netfilter drops both
+# never reach it.
+udp_verdict() {
+    local dport="${1:?usage: udp_verdict <dport> [pps] [seconds]}"
+    local pps="${2:-1000}" secs="${3:-2}"
+    local before after sent got
+    before="$(node_udp_delivered)"
+    sent="$(pktgen_run_paced "$secs" 60 "$dport" "$pps" 1)"
+    sleep 0.5
+    after="$(node_udp_delivered)"
+    got=$(( after - before ))
+    sent=$(( ${sent:-0} * secs ))
+    if [ "$sent" -le 0 ]; then
+        echo "${dport}:unsent"
+    elif [ $(( got * 10 )) -ge $(( sent * 9 )) ]; then
+        echo "${dport}:pass"
+    elif [ $(( got * 10 )) -le "$sent" ]; then
+        echo "${dport}:drop"
+    else
+        echo "${dport}:partial"
+    fi
 }

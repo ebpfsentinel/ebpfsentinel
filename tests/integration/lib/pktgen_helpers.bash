@@ -271,11 +271,21 @@ pktgen_configure_paced() {
         fi
         _pg "${dev}" "dst ${dst_ip}"
         _pg "${dev}" "dst_mac ${dst_mac}"
-        _pg "${dev}" "udp_src_min 1024"
-        _pg "${dev}" "udp_src_max 65535"
+        # Source ports step through 1024-65535, many flows the receiver
+        # spreads over its queues; PKTGEN_SPORT pins one, a single flow.
+        _pg "${dev}" "udp_src_min ${PKTGEN_SPORT:-1024}"
+        _pg "${dev}" "udp_src_max ${PKTGEN_SPORT:-65535}"
         _pg "${dev}" "udp_dst_min ${dport}"
         _pg "${dev}" "udp_dst_max ${dport}"
-        _pg "${dev}" "flag IPSRC_RND"
+        # A source the node routes back to: a random address from nowhere
+        # can be dropped by reverse-path filtering before either side sees
+        # it. PKTGEN_SRC_MIN and PKTGEN_SRC_MAX widen it to a range, drawn
+        # at random, when a suite wants many sources.
+        _pg "${dev}" "src_min ${PKTGEN_SRC_MIN:-${ATTACKER_VM_IP:-192.168.56.20}}"
+        _pg "${dev}" "src_max ${PKTGEN_SRC_MAX:-${PKTGEN_SRC_MIN:-${ATTACKER_VM_IP:-192.168.56.20}}}"
+        if [ -n "${PKTGEN_SRC_MAX:-}" ]; then
+            _pg "${dev}" "flag IPSRC_RND"
+        fi
         PKTGEN_PACED_DEVICES+=("$dev")
     done
 }
@@ -294,8 +304,11 @@ pktgen_stop_all() {
 # pktgen_run_paced <duration_s> <pkt_size> <dport> <total_pps> [threads]
 # Offer <total_pps> (0 = flat out) for <duration_s> from <threads> threads
 # (default: every thread the host has, at most 4) and echo the packets per
-# second actually sent, summed over the threads. The destination is
-# AGENT_VM_IP, or PKTGEN_DST_IP when a suite targets another address.
+# second actually sent, summed over the threads. PKTGEN_PACED_THREADS sets the
+# default: on vmxnet3 one thread sends about twice what four do, the four
+# contending for the virtual NIC's transmit path. The destination is
+# AGENT_VM_IP, or PKTGEN_DST_IP when a suite targets another address; the
+# source is ATTACKER_VM_IP unless PKTGEN_SRC_MIN / PKTGEN_SRC_MAX say otherwise.
 pktgen_run_paced() {
     local duration="${1:?usage: pktgen_run_paced <duration_s> <pkt_size> <dport> <total_pps> [threads]}"
     local pkt_size="${2:-$PKTGEN_PKT_SIZE_DEFAULT}"
@@ -304,6 +317,7 @@ pktgen_run_paced() {
     local threads="${5:-}"
 
     require_pktgen
+    [ -n "$threads" ] || threads="${PKTGEN_PACED_THREADS:-}"
     if [ -z "$threads" ]; then
         threads="$(pktgen_threads_available)"
         [ "$threads" -gt 4 ] && threads=4

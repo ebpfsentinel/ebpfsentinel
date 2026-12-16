@@ -98,6 +98,15 @@ done
 # package provides the /usr/sbin/conntrack tool the test drives.
 sudo apt-get install -y conntrack >/dev/null 2>&1 || true
 
+# The perf comparison suites measure the agent against what a buyer already
+# runs on the node: iptables (nft backend and legacy, one package), nftables,
+# IPVS through ipvsadm and HAProxy. Installed here so a missing baseline is a
+# provisioning fault, never a skipped row; HAProxy stays stopped until a suite
+# starts it with its own configuration.
+sudo apt-get install -y iptables nftables ipvsadm haproxy >/dev/null 2>&1 || true
+sudo systemctl disable --now haproxy >/dev/null 2>&1 || true
+sudo systemctl disable --now nftables >/dev/null 2>&1 || true
+
 # ── Build / install agent + eBPF programs ──────────────────────────
 install_from_prebuilt() {
     local src="${PROJECT_DIR}/target/release/ebpfsentinel-agent"

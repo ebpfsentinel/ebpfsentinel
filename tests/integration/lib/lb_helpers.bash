@@ -39,8 +39,10 @@ EOF
 # register_backends <svc_id> <listen_port> <algo> <mode> <backend...>
 #
 # Each backend argument is "id:addr:port[:weight]". When mode is l2dsr the
-# helper sets same_segment=true on every backend. Returns the HTTP status
-# on stdout (200 / 201 on success).
+# helper sets same_segment=true on every backend. LB_LISTEN_ADDR, when set,
+# binds the service to that destination address only, so a port the agent's
+# own API also listens on is not taken from it. Returns the HTTP status on
+# stdout (200 / 201 on success).
 register_backends() {
     local svc_id="${1:?usage: register_backends <id> <port> <algo> <mode> <be...>}"
     local listen_port="${2:?usage: register_backends <id> <port> <algo> <mode> <be...>}"
@@ -61,12 +63,14 @@ register_backends() {
         fi
         backends_json+="{\"id\":\"${id}\",\"addr\":\"${addr}\",\"port\":${port},\"weight\":${weight},\"enabled\":true,\"same_segment\":${same_segment}}"
     done
+    local listen_addr=""
+    [ -n "${LB_LISTEN_ADDR:-}" ] && listen_addr=" \"listen_addr\": \"${LB_LISTEN_ADDR}\","
     local body
     body=$(cat <<EOF
 {
   "id": "${svc_id}",
   "name": "${svc_id}",
-  "protocol": "tcp",
+  "protocol": "tcp",${listen_addr}
   "listen_port": ${listen_port},
   "algorithm": "${algo}",
   "mode": "${mode}",
