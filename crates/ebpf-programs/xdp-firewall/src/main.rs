@@ -49,7 +49,7 @@ use ebpf_common::{
     },
 };
 use ebpf_helpers::frag::{self, FRAG_FIRST, FRAG_LATER, FRAG_NESTED, FragPorts};
-use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due};
+use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due, over_budget};
 use ebpf_helpers::kfuncs::{
     BpfCtOpts, CtTuple, kill_flow_via_xdp_ct, with_xdp_ct_lookup, xdp_frame_size, xdp_rx_hash,
     xdp_rx_timestamp, xdp_rx_vlan_tag,
@@ -963,6 +963,7 @@ pub fn xdp_firewall(ctx: XdpContext) -> u32 {
     // survives every bpf-to-bpf call down to the kfunc site.
     let ctx_raw: *mut core::ffi::c_void = ctx.ctx.cast();
     increment_metric(ctx_raw, METRIC_TOTAL_SEEN);
+    forget_packet_clock();
     let mut parsed = try_xdp_firewall(&ctx, ctx_raw);
     if parsed.is_err() && unsafe { pull_past_first_buffer(ctx_raw) } {
         increment_metric(ctx_raw, METRIC_FRAGS_PULLED);
@@ -2473,6 +2474,33 @@ fn rule_slot(v6: bool, base: u32, matched_rule_idx: i32) -> i32 {
     rule_state_slot(v6, base, matched_rule_idx as u32) as i32
 }
 
+/// The time this packet is judged at, read from the clock once: the rule's
+/// last-hit stamp and the event gate ask for it on the same packet. It is
+/// kept in the gate's scratch slot, which the entry point clears before each
+/// packet, so a stale instant never outlives the packet it was read for.
+#[inline(always)]
+fn packet_clock() -> u64 {
+    let Some(slot) = FW_EVENT_GATE_SLOT.get_ptr_mut(0) else {
+        return unsafe { bpf_ktime_get_boot_ns() };
+    };
+    // SAFETY: a per-CPU slot this run alone writes.
+    unsafe {
+        if (*slot).now_ns == 0 {
+            (*slot).now_ns = bpf_ktime_get_boot_ns();
+        }
+        (*slot).now_ns
+    }
+}
+
+/// Clear the instant [`packet_clock`] keeps, before a new packet is judged.
+#[inline(always)]
+fn forget_packet_clock() {
+    if let Some(slot) = FW_EVENT_GATE_SLOT.get_ptr_mut(0) {
+        // SAFETY: a per-CPU slot this run alone writes.
+        unsafe { (*slot).now_ns = 0 };
+    }
+}
+
 /// Count a packet against the rule that decided it. A trace is not traffic,
 /// and a slot of -1 (a prefix-trie entry, a fast-path entry past the counted
 /// ones) has no counter.
@@ -2486,7 +2514,7 @@ fn count_hit(ctx_raw: *mut core::ffi::c_void, slot: i32) {
         unsafe { *packets += 1 };
     }
     if let Some(last) = FW_RULE_LAST_HIT.get_ptr_mut(slot) {
-        let now = unsafe { bpf_ktime_get_boot_ns() };
+        let now = packet_clock();
         unsafe {
             if now > *last + 1_000_000_000 {
                 *last = now;
@@ -3451,6 +3479,12 @@ fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) -> bool
     let Some(slot) = FW_EVENT_GATE_SLOT.get_ptr_mut(0) else {
         return true;
     };
+    let now = packet_clock();
+    // Under a flood of new flows the budget is spent within the first
+    // milliseconds of each second; the key is not worth building after that.
+    if unsafe { over_budget(&*slot, now) } {
+        return false;
+    }
     let due = unsafe {
         (*slot).key = EventGateKey {
             src_addr: (*pkt).src_addr,
@@ -3462,7 +3496,7 @@ fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) -> bool
             _pad: [0; 2],
             detail: 0,
         };
-        (*slot).now_ns = bpf_ktime_get_boot_ns();
+        (*slot).now_ns = now;
         event_due(&FW_EVENT_GATE, &mut *slot)
     };
     if !due {

@@ -82,6 +82,14 @@ pub type NestedEventGateScratch = PerCpuArray<EventGateSlot, { NEST_SLOTS as usi
 /// each.
 pub type EventGateDepth = PerCpuArray<u64, 1>;
 
+/// Whether this CPU has spent its budget for the current window at `now`,
+/// so the caller can skip building a key the gate would refuse anyway.
+#[inline(always)]
+#[must_use]
+pub fn over_budget(slot: &EventGateSlot, now: u64) -> bool {
+    now.wrapping_sub(slot.window_ns) < EVENT_GATE_INTERVAL_NS && slot.spent >= EVENT_BUDGET_PER_SEC
+}
+
 /// Whether the event the slot describes is due; records it when it is.
 #[inline(always)]
 pub fn event_due(gate: &EventGate, slot: &mut EventGateSlot) -> bool {
