@@ -95,10 +95,6 @@ _received_bps() {
     jq -r '.end.sum_received.bits_per_second | floor' "${DATA_DIR}/$1.json"
 }
 
-_retransmits() {
-    jq -r '.end.sum_sent.retransmits // 0' "${DATA_DIR}/$1.json"
-}
-
 # fq at the root, or mq with fq under every queue: the agent leaves the second
 # in place (a host whose default_qdisc is fq has it), the departure time is
 # honoured either way.
@@ -145,12 +141,15 @@ _retransmits() {
     }
 }
 
-@test "pacing retransmits less than policing at the same rate" {
+@test "pacing delivers more of the rate than policing at the same rate" {
     local shaped policed
-    shaped="$(_retransmits shape)"
-    policed="$(_retransmits police)"
-    [ "${shaped}" -lt "${policed}" ] || {
-        echo "retransmits: paced ${shaped}, policed ${policed}" >&2
+    # The pipe shapes the sender's own egress: a packet the policer drops is
+    # refused to the local TCP stack, which sends it again without counting a
+    # retransmission, so the cost of policing shows in what arrives.
+    shaped="$(_received_bps shape)"
+    policed="$(_received_bps police)"
+    [ "${shaped}" -gt "${policed}" ] || {
+        echo "goodput: paced ${shaped}, policed ${policed} bit/s" >&2
         return 1
     }
 }
