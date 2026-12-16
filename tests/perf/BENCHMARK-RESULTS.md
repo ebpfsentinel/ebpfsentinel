@@ -534,8 +534,10 @@ and timed in the same run; the raw files are in `results/` under
 2026-12-16. The VMs run on a laptop, which moves a lane by up to 20 percent
 between runs, so a comparison is read inside one run, never across two.
 
-**Firewall, a flood the node cannot keep up with** (`17-firewall-saturation.bats`).
-The measure is what the node absorbs and the softirq it spends, as core per
+### Firewall flood
+
+A flood the node cannot keep up with (`17-firewall-saturation.bats`). The
+measure is what the node absorbs and the softirq it spends, as core per
 million packets a second.
 
 | deny rules | agent | nftables set | iptables | nftables list |
@@ -549,8 +551,10 @@ A rule list in iptables or nftables walks every rule for every packet; the
 agent and the set look up once, and the agent does it before the kernel
 builds a socket buffer.
 
-**Rate limit, 250 sources each held to 1000 packets a second, flooding
-together** (`18-ratelimit-saturation.bats`).
+### Rate-limit flood
+
+250 sources each held to 1000 packets a second, flooding together
+(`18-ratelimit-saturation.bats`).
 
 | side | absorbed | core per Mpps |
 |---|---:|---:|
@@ -561,9 +565,10 @@ together** (`18-ratelimit-saturation.bats`).
 Every side lets the same 4.43 million packets through: the limit holds on
 all three, the agent holds it for less.
 
-**Load balancer, traffic in transit through the agent VM**
-(`16-baseline-loadbalancer.bats`, three VMs, nginx behind, median of three
-windows).
+### Load balancer
+
+Traffic in transit through the agent VM (`16-baseline-loadbalancer.bats`,
+three VMs, nginx behind, median of three windows).
 
 | side | new connections/s (p99) | kept connections, requests/s (p99) | one TCP stream |
 |---|---:|---:|---:|
