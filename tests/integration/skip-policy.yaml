@@ -205,6 +205,7 @@ env:
   - "local lane: the redirect is driven from the namespace on the agent"
   - "the IPv6 spread is read on the local lane"
   - "the country block cuts off the host that drives a VM lane; it is read on the local lane"
+  - "SCTP never reached the server without a policy on this host"
   # Suite 77 unloads nf_conntrack; a kernel without it as a module, or a host
   # whose firewall rules hold it, has nothing the test can unload.
   - "nf_conntrack is not available on this kernel"

@@ -88,6 +88,13 @@ client_reaches_server() {
     k -n "$APPS" exec client -- /agnhost connect "$(server_address)" --timeout=3s
 }
 
+# The same reach over SCTP, which a policy isolates as it does TCP.
+client_reaches_server_sctp() {
+    k -n "$APPS" exec client -- /agnhost connect \
+        "$(k -n "$APPS" get pod server -o jsonpath='{.status.podIP}'):8082" \
+        --protocol=sctp --timeout=3s
+}
+
 # A policy selecting the server and admitting nothing into it.
 apply_deny_policy() {
     k apply -f - >/dev/null <<YAML
@@ -138,6 +145,9 @@ setup_file() {
     # earlier run of this suite is deleted rather than trusted.
     minikube delete -p "$PROFILE" &>/dev/null || true
     reclaim_docker_residue
+    # The pods share this kernel: SCTP is offered to them once the module is
+    # in, which the association test needs and a stock image leaves out.
+    modprobe sctp 2>/dev/null || true
     minikube start -p "$PROFILE" --driver=docker --cni=bridge \
         --cpus=2 --memory=2048 "${mk_force[@]}" \
         || env_skip "minikube cluster could not start on this host"
@@ -172,8 +182,8 @@ spec:
     - name: server
       image: ${AGNHOST_IMAGE}
       imagePullPolicy: IfNotPresent
-      args: [netexec, --http-port=8080]
-      ports: [{containerPort: 8080}]
+      args: [netexec, --http-port=8080, --sctp-port=8082]
+      ports: [{containerPort: 8080}, {containerPort: 8082, protocol: SCTP}]
 ---
 apiVersion: v1
 kind: Pod
@@ -244,6 +254,11 @@ teardown_file() {
         sleep 1
     done
     [ "$streak" -ge 5 ]
+    # SCTP needs the module on the node; where it answers here, the refusal
+    # below is the policy's and not a host without SCTP.
+    if client_reaches_server_sctp >/dev/null 2>&1; then
+        touch "${BATS_FILE_TMPDIR}/sctp-reached"
+    fi
 }
 
 @test "enforce: a policy admitting nothing refuses the client, and the agent counts it" {
@@ -269,6 +284,20 @@ teardown_file() {
     done
     echo "ingress_refused ${before} -> ${after}" >&3
     [ "$after" -gt "$before" ]
+}
+
+@test "enforce: the same policy refuses an SCTP association" {
+    [ -f "${BATS_FILE_TMPDIR}/sctp-reached" ] \
+        || env_skip "SCTP never reached the server without a policy on this host"
+    local refused=0
+    for _ in $(seq 1 15); do
+        if ! client_reaches_server_sctp >/dev/null 2>&1; then
+            refused=1
+            break
+        fi
+        sleep 2
+    done
+    [ "$refused" -eq 1 ]
 }
 
 @test "enforce: lifting the policy reopens the path" {
