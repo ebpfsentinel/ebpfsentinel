@@ -1,0 +1,66 @@
+# config-perf-loadbalancer-only.yaml - the L4 load balancer with as little as
+# it runs with, for the comparison against IPVS, nftables DNAT and HAProxy.
+# The firewall stays loaded with no rule and a pass policy: the VIP's ARP
+# responder is reached only as its tail call, so without it nobody answers
+# for the VIP. Topology as config-ebpf-lb-dnat.yaml: VIP 192.168.56.100
+# announced on eth1, backends behind eth2. Services are registered through
+# the API by the suite.
+
+agent:
+  interfaces:
+    - eth1
+    - eth2
+  bind_address: "0.0.0.0"
+  allow_unauthenticated_api: true
+  allow_plaintext_api: true
+  log_level: info
+  log_format: json
+  http_port: 8080
+  grpc_port: 50051
+  metrics_port: 9090
+
+firewall:
+  enabled: true
+  default_policy: pass
+  rules: []
+
+ids:
+  enabled: false
+
+ips:
+  enabled: false
+
+dlp:
+  enabled: false
+
+ratelimit:
+  enabled: false
+
+threatintel:
+  enabled: false
+
+loadbalancer:
+  enabled: true
+  services: []
+  announce:
+    role: primary
+    interface: eth1
+    vips:
+      - name: dnat-vip
+        addr: 192.168.56.100
+
+l7:
+  enabled: false
+
+alerting:
+  enabled: false
+
+# The state directory (and the agent's lock beside it) follows this path.
+audit:
+  enabled: false
+  storage_path: __DATA_DIR__/audit.redb
+
+# The suite drives the datapath, not the control plane's identity: the
+# two opt-outs above make an unauthenticated plaintext bind legal.
+auth:
+  enabled: false
