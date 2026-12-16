@@ -290,6 +290,11 @@ pub struct ConnectionLimitMaps {
     holds: HashMap<MapData, LimitHoldKey, LimitHold>,
     sources: HashMap<MapData, SrcCounterKey, SrcStateCounter>,
     rules: Array<MapData, u64>,
+    /// The last pass left no hold, no source counter and no rule count. Only
+    /// an admission writes any of the three, and an admission always leaves a
+    /// hold or a source counter behind, so while both tables stay empty there
+    /// is nothing to bring back and the pass is skipped.
+    settled: bool,
 }
 
 impl ConnectionLimitMaps {
@@ -303,7 +308,14 @@ impl ConnectionLimitMaps {
             holds,
             sources,
             rules,
+            settled: false,
         })
+    }
+
+    /// Whether a pass would find nothing to do: the last one left every count
+    /// at zero and nothing was admitted since.
+    pub fn is_settled(&self) -> bool {
+        self.settled && self.holds.keys().next().is_none() && self.sources.keys().next().is_none()
     }
 
     /// One rule's count. The kernel adds to it with one locked instruction on
@@ -348,6 +360,7 @@ impl ConnectionLimitMaps {
         let rate_window_ns = u64::try_from(rate_window.as_nanos()).unwrap_or(u64::MAX);
         let keys: Vec<SrcCounterKey> = self.sources.keys().filter_map(Result::ok).collect();
         let mut sources_written = 0usize;
+        let mut sources_left = 0usize;
         for key in keys {
             let Ok(current) = self.sources.get(&key, 0) else {
                 continue;
@@ -371,12 +384,14 @@ impl ConnectionLimitMaps {
                 Some(next) if next != current => {
                     let _ = self.sources.insert(&key, &next, 0);
                     sources_written += 1;
+                    sources_left += 1;
                 }
-                Some(_) => {}
+                Some(_) => sources_left += 1,
             }
         }
 
         let mut rules_written = 0usize;
+        let mut rules_counting = false;
         for slot in 0..RULE_STATE_SLOTS {
             let current = self.rule_count(slot);
             // A slot of the bank a reload left behind counts nothing.
@@ -397,11 +412,16 @@ impl ConnectionLimitMaps {
             };
             if current != want && self.rules.set(slot, &u64::from(want), 0).is_ok() {
                 rules_written += 1;
+            } else if current != want {
+                rules_counting = true;
             }
+            rules_counting |= want != 0;
         }
 
+        let held = holds.len() - plan.release.len();
+        self.settled = held == 0 && sources_left == 0 && !rules_counting;
         PassReport {
-            held: holds.len() - plan.release.len(),
+            held,
             released: plan.release.len(),
             sources_written,
             rules_written,
@@ -537,6 +557,9 @@ pub async fn run_connection_limit_reconciler(
         tokio::select! {
             () = cancel.cancelled() => break,
             _ = ticker.tick() => {}
+        }
+        if maps.is_settled() {
+            continue;
         }
         let port = std::sync::Arc::clone(&conntrack);
         let snapshot = tokio::task::spawn_blocking(move || port.get_connections(usize::MAX)).await;
