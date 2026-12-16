@@ -3312,9 +3312,12 @@ fn apply_action(
     record(ctx_raw, action, why, rule_id);
     match action {
         ACTION_DROP => {
-            emit_event(ctx_raw, ACTION_DROP, rule_id);
+            let first_this_second = emit_event(ctx_raw, ACTION_DROP, rule_id);
             increment_metric(ctx_raw, METRIC_DROPPED);
-            if traced(ctx_raw) {
+            // The first drop of a flow collapses its conntrack entry, and no
+            // later packet of it reaches netfilter to bring it back, so the
+            // lookup is paid once a second per flow rather than per packet.
+            if traced(ctx_raw) || !first_this_second {
                 return Ok(xdp_action::XDP_DROP);
             }
 
@@ -3421,6 +3424,9 @@ fn increment_metric(ctx_raw: *mut core::ffi::c_void, index: u32) {
 /// counters stay exact). Skips emission under backpressure (>75% full). If the
 /// buffer is full, increment the events_dropped metric.
 ///
+/// Returns whether the gate found the flow's verdict due, emitted or not
+/// (a full buffer still answers yes), and no for a trace.
+///
 /// `rule_id` names what decided exactly as a trace record does: the array
 /// slot of the rule, a `fast_path` identifier, or `NO_RULE` for the default
 /// policy. Userspace turns it into the rule's id.
@@ -3432,16 +3438,16 @@ fn increment_metric(ctx_raw: *mut core::ffi::c_void, index: u32) {
 /// fields stay 0 - userspace consumers gate on
 /// `PacketEvent::has_hw_rss_hash` / `has_hw_timestamp`.
 #[inline(always)]
-fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) {
+fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) -> bool {
     if traced(ctx_raw) {
-        return;
+        return false;
     }
     let pkt = match PKT_CTX.get_ptr(0) {
         Some(p) => p,
-        None => return,
+        None => return true,
     };
     let Some(slot) = FW_EVENT_GATE_SLOT.get_ptr_mut(0) else {
-        return;
+        return true;
     };
     let due = unsafe {
         (*slot).key = EventGateKey {
@@ -3458,11 +3464,11 @@ fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) {
         event_due(&FW_EVENT_GATE, &*slot)
     };
     if !due {
-        return;
+        return false;
     }
     if ringbuf_has_backpressure() {
         increment_metric(ctx_raw, METRIC_EVENTS_DROPPED);
-        return;
+        return true;
     }
 
     // Validates the dynptr kfunc path from XDP context and provides
@@ -3498,6 +3504,7 @@ fn emit_event(ctx_raw: *mut core::ffi::c_void, action: u8, rule_id: u32) {
     } else {
         increment_metric(ctx_raw, METRIC_EVENTS_DROPPED);
     }
+    true
 }
 
 #[panic_handler]
