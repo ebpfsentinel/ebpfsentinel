@@ -15,6 +15,12 @@ use redb::{
 /// redb table: key = `alert_id`, value = JSON-serialized `Alert`.
 const ALERT_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("alerts");
 
+/// redb table: key = (`timestamp_ns`, `alert_id`), no value.
+///
+/// Every stored alert has one row, so the oldest alerts are the first keys and
+/// eviction reads only the rows it removes rather than decoding the whole store.
+const AGE_TABLE: TableDefinition<(u64, &str), ()> = TableDefinition::new("alerts_by_age");
+
 /// redb table: key = `alert_id`, value = JSON-serialized `AlertTriage`.
 /// Only an alert somebody touched has a row.
 const TRIAGE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("alert_triage");
@@ -75,12 +81,32 @@ impl RedbAlertStore {
             .begin_write()
             .map_err(|e| AlertError::StoreFailed(format!("redb txn begin: {e}")))?;
         {
-            let _table = txn
+            let table = txn
                 .open_table(ALERT_TABLE)
                 .map_err(|e| AlertError::StoreFailed(format!("redb table create: {e}")))?;
             let _triage = txn
                 .open_table(TRIAGE_TABLE)
                 .map_err(|e| AlertError::StoreFailed(format!("redb table create: {e}")))?;
+            let mut age = txn
+                .open_table(AGE_TABLE)
+                .map_err(|e| AlertError::StoreFailed(format!("redb table create: {e}")))?;
+            // A store written before the age index existed gets it once here.
+            if age
+                .is_empty()
+                .map_err(|e| AlertError::StoreFailed(format!("redb age len: {e}")))?
+            {
+                for entry in table
+                    .iter()
+                    .map_err(|e| AlertError::StoreFailed(format!("redb iter: {e}")))?
+                {
+                    let (k, v) =
+                        entry.map_err(|e| AlertError::StoreFailed(format!("redb iter: {e}")))?;
+                    let ts = serde_json::from_slice::<Alert>(v.value())
+                        .map_or(0, |alert| alert.timestamp_ns);
+                    age.insert((ts, k.value()), ())
+                        .map_err(|e| AlertError::StoreFailed(format!("redb age insert: {e}")))?;
+                }
+            }
         }
         txn.commit()
             .map_err(|e| AlertError::StoreFailed(format!("redb commit: {e}")))?;
@@ -137,65 +163,53 @@ impl RedbAlertStore {
     }
 
     /// Evict the oldest alerts, a tenth under `max_alerts`, once the store
-    /// exceeds it.
-    fn evict_if_needed(&self) -> Result<(), AlertError> {
-        let count = self.alert_count()?;
+    /// exceeds it, inside the transaction that stored the newest one.
+    ///
+    /// The age index hands over the oldest keys in order, so the cost is the
+    /// rows removed, never a pass over the store.
+    fn evict_if_needed(&self, txn: &redb::WriteTransaction) -> Result<(), AlertError> {
+        let mut table = txn
+            .open_table(ALERT_TABLE)
+            .map_err(|e| AlertError::StoreFailed(format!("redb evict table: {e}")))?;
+        let count = usize::try_from(
+            table
+                .len()
+                .map_err(|e| AlertError::StoreFailed(format!("redb evict len: {e}")))?,
+        )
+        .unwrap_or(usize::MAX);
         if count <= self.max_alerts {
             return Ok(());
         }
         let to_remove = count - self.max_alerts + self.max_alerts / EVICTION_SLACK_DIVISOR;
 
-        // Collect the oldest alerts (by timestamp) and remove them.
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| AlertError::StoreFailed(format!("redb evict read: {e}")))?;
-        let table = txn
-            .open_table(ALERT_TABLE)
-            .map_err(|e| AlertError::StoreFailed(format!("redb evict table: {e}")))?;
-
-        // Collect all (id, timestamp_ns) pairs, sort by timestamp, pick oldest.
-        let mut entries: Vec<(String, u64)> = table
+        let mut age = txn
+            .open_table(AGE_TABLE)
+            .map_err(|e| AlertError::StoreFailed(format!("redb evict age: {e}")))?;
+        let mut oldest: Vec<(u64, String)> = Vec::with_capacity(to_remove);
+        for entry in age
             .iter()
             .map_err(|e| AlertError::StoreFailed(format!("redb evict iter: {e}")))?
-            .filter_map(Result::ok)
-            .filter_map(|(k, v)| {
-                let alert: Alert = serde_json::from_slice(v.value()).ok()?;
-                Some((k.value().to_string(), alert.timestamp_ns))
-            })
-            .collect();
-        entries.sort_by_key(|(_id, ts)| *ts);
-
-        let keys_to_remove: Vec<String> = entries
-            .into_iter()
             .take(to_remove)
-            .map(|(id, _)| id)
-            .collect();
-        drop(table);
-        drop(txn);
-
-        let wtxn = self
-            .db
-            .begin_write()
-            .map_err(|e| AlertError::StoreFailed(format!("redb evict write: {e}")))?;
         {
-            let mut table = wtxn
-                .open_table(ALERT_TABLE)
-                .map_err(|e| AlertError::StoreFailed(format!("redb evict table: {e}")))?;
-            for key in &keys_to_remove {
-                let _ = table.remove(key.as_str());
-            }
-            // An evicted alert takes what people decided about it along.
-            let mut triage = wtxn
-                .open_table(TRIAGE_TABLE)
-                .map_err(|e| AlertError::StoreFailed(format!("redb evict triage: {e}")))?;
-            for key in &keys_to_remove {
-                let _ = triage.remove(key.as_str());
-            }
+            let (k, _) =
+                entry.map_err(|e| AlertError::StoreFailed(format!("redb evict iter: {e}")))?;
+            let (ts, id) = k.value();
+            oldest.push((ts, id.to_string()));
         }
-        wtxn.commit()
-            .map_err(|e| AlertError::StoreFailed(format!("redb evict commit: {e}")))?;
-
+        // An evicted alert takes what people decided about it along.
+        let mut triage = txn
+            .open_table(TRIAGE_TABLE)
+            .map_err(|e| AlertError::StoreFailed(format!("redb evict triage: {e}")))?;
+        for (ts, id) in &oldest {
+            age.remove((*ts, id.as_str()))
+                .map_err(|e| AlertError::StoreFailed(format!("redb evict age: {e}")))?;
+            table
+                .remove(id.as_str())
+                .map_err(|e| AlertError::StoreFailed(format!("redb evict alert: {e}")))?;
+            triage
+                .remove(id.as_str())
+                .map_err(|e| AlertError::StoreFailed(format!("redb evict triage: {e}")))?;
+        }
         Ok(())
     }
 }
@@ -235,10 +249,21 @@ impl AlertStore for RedbAlertStore {
             let mut table = txn
                 .open_table(ALERT_TABLE)
                 .map_err(|e| AlertError::StoreFailed(format!("redb write table: {e}")))?;
-            table
+            let replaced = table
                 .insert(alert.id.as_str(), value.as_slice())
-                .map_err(|e| AlertError::StoreFailed(format!("redb insert: {e}")))?;
+                .map_err(|e| AlertError::StoreFailed(format!("redb insert: {e}")))?
+                .and_then(|old| serde_json::from_slice::<Alert>(old.value()).ok());
+            let mut age = txn
+                .open_table(AGE_TABLE)
+                .map_err(|e| AlertError::StoreFailed(format!("redb write age: {e}")))?;
+            if let Some(old) = replaced {
+                age.remove((old.timestamp_ns, alert.id.as_str()))
+                    .map_err(|e| AlertError::StoreFailed(format!("redb age remove: {e}")))?;
+            }
+            age.insert((alert.timestamp_ns, alert.id.as_str()), ())
+                .map_err(|e| AlertError::StoreFailed(format!("redb age insert: {e}")))?;
         }
+        self.evict_if_needed(&txn)?;
         txn.commit()
             .map_err(|e| AlertError::StoreFailed(format!("redb write commit: {e}")))?;
         if durable {
@@ -247,8 +272,6 @@ impl AlertStore for RedbAlertStore {
         } else {
             state.pending = true;
         }
-
-        self.evict_if_needed()?;
 
         Ok(())
     }
@@ -792,6 +815,53 @@ mod tests {
         assert!(store.get_alert("a1").unwrap().is_none());
         assert!(store.get_alert("a2").unwrap().is_none());
         assert!(store.get_alert("a11").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_store_written_before_the_age_index_gets_it_on_open_and_evicts_by_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("alerts.redb");
+        {
+            let db = super::super::create_database(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(ALERT_TABLE).unwrap();
+                for (id, ts) in [("z-oldest", 100), ("a-newer", 300), ("m-middle", 200)] {
+                    let value = serde_json::to_vec(&make_alert(id, "ids", Severity::High, "r", ts))
+                        .unwrap();
+                    table.insert(id, value.as_slice()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        let store = RedbAlertStore::open_with_max(&path, 3).unwrap();
+        store
+            .store_alert(&make_alert("b-newest", "ids", Severity::High, "r", 400))
+            .unwrap();
+        assert!(store.get_alert("z-oldest").unwrap().is_none());
+        assert!(store.get_alert("m-middle").unwrap().is_some());
+        assert!(store.get_alert("a-newer").unwrap().is_some());
+        assert!(store.get_alert("b-newest").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_alert_stored_again_under_its_id_ages_from_its_new_timestamp() {
+        let (store, _tmp) = make_store(2);
+        store
+            .store_alert(&make_alert("x", "ids", Severity::High, "r", 100))
+            .unwrap();
+        store
+            .store_alert(&make_alert("y", "ids", Severity::High, "r", 200))
+            .unwrap();
+        store
+            .store_alert(&make_alert("x", "ids", Severity::High, "r", 300))
+            .unwrap();
+        store
+            .store_alert(&make_alert("w", "ids", Severity::High, "r", 400))
+            .unwrap();
+        assert!(store.get_alert("y").unwrap().is_none());
+        assert!(store.get_alert("x").unwrap().is_some());
+        assert!(store.get_alert("w").unwrap().is_some());
     }
 
     #[test]
