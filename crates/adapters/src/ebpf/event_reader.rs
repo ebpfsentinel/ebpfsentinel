@@ -8,9 +8,10 @@ use ebpf_common::event::{
     EVENT_TYPE_L7, EVENT_TYPE_PACKET, L7_SEGMENT_LEN, L7Segment, PACKET_CAPTURE_LEN, PacketCapture,
     PacketEvent,
 };
+use std::pin::Pin;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
-use tokio::time::{Duration, Interval, MissedTickBehavior};
+use tokio::time::{Duration, Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
@@ -18,7 +19,7 @@ use tracing::{debug, error, info};
 ///
 /// Uses `AsyncFd` for epoll-based async notification and drains
 /// all available events in batch (never one-at-a-time), both when the
-/// kernel wakes it and every [`DRAIN_INTERVAL`] for records submitted
+/// kernel wakes it and on a [`DrainTick`] for records submitted
 /// without a wakeup.
 /// Events are sent to a bounded mpsc channel; on backpressure
 /// events are dropped with a debug log.
@@ -26,24 +27,64 @@ pub struct EventReader {
     ring_buf: AsyncFd<RingBuf<MapData>>,
 }
 
-/// How often a reader drains its ring buffer without being woken.
+/// How often a reader drains its ring buffer without being woken, while
+/// records are arriving.
 ///
 /// The packet and DLP producers submit with `BPF_RB_NO_WAKEUP` until the
 /// backlog crosses the wakeup threshold, so under a steady trickle the kernel
 /// never wakes the reader at all. This interval is the bound on how long such
-/// a record waits: at most ten milliseconds, against one wakeup per record
-/// under a flood without it.
+/// a record waits while the trickle lasts: at most ten milliseconds, against
+/// one wakeup per record under a flood without it.
 pub(crate) const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The longest a quiet reader waits between two drains.
+///
+/// Each pass that finds nothing doubles the wait up to this bound, and the
+/// first record a pass or a wakeup finds brings it back to
+/// [`DRAIN_INTERVAL`]. A host with no traffic for a program then costs its
+/// reader ten wakeups a second rather than a hundred; the price is the first
+/// record after a quiet spell, which may wait this long when it does not
+/// reach the wakeup threshold.
+pub(crate) const IDLE_DRAIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The periodic drain every batched reader runs beside its wakeup.
 ///
-/// `Delay` rather than the default `Burst`: a reader that fell behind drains
-/// everything on the next pass, so catching up on missed ticks would only
-/// run empty passes back to back.
-pub(crate) fn drain_tick() -> Interval {
-    let mut tick = tokio::time::interval(DRAIN_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    tick
+/// Not an `Interval`: the period follows what the last pass found, and a
+/// reader that fell behind drains everything on its next pass, so no missed
+/// tick is ever caught up.
+pub(crate) struct DrainTick {
+    every: Duration,
+    sleep: Pin<Box<Sleep>>,
+}
+
+impl DrainTick {
+    /// Wait until the next periodic drain is due.
+    pub(crate) async fn tick(&mut self) {
+        self.sleep.as_mut().await;
+    }
+
+    /// Record what a pass drained, periodic or woken, and set the next one.
+    pub(crate) fn after(&mut self, drained: usize) {
+        self.every = next_drain_interval(self.every, drained);
+        self.sleep.as_mut().reset(Instant::now() + self.every);
+    }
+}
+
+/// The wait before the next pass, given the last one and what it drained.
+fn next_drain_interval(last: Duration, drained: usize) -> Duration {
+    if drained > 0 {
+        DRAIN_INTERVAL
+    } else {
+        (last * 2).min(IDLE_DRAIN_INTERVAL)
+    }
+}
+
+/// A drain schedule starting at [`DRAIN_INTERVAL`].
+pub(crate) fn drain_tick() -> DrainTick {
+    DrainTick {
+        every: DRAIN_INTERVAL,
+        sleep: Box::pin(sleep(DRAIN_INTERVAL)),
+    }
 }
 
 /// Build an epoll-ready ring-buffer reader from a raw ring-buffer map fd.
@@ -139,6 +180,7 @@ impl EventReader {
                             let drained = drain(guard.get_inner_mut(), &tx, &observer);
                             guard.clear_ready();
                             observer.drain_pass(DrainTrigger::Wakeup, drained);
+                            tick.after(drained);
                         }
                         Err(e) => {
                             error!("RingBuf readable error: {e}");
@@ -146,11 +188,12 @@ impl EventReader {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                () = tick.tick() => {
                     // Records the producer committed without waking us,
                     // because the backlog never reached the threshold.
                     let drained = drain(async_fd.get_mut(), &tx, &observer);
                     observer.drain_pass(DrainTrigger::Tick, drained);
+                    tick.after(drained);
                 }
             }
         }
@@ -245,6 +288,18 @@ fn decode_event(bytes: &[u8]) -> Option<AgentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quiet_reader_backs_off_to_the_idle_bound_and_a_record_brings_it_back() {
+        let mut every = DRAIN_INTERVAL;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            every = next_drain_interval(every, 0);
+            seen.push(every.as_millis());
+        }
+        assert_eq!(seen, [20, 40, 80, 100, 100, 100]);
+        assert_eq!(next_drain_interval(every, 1), DRAIN_INTERVAL);
+    }
 
     #[test]
     fn a_ring_the_object_lacks_is_named_in_the_error() {

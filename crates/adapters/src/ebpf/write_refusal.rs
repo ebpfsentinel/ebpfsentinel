@@ -614,6 +614,7 @@ impl WriteRefusalEventReader {
                             let drained = drain(guard.get_inner_mut(), &watched, &tx, &observer);
                             guard.clear_ready();
                             observer.drain_pass(DrainTrigger::Wakeup, drained);
+                            tick.after(drained);
                         }
                         Err(e) => {
                             error!("write refusal RingBuf readable error: {e}");
@@ -621,9 +622,10 @@ impl WriteRefusalEventReader {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                () = tick.tick() => {
                     let drained = drain(async_fd.get_mut(), &watched, &tx, &observer);
                     observer.drain_pass(DrainTrigger::Tick, drained);
+                    tick.after(drained);
                 }
             }
         }

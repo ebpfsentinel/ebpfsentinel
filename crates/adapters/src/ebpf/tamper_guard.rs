@@ -592,6 +592,7 @@ impl TamperGuardEventReader {
                             let drained = drain(guard.get_inner_mut(), &paths, &tx, &observer);
                             guard.clear_ready();
                             observer.drain_pass(DrainTrigger::Wakeup, drained);
+                            tick.after(drained);
                         }
                         Err(e) => {
                             error!("tamper guard RingBuf readable error: {e}");
@@ -599,9 +600,10 @@ impl TamperGuardEventReader {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                () = tick.tick() => {
                     let drained = drain(async_fd.get_mut(), &paths, &tx, &observer);
                     observer.drain_pass(DrainTrigger::Tick, drained);
+                    tick.after(drained);
                 }
             }
         }

@@ -381,6 +381,7 @@ impl ExecNetworkEventReader {
                             let drained = drain(guard.get_inner_mut(), &tx, &observer);
                             guard.clear_ready();
                             observer.drain_pass(DrainTrigger::Wakeup, drained);
+                            tick.after(drained);
                         }
                         Err(e) => {
                             error!("network executables RingBuf readable error: {e}");
@@ -388,9 +389,10 @@ impl ExecNetworkEventReader {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                () = tick.tick() => {
                     let drained = drain(async_fd.get_mut(), &tx, &observer);
                     observer.drain_pass(DrainTrigger::Tick, drained);
+                    tick.after(drained);
                 }
             }
         }

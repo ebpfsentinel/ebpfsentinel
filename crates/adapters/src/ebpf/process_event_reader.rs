@@ -77,6 +77,7 @@ impl ProcessEventReader {
                             let drained = drain(guard.get_inner_mut(), &tx, &observer, &mut pending);
                             guard.clear_ready();
                             observer.drain_pass(DrainTrigger::Wakeup, drained);
+                            tick.after(drained);
                         }
                         Err(e) => {
                             error!("process RingBuf readable error: {e}");
@@ -84,9 +85,10 @@ impl ProcessEventReader {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                () = tick.tick() => {
                     let drained = drain(async_fd.get_mut(), &tx, &observer, &mut pending);
                     observer.drain_pass(DrainTrigger::Tick, drained);
+                    tick.after(drained);
                 }
             }
         }

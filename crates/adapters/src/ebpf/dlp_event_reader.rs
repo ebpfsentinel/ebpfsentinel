@@ -73,6 +73,7 @@ impl DlpEventReader {
                             let drained = drain(guard.get_inner_mut(), &tx, &observer);
                             guard.clear_ready();
                             observer.drain_pass(DrainTrigger::Wakeup, drained);
+                            tick.after(drained);
                         }
                         Err(e) => {
                             error!("DLP RingBuf readable error: {e}");
@@ -80,11 +81,12 @@ impl DlpEventReader {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                () = tick.tick() => {
                     // Records the producer committed without waking us,
                     // because the backlog never reached the threshold.
                     let drained = drain(async_fd.get_mut(), &tx, &observer);
                     observer.drain_pass(DrainTrigger::Tick, drained);
+                    tick.after(drained);
                 }
             }
         }
