@@ -24,11 +24,7 @@ use aya_obj::Object;
 use aya_obj::btf::Btf;
 
 /// The objects that call a vmlinux dynptr or receive-metadata kfunc.
-const KFUNC_OBJECTS: &[&str] = &[
-    "xdp-firewall",
-    "xdp-ratelimit",
-    "xdp-loadbalancer",
-];
+const KFUNC_OBJECTS: &[&str] = &["xdp-firewall", "xdp-ratelimit", "xdp-loadbalancer"];
 
 /// `BPF_JMP | BPF_CALL`.
 const INSN_CALL: u8 = 0x85;
