@@ -180,9 +180,6 @@ fn resolve(ctx: &SockAddrContext, hook_family: u32, datagram: bool) {
     if protocol != IPPROTO_TCP && protocol != IPPROTO_UDP {
         return;
     }
-    if !selected() {
-        return;
-    }
     let (addr, family, mapped) = address_of(ctx, hook_family);
     let port = u16::from_be(unsafe { (*ctx.sock_addr).user_port } as u16);
     let key = ClusterIpKey {
@@ -195,6 +192,11 @@ fn resolve(ctx: &SockAddrContext, hook_family: u32, datagram: bool) {
         // Not a cluster address the table holds: nothing to decide.
         return;
     };
+    // Asked only of a connection to a cluster address: one lookup answers
+    // every other one, where the selection walks the task's cgroup ancestry.
+    if !selected() {
+        return;
+    }
     let service = unsafe { *service_ptr };
     if service.count == 0 {
         increment_metric!(CLUSTERIP_METRICS, CLUSTERIP_METRIC_LEFT);
