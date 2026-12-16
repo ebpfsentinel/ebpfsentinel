@@ -10,8 +10,13 @@ use domain::firewall::entity::{FirewallAction, IpNetwork};
 // Maximum counts per domain to prevent OOM from excessive config.
 // These can be overridden via the `limits` section in the future.
 
-/// Maximum firewall rules (must match `ebpf_common::firewall::MAX_FIREWALL_RULES`).
-pub(super) const MAX_FIREWALL_RULES: usize = 4096;
+/// Maximum firewall rules in a configuration. What the datapath holds depends
+/// on each rule's shape, so the exact refusal is the loader's: a rule on one
+/// TCP or UDP port or on an exact five-tuple is answered by a table lookup
+/// (`FW_PORT_TABLE`, every port; `FW_HASH_5TUPLE`, 65 536 entries), every
+/// other rule by the scan, which holds `ebpf_common::firewall::MAX_FIREWALL_RULES`
+/// per address family. A reload past either is refused whole.
+pub(super) const MAX_FIREWALL_RULES: usize = 65_536;
 /// Maximum IDS rules.
 pub(super) const MAX_IDS_RULES: usize = 50_000;
 /// Maximum IPS rules.

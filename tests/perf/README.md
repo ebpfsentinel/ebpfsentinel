@@ -430,15 +430,16 @@ What the code already says, before any run, and what the suites therefore
 measure rather than assume:
 
 - **The agent scans some rules too.** `xdp_firewall` puts an exact five-tuple
-  rule in a hash (`FW_HASH_5TUPLE`, 65 536 entries), a protocol and port rule
-  in another (`FW_HASH_PORT`, 16 384), a CIDR-only rule in an LPM trie (131 072
+  rule in a hash (`FW_HASH_5TUPLE`, 65 536 entries), a TCP or UDP port rule
+  in a table indexed by protocol and port (`FW_PORT_TABLE`, every port, no
+  hash), a CIDR-only rule in an LPM trie (131 072
   per trie), and every other rule (a port range, TCP flags, ICMP, VLAN, MAC,
   DSCP, negation, an alias) in an array it scans in priority order, at most
   4 096 rules (`MAX_FIREWALL_RULES`); a hash-eligible rule placed after an
   array rule is scanned as well. The grid therefore runs two rule shapes:
   **exact** (one destination port per rule) and **ranged** (a source CIDR and
-  a port range per rule). At 10 000 ranged rules the agent is past its array:
-  that cell is written as the agent's limit.
+  a port range per rule). At 10 000 ranged rules the agent is past its array
+  and refuses the set whole: that cell is written as the agent's limit.
 - **A rule change rewrites a bank.** A firewall reload writes the whole other
   bank, hash keys included, then flips one generation word
   (`crates/adapters/src/ebpf/map_manager.rs`): changing one rule among N costs

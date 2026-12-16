@@ -256,9 +256,10 @@ firewall:
   #   src_mac_alias      - Source MAC set alias name
   #   dst_mac_alias      - Destination MAC set alias name
   #
-  # Maximum 4096 rules per address family (IPv4 / IPv6).
-  # CIDR-only rules are automatically loaded into LPM Trie maps for O(log n) lookup.
-  # Rules with port/protocol/VLAN/state filters use the linear array scan.
+  # Maximum 65536 rules. CIDR-only rules are loaded into LPM tries, a rule on
+  # one TCP or UDP destination port into a table indexed by port, an exact IPv4
+  # five-tuple into a hash. Every other rule uses the linear array scan, which
+  # holds 4096 per address family (IPv4 / IPv6); a set needing more is refused.
 
   rules:
     # ── Stateful baseline ────────────────────────────────────────────
