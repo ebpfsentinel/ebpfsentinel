@@ -1572,7 +1572,9 @@ fn is_icmpv6_nd(ctx: &TcContext, l3_offset: usize, raw_protocol: u8) -> bool {
 
 /// Try NPTv6 prefix translation on ingress (dst rewrite: external -> internal).
 /// Returns `true` if a rule matched and translation was applied.
-#[inline(always)]
+// A frame of its own: the prefix masks and the rewritten address would
+// otherwise sit in `process_dnat_v6`'s, beneath the DNAT scan's two frames.
+#[inline(never)]
 fn try_nptv6_ingress(
     ctx: &TcContext,
     l3_offset: usize,
