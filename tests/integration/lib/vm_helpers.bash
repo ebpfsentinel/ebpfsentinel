@@ -65,7 +65,7 @@ _agent_ssh() {
         echo "usage: _agent_ssh <command...>" >&2
         return 1
     fi
-    $AGENT_SSH_CMD -- "$@"
+    _agent_ssh_run "$@"
 }
 
 # _agent_ssh_sudo <command...>
@@ -75,7 +75,29 @@ _agent_ssh_sudo() {
         echo "usage: _agent_ssh_sudo <command...>" >&2
         return 1
     fi
-    $AGENT_SSH_CMD -- sudo "$@"
+    _agent_ssh_run sudo "$@"
+}
+
+# _agent_ssh_run <command...>
+# One remote call, tried again while the connection itself fails. The lab's
+# NAT vNIC loses its carrier for about five seconds at a time while the
+# private network is flooded, on every VM at once: a connection opened then
+# fails at once with no route to host. ssh exits 255 and says "connect to
+# host" only when no session was opened, so the command never ran and running
+# it again is safe; any other failure, including a session cut mid-command,
+# returns as it came.
+_agent_ssh_run() {
+    local err rc try
+    err="$(mktemp)"
+    for try in 1 2 3 4; do
+        rc=0
+        $AGENT_SSH_CMD -- "$@" 2>"$err" || rc=$?
+        [ "$rc" -eq 255 ] && grep -q "connect to host" "$err" && [ "$try" -lt 4 ] || break
+        sleep 2
+    done
+    cat "$err" >&2
+    rm -f "$err"
+    return "$rc"
 }
 
 # _agent_ssh_wait_reachable [seconds]
