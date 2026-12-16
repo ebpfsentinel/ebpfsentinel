@@ -223,7 +223,8 @@ pub struct DdosConnTrackValue {
     pub _pad: [u8; 7],
     /// Timestamp when connection was first seen.
     pub first_seen_ns: u64,
-    /// Timestamp of last packet on this connection.
+    /// When the connection last changed state; a segment that changes none
+    /// writes nothing, so the entry shared by every CPU stays read-only.
     pub last_seen_ns: u64,
 }
 

@@ -2029,9 +2029,6 @@ fn process_conntrack_tcp(
         if let Some(entry) = CONN_TABLE.get_ptr_mut(&key)
             && unsafe { (*entry).state } == CONN_NEW
         {
-            if !traced {
-                unsafe { (*entry).last_seen_ns = now };
-            }
             return None;
         }
 
@@ -2105,11 +2102,9 @@ fn process_conntrack_tcp(
         let found_forward = if let Some(entry) = CONN_TABLE.get_ptr_mut(&key) {
             // The handshake is given back once, by the CPU that moves the
             // connection out of NEW.
-            if !traced {
+            if !traced && conn_moved(entry, CONN_NEW, CONN_ESTABLISHED) {
                 unsafe { (*entry).last_seen_ns = now };
-                if conn_moved(entry, CONN_NEW, CONN_ESTABLISHED) {
-                    release_half_open(traced, src);
-                }
+                release_half_open(traced, src);
             }
             true
         } else {
@@ -2119,12 +2114,10 @@ fn process_conntrack_tcp(
         if !found_forward {
             // Check reverse direction
             if let Some(entry) = CONN_TABLE.get_ptr_mut(&rev_key) {
-                if !traced {
+                // The original SYN sender is this packet's destination.
+                if !traced && conn_moved(entry, CONN_NEW, CONN_ESTABLISHED) {
                     unsafe { (*entry).last_seen_ns = now };
-                    // The original SYN sender is this packet's destination.
-                    if conn_moved(entry, CONN_NEW, CONN_ESTABLISHED) {
-                        release_half_open(traced, &peer_of(src, dst));
-                    }
+                    release_half_open(traced, &peer_of(src, dst));
                 }
             } else {
                 // ACK to non-existent connection - potential ACK flood
@@ -2150,17 +2143,9 @@ fn process_conntrack_tcp(
         return None;
     }
 
-    // Other TCP packets: update last_seen_ns if connection exists
-    let key = DdosConnTrackKey {
-        src_addr: src.src_addr,
-        dst_addr: *dst,
-        src_port,
-        dst_port,
-    };
-    if !traced && let Some(entry) = CONN_TABLE.get_ptr_mut(&key) {
-        unsafe { (*entry).last_seen_ns = now };
-    }
-
+    // Other TCP packets change nothing: the table is shared by every CPU,
+    // and a write per segment would move its line between the CPUs carrying
+    // the two directions of a connection.
     None
 }
 
