@@ -296,6 +296,34 @@ _agent_tcx_hook() {
         '
 }
 
+# _prog_attach_after <ifindex> <attach_type> <pin> <prog_id> - the errno of a
+# BPF_PROG_ATTACH placing the pinned classifier right after program
+# <prog_id> through BPF_F_AFTER and a relative descriptor, 0 when it went
+# through. The descriptor sits after replace_bpf_fd in this command, four
+# bytes further than in link_create.
+_prog_attach_after() {
+    python3 - "$@" <<'PY'
+import ctypes, struct, sys
+ifindex, attach_type, pin, prog_id = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+libc = ctypes.CDLL(None, use_errno=True)
+SYS_BPF, OBJ_GET, PROG_ATTACH, PROG_GET_FD_BY_ID, F_AFTER = 321, 7, 8, 13, 1 << 4
+def bpf(cmd, attr):
+    buf = ctypes.create_string_buffer(attr, 64)
+    rc = libc.syscall(SYS_BPF, cmd, buf, 64)
+    if rc < 0:
+        raise OSError(ctypes.get_errno(), "bpf")
+    return rc
+path = ctypes.create_string_buffer(pin.encode())
+try:
+    prog = bpf(OBJ_GET, struct.pack("=QII", ctypes.addressof(path), 0, 0))
+    relative = bpf(PROG_GET_FD_BY_ID, struct.pack("=III", prog_id, 0, 0))
+    bpf(PROG_ATTACH, struct.pack("=IIIIII", ifindex, prog, attach_type, F_AFTER, 0, relative))
+    print(0)
+except OSError as e:
+    print(e.errno)
+PY
+}
+
 @test "with the BPF LSM active, a program put ahead of the agent's classifiers is refused, and one at the tail is not" {
     grep -qw bpf /sys/kernel/security/lsm 2>/dev/null \
         || lane_skip bpf-lsm "the BPF LSM is not among this host's security modules"
@@ -338,6 +366,20 @@ _agent_tcx_hook() {
         false
     }
     [ "$(bpftool -j net show dev "$dev" | jq -c '[.[].tc[]? | .id]')" = "$before" ]
+
+    # Right after the agent's first classifier is among them, not the tail.
+    local first after_errno
+    first="$(echo "$before" | jq -r '.[0] // empty')"
+    if [ -n "$first" ] && [ "$(echo "$before" | jq 'length')" -gt 1 ]; then
+        after_errno="$(_prog_attach_after "$ifindex" "$attach" "$pin" "$first")"
+        echo "# attach after ${first}: errno ${after_errno}" >&3
+        [ "$after_errno" != 0 ] || bpftool net detach "$direction" dev "$dev" 2>/dev/null || true
+        [ "$after_errno" = 1 ] || {
+            rm -f "$pin"
+            false
+        }
+        [ "$(bpftool -j net show dev "$dev" | jq -c '[.[].tc[]? | .id]')" = "$before" ]
+    fi
 
     run bpftool net attach "$direction" pinned "$pin" dev "$dev"
     local tail_status="$status" tail_output="$output"

@@ -32,12 +32,12 @@ use aya_ebpf::{
 use ebpf_common::bpf_guard::{
     BPF_GUARD_BPFFS_MAGIC, BPF_GUARD_CMD_LINK_CREATE, BPF_GUARD_CMD_LINK_DETACH,
     BPF_GUARD_CMD_LINK_GET_FD_BY_ID, BPF_GUARD_CMD_LINK_UPDATE, BPF_GUARD_CMD_PROG_ATTACH,
-    BPF_GUARD_CONFIG_SLOT, BPF_GUARD_F_AFTER, BPF_GUARD_F_BEFORE, BPF_GUARD_F_ID,
-    BPF_GUARD_FMODE_WRITE, BPF_GUARD_MAX_LINKS, BPF_GUARD_MAX_MAPS, BPF_GUARD_MAX_TASKS,
-    BPF_GUARD_MAX_TCX_HOOKS, BPF_GUARD_MAY_OPEN, BPF_GUARD_METRIC_CHECKED, BPF_GUARD_METRIC_COUNT,
-    BPF_GUARD_METRIC_REFUSED_ATTACH, BPF_GUARD_METRIC_REFUSED_LINK, BPF_GUARD_METRIC_REFUSED_MAP,
-    BPF_GUARD_REFUSAL, BPF_GUARD_TCX_EGRESS, BPF_GUARD_TCX_INGRESS, BpfGuardConfig, BpfGuardTask,
-    started_as, tcx_hook_key,
+    BPF_GUARD_CONFIG_SLOT, BPF_GUARD_FMODE_WRITE, BPF_GUARD_MAX_LINKS, BPF_GUARD_MAX_MAPS,
+    BPF_GUARD_MAX_TASKS, BPF_GUARD_MAX_TCX_HOOKS, BPF_GUARD_MAY_OPEN, BPF_GUARD_METRIC_CHECKED,
+    BPF_GUARD_METRIC_COUNT, BPF_GUARD_METRIC_REFUSED_ATTACH, BPF_GUARD_METRIC_REFUSED_LINK,
+    BPF_GUARD_METRIC_REFUSED_MAP, BPF_GUARD_REFUSAL, BPF_GUARD_TCX_EGRESS, BPF_GUARD_TCX_INGRESS,
+    BpfGuardConfig, BpfGuardTask, started_as, tcx_attach_at_tail, tcx_hook_key,
+    tcx_relative_offset,
 };
 use ebpf_helpers::increment_metric;
 
@@ -230,7 +230,7 @@ fn decide_attach(ctx: &LsmContext, cmd: i32) -> i32 {
     };
     // `link_create` is `prog_fd, target_ifindex, attach_type, flags,
     // relative`; `BPF_PROG_ATTACH` is `target_ifindex, attach_bpf_fd,
-    // attach_type, attach_flags, relative`.
+    // attach_type, attach_flags, replace_bpf_fd, relative`.
     let attr: *const u8 = ctx.arg(1);
     let Some(attach_type) = read_u32(attr, 8) else {
         return 0;
@@ -251,10 +251,8 @@ fn decide_attach(ctx: &LsmContext, cmd: i32) -> i32 {
         return 0;
     }
     let flags = read_u32(attr, 12).unwrap_or(0);
-    let relative = read_u32(attr, 16).unwrap_or(0);
-    let anchored = flags & BPF_GUARD_F_ID != 0 || relative != 0;
-    let at_tail = flags & BPF_GUARD_F_BEFORE == 0 && !(flags & BPF_GUARD_F_AFTER != 0 && anchored);
-    if at_tail {
+    let relative = read_u32(attr, tcx_relative_offset(cmd)).unwrap_or(0);
+    if tcx_attach_at_tail(flags, relative) {
         return 0;
     }
     increment_metric!(BPF_GUARD_METRICS, BPF_GUARD_METRIC_CHECKED);

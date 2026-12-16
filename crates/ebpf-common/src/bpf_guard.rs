@@ -85,12 +85,41 @@ pub const BPF_GUARD_CMD_LINK_CREATE: i32 = 28;
 pub const BPF_GUARD_TCX_INGRESS: u32 = 46;
 /// `BPF_TCX_EGRESS` in `enum bpf_attach_type`.
 pub const BPF_GUARD_TCX_EGRESS: u32 = 47;
-/// `BPF_F_BEFORE`, `BPF_F_AFTER` and `BPF_F_ID`: the placement flags of the
-/// multi-program attach. A program attached with none of them, or with
-/// `BPF_F_AFTER` and no relative, joins the tail of the chain.
+/// `BPF_F_REPLACE`, `BPF_F_BEFORE`, `BPF_F_AFTER`, `BPF_F_ID` and
+/// `BPF_F_LINK`: the placement flags of the multi-program attach. A program
+/// attached with none of them, or with `BPF_F_AFTER` and no relative, joins
+/// the tail of the chain.
+pub const BPF_GUARD_F_REPLACE: u32 = 1 << 2;
 pub const BPF_GUARD_F_BEFORE: u32 = 1 << 3;
 pub const BPF_GUARD_F_AFTER: u32 = 1 << 4;
 pub const BPF_GUARD_F_ID: u32 = 1 << 5;
+pub const BPF_GUARD_F_LINK: u32 = 1 << 13;
+
+/// Where `union bpf_attr` holds the relative of a TCX attach: the
+/// `tcx.relative_fd` of `link_create` follows its flags, while
+/// `BPF_PROG_ATTACH` puts `replace_bpf_fd` between its flags and
+/// `relative_fd`.
+#[must_use]
+pub const fn tcx_relative_offset(cmd: i32) -> u32 {
+    if cmd == BPF_GUARD_CMD_LINK_CREATE {
+        16
+    } else {
+        20
+    }
+}
+
+/// Whether a TCX attach carrying `flags` and `relative` joins the tail of
+/// the chain. A relative names a program or a link to sit after whenever
+/// `BPF_F_ID` or `BPF_F_LINK` is set, descriptor 0 included, or when it is
+/// not zero; a replacement takes the place of a program already there.
+#[must_use]
+pub const fn tcx_attach_at_tail(flags: u32, relative: u32) -> bool {
+    if flags & (BPF_GUARD_F_BEFORE | BPF_GUARD_F_REPLACE) != 0 {
+        return false;
+    }
+    let anchored = flags & (BPF_GUARD_F_ID | BPF_GUARD_F_LINK) != 0 || relative != 0;
+    !(flags & BPF_GUARD_F_AFTER != 0 && anchored)
+}
 /// How many TCX hooks the guard keeps the head of.
 pub const BPF_GUARD_MAX_TCX_HOOKS: u32 = 1_024;
 
@@ -246,6 +275,23 @@ mod tests {
         assert!(!started_as(&task, 90_000_000_000));
         let unchecked = BpfGuardTask { tick_ns: 0, ..task };
         assert!(started_as(&unchecked, 90_000_000_000));
+    }
+
+    #[test]
+    fn the_relative_of_a_prog_attach_follows_its_replace_descriptor() {
+        assert_eq!(tcx_relative_offset(BPF_GUARD_CMD_LINK_CREATE), 16);
+        assert_eq!(tcx_relative_offset(BPF_GUARD_CMD_PROG_ATTACH), 20);
+    }
+
+    #[test]
+    fn only_an_unanchored_attach_joins_the_tail() {
+        assert!(tcx_attach_at_tail(0, 0));
+        assert!(tcx_attach_at_tail(BPF_GUARD_F_AFTER, 0));
+        assert!(!tcx_attach_at_tail(BPF_GUARD_F_BEFORE, 0));
+        assert!(!tcx_attach_at_tail(BPF_GUARD_F_AFTER, 7));
+        assert!(!tcx_attach_at_tail(BPF_GUARD_F_AFTER | BPF_GUARD_F_ID, 0));
+        assert!(!tcx_attach_at_tail(BPF_GUARD_F_AFTER | BPF_GUARD_F_LINK, 0));
+        assert!(!tcx_attach_at_tail(BPF_GUARD_F_REPLACE, 0));
     }
 
     #[test]
