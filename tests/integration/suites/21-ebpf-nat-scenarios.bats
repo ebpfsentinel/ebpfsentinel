@@ -353,6 +353,48 @@ for _ in range(3):
     [ "${dropped_after:-0}" = "${dropped_before:-0}" ]
 }
 
+@test "redirect rule returns the port-unreachable error under the port the client sent to" {
+    require_root
+    _require_local_client
+    require_tool python3
+
+    # Nothing listens on the translated port, so the host answers with an
+    # ICMP port unreachable that quotes the datagram as translated. Unless
+    # tc-nat-egress restores the quote to the port the client used, the
+    # client's connected socket never learns of it and times out.
+    local reverse_before
+    reverse_before="$(get_metrics_value ebpfsentinel_packets_total "$NAT_REVERSE_APPLIED_LABELS")" || true
+
+    local verdict
+    verdict="$(ip netns exec "$EBPF_TEST_NS" python3 -c '
+import socket, sys
+host = sys.argv[1]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2)
+s.connect((host, 18093))
+for _ in range(3):
+    try:
+        s.send(b"nobody-home")
+        s.recv(2048)
+    except ConnectionRefusedError:
+        print("refused")
+        break
+    except socket.timeout:
+        continue
+else:
+    print("timeout")
+' "$EBPF_HOST_IP")"
+
+    if [ "$verdict" != "refused" ]; then
+        echo "client saw: ${verdict}" >&2
+        dump_ebpf_counters NAT_METRICS >&2
+        return 1
+    fi
+    local after
+    after="$(wait_for_metric ebpfsentinel_packets_total "$(( ${reverse_before:-0} + 1 ))" 30 "$NAT_REVERSE_APPLIED_LABELS")"
+    [ -n "$after" ]
+}
+
 @test "redirect rule keeps a UDP datagram sent without a checksum deliverable" {
     require_root
     _require_local_client

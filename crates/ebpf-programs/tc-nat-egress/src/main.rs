@@ -26,9 +26,11 @@ use ebpf_helpers::increment_metric;
 use ebpf_helpers::kfuncs::{
     BpfFouEncap, BpfXfrmInfo, FouEncapType, skb_set_fou_encap, skb_set_xfrm_info,
 };
+use ebpf_helpers::nat_icmp;
 use ebpf_helpers::net::{
-    IPV6_HDR_LEN, Ipv6Hdr, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, ipv6_mask_match,
-    ones_complement_add, prefix_to_mask, u16_from_be_bytes, u32_from_be_bytes, u32x4_to_bytes,
+    IPV6_HDR_LEN, Ipv6Hdr, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4,
+    ipv6_mask_match, ones_complement_add, prefix_to_mask, u16_from_be_bytes, u32_from_be_bytes,
+    u32x4_to_bytes,
 };
 use ebpf_helpers::pktmeta;
 use ebpf_helpers::raw_skb;
@@ -649,9 +651,21 @@ fn try_nat_egress(ctx: &TcContext) -> Result<i32, NatError> {
     // first.
     let meta = pktmeta::resolve(ctx)?;
 
+    // An ICMP error quoting a translated flow is handled from here, in a
+    // frame beside the translation path's rather than beneath it. One that
+    // quotes nothing translated goes on to it, where NPTv6 may still apply.
     if meta.is_ipv4() {
+        if meta.proto == PROTO_ICMP && icmp_error_dnat_v4(ctx, meta.l3(), meta.l4())? {
+            return Ok(TC_ACT_OK);
+        }
         process_snat_v4(ctx, meta.l3(), meta.vlan_id)
     } else if meta.is_ipv6() {
+        if meta.proto == PROTO_ICMPV6 && icmp_error_dnat_v6(ctx, meta.l3(), meta.l4())? {
+            return Ok(TC_ACT_OK);
+        }
+        if meta.proto == PROTO_ICMPV6 {
+            nptv6_icmp_quote(ctx, meta.l4())?;
+        }
         process_snat_v6(ctx, meta.l3(), meta.vlan_id)
     } else {
         Ok(TC_ACT_OK)
@@ -1102,6 +1116,96 @@ fn process_snat_v6(ctx: &TcContext, l3_offset: usize, vlan_id: u16) -> Result<i3
 
 // ── NPTv6 (RFC 6296) egress helpers ─────────────────────────────────
 
+/// An ICMP error a backend sends about a DNAT flow: the quote carries the
+/// backend as destination and the outer source is the backend. Both become
+/// the address and port the client sent to, from the reverse entry the
+/// flow's replies use, keyed the way a reply to the quoted packet would be.
+// Called from the entry point, so its frame sits beside the translation
+// path's rather than beneath it.
+#[inline(never)]
+fn icmp_error_dnat_v4(ctx: &TcContext, l3_offset: usize, icmp: usize) -> Result<bool, NatError> {
+    if !matches!(NAT_DNAT_RULE_COUNT.get(0), Some(&c) if c != 0) {
+        return Ok(false);
+    }
+    let Some(mut q) = nat_icmp::quote_v4(ctx, l3_offset, icmp) else {
+        return Ok(false);
+    };
+    let reply = NatReverseKeyV4 {
+        src_ip: q.dst,
+        dst_ip: q.src,
+        src_port: q.dport,
+        dst_port: q.sport,
+        protocol: q.proto,
+        _pad: [0; 3],
+    };
+    let Some(orig) = (unsafe { NAT_DNAT_REVERSE.get(&reply) }) else {
+        return Ok(false);
+    };
+    q.on_src = false;
+    q.new_addr = orig.addr;
+    q.new_port = orig.port;
+    pktmeta::invalidate(ctx);
+    nat_icmp::rewrite_v4(ctx, &q, l3_offset).map_err(|()| RewriteFailed)?;
+    icmp_error_translated(ctx);
+    Ok(true)
+}
+
+/// IPv6 variant of [`icmp_error_dnat_v4`].
+#[inline(never)]
+fn icmp_error_dnat_v6(ctx: &TcContext, l3_offset: usize, icmp: usize) -> Result<bool, NatError> {
+    if !matches!(NAT_DNAT_RULE_COUNT_V6.get(0), Some(&c) if c != 0) {
+        return Ok(false);
+    }
+    // Keyed the way a reply to the quoted packet is: its destination first.
+    let mut reply = NatReverseKeyV6 {
+        src_addr: [0; 4],
+        dst_addr: [0; 4],
+        src_port: 0,
+        dst_port: 0,
+        protocol: 0,
+        _pad: [0; 3],
+    };
+    let Some(mut q) = nat_icmp::quote_v6(
+        ctx,
+        l3_offset,
+        icmp,
+        &mut reply.dst_addr,
+        &mut reply.src_addr,
+    ) else {
+        return Ok(false);
+    };
+    reply.src_port = q.dport;
+    reply.dst_port = q.sport;
+    reply.protocol = q.proto;
+    let Some(orig) = (unsafe { NAT_DNAT_REVERSE_V6.get(&reply) }) else {
+        return Ok(false);
+    };
+    q.on_src = false;
+    q.new_port = orig.port;
+    // The quote's restored endpoint, as the key holds it.
+    let old_addr = if q.on_src {
+        &reply.dst_addr
+    } else {
+        &reply.src_addr
+    };
+    pktmeta::invalidate(ctx);
+    nat_icmp::rewrite_v6(ctx, &q, old_addr, &orig.addr, l3_offset).map_err(|()| RewriteFailed)?;
+    icmp_error_translated(ctx);
+    Ok(true)
+}
+
+#[inline(always)]
+fn icmp_error_translated(ctx: &TcContext) {
+    increment_metric(ctx, NAT_METRIC_REVERSE_APPLIED);
+    trace::tc_record(
+        ctx,
+        stage::NAT_EGRESS,
+        reason::REWRITE,
+        0,
+        NAT_METRIC_REVERSE_APPLIED,
+    );
+}
+
 /// RFC 4861 Neighbor Discovery message? (ICMPv6 types 133-137.)
 ///
 /// ND (Router Solicitation/Advertisement, Neighbor Solicitation/Advertisement,
@@ -1175,25 +1279,63 @@ fn try_nptv6_egress(
     Ok(false)
 }
 
-/// Apply NPTv6 source prefix translation (checksum-neutral per RFC 6296).
+/// The address an ICMPv6 error's quote carries on the translated side,
+/// mapped as the outer header is when it falls under an enabled rule's
+/// internal prefix. The mapping is checksum-neutral, so no checksum moves.
+/// Called from the entry point with the ICMPv6 header's offset, so its frame
+/// sits beside the translation path's rather than beneath it.
+#[inline(never)]
+fn nptv6_icmp_quote(ctx: &TcContext, icmp: usize) -> Result<(), NatError> {
+    let count = match NPTV6_RULE_COUNT.get(0) {
+        Some(&c) if c > 0 => c.min(MAX_NPTV6_RULES),
+        _ => return Ok(()),
+    };
+    let Some(quoted) = nat_icmp::quoted_v6_header(ctx, icmp) else {
+        return Ok(());
+    };
+    let Some(addr) = nat_icmp::quoted_v6_addr(ctx, quoted, true) else {
+        return Ok(());
+    };
+    let mut i = 0u32;
+    while i < count {
+        if let Some(rule) = NPTV6_RULES.get(i) {
+            let mask = prefix_to_mask(rule.prefix_len);
+            if rule.enabled != 0
+                && ipv6_mask_match(&addr, &and_mask(&rule.internal_prefix, &mask), &mask)
+            {
+                let new_addr = nptv6_to_external(&addr, rule);
+                pktmeta::invalidate(ctx);
+                nat_icmp::rewrite_quoted_v6_addr_neutral(ctx, quoted, true, &new_addr)
+                    .map_err(|()| RewriteFailed)?;
+                return Ok(());
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[inline(always)]
-fn apply_nptv6_src(
-    ctx: &TcContext,
-    l3_offset: usize,
-    src_addr: &[u32; 4],
-    rule: &NptV6RuleEntry,
-) -> Result<(), RewriteFailed> {
-    // The packet is about to change under the programs behind this one;
-    // drop the parse left in the control block so they read the rewritten
-    // headers rather than the arriving ones.
-    pktmeta::invalidate(ctx);
+fn and_mask(a: &[u32; 4], mask: &[u32; 4]) -> [u32; 4] {
+    [
+        a[0] & mask[0],
+        a[1] & mask[1],
+        a[2] & mask[2],
+        a[3] & mask[3],
+    ]
+}
+
+/// `addr` under the rule's external prefix, its adjustment word
+/// corrected so every checksum over the address keeps its value (RFC 6296).
+#[inline(always)]
+fn nptv6_to_external(addr: &[u32; 4], rule: &NptV6RuleEntry) -> [u32; 4] {
     let mask = prefix_to_mask(rule.prefix_len);
 
-    // Build new address: external_prefix | (src_addr & ~mask).
+    // Build new address: external_prefix | (addr & ~mask).
     let mut new_addr = [0u32; 4];
     let mut k = 0usize;
     while k < 4 {
-        new_addr[k] = (rule.external_prefix[k] & mask[k]) | (src_addr[k] & !mask[k]);
+        new_addr[k] = (rule.external_prefix[k] & mask[k]) | (addr[k] & !mask[k]);
         k += 1;
     }
 
@@ -1215,6 +1357,22 @@ fn apply_nptv6_src(
             new_addr[u32_idx] = (new_addr[u32_idx] & 0xFFFF_0000) | (adjusted as u32);
         }
     }
+    new_addr
+}
+
+/// Apply NPTv6 source prefix translation (checksum-neutral per RFC 6296).
+#[inline(always)]
+fn apply_nptv6_src(
+    ctx: &TcContext,
+    l3_offset: usize,
+    src_addr: &[u32; 4],
+    rule: &NptV6RuleEntry,
+) -> Result<(), RewriteFailed> {
+    // The packet is about to change under the programs behind this one;
+    // drop the parse left in the control block so they read the rewritten
+    // headers rather than the arriving ones.
+    pktmeta::invalidate(ctx);
+    let new_addr = nptv6_to_external(src_addr, rule);
 
     // Write new source address (IPv6 src is at offset 8 from IPv6 header).
     let src_off = (l3_offset + IPV6_SRC_OFFSET) as u32;

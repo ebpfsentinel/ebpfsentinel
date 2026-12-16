@@ -34,6 +34,7 @@ pub mod frag;
 pub mod gate;
 pub mod kfuncs;
 pub mod metrics;
+pub mod nat_icmp;
 pub mod net;
 pub mod pidns;
 pub mod pktmeta;
