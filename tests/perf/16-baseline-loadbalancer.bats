@@ -37,6 +37,10 @@
 # agent's throughput sits with it and below the kernel sides, the difference
 # is the segment offloads the stack's forwarding keeps, not the balancer.
 #   LB_WRK_THREADS, LB_WRK_CONNS   default: 4, 64
+#   LB_IPERF_STREAMS    default: 8, the parallel TCP streams of the
+#                       throughput-parallel cell. One stream rides one receive
+#                       queue and so one CPU on every side; a balancer carries
+#                       many flows, which the NIC spreads over its queues.
 #   BASELINE_WINDOW_S   default: 10
 
 load '../integration/lib/helpers'
@@ -49,6 +53,7 @@ SIDES="${BASELINE_LB_SIDES:-agent ipvs nft-dnat haproxy ipvs-no-offload}"
 WINDOW="${BASELINE_WINDOW_S:-10}"
 LB_WRK_THREADS="${LB_WRK_THREADS:-4}"
 LB_WRK_CONNS="${LB_WRK_CONNS:-64}"
+LB_IPERF_STREAMS="${LB_IPERF_STREAMS:-8}"
 LB_BACKEND_ADDR="${BACKEND_VM_IP:-192.168.57.30}"
 LB_HTTP_PORT=8080
 LB_IPERF_PORT=5201
@@ -246,13 +251,14 @@ _wrk() {
         END { printf "%s %s %d\n", rps + 0, ms + 0, err + 0 }' <<<"$out"
 }
 
-# _iperf - one iperf3 window through the VIP; echo bits per second received.
+# _iperf [streams] - one iperf3 window through the VIP; echo bits per second
+# received over every stream.
 _iperf() {
-    iperf3 -c "$LB_VIP_ADDR" -p "$LB_IPERF_VIP_PORT" -t "$WINDOW" -J 2>/dev/null \
+    iperf3 -c "$LB_VIP_ADDR" -p "$LB_IPERF_VIP_PORT" -t "$WINDOW" -P "${1:-1}" -J 2>/dev/null \
         | jq '.end.sum_received.bits_per_second // 0'
 }
 
-# _measure <load: close|keep|iperf> - three windows with the node's CPU; echo
+# _measure <load: close|keep|iperf|iperf-parallel> - three windows with the node's CPU; echo
 # JSON with the medians.
 _measure() {
     local load="$1" i cpu r p e
@@ -262,6 +268,7 @@ _measure() {
         case "$load" in
             close|keep) read -r r p e <<<"$(_wrk "$load")" ;;
             iperf) r="$(_iperf)"; p=0; e=0 ;;
+            iperf-parallel) r="$(_iperf "$LB_IPERF_STREAMS")"; p=0; e=0 ;;
         esac
         cpu="$(node_cpu_end)"
         rates+=("${r:-0}")
@@ -288,19 +295,22 @@ _record() {
     echo "$IDLE_CPU" > "${DATA_DIR}/idle-cpu.json"
     # The ceiling of this lane is the backend: wrk straight at one nginx port
     # and iperf3 straight at the backend, through the agent VM's forwarding.
-    local out rps bps
+    local out rps bps bps_parallel
     out="$(wrk -t"$LB_WRK_THREADS" -c"$LB_WRK_CONNS" -d"${WINDOW}s" -H "Connection: close" \
         "http://${LB_BACKEND_ADDR}:${LB_BACKEND_PORTS[0]}/" 2>&1)"
     rps="$(awk '/Requests\/sec:/ {print $2 + 0}' <<<"$out")"
     bps="$(iperf3 -c "$LB_BACKEND_ADDR" -p "$LB_IPERF_PORT" -t "$WINDOW" -J 2>/dev/null | jq '.end.sum_received.bits_per_second // 0')"
-    _record "$(jq -cn --argjson rps "${rps:-0}" --argjson bps "${bps:-0}" \
-        '{kind: "ceiling", direct_close_rps: $rps, direct_bits_per_second: $bps}')"
+    bps_parallel="$(iperf3 -c "$LB_BACKEND_ADDR" -p "$LB_IPERF_PORT" -t "$WINDOW" -P "$LB_IPERF_STREAMS" -J 2>/dev/null \
+        | jq '.end.sum_received.bits_per_second // 0')"
+    _record "$(jq -cn --argjson rps "${rps:-0}" --argjson bps "${bps:-0}" --argjson bpsp "${bps_parallel:-0}" \
+        '{kind: "ceiling", direct_close_rps: $rps, direct_bits_per_second: $bps,
+          direct_parallel_bits_per_second: $bpsp}')"
     [ "${rps%.*}" -gt 0 ]
 }
 
 @test "every side completes and spreads thirty connections, then is timed" {
     IDLE_CPU="$(cat "${DATA_DIR}/idle-cpu.json")"
-    local side load mem_before mem_after i body port n close keep iperf
+    local side load mem_before mem_after i body port n close keep iperf parallel
     for side in $SIDES; do
         _clear_all
         mem_before="$(_memory none)"
@@ -331,11 +341,14 @@ _record() {
         close="$(_measure close)"
         keep="$(_measure keep)"
         iperf="$(_measure iperf)"
+        parallel="$(_measure iperf-parallel)"
         _record "$(jq -cn --arg side "$side" --argjson load "$load" \
             --argjson close "$close" --argjson keep "$keep" --argjson iperf "$iperf" \
+            --argjson parallel "$parallel" \
             --argjson before "$mem_before" --argjson after "$mem_after" \
             '{kind: "side", side: $side, load_s: $load,
               new_connections: $close, kept_connections: $keep, throughput: $iperf,
+              throughput_parallel: $parallel,
               memory_before: $before, memory_after: $after,
               memory_delta_bytes: ($after.total_bytes - $before.total_bytes + $after.process_rss_bytes)}')"
     done
