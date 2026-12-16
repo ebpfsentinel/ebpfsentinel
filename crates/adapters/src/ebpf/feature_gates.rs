@@ -47,7 +47,7 @@ pub enum Feature {
     LpmV6,
     /// `FW_HASH_5TUPLE`.
     Hash5Tuple,
-    /// `FW_HASH_PORT`.
+    /// `FW_PORT_TABLE`, both families.
     HashPort,
     /// `ZONE_MAP`.
     Zones,
