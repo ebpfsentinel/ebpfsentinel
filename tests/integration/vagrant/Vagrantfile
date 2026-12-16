@@ -65,6 +65,24 @@ AGENT_LOCKDOWN = (ENV["AGENT_LOCKDOWN"] || "").strip
 
 # Internal network name shared by both VMs (faster than host-only)
 
+# The NAT interface carries every control connection (vagrant ssh, the
+# suites' ssh to the agent). Under a flood on the private network the VMware
+# vNIC drops its carrier for a few seconds, and networkd then forgets the
+# DHCP address, so a suite's ssh meets "Network is unreachable" mid-run.
+# Keeping the address through a carrier loss holds those connections.
+NAT_KEEPS_ADDRESS = <<-SHELL
+  set -eu
+  # A drop-in on whichever networkd file the NAT interface matched: a second
+  # file naming it would lose to the first.
+  nat="$(ip -4 route show default | awk '{ print $5; exit }')"
+  unit="$(networkctl status "${nat}" | awk '/Network File:/ { print $3; exit }')"
+  [ -n "${unit}" ] || { echo "no networkd file for ${nat}" >&2; exit 1; }
+  mkdir -p "/etc/systemd/network/$(basename "${unit}").d"
+  printf '[Network]\nIgnoreCarrierLoss=yes\nKeepConfiguration=yes\n' \
+    > "/etc/systemd/network/$(basename "${unit}").d/keep-address.conf"
+  networkctl reload
+SHELL
+
 Vagrant.configure(VAGRANTFILE_API_VERSION) do |config|
 
   # ============================================================
@@ -147,6 +165,8 @@ Vagrant.configure(VAGRANTFILE_API_VERSION) do |config|
     # an unquoted `ds=nocloud-net;s=...`, and grub reads that semicolon
     # as the end of the command, dropping whatever follows it.
     # ----------------------------------------------------------
+    agent.vm.provision "shell", name: "nat-keeps-address", inline: NAT_KEEPS_ADDRESS
+
     agent.vm.provision "shell", name: "serial-console", reboot: true, inline: <<-SHELL
       set -euxo pipefail
       conf=/etc/default/grub.d/90-serial-console.cfg
@@ -664,6 +684,8 @@ UNIT
     # ----------------------------------------------------------
     # Provisioner: test-tools
     # ----------------------------------------------------------
+    attacker.vm.provision "shell", name: "nat-keeps-address", inline: NAT_KEEPS_ADDRESS
+
     attacker.vm.provision "shell", name: "test-tools", inline: <<-SHELL
       set -euxo pipefail
       export DEBIAN_FRONTEND=noninteractive
@@ -911,6 +933,8 @@ NETPLAN
 
       # Route client-side traffic back via the agent so transit policies
       # (NAT, conntrack, QoS, DSR L2) traverse the agent's eBPF datapath.
+      backend.vm.provision "shell", name: "nat-keeps-address", inline: NAT_KEEPS_ADDRESS
+
       backend.vm.provision "shell", name: "transit-routing", inline: <<-SHELL
         set -euxo pipefail
 
