@@ -12,6 +12,7 @@ use aya_ebpf::{
     macros::{btf_map, lsm, raw_tracepoint},
     programs::{LsmContext, RawTracePointContext},
 };
+use ebpf_common::bpf_guard::started_in_tick;
 use ebpf_common::executable::replaces_executable;
 use ebpf_common::host_refuse::{
     HOST_REFUSE_AF_ALG, HOST_REFUSE_AF_INET, HOST_REFUSE_AF_INET6, HOST_REFUSE_ALG_KEY_BITS,
@@ -348,7 +349,7 @@ pub fn host_refuse_task_prctl(ctx: LsmContext) -> i32 {
         return 0;
     }
     let tgid = (current_pid_tgid() >> 32) as u32;
-    if tgid == config.agent_tgid || (config.warden_tgid != 0 && tgid == config.warden_tgid) {
+    if exempt(&config, tgid) {
         return 0;
     }
     increment_metric!(HOST_REFUSE_METRICS, HOST_REFUSE_METRIC_EXECUTABLE_REPLACED);
@@ -984,7 +985,7 @@ fn config() -> Option<&'static HostRefuseConfig> {
 #[inline(always)]
 fn decide(config: &HostRefuseConfig, act: &Act) -> i32 {
     let tgid = (current_pid_tgid() >> 32) as u32;
-    if tgid == config.agent_tgid || (config.warden_tgid != 0 && tgid == config.warden_tgid) {
+    if exempt(&config, tgid) {
         return 0;
     }
     let (subject_ino, subject_dev) = match act.subject {
@@ -1172,6 +1173,43 @@ fn inode_identity(config: &HostRefuseConfig, inode: *const u8) -> Option<(u64, u
     let ino: u64 = read_value(inode, config.inode_ino)?;
     let dev: u32 = read_value(sb, config.sb_dev)?;
     Some((ino, dev))
+}
+
+/// The agent and the warden, each by its number and the start the agent
+/// read for it.
+#[inline(always)]
+fn exempt(config: &HostRefuseConfig, tgid: u32) -> bool {
+    let start = |ticks| {
+        started_at(
+            config.tick_ns,
+            config.task_group_leader,
+            config.task_start_boottime,
+            ticks,
+        )
+    };
+    (tgid == config.agent_tgid && start(config.agent_start_ticks))
+        || (config.warden_tgid != 0
+            && tgid == config.warden_tgid
+            && start(config.warden_start_ticks))
+}
+
+/// Whether the current task's thread group started at `start_ticks`, the
+/// start the agent read for the task it exempts: a process reusing the
+/// number of one that died is not it. Unchecked when the start cannot be
+/// read, where the number alone decides as before.
+#[inline(always)]
+fn started_at(tick_ns: u32, leader_off: u32, start_off: u32, start_ticks: u64) -> bool {
+    if tick_ns == 0 || start_off == 0 {
+        return true;
+    }
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let Some(leader) = read_ptr(task, leader_off) else {
+        return true;
+    };
+    let Some(start_ns) = read_value::<u64>(leader, start_off) else {
+        return true;
+    };
+    started_in_tick(tick_ns, start_ticks, start_ns)
 }
 
 /// Read the pointer at `offset` into `base`, refusing a null.

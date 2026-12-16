@@ -345,6 +345,20 @@ pub struct HostRefuseConfig {
     /// is then refused, since it would have the task judged as another
     /// program.
     pub refuse_executable_replacement: u32,
+    /// `task_struct.group_leader`; zero leaves the start of the exempted
+    /// thread groups unchecked.
+    pub task_group_leader: u32,
+    /// `task_struct.start_boottime`; zero leaves the start unchecked.
+    pub task_start_boottime: u32,
+    /// The length of the tick the start below is counted in; zero leaves
+    /// the start unchecked.
+    pub tick_ns: u32,
+    /// When the agent's thread group started, in ticks after boot: a
+    /// number alone outlives its process, and the next process numbered the
+    /// same would pass for the agent while the programs stay attached.
+    pub agent_start_ticks: u64,
+    /// When the warden's thread group started, in ticks after boot.
+    pub warden_start_ticks: u64,
 }
 
 /// One match, as the kernel reports it.
@@ -530,7 +544,7 @@ mod tests {
 
     #[test]
     fn the_config_and_the_cgroup_key_are_plain_words() {
-        assert_eq!(mem::size_of::<HostRefuseConfig>(), 212);
+        assert_eq!(mem::size_of::<HostRefuseConfig>(), 240);
         assert_eq!(mem::size_of::<HostRefuseCgroupKey>(), 16);
     }
 

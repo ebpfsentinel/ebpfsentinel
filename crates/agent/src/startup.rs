@@ -7962,7 +7962,7 @@ fn start_host_refuse(ebpf_dir: &str) -> Result<HostRefuseStart, String> {
     let maps = hr::HostRefuseMaps::new(&mut loader, route).map_err(|e| e.to_string())?;
     let reader =
         hr::HostRefuseEventReader::new(loader.ebpf_mut(), maps.names()).map_err(|e| e.to_string());
-    maps.arm(offsets, hr::warden_tgid())
+    maps.arm(offsets, hr::warden_task())
         .map_err(|e| e.to_string())?;
     let attacher = if lsm {
         let mut attacher = hr::HostRefuseAttacher::new();

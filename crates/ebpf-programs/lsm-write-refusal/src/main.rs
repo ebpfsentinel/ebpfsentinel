@@ -10,6 +10,7 @@ use aya_ebpf::{
     macros::{btf_map, lsm, raw_tracepoint},
     programs::{LsmContext, RawTracePointContext},
 };
+use ebpf_common::bpf_guard::started_in_tick;
 use ebpf_common::executable::replaces_executable;
 use ebpf_common::write_refusal::{
     WRITE_REFUSAL_BY_CGROUP, WRITE_REFUSAL_CONFIG_SLOT, WRITE_REFUSAL_EVENTS_RINGBUF_BYTES,
@@ -194,7 +195,14 @@ pub fn write_refusal_task_prctl(ctx: LsmContext) -> i32 {
         return 0;
     };
     let tgid = (current_pid_tgid() >> 32) as u32;
-    if tgid == config.agent_tgid {
+    if tgid == config.agent_tgid
+        && started_at(
+            config.tick_ns,
+            config.task_group_leader,
+            config.task_start_boottime,
+            config.agent_start_ticks,
+        )
+    {
         return 0;
     }
     match current_executable(&config) {
@@ -232,7 +240,14 @@ fn config() -> Option<WriteRefusalConfig> {
 fn decide(config: &WriteRefusalConfig, path: *const u8, hook: u8) -> i32 {
     let pid_tgid = current_pid_tgid();
     let tgid = (pid_tgid >> 32) as u32;
-    if tgid == config.agent_tgid {
+    if tgid == config.agent_tgid
+        && started_at(
+            config.tick_ns,
+            config.task_group_leader,
+            config.task_start_boottime,
+            config.agent_start_ticks,
+        )
+    {
         return 0;
     }
     increment_metric!(WRITE_REFUSAL_METRICS, WRITE_REFUSAL_METRIC_CHECKED);
@@ -421,6 +436,25 @@ fn inode_key(config: &WriteRefusalConfig, dentry: *const u8) -> Option<WriteRefu
     let ino: u64 = read_value(inode, config.inode_ino)?;
     let dev: u32 = read_value(sb, config.sb_dev)?;
     Some(WriteRefusalDir { ino, dev, _pad: 0 })
+}
+
+/// Whether the current task's thread group started at `start_ticks`, the
+/// start the agent read for the task it exempts: a process reusing the
+/// number of one that died is not it. Unchecked when the start cannot be
+/// read, where the number alone decides as before.
+#[inline(always)]
+fn started_at(tick_ns: u32, leader_off: u32, start_off: u32, start_ticks: u64) -> bool {
+    if tick_ns == 0 || start_off == 0 {
+        return true;
+    }
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let Some(leader) = read_ptr(task, leader_off) else {
+        return true;
+    };
+    let Some(start_ns) = read_value::<u64>(leader, start_off) else {
+        return true;
+    };
+    started_in_tick(tick_ns, start_ticks, start_ns)
 }
 
 /// Read the pointer at `offset` into `base`, refusing a null.

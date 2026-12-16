@@ -196,6 +196,20 @@ pub struct WriteRefusalConfig {
     pub task_tgid: u32,
     /// Non-zero once the slot is complete.
     pub valid: u32,
+    /// `task_struct.group_leader`; zero leaves the start of the exempted
+    /// thread groups unchecked.
+    pub task_group_leader: u32,
+    /// `task_struct.start_boottime`; zero leaves the start unchecked.
+    pub task_start_boottime: u32,
+    /// The length of the tick the start below is counted in; zero leaves
+    /// the start unchecked.
+    pub tick_ns: u32,
+    /// Explicit padding before the start below.
+    pub _pad: u32,
+    /// When the agent's thread group started, in ticks after boot: a
+    /// number alone outlives its process, and the next process numbered the
+    /// same would pass for the agent while the program stays attached.
+    pub agent_start_ticks: u64,
 }
 
 /// A writer that reached the threshold, as the kernel reports it, once per
@@ -462,7 +476,7 @@ mod tests {
     fn the_layouts_carry_no_implicit_padding() {
         assert_eq!(mem::size_of::<WriteRefusalDir>(), 16);
         assert_eq!(mem::size_of::<WriteRefusalCount>(), 16);
-        assert_eq!(mem::size_of::<WriteRefusalConfig>(), 80);
+        assert_eq!(mem::size_of::<WriteRefusalConfig>(), 104);
         assert_eq!(mem::offset_of!(WriteRefusalConfig, task_tgid), 72);
         assert_eq!(mem::offset_of!(WriteRefusalConfig, valid), 76);
         assert_eq!(mem::size_of::<WriteRefusalLineage>(), 16);

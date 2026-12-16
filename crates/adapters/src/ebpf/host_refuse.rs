@@ -26,6 +26,7 @@ use domain::hostrule::{
     ChrootTarget, HostRefusalPlan, HostRefusalRecord, KernelRule, ObjectKey, REFUSE_PROTOCOL_TCP,
     REFUSE_PROTOCOL_UDP, RefusalAct, RefusalAlgorithm, RefusalUids, RefuseHook,
 };
+use ebpf_common::bpf_guard::BpfGuardTask;
 use ebpf_common::exec_network::kernel_dev;
 use ebpf_common::host_refuse::{
     HOST_REFUSE_ALG_NAME_BYTES, HOST_REFUSE_CONFIG_SLOT, HOST_REFUSE_HOOK_ALG_BIND,
@@ -245,6 +246,8 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
     let sb_type = members("super_block", &["s_type"])?;
     let fs_type = members("file_system_type", &["name"])?;
     let modules = module_ids();
+    // Without them the agent and the warden are known by number alone.
+    let start_walk = super::bpf_guard::start_walk_offsets().unwrap_or([0, 0]);
     let (regs_arg0, regs_arg1) = syscall_args().unwrap_or((0, 0));
     let compat = compat_syscalls().unwrap_or_default();
     let number = |nr: libc::c_long| u32::try_from(nr).unwrap_or(u32::MAX);
@@ -296,6 +299,8 @@ pub fn resolve_offsets() -> Result<HostRefuseConfig, String> {
         reading_module: modules.reading,
         reading_module_compressed: modules.reading_compressed,
         loading_module: modules.loading,
+        task_group_leader: start_walk[0],
+        task_start_boottime: start_walk[1],
         ..HostRefuseConfig::default()
     })
 }
@@ -423,26 +428,27 @@ pub fn syscall_args() -> Option<(u32, u32)> {
     }
 }
 
-/// The thread group of the warden in the agent's own pid namespace, 0 when
-/// none runs or when it runs in another namespace, where the agent cannot
-/// number it. Blocks on the warden's socket.
+/// The warden in the agent's own pid namespace, an empty entry when none
+/// runs or when it runs in another namespace, where the agent cannot number
+/// it. Blocks on the warden's socket.
 #[must_use]
-pub fn warden_tgid() -> u32 {
-    let Some(sock) = std::env::var_os(super::bpf_guard::WARDEN_SOCK_ENV).filter(|p| !p.is_empty())
-    else {
-        return 0;
-    };
-    let Ok(me) = TaskIdentity::of_self() else {
-        return 0;
-    };
+pub fn warden_task() -> BpfGuardTask {
+    warden_identity().map_or_else(BpfGuardTask::default, |identity| {
+        super::bpf_guard::task_entry(&identity)
+    })
+}
+
+fn warden_identity() -> Option<TaskIdentity> {
+    let sock = std::env::var_os(super::bpf_guard::WARDEN_SOCK_ENV).filter(|p| !p.is_empty())?;
+    let me = TaskIdentity::of_self().ok()?;
     match ReconnectingClient::new(PathBuf::from(sock)).identity() {
         Ok(warden) if warden.pid_ns_dev == me.pid_ns_dev && warden.pid_ns_ino == me.pid_ns_ino => {
-            warden.tgid
+            Some(warden)
         }
-        Ok(_) => 0,
+        Ok(_) => None,
         Err(e) => {
             warn!("host refusal: the warden did not name itself, so its acts are decided too: {e}");
-            0
+            None
         }
     }
 }
@@ -867,11 +873,24 @@ impl HostRefuseMaps {
     /// # Errors
     ///
     /// Returns the kernel's refusal of the write.
-    pub fn arm(&self, offsets: HostRefuseConfig, warden_tgid: u32) -> Result<(), anyhow::Error> {
+    pub fn arm(
+        &self,
+        offsets: HostRefuseConfig,
+        warden: BpfGuardTask,
+    ) -> Result<(), anyhow::Error> {
         let mut maps = self.lock();
+        let agent = super::bpf_guard::own_task();
+        let tick_ns = if offsets.task_start_boottime == 0 {
+            0
+        } else {
+            super::bpf_guard::common_tick(&agent, &[warden])
+        };
         let slot = HostRefuseConfig {
-            agent_tgid: std::process::id(),
-            warden_tgid,
+            agent_tgid: agent.tgid,
+            warden_tgid: warden.tgid,
+            tick_ns,
+            agent_start_ticks: agent.start_ticks,
+            warden_start_ticks: warden.start_ticks,
             decide_connected: u32::from(maps.uses.0),
             decide_accept: u32::from(maps.uses.1),
             refuse_executable_replacement: u32::from(maps.uses.2),

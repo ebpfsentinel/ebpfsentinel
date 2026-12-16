@@ -271,6 +271,31 @@ pub fn task_entry(identity: &TaskIdentity) -> BpfGuardTask {
     }
 }
 
+/// The agent itself as the kernel compares it, its number alone when its
+/// start or its pid namespace cannot be read.
+#[must_use]
+pub fn own_task() -> BpfGuardTask {
+    TaskIdentity::of_self().map_or_else(
+        |_| BpfGuardTask {
+            tgid: std::process::id(),
+            ..BpfGuardTask::default()
+        },
+        |me| task_entry(&me),
+    )
+}
+
+/// The tick a slot holding `agent` and `others` compares starts in: zero,
+/// which leaves every start unchecked, when one of them was not read.
+#[must_use]
+pub fn common_tick(agent: &BpfGuardTask, others: &[BpfGuardTask]) -> u32 {
+    let unread = |task: &BpfGuardTask| task.tgid != 0 && task.tick_ns != agent.tick_ns;
+    if agent.tick_ns == 0 || others.iter().any(unread) {
+        0
+    } else {
+        agent.tick_ns
+    }
+}
+
 /// The length of one `/proc` clock tick, in nanoseconds.
 #[allow(unsafe_code)] // `sysconf` is the only way the tick length is told.
 fn clock_tick_ns() -> u32 {
@@ -623,6 +648,25 @@ impl BpfGuardAttacher {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_slot_compares_starts_only_when_every_task_in_it_was_read() {
+        let agent = BpfGuardTask {
+            tgid: 10,
+            tick_ns: 10_000_000,
+            start_ticks: 5,
+            ..BpfGuardTask::default()
+        };
+        assert_eq!(common_tick(&agent, &[]), 10_000_000);
+        assert_eq!(common_tick(&agent, &[BpfGuardTask::default()]), 10_000_000);
+        assert_eq!(common_tick(&agent, &[agent]), 10_000_000);
+        let unread = BpfGuardTask {
+            tgid: 11,
+            ..BpfGuardTask::default()
+        };
+        assert_eq!(common_tick(&agent, &[unread]), 0);
+        assert_eq!(common_tick(&unread, &[]), 0);
+    }
     use super::*;
 
     #[tokio::test]

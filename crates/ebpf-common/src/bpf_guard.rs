@@ -222,11 +222,20 @@ pub struct BpfGuardTask {
 #[inline(always)]
 #[must_use]
 pub const fn started_as(task: &BpfGuardTask, start_boottime_ns: u64) -> bool {
-    if task.tick_ns == 0 {
+    started_in_tick(task.tick_ns, task.start_ticks, start_boottime_ns)
+}
+
+/// Whether a thread group whose leader started `start_boottime_ns` after boot
+/// started in the tick `start_ticks` of `tick_ns` nanoseconds, or the one
+/// beside it. A zero `tick_ns` leaves the start unchecked.
+#[inline(always)]
+#[must_use]
+pub const fn started_in_tick(tick_ns: u32, start_ticks: u64, start_boottime_ns: u64) -> bool {
+    if tick_ns == 0 {
         return true;
     }
-    let ticks = start_boottime_ns / task.tick_ns as u64;
-    ticks.saturating_add(1) >= task.start_ticks && ticks <= task.start_ticks.saturating_add(1)
+    let ticks = start_boottime_ns / tick_ns as u64;
+    ticks.saturating_add(1) >= start_ticks && ticks <= start_ticks.saturating_add(1)
 }
 
 #[cfg(feature = "userspace")]

@@ -9,6 +9,7 @@ use aya::maps::{Array, HashMap as AyaHashMap, MapData, RingBuf};
 use domain::ransom::{
     CountBy, WriteRefusalHook, WriteRefusalRecord, WriteRefusalRegime, WriteRefusalRoute,
 };
+use ebpf_common::bpf_guard::BpfGuardTask;
 use ebpf_common::exec_network::kernel_dev;
 use ebpf_common::write_refusal::{
     WRITE_REFUSAL_BY_CGROUP, WRITE_REFUSAL_BY_PROCESS, WRITE_REFUSAL_CONFIG_SLOT,
@@ -115,6 +116,8 @@ pub fn resolve_offsets() -> Result<WriteRefusalConfig, String> {
     let task = members("task_struct", &["mm", "tgid"])?;
     let mm = members("mm_struct", &["exe_file"])?;
     let exe = members("file", &["f_inode"])?;
+    // Without them the agent is known by number alone.
+    let start_walk = super::bpf_guard::start_walk_offsets().unwrap_or([0, 0]);
     Ok(WriteRefusalConfig {
         file_mode: file[0],
         file_path: file[1],
@@ -129,6 +132,8 @@ pub fn resolve_offsets() -> Result<WriteRefusalConfig, String> {
         task_tgid: task[1],
         mm_exe_file: mm[0],
         file_inode: exe[0],
+        task_group_leader: start_walk[0],
+        task_start_boottime: start_walk[1],
         ..WriteRefusalConfig::default()
     })
 }
@@ -275,7 +280,7 @@ pub struct WriteRefusalPolicy {
 impl WriteRefusalPolicy {
     /// The complete configuration slot for `offsets`.
     #[must_use]
-    pub fn slot(&self, offsets: WriteRefusalConfig, agent_tgid: u32) -> WriteRefusalConfig {
+    pub fn slot(&self, offsets: WriteRefusalConfig, agent: BpfGuardTask) -> WriteRefusalConfig {
         WriteRefusalConfig {
             window_ns: self.window_ns,
             threshold: self.threshold,
@@ -288,7 +293,13 @@ impl WriteRefusalPolicy {
                 CountBy::Process => WRITE_REFUSAL_BY_PROCESS,
                 CountBy::Cgroup => WRITE_REFUSAL_BY_CGROUP,
             },
-            agent_tgid,
+            agent_tgid: agent.tgid,
+            tick_ns: if offsets.task_start_boottime == 0 {
+                0
+            } else {
+                agent.tick_ns
+            },
+            agent_start_ticks: agent.start_ticks,
             valid: 1,
             ..offsets
         }
@@ -431,7 +442,7 @@ impl WriteRefusalMaps {
         policy: &WriteRefusalPolicy,
     ) -> Result<(), anyhow::Error> {
         self.window_ns = policy.window_ns;
-        let slot = policy.slot(offsets, std::process::id());
+        let slot = policy.slot(offsets, super::bpf_guard::own_task());
         self.config
             .set(WRITE_REFUSAL_CONFIG_SLOT, &slot, 0)
             .map_err(|e| anyhow::anyhow!("WRITE_REFUSAL_CONFIG write failed: {e}"))
@@ -789,9 +800,18 @@ mod tests {
         };
         let offsets = WriteRefusalConfig {
             file_mode: 20,
+            task_start_boottime: 8,
             ..WriteRefusalConfig::default()
         };
-        let slot = policy.slot(offsets, 77);
+        let agent = BpfGuardTask {
+            tgid: 77,
+            tick_ns: 10_000_000,
+            start_ticks: 900,
+            ..BpfGuardTask::default()
+        };
+        let slot = policy.slot(offsets, agent);
+        assert_eq!(slot.tick_ns, 10_000_000);
+        assert_eq!(slot.agent_start_ticks, 900);
         assert_eq!(slot.valid, 1);
         assert_eq!(slot.mode, WRITE_REFUSAL_MODE_ENFORCE);
         assert_eq!(slot.count_by, WRITE_REFUSAL_BY_CGROUP);
@@ -803,7 +823,14 @@ mod tests {
             count_by: CountBy::Process,
             ..policy
         }
-        .slot(offsets, 1);
+        .slot(
+            WriteRefusalConfig {
+                task_start_boottime: 0,
+                ..offsets
+            },
+            agent,
+        );
+        assert_eq!(shadow.tick_ns, 0, "no start offset, no start compared");
         assert_eq!(shadow.mode, WRITE_REFUSAL_MODE_SHADOW);
         assert_eq!(shadow.count_by, WRITE_REFUSAL_BY_PROCESS);
     }
