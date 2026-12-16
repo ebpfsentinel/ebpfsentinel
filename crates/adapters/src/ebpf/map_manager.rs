@@ -870,16 +870,23 @@ impl FirewallArrayMapPort for FirewallMapManager {
                 "shadow rules: the loaded firewall program carries no shadow maps".to_string(),
             ));
         };
-        if shadow.loaded_v4 == v4 && shadow.loaded_v6 == v6 {
-            return Ok(false);
-        }
-        shadow.load(v4, v6)?;
-        shadow.needs_ct = v4
+        let needs_ct = v4
             .iter()
             .any(|r| rule_reads_ct(r.match_flags, r.max_states))
             || v6
                 .iter()
                 .any(|r| rule_reads_ct(r.match_flags, r.max_states));
+        if shadow.loaded_v4 == v4 && shadow.loaded_v6 == v6 {
+            // The first load of an empty set matches the empty set the maps
+            // start with, and still has to close this half of the gate.
+            if shadow.needs_ct != needs_ct {
+                shadow.needs_ct = needs_ct;
+                self.sync_ct_gate();
+            }
+            return Ok(false);
+        }
+        shadow.load(v4, v6)?;
+        shadow.needs_ct = needs_ct;
         self.sync_ct_gate();
         info!(v4 = v4.len(), v6 = v6.len(), "firewall shadow rules loaded");
         Ok(true)
@@ -1204,6 +1211,30 @@ mod tests {
                 group_mask: 0,
                 tenant_id: 0,
             }
+        }
+
+        #[test]
+        fn the_conntrack_gate_closes_once_nothing_loaded_reads_the_state() {
+            let Some((_loaded, mut manager, _fd)) = firewall() else {
+                return;
+            };
+            let gate = |m: &FirewallMapManager| {
+                m.ct_gate
+                    .as_ref()
+                    .and_then(|g| g.get(&0, 0).ok())
+                    .expect("gate")
+            };
+            manager
+                .load_v4_rules(&[port_rule(80, ACTION_DROP)])
+                .expect("v4");
+            manager.load_v6_rules(&[]).expect("v6");
+            manager.set_default_policy(ACTION_PASS).expect("policy");
+            assert_eq!(gate(&manager), 1, "no shadow set loaded yet");
+            // The empty shadow set equals the one the maps start with.
+            assert!(!manager.load_shadow_rules(&[], &[]).expect("shadow"));
+            assert_eq!(gate(&manager), 0);
+            manager.set_default_policy(ACTION_DROP).expect("policy");
+            assert_eq!(gate(&manager), 1);
         }
 
         #[test]
