@@ -112,18 +112,6 @@ impl RateLimitKeyV6 {
     }
 }
 
-/// Token bucket state for a source IP.
-/// Managed exclusively by the eBPF program (in-place updates).
-/// Size: 16 bytes.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct RateLimitValue {
-    /// Current token count.
-    pub tokens: u64,
-    /// Last refill timestamp from `bpf_ktime_get_ns()`.
-    pub last_refill_ns: u64,
-}
-
 /// Per-source-IP rate limit configuration.
 /// Written by userspace, read by eBPF.
 /// Size: 32 bytes (aligned to 8 bytes due to u64 fields).
@@ -172,42 +160,20 @@ pub struct FixedWindowValue {
     pub window_start: u64,
 }
 
-/// Sliding window bucket state (8 slots). Size: 56 bytes.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct SlidingWindowValue {
-    /// Per-slot packet counts.
-    pub slots: [u32; SLIDING_WINDOW_NUM_SLOTS],
-    /// Index of the current active slot (0..7).
-    pub current_slot: u32,
-    pub _pad: u32,
-    /// Timestamp (ns) when the current slot started.
-    pub slot_start_ns: u64,
-    /// Cached total across all slots.
-    pub window_total: u64,
-}
-
-/// Leaky bucket state. Size: 16 bytes.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct LeakyBucketValue {
-    /// Current water level (number of queued packets).
-    pub level: u64,
-    /// Timestamp (ns) of last drain update.
-    pub last_update_ns: u64,
-}
-
-/// Bucket map capacity the object is declared with (single consolidated map
-/// replacing 4 per-algorithm maps). The loader re-sizes it from
-/// `ratelimit.max_buckets` at every agent start; the map is per CPU, so each
-/// slot is paid once per online CPU.
+/// Bucket map capacity the object is declared with (one map for every
+/// algorithm). The loader re-sizes it from `ratelimit.max_buckets` at every
+/// agent start; every CPU shares the one entry of a source, so each slot is
+/// paid once.
 pub const MAX_RL_BUCKET_ENTRIES: u32 = 65_536;
 
-/// Consolidated bucket union for all rate-limit algorithms.
+/// A source's rate-limit bucket, whatever its algorithm.
 ///
-/// Stores the discriminant (`algorithm`) and a data region large enough
-/// for the biggest variant (`SlidingWindowValue`, 56 bytes). The eBPF
-/// program casts `data` to the correct typed pointer based on `algorithm`.
+/// Every CPU reads and writes the one bucket of a source with atomic
+/// instructions on the words of `data`, which `algorithm` lays out: the token
+/// and leaky buckets keep a theoretical arrival time in word 0; the fixed
+/// window its count in word 0 and its start in word 1; the sliding window
+/// eight 32-bit slot counts in words 0 to 3, the current slot in word 4 and
+/// its start in word 5.
 ///
 /// Size: 64 bytes (aligned to 8 bytes).
 #[repr(C)]
@@ -216,47 +182,8 @@ pub struct RateLimitBucketUnion {
     /// Algorithm discriminant: `ALGO_TOKEN_BUCKET`, `ALGO_FIXED_WINDOW`, etc.
     pub algorithm: u8,
     pub _pad: [u8; 7],
-    /// Raw data region - reinterpreted as the correct value type.
-    /// Use [`Self::as_token_bucket`], [`Self::as_fixed_window`], etc.
+    /// The algorithm's words, laid out as described above.
     pub data: [u64; 7],
-}
-
-impl RateLimitBucketUnion {
-    /// Create a new union bucket for token bucket algorithm.
-    pub const fn new_token_bucket(val: &RateLimitValue) -> Self {
-        let mut data = [0u64; 7];
-        data[0] = val.tokens;
-        data[1] = val.last_refill_ns;
-        Self {
-            algorithm: ALGO_TOKEN_BUCKET,
-            _pad: [0; 7],
-            data,
-        }
-    }
-
-    /// Create a new union bucket for fixed window algorithm.
-    pub const fn new_fixed_window(val: &FixedWindowValue) -> Self {
-        let mut data = [0u64; 7];
-        data[0] = val.pkt_count;
-        data[1] = val.window_start;
-        Self {
-            algorithm: ALGO_FIXED_WINDOW,
-            _pad: [0; 7],
-            data,
-        }
-    }
-
-    /// Create a new union bucket for leaky bucket algorithm.
-    pub const fn new_leaky_bucket(val: &LeakyBucketValue) -> Self {
-        let mut data = [0u64; 7];
-        data[0] = val.level;
-        data[1] = val.last_update_ns;
-        Self {
-            algorithm: ALGO_LEAKY_BUCKET,
-            _pad: [0; 7],
-            data,
-        }
-    }
 }
 
 /// Per-tenant aggregate rate limit bucket (future use).
@@ -294,15 +221,9 @@ unsafe impl aya::Pod for RateLimitKey {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for RateLimitKeyV6 {}
 #[cfg(feature = "userspace")]
-unsafe impl aya::Pod for RateLimitValue {}
-#[cfg(feature = "userspace")]
 unsafe impl aya::Pod for RateLimitConfig {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for FixedWindowValue {}
-#[cfg(feature = "userspace")]
-unsafe impl aya::Pod for SlidingWindowValue {}
-#[cfg(feature = "userspace")]
-unsafe impl aya::Pod for LeakyBucketValue {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for RateLimitBucketUnion {}
 
@@ -340,11 +261,6 @@ mod tests {
     #[test]
     fn ratelimit_key_size() {
         assert_eq!(mem::size_of::<RateLimitKey>(), 8);
-    }
-
-    #[test]
-    fn ratelimit_value_size() {
-        assert_eq!(mem::size_of::<RateLimitValue>(), 16);
     }
 
     #[test]
@@ -404,12 +320,6 @@ mod tests {
     }
 
     #[test]
-    fn ratelimit_value_field_offsets() {
-        assert_eq!(mem::offset_of!(RateLimitValue, tokens), 0);
-        assert_eq!(mem::offset_of!(RateLimitValue, last_refill_ns), 8);
-    }
-
-    #[test]
     fn ratelimit_config_field_offsets() {
         assert_eq!(mem::offset_of!(RateLimitConfig, ns_per_token), 0);
         assert_eq!(mem::offset_of!(RateLimitConfig, burst), 8);
@@ -437,41 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn sliding_window_value_size() {
-        assert_eq!(mem::size_of::<SlidingWindowValue>(), 56);
-    }
-
-    #[test]
-    fn sliding_window_value_alignment() {
-        assert_eq!(mem::align_of::<SlidingWindowValue>(), 8);
-    }
-
-    #[test]
-    fn sliding_window_value_field_offsets() {
-        assert_eq!(mem::offset_of!(SlidingWindowValue, slots), 0);
-        assert_eq!(mem::offset_of!(SlidingWindowValue, current_slot), 32);
-        assert_eq!(mem::offset_of!(SlidingWindowValue, _pad), 36);
-        assert_eq!(mem::offset_of!(SlidingWindowValue, slot_start_ns), 40);
-        assert_eq!(mem::offset_of!(SlidingWindowValue, window_total), 48);
-    }
-
-    #[test]
-    fn leaky_bucket_value_size() {
-        assert_eq!(mem::size_of::<LeakyBucketValue>(), 16);
-    }
-
-    #[test]
-    fn leaky_bucket_value_alignment() {
-        assert_eq!(mem::align_of::<LeakyBucketValue>(), 8);
-    }
-
-    #[test]
-    fn leaky_bucket_value_field_offsets() {
-        assert_eq!(mem::offset_of!(LeakyBucketValue, level), 0);
-        assert_eq!(mem::offset_of!(LeakyBucketValue, last_update_ns), 8);
-    }
-
-    #[test]
     fn bucket_union_size() {
         assert_eq!(mem::size_of::<RateLimitBucketUnion>(), 64);
     }
@@ -486,53 +361,6 @@ mod tests {
         assert_eq!(mem::offset_of!(RateLimitBucketUnion, algorithm), 0);
         assert_eq!(mem::offset_of!(RateLimitBucketUnion, _pad), 1);
         assert_eq!(mem::offset_of!(RateLimitBucketUnion, data), 8);
-    }
-
-    #[test]
-    fn bucket_union_data_fits_all_variants() {
-        // data region (56 bytes) must fit the largest variant
-        let data_size = mem::size_of::<[u64; 7]>();
-        assert!(data_size >= mem::size_of::<RateLimitValue>());
-        assert!(data_size >= mem::size_of::<FixedWindowValue>());
-        assert!(data_size >= mem::size_of::<SlidingWindowValue>());
-        assert!(data_size >= mem::size_of::<LeakyBucketValue>());
-    }
-
-    #[test]
-    fn bucket_union_data_alignment_compatible() {
-        // data starts at offset 8, which must be compatible with all variant alignments
-        let data_offset = mem::offset_of!(RateLimitBucketUnion, data);
-        assert_eq!(data_offset % mem::align_of::<RateLimitValue>(), 0);
-        assert_eq!(data_offset % mem::align_of::<FixedWindowValue>(), 0);
-        assert_eq!(data_offset % mem::align_of::<SlidingWindowValue>(), 0);
-        assert_eq!(data_offset % mem::align_of::<LeakyBucketValue>(), 0);
-    }
-
-    #[test]
-    fn bucket_union_constructors() {
-        let tb = RateLimitBucketUnion::new_token_bucket(&RateLimitValue {
-            tokens: 42,
-            last_refill_ns: 100,
-        });
-        assert_eq!(tb.algorithm, ALGO_TOKEN_BUCKET);
-        assert_eq!(tb.data[0], 42);
-        assert_eq!(tb.data[1], 100);
-
-        let fw = RateLimitBucketUnion::new_fixed_window(&FixedWindowValue {
-            pkt_count: 10,
-            window_start: 200,
-        });
-        assert_eq!(fw.algorithm, ALGO_FIXED_WINDOW);
-        assert_eq!(fw.data[0], 10);
-        assert_eq!(fw.data[1], 200);
-
-        let lb = RateLimitBucketUnion::new_leaky_bucket(&LeakyBucketValue {
-            level: 5,
-            last_update_ns: 300,
-        });
-        assert_eq!(lb.algorithm, ALGO_LEAKY_BUCKET);
-        assert_eq!(lb.data[0], 5);
-        assert_eq!(lb.data[1], 300);
     }
 
     #[test]

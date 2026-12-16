@@ -47,12 +47,12 @@ use ebpf_common::{
     },
     ratelimit::{
         ALGO_FIXED_WINDOW, ALGO_LEAKY_BUCKET, ALGO_SLIDING_WINDOW, ALGO_TOKEN_BUCKET,
-        FixedWindowValue, LeakyBucketValue, MAX_RL_BUCKET_ENTRIES, MAX_RL_LPM_ENTRIES,
-        MAX_RL_TIERS, RATELIMIT_ACTION_PASS, RATELIMIT_METRIC_COUNT, RATELIMIT_METRIC_ERRORS,
+        FixedWindowValue, MAX_RL_BUCKET_ENTRIES, MAX_RL_LPM_ENTRIES, MAX_RL_TIERS,
+        RATELIMIT_ACTION_PASS, RATELIMIT_METRIC_COUNT, RATELIMIT_METRIC_ERRORS,
         RATELIMIT_METRIC_EVENTS_DROPPED, RATELIMIT_METRIC_MTU_EXCEEDED, RATELIMIT_METRIC_PASSED,
         RATELIMIT_METRIC_THROTTLED, RATELIMIT_METRIC_THROTTLED_PASSED, RATELIMIT_METRIC_TOTAL_SEEN,
         RateLimitBucketUnion, RateLimitConfig, RateLimitKey, RateLimitKeyV6, RateLimitTierValue,
-        RateLimitValue, SLIDING_WINDOW_NUM_SLOTS, SlidingWindowValue,
+        SLIDING_WINDOW_NUM_SLOTS,
     },
 };
 use ebpf_helpers::frag::{self, FRAG_LATER};
@@ -106,10 +106,6 @@ const WINDOW_NS: u64 = NS_PER_SEC;
 /// Sliding window slot duration: 125ms (1s / 8 slots).
 const SLOT_NS: u64 = WINDOW_NS / SLIDING_WINDOW_NUM_SLOTS as u64;
 
-/// Maximum elapsed time considered for leaky bucket drain (10 seconds).
-/// Prevents overflow for very long idle periods.
-const LEAKY_MAX_ELAPSED_NS: u64 = 10 * NS_PER_SEC;
-
 // ── Inline program-specific header types ─────────────────────────────
 
 /// Inline TCP header for SYN detection (20 bytes minimum).
@@ -153,22 +149,17 @@ static RATELIMIT_CONFIG: HashMap<RateLimitKey, RateLimitConfig, 10240> = HashMap
 #[btf_map]
 static RATELIMIT_CONFIG_V6: HashMap<RateLimitKeyV6, RateLimitConfig, 10240> = HashMap::new();
 
-/// Consolidated per-source-IP bucket state for all algorithms.
-/// Per-CPU LRU eliminates cross-CPU contention; each CPU maintains
-/// independent counters. A single flow is pinned to one RX queue/CPU by RSS,
-/// so its limit is enforced exactly; but a source spreading many flows across
-/// queues is counted independently per CPU, so the aggregate ceiling for that
-/// source is up to `configured_limit × online_CPUs`. Operators sizing limits
-/// against a multi-flow source must divide the intended rate by the CPU count.
-/// Replaces 4 separate per-algorithm maps with a single discriminated union.
-/// Keyed by the full source address of either family, an IPv4 source in its
-/// mapped form, so two sources never share a bucket.
+/// Each source's rate-limit bucket, one entry every CPU shares, keyed by the
+/// full source address of either family, an IPv4 source in its mapped form,
+/// so two sources never share a bucket. A source spreading its flows over
+/// several queues is held to its configured rate in total: see the buckets
+/// shared by every CPU below.
 #[btf_map]
-static RL_BUCKETS: LruPerCpuHashMap<
+static RL_BUCKETS: LruHashMap<
     RateLimitKeyV6,
     RateLimitBucketUnion,
     { MAX_RL_BUCKET_ENTRIES as usize },
-> = LruPerCpuHashMap::new();
+> = LruHashMap::new();
 
 /// Per-CPU counters. Index: 0=passed, 1=throttled, 2=errors, 3=events_dropped, 4=total_seen.
 #[btf_map]
@@ -2514,9 +2505,81 @@ fn emit_ddos_event(
     }
 }
 
+// ── Buckets shared by every CPU ─────────────────────────────────────
+//
+// A source's bucket is one entry every CPU reads and writes with atomic
+// instructions, so a source whose packets the NIC spreads over several
+// queues is held to its configured rate, not to that rate on every CPU. A
+// packet over the limit only reads the entry: under a flood the line is
+// written at the rate the limit lets through, not at the rate packets come.
+
+/// How many times a CPU retries a bucket another CPU changed under it.
+const BUCKET_RETRIES: u32 = 4;
+
+/// Read a bucket word another CPU may be writing.
+#[inline(always)]
+fn word(at: *const u64) -> u64 {
+    // SAFETY: `at` is a word of a live `RL_BUCKETS` value.
+    unsafe { core::ptr::read_volatile(at) }
+}
+
+/// The bucket of `key` holding `algorithm`, its data words in place; a bucket
+/// holding another algorithm, or none, is started with `fresh` and the packet
+/// passes, as the first packet of a source always does.
+#[inline(always)]
+fn bucket_words(
+    traced: bool,
+    key: &RateLimitKeyV6,
+    algorithm: u8,
+    fresh: [u64; 7],
+) -> Option<*mut u64> {
+    if let Some(union_ptr) = RL_BUCKETS.get_ptr_mut(key)
+        && unsafe { (*union_ptr).algorithm } == algorithm
+    {
+        return Some(unsafe { (*union_ptr).data.as_mut_ptr() });
+    }
+    if !traced {
+        let bucket = RateLimitBucketUnion {
+            algorithm,
+            _pad: [0; 7],
+            data: fresh,
+        };
+        let _ = RL_BUCKETS.insert(key, &bucket, 0);
+    }
+    None
+}
+
+/// The generic cell rate algorithm on one word, the theoretical arrival time
+/// `tat`: a packet passes when `tat` is at most `tolerance` ahead of `now`,
+/// and then moves it one `interval` on. It is a token bucket of `burst`
+/// tokens refilled one per `interval`, with `tolerance` = (`burst` - 1) x
+/// `interval`, kept in a single word so a compare-and-exchange commits it.
+#[inline(always)]
+fn cell_rate(traced: bool, tat: *mut u64, now: u64, interval: u64, tolerance: u64) -> bool {
+    let mut attempt = 0;
+    while attempt < BUCKET_RETRIES {
+        let seen = word(tat);
+        let base = if seen > now { seen } else { now };
+        if base - now > tolerance {
+            return false;
+        }
+        if traced {
+            return true;
+        }
+        // SAFETY: `tat` is a word of a live `RL_BUCKETS` value.
+        if unsafe { ebpf_helpers::atomic::compare_exchange(tat, seen, base + interval) } == seen {
+            return true;
+        }
+        attempt += 1;
+    }
+    // Every retry lost to another CPU letting a packet of the same source
+    // through: the bucket is being spent as fast as it can be.
+    false
+}
+
 // ── Token Bucket ────────────────────────────────────────────────────
 
-/// Token bucket algorithm: refill tokens based on elapsed time, consume 1.
+/// Token bucket of `burst` tokens refilled one every `ns_per_token`.
 /// Returns `true` if packet should pass, `false` if throttled.
 #[inline(always)]
 fn check_token_bucket(
@@ -2525,260 +2588,26 @@ fn check_token_bucket(
     config: &RateLimitConfig,
     now: u64,
 ) -> bool {
-    if let Some(union_ptr) = RL_BUCKETS.get_ptr_mut(key) {
-        let mut union_bucket_shadow = unsafe { *union_ptr };
-        let union_bucket = if traced {
-            &mut union_bucket_shadow
-        } else {
-            unsafe { &mut *union_ptr }
-        };
-        // If algorithm changed, treat as new bucket
-        if union_bucket.algorithm != ALGO_TOKEN_BUCKET {
-            let val = RateLimitValue {
-                tokens: config.burst.saturating_sub(1),
-                last_refill_ns: now,
-            };
-            let new_bucket = RateLimitBucketUnion::new_token_bucket(&val);
-            if !traced {
-                let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-            }
-            return true;
-        }
-        let bucket = unsafe { &mut *(union_bucket.data.as_mut_ptr() as *mut RateLimitValue) };
-        token_bucket_check(bucket, config, now)
-    } else {
-        let val = RateLimitValue {
-            tokens: config.burst.saturating_sub(1),
-            last_refill_ns: now,
-        };
-        let new_bucket = RateLimitBucketUnion::new_token_bucket(&val);
-        if !traced {
-            let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-        }
-        true
-    }
-}
-
-/// Token bucket core logic.
-#[inline(always)]
-fn token_bucket_check(bucket: &mut RateLimitValue, config: &RateLimitConfig, now: u64) -> bool {
-    let elapsed = now.saturating_sub(bucket.last_refill_ns);
-    // Guard against divide-by-zero: Rust emits panic_const_div_by_zero
-    // which the BPF linker places at address 0 (overlapping the entry
-    // wrapper), causing the verifier to follow a recursive call path.
-    if config.ns_per_token == 0 {
+    let interval = config.ns_per_token;
+    // A zero interval would let everything through; the configuration is
+    // refused before it reaches the map, and is a drop if it does.
+    if interval == 0 {
         return false;
     }
-    let new_tokens = elapsed / config.ns_per_token;
-
-    if new_tokens > 0 {
-        let filled = bucket.tokens.saturating_add(new_tokens);
-        if filled >= config.burst {
-            // A full bucket holds no credit towards the next token.
-            bucket.tokens = config.burst;
-            bucket.last_refill_ns = now;
-        } else {
-            // Advance by the tokens granted only, keeping the part of a token
-            // already earned: resetting to `now` dropped it on every refill,
-            // so a source sending just under one packet per interval was held
-            // well below its configured rate.
-            bucket.tokens = filled;
-            bucket.last_refill_ns = bucket
-                .last_refill_ns
-                .wrapping_add(new_tokens.wrapping_mul(config.ns_per_token));
-        }
-    }
-
-    if bucket.tokens > 0 {
-        bucket.tokens -= 1;
-        true
-    } else {
-        false
-    }
-}
-
-// ── Fixed Window ────────────────────────────────────────────────────
-
-#[inline(always)]
-fn check_fixed_window(
-    traced: bool,
-    key: &RateLimitKeyV6,
-    config: &RateLimitConfig,
-    now: u64,
-) -> bool {
-    let limit = config.ns_per_token;
-
-    if let Some(union_ptr) = RL_BUCKETS.get_ptr_mut(key) {
-        let mut union_bucket_shadow = unsafe { *union_ptr };
-        let union_bucket = if traced {
-            &mut union_bucket_shadow
-        } else {
-            unsafe { &mut *union_ptr }
-        };
-        if union_bucket.algorithm != ALGO_FIXED_WINDOW {
-            let val = FixedWindowValue {
-                pkt_count: 1,
-                window_start: now,
-            };
-            let new_bucket = RateLimitBucketUnion::new_fixed_window(&val);
-            if !traced {
-                let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-            }
-            return true;
-        }
-        let bucket = unsafe { &mut *(union_bucket.data.as_mut_ptr() as *mut FixedWindowValue) };
-
-        if now.saturating_sub(bucket.window_start) >= WINDOW_NS {
-            bucket.pkt_count = 1;
-            bucket.window_start = now;
-            return true;
-        }
-
-        if bucket.pkt_count >= limit {
-            return false;
-        }
-        bucket.pkt_count += 1;
-        true
-    } else {
-        let val = FixedWindowValue {
-            pkt_count: 1,
-            window_start: now,
-        };
-        let new_bucket = RateLimitBucketUnion::new_fixed_window(&val);
-        if !traced {
-            let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-        }
-        true
-    }
-}
-
-// ── Sliding Window ──────────────────────────────────────────────────
-
-#[inline(always)]
-fn check_sliding_window(
-    traced: bool,
-    key: &RateLimitKeyV6,
-    config: &RateLimitConfig,
-    now: u64,
-) -> bool {
-    let max_packets = config.ns_per_token;
-
-    if let Some(union_ptr) = RL_BUCKETS.get_ptr_mut(key) {
-        let mut union_bucket_shadow = unsafe { *union_ptr };
-        let union_bucket = if traced {
-            &mut union_bucket_shadow
-        } else {
-            unsafe { &mut *union_ptr }
-        };
-        if union_bucket.algorithm != ALGO_SLIDING_WINDOW {
-            let mut sw = SlidingWindowValue {
-                slots: [0; SLIDING_WINDOW_NUM_SLOTS],
-                current_slot: 0,
-                _pad: 0,
-                slot_start_ns: now,
-                window_total: 1,
-            };
-            sw.slots[0] = 1;
-            let mut new_bucket = RateLimitBucketUnion {
-                algorithm: ALGO_SLIDING_WINDOW,
-                _pad: [0; 7],
-                data: [0u64; 7],
-            };
-            // SAFETY: SlidingWindowValue is 56 bytes, fits in data (56 bytes), aligned to 8.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    &sw as *const SlidingWindowValue as *const u8,
-                    new_bucket.data.as_mut_ptr() as *mut u8,
-                    core::mem::size_of::<SlidingWindowValue>(),
-                );
-            }
-            if !traced {
-                let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-            }
-            return true;
-        }
-        let bucket = unsafe { &mut *(union_bucket.data.as_mut_ptr() as *mut SlidingWindowValue) };
-        sliding_window_update(bucket, now);
-
-        if bucket.window_total >= max_packets {
-            return false;
-        }
-
-        let slot_idx = bucket.current_slot as usize;
-        if slot_idx < SLIDING_WINDOW_NUM_SLOTS {
-            bucket.slots[slot_idx] += 1;
-        }
-        bucket.window_total += 1;
-        true
-    } else {
-        let mut sw = SlidingWindowValue {
-            slots: [0; SLIDING_WINDOW_NUM_SLOTS],
-            current_slot: 0,
-            _pad: 0,
-            slot_start_ns: now,
-            window_total: 1,
-        };
-        sw.slots[0] = 1;
-        let mut new_bucket = RateLimitBucketUnion {
-            algorithm: ALGO_SLIDING_WINDOW,
-            _pad: [0; 7],
-            data: [0u64; 7],
-        };
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                &sw as *const SlidingWindowValue as *const u8,
-                new_bucket.data.as_mut_ptr() as *mut u8,
-                core::mem::size_of::<SlidingWindowValue>(),
-            );
-        }
-        if !traced {
-            let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-        }
-        true
-    }
-}
-
-#[inline(always)]
-fn sliding_window_update(bucket: &mut SlidingWindowValue, now: u64) {
-    let elapsed = now.saturating_sub(bucket.slot_start_ns);
-    let slots_elapsed = elapsed / SLOT_NS;
-
-    if slots_elapsed == 0 {
-        return;
-    }
-
-    if slots_elapsed >= SLIDING_WINDOW_NUM_SLOTS as u64 {
-        let mut i: usize = 0;
-        while i < SLIDING_WINDOW_NUM_SLOTS {
-            bucket.slots[i] = 0;
-            i += 1;
-        }
-        bucket.window_total = 0;
-        bucket.current_slot = 0;
-        bucket.slot_start_ns = now;
-        return;
-    }
-
-    let mut cleared: u64 = 0;
-    while cleared < slots_elapsed && cleared < SLIDING_WINDOW_NUM_SLOTS as u64 {
-        let next_slot =
-            (bucket.current_slot + 1 + cleared as u32) as usize % SLIDING_WINDOW_NUM_SLOTS;
-        if next_slot < SLIDING_WINDOW_NUM_SLOTS {
-            bucket.window_total = bucket
-                .window_total
-                .saturating_sub(bucket.slots[next_slot] as u64);
-            bucket.slots[next_slot] = 0;
-        }
-        cleared += 1;
-    }
-
-    bucket.current_slot =
-        (bucket.current_slot + slots_elapsed as u32) % SLIDING_WINDOW_NUM_SLOTS as u32;
-    bucket.slot_start_ns += slots_elapsed * SLOT_NS;
+    let mut fresh = [0u64; 7];
+    fresh[0] = now + interval;
+    let Some(words) = bucket_words(traced, key, ALGO_TOKEN_BUCKET, fresh) else {
+        return true;
+    };
+    let tolerance = config.burst.saturating_sub(1).wrapping_mul(interval);
+    cell_rate(traced, words, now, interval, tolerance)
 }
 
 // ── Leaky Bucket ────────────────────────────────────────────────────
 
+/// Leaky bucket of `burst` packets draining `ns_per_token` packets a second:
+/// as a meter it lets through what a token bucket of the same size and rate
+/// does, so it runs on the same word.
 #[inline(always)]
 fn check_leaky_bucket(
     traced: bool,
@@ -2787,54 +2616,162 @@ fn check_leaky_bucket(
     now: u64,
 ) -> bool {
     let drain_rate = config.ns_per_token;
-    let capacity = config.burst;
+    if drain_rate == 0 {
+        return false;
+    }
+    let interval = NS_PER_SEC / drain_rate;
+    let interval = if interval == 0 { 1 } else { interval };
+    let mut fresh = [0u64; 7];
+    fresh[0] = now + interval;
+    let Some(words) = bucket_words(traced, key, ALGO_LEAKY_BUCKET, fresh) else {
+        return true;
+    };
+    let tolerance = config.burst.saturating_sub(1).wrapping_mul(interval);
+    cell_rate(traced, words, now, interval, tolerance)
+}
 
-    if let Some(union_ptr) = RL_BUCKETS.get_ptr_mut(key) {
-        let mut union_bucket_shadow = unsafe { *union_ptr };
-        let union_bucket = if traced {
-            &mut union_bucket_shadow
-        } else {
-            unsafe { &mut *union_ptr }
-        };
-        if union_bucket.algorithm != ALGO_LEAKY_BUCKET {
-            let val = LeakyBucketValue {
-                level: 1,
-                last_update_ns: now,
-            };
-            let new_bucket = RateLimitBucketUnion::new_leaky_bucket(&val);
-            if !traced {
-                let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-            }
+// ── Fixed Window ────────────────────────────────────────────────────
+
+/// At most `ns_per_token` packets in each one-second window: word 0 counts
+/// the window, word 1 is when it started. The CPU that moves the start on
+/// is the one that starts the count again.
+#[inline(always)]
+fn check_fixed_window(
+    traced: bool,
+    key: &RateLimitKeyV6,
+    config: &RateLimitConfig,
+    now: u64,
+) -> bool {
+    let limit = config.ns_per_token;
+    let mut fresh = [0u64; 7];
+    fresh[0] = 1;
+    fresh[1] = now;
+    let Some(words) = bucket_words(traced, key, ALGO_FIXED_WINDOW, fresh) else {
+        return true;
+    };
+    let count = words;
+    let start = unsafe { words.add(1) };
+    let started = word(start);
+    if now.saturating_sub(started) >= WINDOW_NS {
+        if traced {
             return true;
         }
-        let bucket = unsafe { &mut *(union_bucket.data.as_mut_ptr() as *mut LeakyBucketValue) };
-
-        let elapsed_ns = now.saturating_sub(bucket.last_update_ns);
-
-        if elapsed_ns >= LEAKY_MAX_ELAPSED_NS {
-            bucket.level = 0;
-        } else {
-            let drained = elapsed_ns * drain_rate / NS_PER_SEC;
-            bucket.level = bucket.level.saturating_sub(drained);
+        // SAFETY: `start` and `count` are words of a live `RL_BUCKETS` value.
+        if unsafe { ebpf_helpers::atomic::compare_exchange(start, started, now) } == started {
+            unsafe { ebpf_helpers::atomic::exchange(count, 1) };
+            return true;
         }
-        bucket.last_update_ns = now;
-
-        if bucket.level + 1 > capacity {
-            return false;
-        }
-        bucket.level += 1;
-        true
-    } else {
-        let val = LeakyBucketValue {
-            level: 1,
-            last_update_ns: now,
-        };
-        let new_bucket = RateLimitBucketUnion::new_leaky_bucket(&val);
-        if !traced {
-            let _ = RL_BUCKETS.insert(key, &new_bucket, 0);
-        }
-        true
     }
+    if word(count) >= limit {
+        return false;
+    }
+    if traced {
+        return true;
+    }
+    // SAFETY: as above.
+    unsafe { ebpf_helpers::atomic::fetch_add(count, 1) < limit }
+}
+
+// ── Sliding Window ──────────────────────────────────────────────────
+
+/// Word holding the current slot's index.
+const SW_CURRENT: usize = SLIDING_WINDOW_NUM_SLOTS / 2;
+/// Word holding when the current slot started.
+const SW_START: usize = SW_CURRENT + 1;
+
+/// The count of slot `slot` (two slots share a word, one per half).
+#[inline(always)]
+fn sw_slot(words: *mut u64, slot: usize) -> u64 {
+    let w = word(unsafe { words.add((slot / 2) % (SLIDING_WINDOW_NUM_SLOTS / 2)) });
+    if slot % 2 == 0 {
+        w & 0xffff_ffff
+    } else {
+        w >> 32
+    }
+}
+
+/// The packets of the window, leaving out the `expired` slots after
+/// `current`.
+#[inline(always)]
+fn sw_total(words: *mut u64, current: usize, expired: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut slot: usize = 0;
+    while slot < SLIDING_WINDOW_NUM_SLOTS {
+        let ahead = (slot + SLIDING_WINDOW_NUM_SLOTS - current) % SLIDING_WINDOW_NUM_SLOTS;
+        if ahead == 0 || ahead as u64 > expired {
+            total += sw_slot(words, slot);
+        }
+        slot += 1;
+    }
+    total
+}
+
+/// At most `ns_per_token` packets over the last second, counted in eight
+/// slots of an eighth each. The CPU that moves the current slot's start on
+/// is the one that empties the slots it passed; a packet counted into a slot
+/// in the instant it is emptied is lost, which lets one more through.
+#[inline(always)]
+fn check_sliding_window(
+    traced: bool,
+    key: &RateLimitKeyV6,
+    config: &RateLimitConfig,
+    now: u64,
+) -> bool {
+    let max_packets = config.ns_per_token;
+    let mut fresh = [0u64; 7];
+    fresh[0] = 1;
+    fresh[SW_START] = now;
+    let Some(words) = bucket_words(traced, key, ALGO_SLIDING_WINDOW, fresh) else {
+        return true;
+    };
+    let current_at = unsafe { words.add(SW_CURRENT) };
+    let start_at = unsafe { words.add(SW_START) };
+    let started = word(start_at);
+    let current = (word(current_at) as usize) % SLIDING_WINDOW_NUM_SLOTS;
+    let passed = now.saturating_sub(started) / SLOT_NS;
+    let mut expired = if passed > SLIDING_WINDOW_NUM_SLOTS as u64 {
+        SLIDING_WINDOW_NUM_SLOTS as u64
+    } else {
+        passed
+    };
+    let mut slot = current;
+    if expired > 0 && !traced {
+        let moved_to = if passed >= SLIDING_WINDOW_NUM_SLOTS as u64 {
+            now
+        } else {
+            started + passed * SLOT_NS
+        };
+        // SAFETY: every word here is a word of a live `RL_BUCKETS` value.
+        if unsafe { ebpf_helpers::atomic::compare_exchange(start_at, started, moved_to) } == started
+        {
+            let mut cleared: u64 = 0;
+            while cleared < expired && cleared < SLIDING_WINDOW_NUM_SLOTS as u64 {
+                let s = (current + 1 + cleared as usize) % SLIDING_WINDOW_NUM_SLOTS;
+                let mask = if s % 2 == 0 {
+                    0xffff_ffff_0000_0000
+                } else {
+                    0x0000_0000_ffff_ffff
+                };
+                unsafe { ebpf_helpers::atomic::and(words.add(s / 2), mask) };
+                cleared += 1;
+            }
+            slot = (current + expired as usize) % SLIDING_WINDOW_NUM_SLOTS;
+            unsafe { ebpf_helpers::atomic::exchange(current_at, slot as u64) };
+            expired = 0;
+        }
+    }
+    let total = sw_total(words, slot, expired);
+    if total >= max_packets {
+        return false;
+    }
+    if traced {
+        return true;
+    }
+    let slot = (slot + expired as usize) % SLIDING_WINDOW_NUM_SLOTS;
+    let one = if slot % 2 == 0 { 1u64 } else { 1u64 << 32 };
+    // SAFETY: as above.
+    unsafe { ebpf_helpers::atomic::add(words.add(slot / 2), one) };
+    true
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
