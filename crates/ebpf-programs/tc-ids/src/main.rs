@@ -48,7 +48,7 @@ use ebpf_common::{
 };
 use ebpf_helpers::frag;
 use ebpf_helpers::gate::{EventGate, EventGateScratch, flow_event_due};
-use ebpf_helpers::kfuncs::{BpfCtOpts, CtTuple, kill_flow_via_skb_ct, skb_packet_size};
+use ebpf_helpers::kfuncs::{BpfCtOpts, CtTuple, kill_flow_via_skb_ct};
 use ebpf_helpers::net::{
     IPV6_HDR_LEN, Ipv6Hdr, PROTO_TCP, PROTO_UDP, ipv6_addr_to_u32x4, u16_from_be_bytes,
     u32_from_be_bytes,
@@ -1685,8 +1685,7 @@ fn l7_edge_judge(
         let _ = L7_EDGE_OPEN.insert(key, &next, 0);
         return None;
     }
-    let pkt_len = unsafe { skb_packet_size(raw_skb(ctx) as *mut _) }
-        .map_or(ctx.len() as usize, |total| total as usize);
+    let pkt_len = ctx.len() as usize;
     let avail = pkt_len.saturating_sub(l7_offset);
     if avail == 0 {
         return None;
@@ -1784,9 +1783,8 @@ fn increment_metric(traced: bool, index: u32) {
 /// Both tiers use compile-time constant lengths for `bpf_skb_load_bytes`
 /// (required by the eBPF verifier on kernel 6.1+).
 ///
-/// Uses a `bpf_dynptr` (kernel 6.4+ kfunc) to query the full packet size
-/// including fragments without linearization, then falls back to
-/// `ctx.len()` if the dynptr creation fails (should not happen on the 6.18 floor).
+/// The payload length is read from `skb->len`, which counts the non-linear
+/// part of the buffer, so nothing is linearised to measure it.
 #[inline(always)]
 fn emit_l7_event(ctx: &TcContext, flow: &FlowMeta, l7_offset: usize, seq: u32) {
     // A traced packet is nobody's traffic, so its payload is not captured.
@@ -1794,12 +1792,11 @@ fn emit_l7_event(ctx: &TcContext, flow: &FlowMeta, l7_offset: usize, seq: u32) {
         return;
     }
 
-    // Full packet size including non-linear fragments, which `ctx.len()`
-    // alone does not count. Falls back to `ctx.len()` if the dynptr cannot
-    // be created (should not happen on the 6.18 floor). Protocol classification is
-    // userspace work: the payload below is what it runs on.
-    let pkt_len = unsafe { skb_packet_size(raw_skb(ctx) as *mut _) }
-        .map_or(ctx.len() as usize, |total| total as usize);
+    // `len` is the whole packet, its non-linear part included: the same
+    // figure a dynptr over the buffer would give, without creating one.
+    // Protocol classification is userspace work: the payload below is what
+    // it runs on.
+    let pkt_len = ctx.len() as usize;
     let payload_avail = pkt_len.saturating_sub(l7_offset);
     // A segment with no L7 payload (a bare ACK) carries nothing to inspect,
     // and spends no budget.
@@ -2003,8 +2000,7 @@ fn emit_packet(ctx: &TcContext, flow: &FlowMeta, l3_offset: usize, protocol: u8)
         increment_metric(false, METRIC_PACKETS_LOST);
         return;
     }
-    let pkt_len = unsafe { skb_packet_size(raw_skb(ctx) as *mut _) }
-        .map_or(ctx.len() as usize, |total| total as usize);
+    let pkt_len = ctx.len() as usize;
     let wire_len = pkt_len.saturating_sub(l3_offset);
     if wire_len == 0 {
         return;

@@ -876,7 +876,6 @@ mod tests {
         "bpf_ct_change_timeout",
         "bpf_ct_opts_layout_is_stable",
         "bpf_ct_release",
-        "bpf_dynptr_from_skb",
         "bpf_dynptr_from_xdp",
         "bpf_dynptr_size",
         "bpf_probe_read_user_dynptr",

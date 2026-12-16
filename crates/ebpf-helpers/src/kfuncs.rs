@@ -19,7 +19,6 @@
 //! | `bpf_skb_set_xfrm_info`         | 6.2    | `int(*)(struct __sk_buff *skb, const struct bpf_xfrm_info *from) __ksym;`                                                                        |
 //! | `bpf_xdp_metadata_rx_hash`      | 6.3    | `int(*)(const struct xdp_md *ctx, u32 *hash, u32 *rss_type) __ksym;`                                                                             |
 //! | `bpf_xdp_metadata_rx_timestamp` | 6.3    | `int(*)(const struct xdp_md *ctx, u64 *timestamp) __ksym;`                                                                                       |
-//! | `bpf_dynptr_from_skb`           | 6.4    | `int(*)(struct __sk_buff *skb, u64 flags, struct bpf_dynptr *ptr__uninit) __ksym;`                                                               |
 //! | `bpf_dynptr_from_xdp`           | 6.4    | `int(*)(struct xdp_md *xdp, u64 flags, struct bpf_dynptr *ptr__uninit) __ksym;`                                                                  |
 //! | `bpf_skb_set_fou_encap`         | 6.4    | `int(*)(struct __sk_buff *skb, struct bpf_fou_encap *encap, int type) __ksym;`                                                                   |
 //! | `bpf_dynptr_size`               | 6.5    | `u32(*)(const struct bpf_dynptr *p) __ksym;`                                                                                                     |
@@ -67,7 +66,7 @@ pub struct cgroup {
 
 /// Opaque kernel `struct bpf_dynptr` - 16 bytes, 8-byte aligned,
 /// layout stable from kernel 6.4+. Programs declare dynptrs on the
-/// stack and hand `&mut BpfDynptr` to the `from_{skb,xdp}` kfuncs,
+/// stack and hand `&mut BpfDynptr` to the `from_*` kfuncs,
 /// which initialise them. Treat the inner field as opaque - the
 /// verifier enforces that BPF reads/writes only go through the
 /// dedicated helpers.
@@ -337,12 +336,6 @@ unsafe extern "C" {
     pub fn bpf_xdp_pull_data(xdp: *mut core::ffi::c_void, len: u32) -> i32;
 
     // ── Kernel 6.4 dynptr constructors ────────────────────────
-
-    /// Initialise a dynptr over a TC skb. `flags` is reserved and
-    /// must be `0`. Kernel 6.4+. Returns `0` on success, negative
-    /// errno otherwise.
-    pub fn bpf_dynptr_from_skb(skb: *mut core::ffi::c_void, flags: u64, ptr: *mut BpfDynptr)
-    -> i32;
 
     /// Initialise a dynptr over an XDP frame. Kernel 6.4+.
     pub fn bpf_dynptr_from_xdp(xdp: *mut core::ffi::c_void, flags: u64, ptr: *mut BpfDynptr)
@@ -680,7 +673,7 @@ pub mod host_stubs {
     }
 
     /// Backing bytes queued by tests for the next dynptr-init stub
-    /// ([`bpf_dynptr_from_skb`] / [`bpf_dynptr_from_xdp`]). The
+    /// ([`bpf_dynptr_from_xdp`]). The
     /// free-function wrappers create the dynptr internally, so tests
     /// seed deterministic bytes here rather than writing them into a
     /// dynptr after the fact.
@@ -719,21 +712,13 @@ pub mod host_stubs {
         0
     }
 
-    pub unsafe fn bpf_dynptr_from_skb(
-        _skb: *mut core::ffi::c_void,
-        _flags: u64,
-        ptr: *mut BpfDynptr,
-    ) -> i32 {
-        // Host builds never observe a real skb. Tests seed bytes via
-        // [`host_queue_dynptr`]; install them into the caller's dynptr.
-        unsafe { take_queued_dynptr(ptr) }
-    }
-
     pub unsafe fn bpf_dynptr_from_xdp(
         _xdp: *mut core::ffi::c_void,
         _flags: u64,
         ptr: *mut BpfDynptr,
     ) -> i32 {
+        // Host builds never observe a real frame. Tests seed bytes via
+        // [`host_queue_dynptr`]; install them into the caller's dynptr.
         unsafe { take_queued_dynptr(ptr) }
     }
 
@@ -1103,44 +1088,10 @@ pub unsafe fn sock_ops_enable_tx_tstamp(kern: *mut core::ffi::c_void) -> Result<
 // stay pinned in the exact stack slot the init kfunc wrote it to. A
 // Rust wrapper struct that returns the dynptr by value moves it out of
 // that slot, which the verifier rejects with `invalid read from
-// stack`. So both the TC and XDP sides expose their dynptr work as
-// standalone functions that create and consume the dynptr entirely
-// within one frame - accessed only through `&raw mut` / `&raw const`,
-// never moved - letting only scalars escape.
-
-/// Full TC packet size (including non-linear fragments) without
-/// linearising the packet.
-///
-/// Creates a dynptr over `skb` and returns `bpf_dynptr_size`, which counts
-/// the fragments `__sk_buff::len` alone does not.
-///
-/// Like [`xdp_frame_size`], the `bpf_dynptr` is a kernel-managed stack
-/// object that must stay pinned in the slot the kfunc wrote it to, so
-/// it is created and consumed entirely within this one frame - accessed
-/// only through `&raw mut` / `&raw const`, never moved - and only the
-/// scalar size escapes.
-///
-/// Returns `None` when the dynptr cannot be created.
-///
-/// # Safety
-/// `skb` must be a live `__sk_buff*` owned by the current TC program
-/// invocation.
-#[inline(always)]
-pub unsafe fn skb_packet_size(skb: *mut core::ffi::c_void) -> Option<u32> {
-    let mut inner = BpfDynptr::uninit();
-    #[cfg(target_arch = "bpf")]
-    let rc = unsafe { bpf_dynptr_from_skb(skb, 0, &raw mut inner) };
-    #[cfg(not(target_arch = "bpf"))]
-    let rc = unsafe { host_stubs::bpf_dynptr_from_skb(skb, 0, &raw mut inner) };
-    if rc != 0 {
-        return None;
-    }
-    #[cfg(target_arch = "bpf")]
-    let total = unsafe { bpf_dynptr_size(&raw const inner) };
-    #[cfg(not(target_arch = "bpf"))]
-    let total = unsafe { host_stubs::bpf_dynptr_size(&raw const inner) };
-    Some(total)
-}
+// stack`. So the dynptr work is exposed as standalone functions that
+// create and consume the dynptr entirely within one frame - accessed only
+// through `&raw mut` / `&raw const`, never moved - letting only scalars
+// escape.
 
 /// Full XDP frame size (including multi-buffer fragments) without
 /// linearising the packet.
@@ -1535,9 +1486,8 @@ mod tests {
 
     // ── Dynptr free-function tests ───────────────────────────────
     //
-    // The dynptr wrappers are standalone functions (`skb_packet_size`,
-    // `xdp_frame_size`) - a `bpf_dynptr` must stay pinned in its stack
-    // slot, so it is never wrapped in a returnable struct. Each test
+    // The dynptr wrapper is a standalone function (`xdp_frame_size`) - a
+    // `bpf_dynptr` must stay pinned in its stack slot, so it is never wrapped in a returnable struct. Each test
     // seeds deterministic backing via `host_queue_dynptr`, which the
     // host init stub installs into the dynptr the function creates
     // internally.
@@ -1546,22 +1496,6 @@ mod tests {
     fn dynptr_layout_is_two_u64() {
         assert_eq!(core::mem::size_of::<BpfDynptr>(), 16);
         assert_eq!(core::mem::align_of::<BpfDynptr>(), 8);
-    }
-
-    #[test]
-    fn skb_packet_size_counts_the_whole_packet() {
-        let bytes = [0x16u8, 0x03, 0x01, 0x00, 0xAA, 0xBB];
-        host_stubs::host_queue_dynptr(&bytes, 0);
-        let total = unsafe { skb_packet_size(core::ptr::null_mut()) }.unwrap();
-        assert_eq!(total, bytes.len() as u32);
-    }
-
-    #[test]
-    fn skb_packet_size_returns_none_on_init_failure() {
-        // Non-zero rc from the init kfunc → wrapper bails out.
-        host_stubs::host_queue_dynptr(&[], -22);
-        let r = unsafe { skb_packet_size(core::ptr::null_mut()) };
-        assert!(r.is_none());
     }
 
     #[test]

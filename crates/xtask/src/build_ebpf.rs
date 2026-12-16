@@ -58,7 +58,6 @@ const KFUNC_EXPORTS: &[&str] = &[
     "bpf_copy_from_user_task_str",
     "bpf_ct_change_timeout",
     "bpf_ct_release",
-    "bpf_dynptr_from_skb",
     "bpf_dynptr_from_xdp",
     "bpf_dynptr_size",
     "bpf_get_task_exe_file",
