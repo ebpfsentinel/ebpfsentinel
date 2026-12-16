@@ -58,7 +58,11 @@ pub const NAT_METRIC_XFRM_FAILED: u32 = 13;
 /// given was held by another flow, through source translation or hairpin.
 /// Taking one over would send the other flow's replies to this one.
 pub const NAT_METRIC_PORT_EXHAUSTED: u32 = 14;
-pub const NAT_METRIC_COUNT: u32 = 15;
+/// Metric index: a packet of a rule that wraps it in FOU or GUE, dropped
+/// because `skb_set_fou_encap` failed: it would otherwise have left bare,
+/// outside the tunnel the rule names.
+pub const NAT_METRIC_FOU_FAILED: u32 = 15;
+pub const NAT_METRIC_COUNT: u32 = 16;
 
 // ── NAT match flags ─────────────────────────────────────────────────
 
@@ -668,6 +672,7 @@ mod tests {
             NAT_METRIC_REWRITE_DROPPED,
             NAT_METRIC_XFRM_FAILED,
             NAT_METRIC_PORT_EXHAUSTED,
+            NAT_METRIC_FOU_FAILED,
         ];
         assert_eq!(indices.len(), NAT_METRIC_COUNT as usize);
         for (i, &a) in indices.iter().enumerate() {

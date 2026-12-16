@@ -437,6 +437,7 @@ fn metric_labels(map_name: &str) -> &'static [(u32, &'static str)] {
             (12, "rewrite_dropped"),
             (13, "xfrm_failed"),
             (14, "port_exhausted"),
+            (15, "fou_failed"),
         ],
         "SCRUB_METRICS" => &[
             (0, "packets"),

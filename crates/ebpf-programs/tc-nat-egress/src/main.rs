@@ -13,13 +13,13 @@ use ebpf_common::nat::{
     MAX_NAT_REVERSE_ENTRIES, MAX_NAT_RULES, MAX_NAT_RULES_V6, MAX_NPTV6_RULES,
     NAT_DECISION_ENTRIES, NAT_DECISION_MIN_RULES, NAT_DECISION_NONE, NAT_MATCH_DST_IP,
     NAT_MATCH_DST_PORT, NAT_MATCH_PROTO, NAT_MATCH_SRC_IP, NAT_METRIC_COUNT, NAT_METRIC_ERRORS,
-    NAT_METRIC_FOU_ENCAP, NAT_METRIC_MASQ_APPLIED, NAT_METRIC_NPTV6_TRANSLATED,
-    NAT_METRIC_PORT_EXHAUSTED, NAT_METRIC_REVERSE_APPLIED, NAT_METRIC_REVERSE_UNTRACKED,
-    NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_SNAT_APPLIED, NAT_METRIC_TOTAL_SEEN,
-    NAT_METRIC_XFRM_FAILED, NAT_METRIC_XFRM_STEERED, NAT_TYPE_MASQUERADE, NatDecision,
-    NatDecisionKeyV4, NatDecisionKeyV6, NatReverseKeyV4, NatReverseKeyV6, NatReverseValueV4,
-    NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry, SNAT_PORT_PROBES,
-    snat_candidate_port, snat_port_spread,
+    NAT_METRIC_FOU_ENCAP, NAT_METRIC_FOU_FAILED, NAT_METRIC_MASQ_APPLIED,
+    NAT_METRIC_NPTV6_TRANSLATED, NAT_METRIC_PORT_EXHAUSTED, NAT_METRIC_REVERSE_APPLIED,
+    NAT_METRIC_REVERSE_UNTRACKED, NAT_METRIC_REWRITE_DROPPED, NAT_METRIC_SNAT_APPLIED,
+    NAT_METRIC_TOTAL_SEEN, NAT_METRIC_XFRM_FAILED, NAT_METRIC_XFRM_STEERED, NAT_TYPE_MASQUERADE,
+    NatDecision, NatDecisionKeyV4, NatDecisionKeyV6, NatReverseKeyV4, NatReverseKeyV6,
+    NatReverseValueV4, NatReverseValueV6, NatRuleEntry, NatRuleEntryV6, NptV6RuleEntry,
+    SNAT_PORT_PROBES, snat_candidate_port, snat_port_spread,
 };
 use ebpf_helpers::frag;
 use ebpf_helpers::increment_metric;
@@ -883,6 +883,19 @@ fn apply_xfrm_and_fou(ctx: &TcContext, scan: &SnatScanCtx) -> i32 {
         };
         if unsafe { skb_set_fou_encap(raw_skb(ctx) as *mut _, &encap, encap_type) } {
             increment_metric(ctx, NAT_METRIC_FOU_ENCAP);
+        } else {
+            // As for the steering above: the rule says this traffic travels
+            // wrapped, and bare it would reach a path that was never meant
+            // to carry it.
+            increment_metric(ctx, NAT_METRIC_FOU_FAILED);
+            trace::tc_record(
+                ctx,
+                stage::NAT_EGRESS,
+                reason::REWRITE,
+                0,
+                NAT_METRIC_FOU_FAILED,
+            );
+            return TC_ACT_SHOT;
         }
     }
     TC_ACT_OK
