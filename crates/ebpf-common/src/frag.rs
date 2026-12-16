@@ -22,6 +22,12 @@ pub const FRAG_NONE: u8 = 0;
 pub const FRAG_FIRST: u8 = 1;
 /// A fragment past the first: no transport header.
 pub const FRAG_LATER: u8 = 2;
+/// An IPv6 packet carrying a second Fragment header. The host reassembles
+/// the outer datagram and then the inner one, so the transport header sits
+/// where no single fragment shows it and a first fragment's ports describe
+/// nothing; the walk stops on the second header, which no reader takes for a
+/// transport header.
+pub const FRAG_NESTED: u8 = 3;
 
 /// IPv4 "more fragments" flag, in the host-order flags and offset word.
 pub const IPV4_MF: u16 = 0x2000;

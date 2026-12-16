@@ -8,8 +8,8 @@
 
 use aya_ebpf::btf_maps::LruHashMap;
 pub use ebpf_common::frag::{
-    FRAG_FIRST, FRAG_LATER, FRAG_MAX_ENTRIES, FRAG_NONE, FragKey, FragPorts as FragPortsValue,
-    MIN_FIRST_FRAGMENT_TCP, ipv4_fragment, ipv4_fragment_offset,
+    FRAG_FIRST, FRAG_LATER, FRAG_MAX_ENTRIES, FRAG_NESTED, FRAG_NONE, FragKey,
+    FragPorts as FragPortsValue, MIN_FIRST_FRAGMENT_TCP, ipv4_fragment, ipv4_fragment_offset,
 };
 
 /// The ports of the first fragment of each datagram in flight, keyed by what

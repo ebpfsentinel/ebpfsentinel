@@ -48,7 +48,7 @@ use ebpf_common::{
         zone_pair_key,
     },
 };
-use ebpf_helpers::frag::{self, FRAG_FIRST, FRAG_LATER, FragPorts};
+use ebpf_helpers::frag::{self, FRAG_FIRST, FRAG_LATER, FRAG_NESTED, FragPorts};
 use ebpf_helpers::gate::{EventGate, EventGateKey, EventGateScratch, event_due};
 use ebpf_helpers::kfuncs::{
     BpfCtOpts, CtTuple, kill_flow_via_xdp_ct, with_xdp_ct_lookup, xdp_frame_size, xdp_rx_hash,
@@ -2741,7 +2741,7 @@ const L4_ERR: u32 = 1 << 31;
 const L4_OFFSET_LIMIT: usize = 1024;
 
 /// What `parse_l4_v6` returns for a first fragment too short for the TCP
-/// header (RFC 1858).
+/// header (RFC 1858), and for a packet carrying two Fragment headers.
 const L4_EVASIVE: u32 = 1 << 30;
 
 /// Read the transport header of an IPv6 packet whose context the caller has
@@ -2768,6 +2768,11 @@ fn parse_l4_v6(ctx_raw: *mut core::ffi::c_void, l4_offset: usize) -> u32 {
     let mut icmp_type: u8 = ICMP_WILDCARD;
     let mut icmp_code: u8 = ICMP_WILDCARD;
 
+    if unsafe { (*pkt_ctx).frag } == FRAG_NESTED {
+        // Two Fragment headers hide the transport header from every
+        // fragment, so no rule could be decided on it.
+        return L4_EVASIVE;
+    }
     let (src_port, dst_port) = if unsafe { (*pkt_ctx).frag } == FRAG_LATER {
         let first = frag_recall_v6();
         if first & FRAG_RECALLED != 0 {

@@ -140,6 +140,10 @@ pub unsafe fn walk_ipv6_ext_headers(
 /// begins. A Fragment header with offset zero and no more fragments to come
 /// (an atomic fragment, RFC 6946) is a whole packet.
 ///
+/// A second Fragment header stops the walk on itself as
+/// [`crate::frag::FRAG_NESTED`], whatever the first said: RFC 8200 allows one,
+/// and two hide the transport header from every fragment.
+///
 /// ESP (50) is terminal and is returned rather than consumed, since everything
 /// after it is encrypted.
 ///
@@ -158,6 +162,7 @@ pub unsafe fn walk_ipv6_chain(
     let mut pos = start + start_offset;
     let mut frag = crate::frag::FRAG_NONE;
     let mut frag_id = 0u32;
+    let mut seen_fragment = false;
 
     let mut i = 0u32;
     while i < IPV6_EXT_MAX_HEADERS {
@@ -173,10 +178,22 @@ pub unsafe fn walk_ipv6_chain(
         next_hdr = unsafe { *hdr_ptr };
         let hdr_ext_len = unsafe { *hdr_ptr.add(1) };
         if this_hdr == IPV6_EXT_FRAGMENT {
+            if seen_fragment {
+                if pos - start > IPV6_EXT_MAX_OFFSET {
+                    return None;
+                }
+                return Some(Ipv6Chain {
+                    proto: IPV6_EXT_FRAGMENT,
+                    l4_off: pos - start,
+                    frag: crate::frag::FRAG_NESTED,
+                    frag_id,
+                });
+            }
             if pos + 8 > end {
                 return None;
             }
             let word = u16::from_be_bytes(unsafe { [*hdr_ptr.add(2), *hdr_ptr.add(3)] });
+            seen_fragment = true;
             frag = crate::frag::ipv6_fragment(word);
             frag_id = u32::from_be_bytes(unsafe {
                 [
@@ -485,6 +502,23 @@ mod tests {
         assert_eq!(c.frag, crate::frag::FRAG_NONE);
         assert_eq!(c.frag_id, 0);
         assert_eq!(c.proto, TCP);
+    }
+
+    #[test]
+    fn a_second_fragment_header_stops_the_walk_whatever_the_first_said() {
+        for first in [crate::frag::IPV6_MF, 0] {
+            let mut packet = frag_hdr(IPV6_EXT_FRAGMENT, first, 7);
+            packet.extend_from_slice(&frag_hdr(TCP, crate::frag::IPV6_MF, 8));
+            packet.extend_from_slice(&[0u8; 20]);
+            let c = chain(&packet, IPV6_EXT_FRAGMENT).unwrap();
+            assert_eq!(c.frag, crate::frag::FRAG_NESTED, "first word {first:#x}");
+            assert_eq!(c.proto, IPV6_EXT_FRAGMENT);
+            assert_eq!(c.l4_off, 8);
+            assert_eq!(
+                walk(&packet, 0, IPV6_EXT_FRAGMENT),
+                Some((IPV6_EXT_FRAGMENT, 8))
+            );
+        }
     }
 
     #[test]
