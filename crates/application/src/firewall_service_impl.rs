@@ -1535,8 +1535,10 @@ impl FirewallAppService {
                     &live.v6,
                     enforce.v6_ids.clone(),
                 );
-                for (id, placement) in enforce.v6_ids.into_iter().zip(placements) {
-                    index.record_v6(id, placement);
+                for ((id, entry), placement) in
+                    enforce.v6_ids.into_iter().zip(&enforce.v6).zip(placements)
+                {
+                    index.record_v6(id, (entry.dst_port_start, entry.protocol), placement);
                 }
             }
             Err(e) => refused = refused.or(Some(e)),

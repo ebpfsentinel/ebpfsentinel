@@ -44,20 +44,24 @@ pub const FAST_HIT_SLOTS_PER_BANK: u32 = MAX_FIREWALL_RULES;
 pub const FAST_HIT_NONE: u16 = u16::MAX;
 
 /// Slots of the per-rule hit counter: the array slots of both families, as
-/// for the connection counter, then one region per bank for the fast-path
-/// entries. A reload counts its rules in the other bank, so a packet judged
-/// by the old set during the swap is never added to a rule of the new one.
-pub const RULE_HIT_SLOTS: u32 = RULE_STATE_SLOTS + FIREWALL_RULE_BANKS * FAST_HIT_SLOTS_PER_BANK;
+/// for the connection counter, then one region per family and bank for the
+/// fast-path entries. A reload counts its rules in the other bank, so a
+/// packet judged by the old set during the swap is never added to a rule of
+/// the new one, and the two families flip their banks apart, so neither ever
+/// counts into the other's region.
+pub const RULE_HIT_SLOTS: u32 =
+    RULE_STATE_SLOTS + 2 * FIREWALL_RULE_BANKS * FAST_HIT_SLOTS_PER_BANK;
 
-/// The hit counter slot of the fast-path entry carrying `hit` in `bank`, or
-/// `None` for an entry with no counter.
+/// The hit counter slot of the fast-path entry carrying `hit` in `bank` of
+/// the IPv4 set or the IPv6 one, or `None` for an entry with no counter.
 #[must_use]
-pub const fn fast_hit_slot(bank: u32, hit: u16) -> Option<u32> {
+pub const fn fast_hit_slot(v6: bool, bank: u32, hit: u16) -> Option<u32> {
     if hit == FAST_HIT_NONE || hit as u32 >= FAST_HIT_SLOTS_PER_BANK || bank >= FIREWALL_RULE_BANKS
     {
         return None;
     }
-    Some(RULE_STATE_SLOTS + bank * FAST_HIT_SLOTS_PER_BANK + hit as u32)
+    let region = v6 as u32 * FIREWALL_RULE_BANKS + bank;
+    Some(RULE_STATE_SLOTS + region * FAST_HIT_SLOTS_PER_BANK + hit as u32)
 }
 
 /// Whether a per-rule counter slot belongs to the bank starting at `base`, of
@@ -277,8 +281,45 @@ pub fn ipset_key_v6(set_id: u8, addr: [u8; 16]) -> [u8; 18] {
 
 /// Maximum entries in the 5-tuple exact-match HashMap.
 pub const MAX_FW_HASH_5TUPLE: u32 = 65_536;
-/// Maximum entries in the protocol+port HashMap.
-pub const MAX_FW_HASH_PORT: u32 = 16_384;
+/// Destination ports of one protocol in the port table.
+pub const PORT_TABLE_PORTS: u32 = 65_536;
+/// Protocols the port table holds a slot per port for: TCP and UDP. A rule on
+/// one port of another protocol is scanned with the array rules.
+pub const PORT_TABLE_PROTOCOLS: u32 = 2;
+/// Slots of the port table: one per address family, bank, protocol and
+/// destination port.
+pub const PORT_TABLE_ENTRIES: u32 =
+    2 * FIREWALL_RULE_BANKS * PORT_TABLE_PROTOCOLS * PORT_TABLE_PORTS;
+
+/// Slots of one bank of one family.
+pub const PORT_TABLE_BANK_SLOTS: u32 = PORT_TABLE_PROTOCOLS * PORT_TABLE_PORTS;
+
+/// The first slot of `bank` of the IPv4 set or the IPv6 one.
+#[inline(always)]
+#[must_use]
+pub const fn port_table_bank_start(v6: bool, bank: u32) -> u32 {
+    (v6 as u32 * FIREWALL_RULE_BANKS + (bank & 1)) * PORT_TABLE_BANK_SLOTS
+}
+
+/// The port table slot of `protocol` and `dst_port` in `bank` of the IPv4
+/// set or the IPv6 one, or `None` for a protocol the table does not hold.
+///
+/// The table is an array rather than a hash: a lookup is an index computed
+/// from the packet, with no key to hash and no bucket to walk, and every one
+/// of the 65 536 ports of both protocols has its slot in both banks of both
+/// families, so a reload never runs out of room while the old bank is still
+/// enforced, and the two families, which flip their banks apart, never share
+/// a slot.
+#[inline(always)]
+#[must_use]
+pub const fn port_table_index(v6: bool, bank: u32, protocol: u8, dst_port: u16) -> Option<u32> {
+    let class = match protocol {
+        6 => 0,
+        17 => 1,
+        _ => return None,
+    };
+    Some(port_table_bank_start(v6, bank) + class * PORT_TABLE_PORTS + dst_port as u32)
+}
 
 /// Key for 5-tuple exact-match firewall HashMap lookup (O(1) fast path).
 ///
@@ -306,24 +347,7 @@ pub struct FwHashKey5Tuple {
     pub _pad: [u8; 2],
 }
 
-/// Key for protocol+destination-port firewall HashMap lookup.
-///
-/// Rules that specify only (proto, dst_port) with all other fields
-/// wildcarded are inserted here.
-///
-/// Size: 4 bytes.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FwHashKeyPort {
-    /// Destination port.
-    pub dst_port: u16,
-    /// IP protocol (6=TCP, 17=UDP).
-    pub protocol: u8,
-    /// Bank of the rule set this entry belongs to, as for the 5-tuple key.
-    pub bank: u8,
-}
-
-/// Value for fast-path firewall HashMaps.
+/// Value of the fast paths: the five-tuple hash and the port table.
 ///
 /// Size: 4 bytes.
 #[repr(C)]
@@ -331,7 +355,9 @@ pub struct FwHashKeyPort {
 pub struct FwHashValue {
     /// Action: `ACTION_PASS`, `ACTION_DROP`, `ACTION_LOG`, or `ACTION_REJECT`.
     pub action: u8,
-    pub _pad: u8,
+    /// `1` on an entry the agent wrote. A port table slot nothing was written
+    /// to reads `0` here, and the datapath passes over it.
+    pub set: u8,
     /// Index of the entry's hit counter within its bank's fast-path region
     /// (see [`fast_hit_slot`]), or [`FAST_HIT_NONE`].
     pub hit: u16,
@@ -571,7 +597,6 @@ unsafe impl aya::Pod for LpmValue {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for FwHashKey5Tuple {}
 #[cfg(feature = "userspace")]
-unsafe impl aya::Pod for FwHashKeyPort {}
 #[cfg(feature = "userspace")]
 unsafe impl aya::Pod for FwHashValue {}
 
@@ -770,16 +795,20 @@ mod tests {
     }
 
     #[test]
-    fn fast_path_hits_sit_past_the_array_slots_one_region_per_bank() {
-        assert_eq!(fast_hit_slot(0, 0), Some(RULE_STATE_SLOTS));
+    fn fast_path_hits_sit_past_the_array_slots_one_region_per_family_and_bank() {
+        assert_eq!(fast_hit_slot(false, 0, 0), Some(RULE_STATE_SLOTS));
         assert_eq!(
-            fast_hit_slot(1, 7),
+            fast_hit_slot(false, 1, 7),
             Some(RULE_STATE_SLOTS + FAST_HIT_SLOTS_PER_BANK + 7)
         );
-        assert_eq!(fast_hit_slot(1, 4095), Some(RULE_HIT_SLOTS - 1));
-        assert_eq!(fast_hit_slot(0, FAST_HIT_NONE), None);
-        assert_eq!(fast_hit_slot(0, 4096), None);
-        assert_eq!(fast_hit_slot(2, 0), None);
+        assert_eq!(
+            fast_hit_slot(true, 0, 0),
+            Some(RULE_STATE_SLOTS + 2 * FAST_HIT_SLOTS_PER_BANK)
+        );
+        assert_eq!(fast_hit_slot(true, 1, 4095), Some(RULE_HIT_SLOTS - 1));
+        assert_eq!(fast_hit_slot(false, 0, FAST_HIT_NONE), None);
+        assert_eq!(fast_hit_slot(false, 0, 4096), None);
+        assert_eq!(fast_hit_slot(true, 2, 0), None);
     }
 
     // ── FirewallRuleEntry (V4) ──────────────────────────────────────
@@ -1039,15 +1068,30 @@ mod tests {
     }
 
     #[test]
-    fn test_fw_hash_key_port_size() {
-        assert_eq!(mem::size_of::<FwHashKeyPort>(), 4);
-    }
-
-    #[test]
-    fn test_fw_hash_key_port_offsets() {
-        assert_eq!(mem::offset_of!(FwHashKeyPort, dst_port), 0);
-        assert_eq!(mem::offset_of!(FwHashKeyPort, protocol), 2);
-        assert_eq!(mem::offset_of!(FwHashKeyPort, bank), 3);
+    fn every_port_of_both_protocols_has_a_slot_in_each_bank_of_each_family() {
+        let mut seen = [0u32; 32];
+        let mut n = 0;
+        for v6 in [false, true] {
+            for bank in 0..FIREWALL_RULE_BANKS {
+                for protocol in [6, 17] {
+                    for port in [0, 1, 443, u16::MAX] {
+                        let slot = port_table_index(v6, bank, protocol, port).expect("held");
+                        assert!(slot < PORT_TABLE_ENTRIES);
+                        let start = port_table_bank_start(v6, bank);
+                        assert!(slot >= start && slot < start + PORT_TABLE_BANK_SLOTS);
+                        assert!(!seen[..n].contains(&slot));
+                        seen[n] = slot;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            port_table_index(true, 1, 17, u16::MAX),
+            Some(PORT_TABLE_ENTRIES - 1)
+        );
+        assert_eq!(port_table_index(false, 0, 132, 80), None);
+        assert_eq!(port_table_index(true, 0, 1, 0), None);
     }
 
     #[test]

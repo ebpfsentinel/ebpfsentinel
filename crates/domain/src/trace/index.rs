@@ -41,6 +41,7 @@ pub struct FirewallTraceIndex {
     v6_array: HashMap<u32, RuleId>,
     five_tuple: HashMap<FiveTuple, RuleId>,
     port: HashMap<(u16, u8), RuleId>,
+    port_v6: HashMap<(u16, u8), RuleId>,
 }
 
 impl FirewallTraceIndex {
@@ -69,10 +70,18 @@ impl FirewallTraceIndex {
         }
     }
 
-    /// Record where an IPv6 rule went. Every IPv6 rule is in the array.
-    pub fn record_v6(&mut self, id: RuleId, placement: RulePlacement) {
-        if let RulePlacement::Array(slot) = placement {
-            self.v6_array.insert(slot, id);
+    /// Record where an IPv6 rule went: a slot of the array, or the port table
+    /// under its destination port and protocol (`port`). IPv6 has no
+    /// five-tuple map.
+    pub fn record_v6(&mut self, id: RuleId, port: (u16, u8), placement: RulePlacement) {
+        match placement {
+            RulePlacement::Array(slot) => {
+                self.v6_array.insert(slot, id);
+            }
+            RulePlacement::HashPort => {
+                self.port_v6.insert(port, id);
+            }
+            RulePlacement::Hash5Tuple | RulePlacement::NotInstalled => {}
         }
     }
 
@@ -99,7 +108,8 @@ impl FirewallTraceIndex {
                 )),
                 _ => None,
             },
-            fast_path::HASH_PORT => self.port.get(&(dst_port, protocol)),
+            fast_path::HASH_PORT if dst.is_ipv4() => self.port.get(&(dst_port, protocol)),
+            fast_path::HASH_PORT => self.port_v6.get(&(dst_port, protocol)),
             slot if dst.is_ipv4() => self.v4_array.get(&slot),
             slot => self.v6_array.get(&slot),
         }
@@ -108,7 +118,11 @@ impl FirewallTraceIndex {
     /// How many rules the index can name.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.v4_array.len() + self.v6_array.len() + self.five_tuple.len() + self.port.len()
+        self.v4_array.len()
+            + self.v6_array.len()
+            + self.five_tuple.len()
+            + self.port.len()
+            + self.port_v6.len()
     }
 
     /// Whether the index names no rule.
@@ -171,7 +185,7 @@ mod tests {
             &entry(A, B, 0, 0, 6),
             RulePlacement::Array(0),
         );
-        index.record_v6(id("v6-rule"), RulePlacement::Array(0));
+        index.record_v6(id("v6-rule"), (0, 0), RulePlacement::Array(0));
         let v4 = index.name(0, A.into(), B.into(), 1, 2, 6);
         assert_eq!(v4, Some(&id("v4-rule")));
         let v6 = index.name(
@@ -215,6 +229,28 @@ mod tests {
     }
 
     #[test]
+    fn a_port_hit_is_named_from_the_family_of_the_packet() {
+        let mut index = FirewallTraceIndex::default();
+        index.record_v4(id("dns4"), &entry(A, B, 0, 53, 17), RulePlacement::HashPort);
+        index.record_v6(id("dns6"), (53, 17), RulePlacement::HashPort);
+        let six_a = "2001:db8::1".parse().unwrap();
+        let six_b = "2001:db8::2".parse().unwrap();
+        assert_eq!(
+            index.name(fast_path::HASH_PORT, A.into(), B.into(), 9, 53, 17),
+            Some(&id("dns4"))
+        );
+        assert_eq!(
+            index.name(fast_path::HASH_PORT, six_a, six_b, 9, 53, 17),
+            Some(&id("dns6"))
+        );
+        assert_eq!(
+            index.name(fast_path::HASH_PORT, six_a, six_b, 9, 53, 6),
+            None
+        );
+        assert_eq!(index.len(), 2);
+    }
+
+    #[test]
     fn a_later_rule_on_the_same_key_is_the_one_named() {
         let mut index = FirewallTraceIndex::default();
         index.record_v4(id("first"), &entry(A, B, 0, 22, 6), RulePlacement::HashPort);
@@ -237,7 +273,7 @@ mod tests {
             &entry(A, B, 0, 0, 6),
             RulePlacement::NotInstalled,
         );
-        index.record_v6(id("lost6"), RulePlacement::NotInstalled);
+        index.record_v6(id("lost6"), (0, 0), RulePlacement::NotInstalled);
         assert!(index.is_empty());
     }
 }

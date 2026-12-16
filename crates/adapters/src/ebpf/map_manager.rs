@@ -2,15 +2,17 @@ use std::collections::HashSet;
 
 use crate::ebpf::feature_gates::{self, Feature};
 use crate::ebpf::map_store::MapStore;
+use crate::ebpf::port_table::PortTable;
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuValues};
 use domain::common::error::DomainError;
 use domain::trace::RulePlacement;
 use ebpf_common::firewall::{
-    ACTION_PASS, DSCP_MARK_NONE, FAST_HIT_NONE, FirewallRuleEntry, FirewallRuleEntryV6,
-    FwHashKey5Tuple, FwHashKeyPort, FwHashValue, MATCH_CT_STATE, MATCH_DST_IP, MATCH_DST_PORT,
-    MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT, MAX_FIREWALL_RULES, MAX_SHADOW_RULES,
-    SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, ShadowFlowKey, ShadowRuleStats, ShadowSample, VLAN_ANY,
-    bank_base, fast_hit_slot, generation_bank, rule_generation, rule_state_slot,
+    ACTION_PASS, DSCP_MARK_NONE, FAST_HIT_NONE, FIREWALL_RULE_BANKS, FirewallRuleEntry,
+    FirewallRuleEntryV6, FwHashKey5Tuple, FwHashValue, MATCH_CT_STATE, MATCH_DST_IP,
+    MATCH_DST_PORT, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT, MAX_FIREWALL_RULES,
+    MAX_SHADOW_RULES, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, ShadowFlowKey, ShadowRuleStats,
+    ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank, port_table_index,
+    rule_generation, rule_state_slot,
 };
 use ports::secondary::ebpf_map_port::{FirewallArrayMapPort, RuleHit, RuleHitCounts, ShadowCounts};
 use tracing::{info, warn};
@@ -42,8 +44,8 @@ pub struct FirewallMapManager {
     default_policy: Array<MapData, u8>,
     /// Fast-path: 5-tuple exact-match `HashMap`.
     hash_5tuple: Option<HashMap<MapData, FwHashKey5Tuple, FwHashValue>>,
-    /// Fast-path: protocol+port `HashMap`.
-    hash_port: Option<HashMap<MapData, FwHashKeyPort, FwHashValue>>,
+    /// Fast-path: the protocol+port table, mapped.
+    port_table: Option<PortTable>,
     /// Cached counts for `rule_count()` without map reads.
     cached_v4_count: usize,
     cached_v6_count: usize,
@@ -53,6 +55,8 @@ pub struct FirewallMapManager {
     /// Fast-path entries of the enforced IPv4 bank, five-tuple then port, so
     /// an abandoned reload can publish the gates of the set still in force.
     hash_counts_v4: (u32, u32),
+    /// Port table entries of the enforced IPv6 bank.
+    port_count_v6: u32,
     /// Single-entry gate telling the datapath whether the conntrack probe can
     /// still change a verdict. Absent on an object built before the gate.
     ct_gate: Option<Array<MapData, u8>>,
@@ -306,9 +310,15 @@ impl FirewallMapManager {
         let hash_5tuple = ebpf
             .take_map("FW_HASH_5TUPLE")
             .and_then(|m| HashMap::try_from(m).ok());
-        let hash_port = ebpf
-            .take_map("FW_HASH_PORT")
-            .and_then(|m| HashMap::try_from(m).ok());
+        let port_table = ebpf
+            .take_map("FW_PORT_TABLE")
+            .and_then(|m| match PortTable::open(m) {
+                Ok(table) => Some(table),
+                Err(e) => {
+                    warn!(error = %e, "FW_PORT_TABLE not mapped, port rules go to the array scan");
+                    None
+                }
+            });
         let ct_gate = ebpf
             .take_map("FW_CT_GATE")
             .and_then(|m| Array::try_from(m).ok());
@@ -333,8 +343,15 @@ impl FirewallMapManager {
         if hash_5tuple.is_some() {
             info!("FW_HASH_5TUPLE fast-path map acquired");
         }
-        if hash_port.is_some() {
-            info!("FW_HASH_PORT fast-path map acquired");
+        if let Some(ref table) = port_table {
+            // A reused pin may hold slots of an earlier run in either bank;
+            // the first reload writes one and retires the other, and until
+            // then the gate says the fast path is empty.
+            for bank in 0..FIREWALL_RULE_BANKS {
+                table.clear_bank(false, bank);
+                table.clear_bank(true, bank);
+            }
+            info!("FW_PORT_TABLE fast-path map acquired");
         }
 
         // The maps of a fresh load read zero, which is bank 0 holding nothing,
@@ -352,12 +369,13 @@ impl FirewallMapManager {
             rule_count_v6,
             default_policy,
             hash_5tuple,
-            hash_port,
+            port_table,
             cached_v4_count: 0,
             cached_v6_count: 0,
             bank_v4,
             bank_v6,
             hash_counts_v4: (0, 0),
+            port_count_v6: 0,
             ct_gate,
             // Every half starts asserted so the gate is open until a load has
             // actually proved otherwise. A firewall that probes conntrack it
@@ -392,22 +410,28 @@ impl FirewallMapManager {
                 let _ = map.remove(key);
             }
         }
-        if let Some(ref mut map) = self.hash_port {
-            let keys: Vec<FwHashKeyPort> = map
-                .keys()
-                .filter_map(Result::ok)
-                .filter(|k| k.bank == bank)
-                .collect();
-            for key in &keys {
-                let _ = map.remove(key);
-            }
+        if let Some(ref table) = self.port_table {
+            table.clear_bank(false, u32::from(bank));
         }
     }
 
-    /// Publish which fast paths the enforced IPv4 bank leaves empty.
+    /// Clear `bank` of the IPv6 port table, as `drop_hash_bank` does for
+    /// IPv4.
+    fn drop_port_bank_v6(&self, bank: u32) {
+        if let Some(ref table) = self.port_table {
+            table.clear_bank(true, bank);
+        }
+    }
+
+    /// Publish which fast paths the enforced banks leave empty. The port
+    /// table has one gate for both families, so it is closed only while
+    /// neither has an entry.
     fn publish_hash_gates(&self) {
         feature_gates::publish(Feature::Hash5Tuple, self.hash_counts_v4.0 == 0);
-        feature_gates::publish(Feature::HashPort, self.hash_counts_v4.1 == 0);
+        feature_gates::publish(
+            Feature::HashPort,
+            self.hash_counts_v4.1 == 0 && self.port_count_v6 == 0,
+        );
     }
 
     /// Say whether a per-source connection ceiling is configured, so the
@@ -461,6 +485,19 @@ fn rule_reads_ct(match_flags: u8, max_states: u16) -> bool {
 /// A DSCP mark is read off the matched rule by index for the same reason, so a
 /// marking rule on the fast path would pass its traffic unmarked.
 fn has_extended_match(rule: &FirewallRuleEntry) -> bool {
+    rule.match_flags2 != 0
+        || rule.vlan_id != VLAN_ANY
+        || rule.ct_state_mask != 0
+        || rule.group_mask != 0
+        || rule.tenant_id != 0
+        || rule.src_set_id != 0
+        || rule.dst_set_id != 0
+        || rule.max_states != 0
+        || rule.dscp_mark != DSCP_MARK_NONE
+}
+
+/// [`has_extended_match`] for an IPv6 rule, which carries the same criteria.
+fn has_extended_match_v6(rule: &FirewallRuleEntryV6) -> bool {
     rule.match_flags2 != 0
         || rule.vlan_id != VLAN_ANY
         || rule.ct_state_mask != 0
@@ -544,6 +581,7 @@ fn route_v4(rules: &[FirewallRuleEntry], five_tuple_map: bool, port_map: bool) -
             && port_map
             && flags == (MATCH_DST_PORT | MATCH_PROTO)
             && rule.dst_port_start == rule.dst_port_end
+            && port_table_index(false, 0, rule.protocol, rule.dst_port_start).is_some()
         {
             let key = (rule.dst_port_start, rule.protocol);
             if ports.insert(key) {
@@ -558,6 +596,58 @@ fn route_v4(rules: &[FirewallRuleEntry], five_tuple_map: bool, port_map: bool) -
         routes.push(route);
     }
     routes
+}
+
+/// Route each IPv6 rule, given in ascending priority, to the port table or to
+/// the array, under the same priority rule as [`route_v4`]. IPv6 has no
+/// five-tuple map, so a rule is either one TCP or UDP port and nothing else,
+/// or scanned.
+fn route_v6(rules: &[FirewallRuleEntryV6], port_map: bool) -> Vec<Route> {
+    let mut routes = Vec::with_capacity(rules.len());
+    let mut ports: HashSet<(u16, u8)> = HashSet::new();
+    let mut seen_array_rule = false;
+    for rule in rules {
+        let route = if !seen_array_rule
+            && port_map
+            && !has_extended_match_v6(rule)
+            && routing_flags_v6(rule) == (MATCH_DST_PORT | MATCH_PROTO)
+            && rule.dst_port_start == rule.dst_port_end
+            && port_table_index(true, 0, rule.protocol, rule.dst_port_start).is_some()
+        {
+            let key = (rule.dst_port_start, rule.protocol);
+            if ports.insert(key) {
+                Route::Port(key)
+            } else {
+                Route::Covered
+            }
+        } else {
+            seen_array_rule = true;
+            Route::Array
+        };
+        routes.push(route);
+    }
+    routes
+}
+
+/// [`routing_flags`] for an IPv6 rule: an address under an all-zero mask
+/// matches every address.
+fn routing_flags_v6(rule: &FirewallRuleEntryV6) -> u8 {
+    let mut flags = rule.match_flags;
+    if rule.src_mask == [0; 4] {
+        flags &= !MATCH_SRC_IP;
+    }
+    if rule.dst_mask == [0; 4] {
+        flags &= !MATCH_DST_IP;
+    }
+    flags
+}
+
+/// How many of `rules` the scan would have to hold.
+fn routes_needing_scan(rules: &[FirewallRuleEntry], five_tuple_map: bool, port_map: bool) -> usize {
+    route_v4(rules, five_tuple_map, port_map)
+        .iter()
+        .filter(|r| matches!(r, Route::Array))
+        .count()
 }
 
 /// The match flags a rule is routed by. An address matched under a zero
@@ -585,6 +675,10 @@ pub(crate) type ReloadStep<'a> = &'a mut dyn FnMut() -> Result<(), DomainError>;
 /// What a bank write left: the placements, the array count, the five-tuple
 /// and port entry counts, and the hit slot of each entry.
 type WrittenBank = (Vec<RulePlacement>, usize, (u32, u32), Vec<Option<u32>>);
+
+/// What writing one bank of the IPv6 set produced: the placements, the array
+/// count, the port table count and the hit slot of each entry.
+type WrittenBankV6 = (Vec<RulePlacement>, usize, u32, Vec<Option<u32>>);
 
 fn map_err(what: String) -> impl FnOnce(aya::maps::MapError) -> DomainError {
     move |e| DomainError::EngineError(format!("{what} failed: {e}"))
@@ -648,12 +742,13 @@ impl FirewallMapManager {
     /// entry exists so its first packet counts from nothing.
     fn next_fast_hit(
         &mut self,
+        v6: bool,
         bank: u32,
         taken: &mut u32,
     ) -> Result<(u16, Option<u32>), DomainError> {
         let hit = u16::try_from(*taken).unwrap_or(FAST_HIT_NONE);
         *taken += 1;
-        let slot = fast_hit_slot(bank, hit);
+        let slot = fast_hit_slot(v6, bank, hit);
         if let (Some(slot), Some(hits)) = (slot, self.hits.as_mut()) {
             hits.zero(slot)?;
         }
@@ -675,16 +770,16 @@ impl FirewallMapManager {
         let mut hit_slots = Vec::with_capacity(rules.len());
         let mut fast_hits = 0u32;
 
-        let routes = route_v4(rules, self.hash_5tuple.is_some(), self.hash_port.is_some());
+        let routes = route_v4(rules, self.hash_5tuple.is_some(), self.port_table.is_some());
         for (rule, route) in rules.iter().zip(routes) {
             let (hit, fast_slot) = if matches!(route, Route::FiveTuple(_) | Route::Port(_)) {
-                self.next_fast_hit(bank, &mut fast_hits)?
+                self.next_fast_hit(false, bank, &mut fast_hits)?
             } else {
                 (FAST_HIT_NONE, None)
             };
             let val = FwHashValue {
                 action: rule.action,
-                _pad: 0,
+                set: 1,
                 hit,
             };
             match route {
@@ -708,14 +803,11 @@ impl FirewallMapManager {
                     }
                 }
                 Route::Port((dst_port, protocol)) => {
-                    if let Some(ref mut map) = self.hash_port {
-                        let key = FwHashKeyPort {
-                            dst_port,
-                            protocol,
-                            bank: bank as u8,
-                        };
-                        map.insert(&key, &val, 0)
-                            .map_err(map_err("insert V4 port entry".into()))?;
+                    if let (Some(table), Some(index)) = (
+                        self.port_table.as_ref(),
+                        port_table_index(false, bank, protocol, dst_port),
+                    ) {
+                        table.set(index, val);
                         step()?;
                         placements.push(RulePlacement::HashPort);
                         hit_slots.push(fast_slot);
@@ -727,14 +819,23 @@ impl FirewallMapManager {
                     hit_slots.push(None);
                 }
                 Route::Array => {
-                    if array_rules.len() < MAX_FIREWALL_RULES as usize {
-                        let index = array_rules.len() as u32;
-                        placements.push(RulePlacement::Array(index));
-                        hit_slots.push(Some(rule_state_slot(false, bank_base(bank), index)));
-                    } else {
-                        placements.push(RulePlacement::NotInstalled);
-                        hit_slots.push(None);
+                    // A rule the scan cannot hold would be dropped without a
+                    // word while the set reports itself loaded; the reload is
+                    // refused instead and the rules in force stay.
+                    if array_rules.len() >= MAX_FIREWALL_RULES as usize {
+                        return Err(DomainError::EngineError(format!(
+                            "{} IPv4 rules need the scan, which holds {MAX_FIREWALL_RULES}; \
+                             rules on one TCP or UDP port, or on an exact five-tuple, do not count",
+                            routes_needing_scan(
+                                rules,
+                                self.hash_5tuple.is_some(),
+                                self.port_table.is_some()
+                            )
+                        )));
                     }
+                    let index = array_rules.len() as u32;
+                    placements.push(RulePlacement::Array(index));
+                    hit_slots.push(Some(rule_state_slot(false, bank_base(bank), index)));
                     array_rules.push(*rule);
                 }
             }
@@ -765,58 +866,126 @@ impl FirewallMapManager {
 
     /// Load the IPv6 rules into the bank the datapath does not read, then
     /// publish that bank, as `load_v4_stepwise` does.
-    #[allow(clippy::cast_possible_truncation)] // count ≤ MAX_FIREWALL_RULES (4096)
     pub(crate) fn load_v6_stepwise(
         &mut self,
         rules: &[FirewallRuleEntryV6],
         step: ReloadStep<'_>,
     ) -> Result<Vec<RulePlacement>, DomainError> {
-        let next = 1 - self.bank_v6;
-        let count = rules.len().min(MAX_FIREWALL_RULES as usize);
-        let base = bank_base(next);
-        let written = (|| {
-            for (i, rule) in rules.iter().take(count).enumerate() {
-                if let Some(hits) = self.hits.as_mut() {
-                    hits.zero(rule_state_slot(true, base, i as u32))?;
-                }
-                self.rules_v6
-                    .set(base + i as u32, rule, 0)
-                    .map_err(map_err(format!("set V6 rule[{i}]")))?;
-                step()?;
+        let current = self.bank_v6;
+        let next = 1 - current;
+        // The next bank's port slots may be filled from here on, so the port
+        // table may not be skipped until the flip says which bank is read.
+        feature_gates::publish(Feature::HashPort, false);
+        self.drop_port_bank_v6(next);
+
+        match self.write_v6_bank(rules, next, step) {
+            Ok((placements, count, port_count, hit_slots)) => {
+                self.bank_v6 = next;
+                self.hit_slots_v6 = hit_slots;
+                crate::ebpf::connection_limits::publish_live_banks(self.bank_v4, self.bank_v6);
+                self.port_count_v6 = port_count;
+                self.drop_port_bank_v6(current);
+                self.publish_hash_gates();
+                self.cached_v6_count = count + port_count as usize;
+                self.v6_needs_ct = rules
+                    .iter()
+                    .any(|r| rule_reads_ct(r.match_flags, r.max_states));
+                self.sync_ct_gate();
+                info!(
+                    bank = next,
+                    array_count = count,
+                    port_table = port_count,
+                    "V6 firewall rules loaded"
+                );
+                Ok(placements)
             }
-            self.rule_count_v6
-                .set(0, &rule_generation(next, count as u32), 0)
-                .map_err(map_err("publish the V6 rules".into()))?;
-            step()
-        })();
-        if let Err(e) = written {
-            warn!(error = %e, bank = self.bank_v6, "V6 reload abandoned, the previous rules stay enforced");
-            return Err(e);
+            Err(e) => {
+                self.drop_port_bank_v6(next);
+                self.publish_hash_gates();
+                warn!(error = %e, bank = current, "V6 reload abandoned, the previous rules stay enforced");
+                Err(e)
+            }
+        }
+    }
+
+    /// Write `rules` into `bank` of the IPv6 set, port table and array, and
+    /// flip the generation word to it as the last write. Returns the
+    /// placements, the array count, the port table count and the hit slot of
+    /// each entry.
+    #[allow(clippy::cast_possible_truncation)] // count ≤ MAX_FIREWALL_RULES, bank ≤ 1
+    fn write_v6_bank(
+        &mut self,
+        rules: &[FirewallRuleEntryV6],
+        bank: u32,
+        step: ReloadStep<'_>,
+    ) -> Result<WrittenBankV6, DomainError> {
+        let routes = route_v6(rules, self.port_table.is_some());
+        // A rule the scan cannot hold would be dropped without a word while
+        // the set reports itself loaded; the reload is refused instead and
+        // the rules in force stay.
+        let scanned = routes.iter().filter(|r| matches!(r, Route::Array)).count();
+        if scanned > MAX_FIREWALL_RULES as usize {
+            return Err(DomainError::EngineError(format!(
+                "{scanned} IPv6 rules need the scan, which holds {MAX_FIREWALL_RULES}; \
+                 rules on one TCP or UDP port do not count"
+            )));
         }
 
-        self.bank_v6 = next;
-        self.hit_slots_v6 = (0..rules.len())
-            .map(|i| (i < count).then(|| rule_state_slot(true, base, i as u32)))
-            .collect();
-        crate::ebpf::connection_limits::publish_live_banks(self.bank_v4, self.bank_v6);
-        self.cached_v6_count = count;
-        self.v6_needs_ct = rules
-            .iter()
-            .any(|r| rule_reads_ct(r.match_flags, r.max_states));
-        self.sync_ct_gate();
-        info!(
-            bank = next,
-            count, "V6 firewall rules loaded into eBPF array"
-        );
-        Ok((0..rules.len())
-            .map(|i| {
-                if i < count {
-                    RulePlacement::Array(i as u32)
-                } else {
-                    RulePlacement::NotInstalled
+        let base = bank_base(bank);
+        let mut placements = Vec::with_capacity(rules.len());
+        let mut hit_slots = Vec::with_capacity(rules.len());
+        let mut port_count = 0u32;
+        let mut fast_hits = 0u32;
+        let mut count = 0u32;
+        for (rule, route) in rules.iter().zip(routes) {
+            match route {
+                Route::Port((dst_port, protocol)) => {
+                    // Routed here only with the table present and the
+                    // protocol one it holds.
+                    let Some(index) = port_table_index(true, bank, protocol, dst_port) else {
+                        placements.push(RulePlacement::NotInstalled);
+                        hit_slots.push(None);
+                        continue;
+                    };
+                    let (hit, slot) = self.next_fast_hit(true, bank, &mut fast_hits)?;
+                    if let Some(table) = self.port_table.as_ref() {
+                        table.set(
+                            index,
+                            FwHashValue {
+                                action: rule.action,
+                                set: 1,
+                                hit,
+                            },
+                        );
+                    }
+                    step()?;
+                    placements.push(RulePlacement::HashPort);
+                    hit_slots.push(slot);
+                    port_count += 1;
                 }
-            })
-            .collect())
+                Route::Array => {
+                    if let Some(hits) = self.hits.as_mut() {
+                        hits.zero(rule_state_slot(true, base, count))?;
+                    }
+                    self.rules_v6
+                        .set(base + count, rule, 0)
+                        .map_err(map_err(format!("set V6 rule[{count}]")))?;
+                    step()?;
+                    placements.push(RulePlacement::Array(count));
+                    hit_slots.push(Some(rule_state_slot(true, base, count)));
+                    count += 1;
+                }
+                Route::Covered | Route::FiveTuple(_) => {
+                    placements.push(RulePlacement::NotInstalled);
+                    hit_slots.push(None);
+                }
+            }
+        }
+        self.rule_count_v6
+            .set(0, &rule_generation(bank, count), 0)
+            .map_err(map_err("publish the V6 rules".into()))?;
+        step()?;
+        Ok((placements, count as usize, port_count, hit_slots))
     }
 }
 
@@ -1084,6 +1253,109 @@ mod tests {
         assert_eq!(
             route_v4(&[port_rule(53, 1)], true, false),
             vec![Route::Array]
+        );
+    }
+
+    #[test]
+    fn a_port_rule_on_a_protocol_the_table_has_no_slot_for_is_scanned() {
+        let mut sctp = port_rule(5060, 1);
+        sctp.protocol = 132;
+        let mut udp = port_rule(5060, 1);
+        udp.protocol = 17;
+        assert_eq!(
+            route_v4(&[udp, sctp], true, true),
+            vec![Route::Port((5060, 17)), Route::Array]
+        );
+    }
+
+    #[test]
+    fn every_port_rule_counts_nothing_against_the_scan() {
+        let rules: Vec<_> = (1..=10_000).map(|p| port_rule(p, 2)).collect();
+        assert_eq!(routes_needing_scan(&rules, true, true), 0);
+    }
+
+    fn port_rule_v6(dst_port: u16, action: u8) -> FirewallRuleEntryV6 {
+        FirewallRuleEntryV6 {
+            src_addr: [0; 4],
+            src_mask: [0; 4],
+            dst_addr: [0; 4],
+            dst_mask: [0; 4],
+            src_port_start: 0,
+            src_port_end: 0,
+            dst_port_start: dst_port,
+            dst_port_end: dst_port,
+            protocol: 17,
+            match_flags: MATCH_DST_PORT | MATCH_PROTO,
+            vlan_id: VLAN_ANY,
+            action,
+            ct_state_mask: 0,
+            src_set_id: 0,
+            dst_set_id: 0,
+            tcp_flags_match: 0,
+            tcp_flags_mask: 0,
+            icmp_type: 0,
+            icmp_code: 0,
+            match_flags2: 0,
+            dscp_match: 0,
+            max_states: 0,
+            src_mac: [0; 6],
+            dst_mac: [0; 6],
+            dscp_mark: DSCP_MARK_NONE,
+            _reserved: [0; 3],
+            group_mask: 0,
+            tenant_id: 0,
+        }
+    }
+
+    #[test]
+    fn an_ipv6_port_rule_goes_to_the_table_until_a_rule_is_scanned() {
+        let mut ranged = port_rule_v6(1000, 1);
+        ranged.dst_port_end = 2000;
+        let mut scoped = port_rule_v6(53, 1);
+        scoped.tenant_id = 7;
+        assert_eq!(
+            route_v6(
+                &[
+                    port_rule_v6(53, 2),
+                    port_rule_v6(53, 1),
+                    ranged,
+                    port_rule_v6(80, 1)
+                ],
+                true
+            ),
+            vec![
+                Route::Port((53, 17)),
+                Route::Covered,
+                Route::Array,
+                Route::Array
+            ]
+        );
+        assert_eq!(route_v6(&[scoped], true), vec![Route::Array]);
+        assert_eq!(route_v6(&[port_rule_v6(53, 1)], false), vec![Route::Array]);
+    }
+
+    #[test]
+    fn an_ipv6_rule_naming_an_address_is_scanned() {
+        let mut named = port_rule_v6(443, 1);
+        named.dst_addr = [0x2001_0db8, 0, 0, 1];
+        named.dst_mask = [u32::MAX; 4];
+        named.match_flags |= MATCH_DST_IP;
+        let mut anywhere = named;
+        anywhere.dst_addr = [0; 4];
+        anywhere.dst_mask = [0; 4];
+        assert_eq!(
+            route_v6(&[anywhere, named], true),
+            vec![Route::Port((443, 17)), Route::Array]
+        );
+    }
+
+    #[test]
+    fn ten_thousand_ipv6_port_rules_leave_the_scan_empty() {
+        let rules: Vec<_> = (1..=10_000).map(|p| port_rule_v6(p, 2)).collect();
+        assert!(
+            route_v6(&rules, true)
+                .iter()
+                .all(|r| matches!(r, Route::Port(_)))
         );
     }
 

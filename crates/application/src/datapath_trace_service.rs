@@ -385,6 +385,7 @@ mod tests {
         let mut index = FirewallTraceIndex::default();
         index.record_v6(
             RuleId("v6-only".into()),
+            (0, 0),
             domain::trace::RulePlacement::Array(1),
         );
         let ids_rules = vec![ids_rule("ssh-scan-0"), ids_rule("ssh-scan-1")];

@@ -3458,6 +3458,7 @@ mod tests {
         let mut index = domain::trace::FirewallTraceIndex::default();
         index.record_v6(
             domain::common::entity::RuleId("deny-ssh".to_string()),
+            (0, 0),
             domain::trace::RulePlacement::Array(3),
         );
         let rules = Arc::new(ArcSwap::from_pointee(index));

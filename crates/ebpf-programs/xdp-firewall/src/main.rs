@@ -3,7 +3,7 @@
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use aya_ebpf::bindings::{
-    BPF_FIB_LKUP_RET_SUCCESS, BPF_FIB_LOOKUP_SKIP_NEIGH, BPF_NOEXIST,
+    BPF_F_MMAPABLE, BPF_FIB_LKUP_RET_SUCCESS, BPF_FIB_LOOKUP_SKIP_NEIGH, BPF_NOEXIST,
     bpf_fib_lookup as BpfFibLookupParams,
 };
 use aya_ebpf::helpers::generated::{bpf_fib_lookup, bpf_probe_read_kernel};
@@ -32,16 +32,16 @@ use ebpf_common::{
         FIREWALL_METRIC_COUNT, FIREWALL_RULE_BANKS, FW_EMPTY_HASH_5TUPLE, FW_EMPTY_HASH_PORT,
         FW_EMPTY_IFACE_GROUPS, FW_EMPTY_LPM_V4, FW_EMPTY_LPM_V6, FW_EMPTY_SRC_LIMITS,
         FW_EMPTY_TENANTS, FW_EMPTY_ZONES, FirewallRuleEntry, FirewallRuleEntryV6, FwHashKey5Tuple,
-        FwHashKeyPort, FwHashValue, ICMP_WILDCARD, IPSET_ID_BITS, LPM_NO_DEADLINE, LpmValue,
-        MATCH_CT_STATE, MATCH_DST_IP, MATCH_DST_PORT, MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP,
-        MATCH_SRC_PORT, MATCH_SRC_SET, MATCH2_DSCP, MATCH2_DST_MAC, MATCH2_ICMP_CODE,
-        MATCH2_ICMP_TYPE, MATCH2_NEGATE_DST, MATCH2_NEGATE_SRC, MATCH2_SRC_MAC, MATCH2_TCP_FLAGS,
-        MAX_FIREWALL_RULES, MAX_FW_HASH_5TUPLE, MAX_FW_HASH_PORT, MAX_IPSET_PREFIXES,
-        MAX_LPM_RULES, MAX_OVERLOAD_ENTRIES, MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE,
-        PacketCtx, RULE_HIT_SLOTS, RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6,
-        SHADOW_STAT_SLOTS, SHADOW_VERDICT_ALLOW, SHADOW_VERDICT_DENY, ShadowFlowKey, ShadowMeta,
-        ShadowRuleStats, ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank,
-        generation_count, ipset_key_v4, rule_state_slot,
+        FwHashValue, ICMP_WILDCARD, IPSET_ID_BITS, LPM_NO_DEADLINE, LpmValue, MATCH_CT_STATE,
+        MATCH_DST_IP, MATCH_DST_PORT, MATCH_DST_SET, MATCH_PROTO, MATCH_SRC_IP, MATCH_SRC_PORT,
+        MATCH_SRC_SET, MATCH2_DSCP, MATCH2_DST_MAC, MATCH2_ICMP_CODE, MATCH2_ICMP_TYPE,
+        MATCH2_NEGATE_DST, MATCH2_NEGATE_SRC, MATCH2_SRC_MAC, MATCH2_TCP_FLAGS, MAX_FIREWALL_RULES,
+        MAX_FW_HASH_5TUPLE, MAX_IPSET_PREFIXES, MAX_LPM_RULES, MAX_OVERLOAD_ENTRIES,
+        MAX_SHADOW_FLOWS, MAX_SHADOW_RULES, MAX_SHADOW_SAMPLE, PORT_TABLE_ENTRIES, PacketCtx,
+        RULE_HIT_SLOTS, RULE_STATE_SLOTS, SHADOW_FAMILY_V4, SHADOW_FAMILY_V6, SHADOW_STAT_SLOTS,
+        SHADOW_VERDICT_ALLOW, SHADOW_VERDICT_DENY, ShadowFlowKey, ShadowMeta, ShadowRuleStats,
+        ShadowSample, VLAN_ANY, bank_base, fast_hit_slot, generation_bank, generation_count,
+        ipset_key_v4, port_table_index, rule_state_slot,
     },
     zone::{
         MAX_ZONE_ENTRIES, MAX_ZONE_POLICIES, ZONE_METRIC_SLOTS, ZONE_NONE, ZONE_POLICY_DENY,
@@ -201,12 +201,18 @@ static ZONE_METRICS_DROPPED: PerCpuArray<u64, { ZONE_METRIC_SLOTS as usize }> = 
 static FW_HASH_5TUPLE: HashMap<FwHashKey5Tuple, FwHashValue, { MAX_FW_HASH_5TUPLE as usize }> =
     HashMap::new();
 
-/// Fast-path: protocol+port HashMap (proto, dst_port) → action.
-/// Rules that match only on protocol and destination port (all other fields wildcard),
-/// consulted on the IPv4 path only, as `FW_HASH_5TUPLE`.
+/// Fast-path: one slot per bank, protocol (TCP, UDP) and destination port.
+/// Rules that match only on protocol and destination port (all other fields
+/// wildcard), consulted on the IPv4 path only, as `FW_HASH_5TUPLE`. An array
+/// rather than a hash: the slot is computed from the packet, with nothing to
+/// hash and no bucket to walk. Userspace writes it through a memory mapping,
+/// which is why it is mmapable.
 #[btf_map]
-static FW_HASH_PORT: HashMap<FwHashKeyPort, FwHashValue, { MAX_FW_HASH_PORT as usize }> =
-    HashMap::new();
+static FW_PORT_TABLE: Array<
+    FwHashValue,
+    { PORT_TABLE_ENTRIES as usize },
+    { BPF_F_MMAPABLE as usize },
+> = Array::new();
 
 // NOTE: User RingBuf (BPF_MAP_TYPE_USER_RINGBUF, type 31) is available since
 // kernel 6.1, but aya 0.16.0 still classifies this map type as unsupported
@@ -1657,29 +1663,26 @@ fn process_firewall_v4(
                 SrcCounterKey::from_v4(src_ip),
                 gates,
                 fast_path::HASH_5TUPLE,
-                fast_hit_slot(bank, val.hit).map_or(-1, |slot| slot as i32),
+                fast_hit_slot(false, bank, val.hit).map_or(-1, |slot| slot as i32),
             );
         }
     }
 
-    // Phase 1c: protocol+port HashMap lookup - O(1).
-    if !feature_empty(gates, FW_EMPTY_HASH_PORT) {
-        let hash_key_port = FwHashKeyPort {
-            dst_port,
-            protocol: protocol as u8,
-            bank: bank as u8,
-        };
-        if let Some(val) = unsafe { FW_HASH_PORT.get(&hash_key_port) } {
-            return apply_fast_path_action(
-                ctx_raw,
-                val.action,
-                ct_state,
-                SrcCounterKey::from_v4(src_ip),
-                gates,
-                fast_path::HASH_PORT,
-                fast_hit_slot(bank, val.hit).map_or(-1, |slot| slot as i32),
-            );
-        }
+    // Phase 1c: protocol+port table - O(1), an index rather than a hash.
+    if !feature_empty(gates, FW_EMPTY_HASH_PORT)
+        && let Some(index) = port_table_index(false, bank, protocol as u8, dst_port)
+        && let Some(val) = FW_PORT_TABLE.get(index)
+        && val.set != 0
+    {
+        return apply_fast_path_action(
+            ctx_raw,
+            val.action,
+            ct_state,
+            SrcCounterKey::from_v4(src_ip),
+            gates,
+            fast_path::HASH_PORT,
+            fast_hit_slot(false, bank, val.hit).map_or(-1, |slot| slot as i32),
+        );
     }
 
     // Phase 2: Linear scan for complex rules (port ranges, VLAN, MAC, CT state).
@@ -3002,15 +3005,36 @@ fn process_firewall_v6(
         );
     }
 
+    // One read of the generation word decides the bank of the port table and
+    // of the array alike, as in `process_firewall_v4`.
+    let generation = FIREWALL_RULE_COUNT_V6.get(0).copied().unwrap_or(0);
+    let bank = generation_bank(generation);
+
+    // Phase 1c: protocol+port table - O(1), an index rather than a hash.
+    if !feature_empty(gates, FW_EMPTY_HASH_PORT)
+        && let Some(index) = port_table_index(true, bank, next_hdr, dst_port)
+        && let Some(val) = FW_PORT_TABLE.get(index)
+        && val.set != 0
+    {
+        return apply_fast_path_action(
+            ctx_raw,
+            val.action,
+            ct_state,
+            SrcCounterKey::from_v6(src_addr),
+            gates,
+            fast_path::HASH_PORT,
+            fast_hit_slot(true, bank, val.hit).map_or(-1, |slot| slot as i32),
+        );
+    }
+
     // Phase 2: Linear scan for complex rules (port, protocol, VLAN, MAC,
     // tcp-flags, ct-state mask, ICMP). ESTABLISHED/RELATED flows run this scan
     // too, so an explicit deny rule of any shape is enforced mid-flow against an
     // already-established connection - apply_action(DROP) then kills the kernel
     // CT entry via kill_flow_via_xdp_ct. Conntrack state only grants passage in
     // the ABSENCE of a matching rule (handled after the scan), never over one.
-    let generation = FIREWALL_RULE_COUNT_V6.get(0).copied().unwrap_or(0);
     let count = generation_count(generation).min(MAX_FIREWALL_RULES);
-    let base = bank_base(generation_bank(generation));
+    let base = bank_base(bank);
 
     // Scan V6 rules via bpf_loop (kernel 5.17+).
     // Stack-allocated context (kernel 6.17+ requires bpf_loop callback_ctx
