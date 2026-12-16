@@ -52,11 +52,14 @@
 //! distinct rule set, and writes which table each of the pod's cgroups
 //! answers to in `NETPOL_CGROUPS`. Egress is checked at `connect()` and
 //! `sendmsg()`, ahead of the workload rules, so a connection must be allowed
-//! by both. Ingress is checked by the `cgroup_skb` ingress program, which is
-//! the only one that ever drops a packet, and only the first packet of a TCP
-//! connection or a UDP datagram that does not answer one the pod sent: every
-//! later packet belongs to a connection the policy already let in. ICMP and
-//! SCTP inbound are not filtered. The DNS capture never drops anything.
+//! by both. Ingress is checked by the `cgroup_skb` ingress program on the
+//! packet that opens something: the first segment of a TCP connection, the
+//! INIT of an SCTP association, a UDP datagram or an ICMP echo reply that
+//! answers nothing the pod sent, and every packet of any other protocol;
+//! every later packet belongs to what the policy already let in. Both
+//! `cgroup_skb` programs also drop every packet of a quarantined cgroup, and
+//! the ingress one the opening TCP segment a rule naming a remote workload
+//! refuses at its destination. The DNS capture itself never drops anything.
 
 #![no_std]
 #![no_main]
@@ -215,7 +218,8 @@ static LABEL_XATTR: [u8; WORKLOAD_LABEL_XATTR.len()] = WORKLOAD_LABEL_XATTR;
 static WORKLOAD_LABEL_SCRATCH: PerCpuArray<[u8; WORKLOAD_LABEL_KEY_LEN], { NEST_SLOTS as usize }> =
     PerCpuArray::new();
 
-/// How many runs on this CPU hold a slot of [`WORKLOAD_LABEL_SCRATCH`].
+/// Which slots of [`WORKLOAD_LABEL_SCRATCH`] runs on this CPU hold, one bit
+/// each.
 #[btf_map]
 static WORKLOAD_LABEL_DEPTH: PerCpuArray<u64, 1> = PerCpuArray::new();
 
@@ -893,7 +897,8 @@ static WORKLOAD_EVENT_GATE: EventGate = EventGate::new();
 #[btf_map]
 static WORKLOAD_EVENT_GATE_SLOT: NestedEventGateScratch = NestedEventGateScratch::new();
 
-/// How many runs on this CPU hold a slot of [`WORKLOAD_EVENT_GATE_SLOT`].
+/// Which slots of [`WORKLOAD_EVENT_GATE_SLOT`] runs on this CPU hold, one bit
+/// each.
 #[btf_map]
 static WORKLOAD_EVENT_GATE_DEPTH: EventGateDepth = EventGateDepth::new();
 
@@ -1045,7 +1050,7 @@ fn labelled() -> u64 {
     let Some(depth) = WORKLOAD_LABEL_DEPTH.get_ptr_mut(0) else {
         return 0;
     };
-    // SAFETY: `depth` is this CPU's depth word, written by `nested` alone.
+    // SAFETY: `depth` is this CPU's slot word, written by `nested` alone.
     unsafe { nested(depth, 0, |level| label_selectors(cgrp, named, level)) }
 }
 
