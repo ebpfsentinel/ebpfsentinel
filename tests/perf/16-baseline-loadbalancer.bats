@@ -258,6 +258,28 @@ _iperf() {
         | jq '.end.sum_received.bits_per_second // 0'
 }
 
+# _program_cost - one single-stream iperf3 window with the kernel's BPF run
+# statistics on; echo JSON with, for every program that ran, its runs and the
+# nanoseconds one run took, beside the node's CPU over the same window. Run
+# after the timed windows: the statistics add their own cost to every run.
+_program_cost() {
+    local list='bpftool prog show -j | jq -c "[.[] | select(.run_cnt != null) | {id, name, run_cnt, run_time_ns}]"'
+    local before after cpu
+    _node_exec "sysctl -qw kernel.bpf_stats_enabled=1" || return 1
+    before="$(_node_exec "$list")"
+    node_cpu_begin
+    _iperf >/dev/null
+    cpu="$(node_cpu_end)"
+    after="$(_node_exec "$list")"
+    _node_exec "sysctl -qw kernel.bpf_stats_enabled=0"
+    jq -cn --argjson b "${before:-[]}" --argjson a "${after:-[]}" --argjson cpu "$cpu" '{
+        node_cpu: $cpu,
+        programs: [$a[] as $p | ($b | map(select(.id == $p.id)) | first // {run_cnt: 0, run_time_ns: 0}) as $q
+            | {id: $p.id, name: $p.name, runs: ($p.run_cnt - $q.run_cnt), ns: ($p.run_time_ns - $q.run_time_ns)}
+            | select(.runs > 0) | . + {ns_per_run: (.ns / .runs | round)}]
+    }'
+}
+
 # _measure <load: close|keep|iperf|iperf-parallel> - three windows with the node's CPU; echo
 # JSON with the medians.
 _measure() {
@@ -310,7 +332,7 @@ _record() {
 
 @test "every side completes and spreads thirty connections, then is timed" {
     IDLE_CPU="$(cat "${DATA_DIR}/idle-cpu.json")"
-    local side load mem_before mem_after i body port n close keep iperf parallel
+    local side load mem_before mem_after i body port n close keep iperf parallel cost
     for side in $SIDES; do
         _clear_all
         mem_before="$(_memory none)"
@@ -342,13 +364,15 @@ _record() {
         keep="$(_measure keep)"
         iperf="$(_measure iperf)"
         parallel="$(_measure iperf-parallel)"
+        cost=null
+        [ "$side" != agent ] || cost="$(_program_cost)" || cost=null
         _record "$(jq -cn --arg side "$side" --argjson load "$load" \
             --argjson close "$close" --argjson keep "$keep" --argjson iperf "$iperf" \
-            --argjson parallel "$parallel" \
+            --argjson parallel "$parallel" --argjson cost "${cost:-null}" \
             --argjson before "$mem_before" --argjson after "$mem_after" \
             '{kind: "side", side: $side, load_s: $load,
               new_connections: $close, kept_connections: $keep, throughput: $iperf,
-              throughput_parallel: $parallel,
+              throughput_parallel: $parallel, program_cost: $cost,
               memory_before: $before, memory_after: $after,
               memory_delta_bytes: ($after.total_bytes - $before.total_bytes + $after.process_rss_bytes)}')"
     done
