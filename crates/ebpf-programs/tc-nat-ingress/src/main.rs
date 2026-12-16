@@ -69,7 +69,8 @@ const HAIRPIN_PORT_SPAN: u32 = 65536 - HAIRPIN_PORT_FLOOR;
 /// Returned by `hairpin_source_port` when no candidate port is free.
 const NO_PORT: u32 = 0x1_0000;
 
-/// BPF_F_RECOMPUTE_CSUM flag (unused for raw csum replace).
+/// `bpf_skb_store_bytes` flag moving skb->csum with the bytes written: only
+/// for an IPv6 address, which no header checksum compensates.
 const BPF_F_RECOMPUTE_CSUM: u64 = 1;
 /// `bpf_l4_csum_replace` flag: the field being replaced is part of the
 /// L4 pseudo-header. Without it a locally originated skb (CHECKSUM_PARTIAL,
@@ -1272,7 +1273,9 @@ fn rewrite_dst_ip(
             dst_off,
             new_be.as_ptr() as *const _,
             4,
-            BPF_F_RECOMPUTE_CSUM,
+            // The checksum replace that follows keeps the header's sum whole, so
+            // skb->csum must not also be moved for these bytes.
+            0,
         )
     };
     if ret != 0 {
@@ -1351,7 +1354,9 @@ fn rewrite_src_ip(
             src_off,
             new_be.as_ptr() as *const _,
             4,
-            BPF_F_RECOMPUTE_CSUM,
+            // The checksum replace that follows keeps the header's sum whole, so
+            // skb->csum must not also be moved for these bytes.
+            0,
         )
     };
     if ret != 0 {
@@ -1513,7 +1518,9 @@ fn rewrite_port(
             port_off,
             new_be.as_ptr() as *const _,
             2,
-            BPF_F_RECOMPUTE_CSUM,
+            // The L4 checksum replace that follows compensates the port, so
+            // skb->csum must not also be moved for these bytes.
+            0,
         )
     };
     if ret != 0 {
