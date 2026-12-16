@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use domain::alert::entity::Alert;
 use domain::alert::error::AlertError;
 use domain::alert::query::AlertQuery;
 use domain::alert::triage::{AlertTriage, TriageChange};
 use ports::secondary::alert_store::{AlertStore, AlertTriageStore};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
 
 /// redb table: key = `alert_id`, value = JSON-serialized `Alert`.
 const ALERT_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("alerts");
@@ -19,6 +22,31 @@ const TRIAGE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("alert_t
 /// Maximum number of alerts to keep. Oldest are evicted when exceeded.
 const DEFAULT_MAX_ALERTS: usize = 50_000;
 
+/// How long an alert may sit committed but not yet on disk.
+///
+/// An alert is readable as soon as it is stored; reaching the disk costs a
+/// `fdatasync`, which under a flood of alerts would be paid per alert. At
+/// most one alert commit a second waits for the disk, and [`RedbAlertStore::sync`]
+/// (called on this period by the agent, and on drop) writes out whatever
+/// came after it. A crash loses at most this window of alerts, which the
+/// sinks the pipeline sends them to have already received.
+pub const ALERT_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Writes serialized by the store's lock, and when the disk last caught up.
+struct WriteState {
+    /// When an alert commit last waited for the disk.
+    last_durable: Option<Instant>,
+    /// An alert was committed since, and is not on disk yet.
+    pending: bool,
+}
+
+/// How many alerts an eviction removes past the bound, as a fraction of it.
+///
+/// Finding the oldest alerts reads every stored one, so evicting one at a
+/// time would make every alert past the bound cost a scan of the whole
+/// store. Going a tenth under the bound pays that scan once per tenth.
+const EVICTION_SLACK_DIVISOR: usize = 10;
+
 /// Persistent alert store backed by redb.
 ///
 /// Stores alerts keyed by their unique ID. Supports query with filters,
@@ -28,7 +56,7 @@ pub struct RedbAlertStore {
     db: Database,
     max_alerts: usize,
     /// Serialize writes so eviction + insert is atomic.
-    write_lock: Mutex<()>,
+    write_lock: Mutex<WriteState>,
 }
 
 impl RedbAlertStore {
@@ -60,17 +88,62 @@ impl RedbAlertStore {
         Ok(Self {
             db,
             max_alerts,
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(WriteState {
+                last_durable: None,
+                pending: false,
+            }),
         })
     }
 
-    /// Evict oldest alerts (by insertion order) if the store exceeds `max_alerts`.
+    /// Write out every alert committed since the disk last caught up.
+    ///
+    /// Cheap when nothing is pending: no transaction is opened.
+    pub fn sync(&self) -> Result<(), AlertError> {
+        let mut state = self
+            .write_lock
+            .lock()
+            .map_err(|e| AlertError::StoreFailed(format!("lock poisoned: {e}")))?;
+        if !state.pending {
+            return Ok(());
+        }
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| AlertError::StoreFailed(format!("redb sync txn: {e}")))?;
+        txn.commit()
+            .map_err(|e| AlertError::StoreFailed(format!("redb sync commit: {e}")))?;
+        state.pending = false;
+        state.last_durable = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Call [`Self::sync`] every [`ALERT_SYNC_INTERVAL`] on the runtime,
+    /// until the last strong reference to the store is gone.
+    pub fn spawn_periodic_sync(store: &std::sync::Arc<Self>) {
+        let store = std::sync::Arc::downgrade(store);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(ALERT_SYNC_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(store) = store.upgrade() else { break };
+                match tokio::task::spawn_blocking(move || store.sync()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "alert store sync failed"),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    /// Evict the oldest alerts, a tenth under `max_alerts`, once the store
+    /// exceeds it.
     fn evict_if_needed(&self) -> Result<(), AlertError> {
         let count = self.alert_count()?;
         if count <= self.max_alerts {
             return Ok(());
         }
-        let to_remove = count - self.max_alerts;
+        let to_remove = count - self.max_alerts + self.max_alerts / EVICTION_SLACK_DIVISOR;
 
         // Collect the oldest alerts (by timestamp) and remove them.
         let txn = self
@@ -127,9 +200,18 @@ impl RedbAlertStore {
     }
 }
 
+impl Drop for RedbAlertStore {
+    /// A clean stop leaves every stored alert on disk.
+    fn drop(&mut self) {
+        if let Err(e) = self.sync() {
+            tracing::warn!(error = %e, "alerts committed in the last second were not written out");
+        }
+    }
+}
+
 impl AlertStore for RedbAlertStore {
     fn store_alert(&self, alert: &Alert) -> Result<(), AlertError> {
-        let _lock = self
+        let mut state = self
             .write_lock
             .lock()
             .map_err(|e| AlertError::StoreFailed(format!("lock poisoned: {e}")))?;
@@ -137,10 +219,18 @@ impl AlertStore for RedbAlertStore {
         let value = serde_json::to_vec(alert)
             .map_err(|e| AlertError::StoreFailed(format!("serialize: {e}")))?;
 
-        let txn = self
+        let mut txn = self
             .db
             .begin_write()
             .map_err(|e| AlertError::StoreFailed(format!("redb write txn: {e}")))?;
+        let now = Instant::now();
+        let durable = state
+            .last_durable
+            .is_none_or(|at| now.duration_since(at) >= ALERT_SYNC_INTERVAL);
+        if !durable {
+            txn.set_durability(Durability::None)
+                .map_err(|e| AlertError::StoreFailed(format!("redb durability: {e}")))?;
+        }
         {
             let mut table = txn
                 .open_table(ALERT_TABLE)
@@ -151,6 +241,12 @@ impl AlertStore for RedbAlertStore {
         }
         txn.commit()
             .map_err(|e| AlertError::StoreFailed(format!("redb write commit: {e}")))?;
+        if durable {
+            state.last_durable = Some(now);
+            state.pending = false;
+        } else {
+            state.pending = true;
+        }
 
         self.evict_if_needed()?;
 
@@ -676,6 +772,66 @@ mod tests {
                 .is_err()
         );
         assert!(store.triage_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn eviction_goes_a_tenth_under_the_bound_so_it_scans_once_per_tenth() {
+        let (store, _tmp) = make_store(10);
+        for i in 1..=11 {
+            store
+                .store_alert(&make_alert(
+                    &format!("a{i}"),
+                    "ids",
+                    Severity::High,
+                    "ids-001",
+                    i * 100,
+                ))
+                .unwrap();
+        }
+        assert_eq!(store.alert_count().unwrap(), 9);
+        assert!(store.get_alert("a1").unwrap().is_none());
+        assert!(store.get_alert("a2").unwrap().is_none());
+        assert!(store.get_alert("a11").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_alert_inside_the_sync_window_is_readable_at_once_and_on_disk_after_a_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("alerts.redb");
+        {
+            let store = RedbAlertStore::open(&path).unwrap();
+            for i in 1..=3 {
+                store
+                    .store_alert(&make_alert(
+                        &format!("a{i}"),
+                        "ids",
+                        Severity::High,
+                        "ids-001",
+                        i * 100,
+                    ))
+                    .unwrap();
+            }
+            assert!(store.write_lock.lock().unwrap().pending);
+            assert!(store.get_alert("a3").unwrap().is_some());
+        }
+        let store = RedbAlertStore::open(&path).unwrap();
+        assert_eq!(store.alert_count().unwrap(), 3);
+        assert!(!store.write_lock.lock().unwrap().pending);
+    }
+
+    #[test]
+    fn sync_writes_out_what_is_pending_and_then_does_nothing() {
+        let (store, _tmp) = make_store(100);
+        store
+            .store_alert(&make_alert("a1", "ids", Severity::High, "ids-001", 100))
+            .unwrap();
+        store
+            .store_alert(&make_alert("a2", "ids", Severity::High, "ids-001", 200))
+            .unwrap();
+        assert!(store.write_lock.lock().unwrap().pending);
+        store.sync().unwrap();
+        assert!(!store.write_lock.lock().unwrap().pending);
+        store.sync().unwrap();
     }
 
     #[test]

@@ -1403,6 +1403,9 @@ pub async fn run(
             None
         }
     };
+    if let Some(store) = &redb_alerts {
+        RedbAlertStore::spawn_periodic_sync(store);
+    }
     let alert_store: Option<Arc<dyn AlertStore>> = redb_alerts
         .as_ref()
         .map(|s| Arc::clone(s) as Arc<dyn AlertStore>);
