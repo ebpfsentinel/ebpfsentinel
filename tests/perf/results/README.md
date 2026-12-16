@@ -9,6 +9,70 @@ Nothing in this directory is a target. A guest with four vCPUs is not a
 production node, and the suite says so in its own output: the bounds it
 asserts are what the lane can hold, not what the product promises.
 
+## `2026-12-16-firewall-saturation.json`, `2026-12-16-firewall-saturation-one-source-interleaved.json`
+
+`tests/perf/17-firewall-saturation.bats` on the local lane, agent VM kernel
+7.0.0-44-generic, 4 vCPUs, vmxnet3: a flood the receive side cannot keep up
+with, dropped by 1000 or 10000 deny rules, from many sources or one. The
+measure is the rate the node absorbs and the softirq it spends; core per
+Mpps is `softirq_share * 4 / (rx_pps / 1e6)`.
+
+**What to quote.** Many sources: the agent absorbs 5.14 Mpps at 1000 rules
+and 5.33 at 10000 (0.41 and 0.39 core per Mpps), the nftables set 4.48 and
+4.37 (0.52 and 0.54), iptables 0.23 and 0.02, an nftables list 0.11 and
+0.01. One source, three rounds in alternating order in the second file: the
+agent 5.44 to 5.57 Mpps at 1000 rules and 5.38 to 5.54 at 10000 (0.38 to
+0.39 core per Mpps), the nftables set 4.53 to 5.39 and 4.47 to 5.41 (0.43 to
+0.52). The agent leads five of the six pairs; the sixth reads 5.38 against
+5.41.
+
+**What to read with it.** The first file's one-source cells (4.31 and 3.99
+Mpps for the agent) were taken before the second file and lost to the set;
+the interleaved rounds are the comparison, the laptop host under the VMs
+moves a lane by up to 20 percent between runs.
+
+## `2026-12-16-ratelimit-saturation.json`
+
+`tests/perf/18-ratelimit-saturation.bats` on the local lane, same VM: 250
+sources each held to 1000 packets a second, flooding together. The agent
+absorbs 4.34 Mpps at 0.53 core per Mpps, an nftables dynamic set 3.24 at
+0.85, iptables `hashlimit` 2.88 at 0.87; every side passes the same 4.43
+million packets, the limit holds on all three.
+
+## `2026-12-16-loadbalancer-baseline.json`, `2026-12-16-loadbalancer-program-cost.json`
+
+`tests/perf/16-baseline-loadbalancer.bats` on the three-machine lane, client,
+agent and backend VMs, traffic in transit through the agent. The first file
+holds every side, the second the agent alone with the cost of each eBPF
+program over one more single-stream window (`bpf_stats`).
+
+**What to quote.** New connections a second through the VIP, median of three
+windows: agent 5231 (p99 28 ms, 1.14 cores), IPVS 5150 (31 ms), nftables
+DNAT 4962 (37 ms), HAProxy 5072 (44 ms, 3.20 cores). Kept connections: agent
+23773 (p99 7.2 ms), nftables DNAT 24960 (8.3 ms), IPVS 22069 (10.4 ms),
+HAProxy 20696 (10.7 ms). One TCP stream: IPVS 1.92 Gbps, nftables DNAT 1.72,
+HAProxy 1.54, the agent 1.47, IPVS with GRO and TSO off 0.42. A second full
+run the same day put the agent first on one stream (1.73 against 1.62 for
+IPVS) and behind on new connections (4579 against 4968): between runs the
+sides trade places, the lane spreads them by 10 to 15 percent.
+
+**What bounds it.** On one stream the node spends 1.05 cores of softirq for
+about 136,000 packets a second, 7.7 microseconds a packet; the XDP chain
+runs 603 ns of it and every eBPF program together under 10 percent of the
+window. The rest is the virtual NIC handing XDP one frame at a time, where
+the kernel sides forward GRO aggregates. The lane itself carries 2.1 Gbps on
+one stream straight to the backend and 0.8 Gbps on eight, so it cannot show
+a balancer above that.
+
+**What failed.** In the first file the CPU of nftables DNAT on kept
+connections and of IPVS without offload on new connections read -1471 and
+-1500 cores: a `/proc/stat` reading lost over ssh while the lab NIC dropped
+its carrier, subtracted as zeros. The helper now retries the reading and
+fails the window rather than record one; those two cells are not figures.
+The program-cost file's new-connection cell (527 a second, p99 158 ms) did
+not reproduce: the rerun read 4071 against a direct ceiling of 5327 in the
+same run.
+
 ## `2026-11-25-xdp-frags-pull-cost.json`
 
 `tests/perf/10-xdp-frags-pull-cost.bats` on the two-machine lane, agent VM

@@ -1,0 +1,12 @@
+{"round":1,"kind":"cell","side":"agent","rules":1000,"sources":"one","rx_pps":5574118,"windows_pps":[5577138,5574118,5280144],"softirq_share":0.524,"busy":0.982,"received":82157010,"passed":0}
+{"round":1,"kind":"cell","side":"nft-set","rules":1000,"sources":"one","rx_pps":5390634,"windows_pps":[5554653,5327530,5390634],"softirq_share":0.581,"busy":0.988,"received":81364088,"passed":0}
+{"round":1,"kind":"cell","side":"agent","rules":10000,"sources":"one","rx_pps":5375531,"windows_pps":[5673216,5375531,5314955],"softirq_share":0.521,"busy":0.984,"received":81818514,"passed":0}
+{"round":1,"kind":"cell","side":"nft-set","rules":10000,"sources":"one","rx_pps":5408083,"windows_pps":[5523939,5408083,5346137],"softirq_share":0.586,"busy":0.990,"received":81390800,"passed":0}
+{"round":2,"kind":"cell","side":"nft-set","rules":1000,"sources":"one","rx_pps":5325622,"windows_pps":[5325622,5342609,4691645],"softirq_share":0.578,"busy":0.993,"received":76799385,"passed":0}
+{"round":2,"kind":"cell","side":"agent","rules":1000,"sources":"one","rx_pps":5444781,"windows_pps":[5755280,5444781,4471345],"softirq_share":0.530,"busy":0.985,"received":78357036,"passed":0}
+{"round":2,"kind":"cell","side":"nft-set","rules":10000,"sources":"one","rx_pps":4521310,"windows_pps":[4630585,4521310,4444815],"softirq_share":0.578,"busy":0.984,"received":67983550,"passed":0}
+{"round":2,"kind":"cell","side":"agent","rules":10000,"sources":"one","rx_pps":5542689,"windows_pps":[5786456,5542689,4504916],"softirq_share":0.520,"busy":0.980,"received":79170312,"passed":0}
+{"round":3,"kind":"cell","side":"agent","rules":1000,"sources":"one","rx_pps":5510248,"windows_pps":[5778567,5510248,4300447],"softirq_share":0.522,"busy":0.984,"received":77946318,"passed":0}
+{"round":3,"kind":"cell","side":"nft-set","rules":1000,"sources":"one","rx_pps":4527824,"windows_pps":[4661525,4527824,4487641],"softirq_share":0.584,"busy":0.984,"received":68384959,"passed":0}
+{"round":3,"kind":"cell","side":"agent","rules":10000,"sources":"one","rx_pps":5468694,"windows_pps":[5815467,5468694,4138869],"softirq_share":0.518,"busy":0.984,"received":77115153,"passed":0}
+{"round":3,"kind":"cell","side":"nft-set","rules":10000,"sources":"one","rx_pps":4473760,"windows_pps":[4565935,4382690,4473760],"softirq_share":0.587,"busy":0.990,"received":67111931,"passed":0}

@@ -1,0 +1,4 @@
+{"kind":"cell","side":"agent","sources":250,"rate_pps":1000,"expected_through":3750000,"rx_pps":4342477,"windows_pps":[4568131,4342477,3149764],"softirq_share":0.571,"busy":0.989,"received":60301868,"passed":4430134}
+{"kind":"cell","side":"nft-dynset","sources":250,"rate_pps":1000,"expected_through":3750000,"rx_pps":3236204,"windows_pps":[3236204,3283871,3106980],"softirq_share":0.691,"busy":0.986,"received":48135280,"passed":4428194}
+{"kind":"cell","side":"iptables","sources":250,"rate_pps":1000,"expected_through":3750000,"rx_pps":2878426,"windows_pps":[2878426,3215703,2757510],"softirq_share":0.629,"busy":0.986,"received":44258200,"passed":4444863}
+{"kind":"cell","side":"none","sources":250,"rate_pps":1000,"expected_through":3750000,"rx_pps":1950497,"windows_pps":[2168549,1950497,1894151],"softirq_share":0.762,"busy":0.981,"received":30065991,"passed":30065991}
