@@ -2377,8 +2377,11 @@ fn check_connection_limits(
     let mut counted_rule = LIMIT_HOLD_NO_RULE;
     if rule_limited && let Some(count_ptr) = FW_RULE_STATE_COUNT.get_ptr_mut(rule_idx as u32) {
         let ceiling = u64::from(max_rule_states);
-        let refused = if traced {
-            (unsafe { *count_ptr }) >= ceiling
+        // A rule at its ceiling refuses on a read: a flood of new
+        // connections against it writes nothing to the slot every CPU shares.
+        let at_ceiling = unsafe { core::ptr::read_volatile(count_ptr) } >= ceiling;
+        let refused = if traced || at_ceiling {
+            at_ceiling
         } else if unsafe { ebpf_helpers::atomic::fetch_add(count_ptr, 1) } >= ceiling {
             unsafe { ebpf_helpers::atomic::add(count_ptr, u64::MAX) };
             true
@@ -2446,6 +2449,12 @@ fn admit_source(
         unsafe { ebpf_helpers::atomic::and(src_counts(c), SRC_COUNT_ONLY) };
     }
 
+    // A source at its ceiling of open connections is refused on a read, so
+    // its flood writes nothing to the counter every CPU shares.
+    let seen = unsafe { core::ptr::read_volatile(src_counts(c)) };
+    if cfg.max_src_states > 0 && seen as u32 >= cfg.max_src_states {
+        return None;
+    }
     let before = unsafe { ebpf_helpers::atomic::fetch_add(src_counts(c), SRC_ONE_CONN) };
     let conn_count = before as u32;
     let conn_rate = (before >> 32) as u32;
