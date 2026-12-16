@@ -2,8 +2,8 @@
 # ====================================================================
 #
 # XDP-based rate limiting with four algorithms. Every source address gets
-# its own token bucket at wire speed, held in per-CPU lock-free hash maps
-# (PerCpuHashMap) for zero cross-CPU contention.
+# its own bucket at wire speed, one per source shared by every CPU and
+# updated without a lock: a packet over the limit only reads it.
 #
 # Two ways to set a limit:
 #   - the section defaults, which apply to every source no rule names
@@ -55,8 +55,8 @@ ratelimit:
   default_algorithm: token_bucket
 
   # Sources tracked at once in the kernel bucket table, 1024 to 4194304
-  # (default 65536). The table is per CPU, so it costs this many slots on
-  # every online CPU; the least recently seen source is evicted when full.
+  # (default 65536), at 152 bytes a slot whatever the CPU count; the least
+  # recently seen source is evicted when full.
   # Applies at the next agent start.
   max_buckets: 65536
 
