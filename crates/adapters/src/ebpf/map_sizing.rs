@@ -752,7 +752,7 @@ mod tests {
             None
         );
         assert_eq!(
-            planned_capacity(None, "RL_BUCKETS", BPF_MAP_TYPE_LRU_PERCPU_HASH as u32),
+            planned_capacity(None, "RL_BUCKETS", BPF_MAP_TYPE_LRU_HASH as u32),
             None
         );
     }

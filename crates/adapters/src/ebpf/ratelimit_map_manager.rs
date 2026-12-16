@@ -14,8 +14,8 @@ use tracing::info;
 /// clearing rate limit configurations: an IPv4 source is keyed in the first,
 /// an IPv6 source by its full address in the second. The section defaults
 /// live in the IPv4 map under source 0 and serve both families. The bucket
-/// maps (`RL_BUCKETS`, `RL_BUCKETS_V6`) are managed by the kernel; userspace
-/// only pushes config.
+/// map (`RL_BUCKETS`, both families) is written by the datapath alone;
+/// userspace only pushes config.
 pub struct RateLimitMapManager {
     config_map: HashMap<MapData, RateLimitKey, RateLimitConfig>,
     config_map_v6: HashMap<MapData, RateLimitKeyV6, RateLimitConfig>,
