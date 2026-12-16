@@ -193,7 +193,7 @@ pub struct NptV6RuleEntry {
     pub internal_prefix: [u32; 4],
     /// External (provider) prefix, host byte order.
     pub external_prefix: [u32; 4],
-    /// Prefix length (1-64).
+    /// Prefix length in bits: 16, 32, 48 or 64.
     pub prefix_len: u8,
     /// 1 = enabled, 0 = disabled.
     pub enabled: u8,

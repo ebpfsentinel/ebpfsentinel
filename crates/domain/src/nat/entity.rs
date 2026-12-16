@@ -191,7 +191,9 @@ pub struct NptV6Rule {
     pub internal_prefix: Ipv6Addr,
     /// External (provider) IPv6 prefix, e.g. `2001:db8:1::`.
     pub external_prefix: Ipv6Addr,
-    /// Prefix length in bits (1-64).
+    /// Prefix length in bits: 16, 32, 48 or 64. The checksum adjustment is
+    /// written into the 16-bit word that follows the prefix, so a prefix
+    /// ending inside a word would have its own last bits overwritten.
     pub prefix_len: u8,
     /// Interface group bitmask for multi-interface rule scoping.
     /// 0 = floating (applies to all interfaces). Bit 31 = invert.
@@ -207,9 +209,12 @@ impl NptV6Rule {
                 reason: "NPTv6 rule ID must not be empty".to_string(),
             });
         }
-        if self.prefix_len == 0 || self.prefix_len > 64 {
+        if !matches!(self.prefix_len, 16 | 32 | 48 | 64) {
             return Err(NatError::InvalidRule {
-                reason: format!("NPTv6 prefix_len must be 1..=64, got {}", self.prefix_len),
+                reason: format!(
+                    "NPTv6 prefix_len must be 16, 32, 48 or 64, got {}",
+                    self.prefix_len
+                ),
             });
         }
         Ok(())
@@ -588,9 +593,15 @@ mod tests {
     }
 
     #[test]
-    fn nptv6_validate_prefix_len_1() {
+    fn a_prefix_ending_inside_a_word_is_refused() {
         let mut rule = make_nptv6_rule("nptv6-1");
-        rule.prefix_len = 1;
-        assert!(rule.validate().is_ok());
+        for len in [1, 15, 17, 47, 50, 56, 63] {
+            rule.prefix_len = len;
+            assert!(rule.validate().is_err(), "/{len} accepted");
+        }
+        for len in [16, 32, 48, 64] {
+            rule.prefix_len = len;
+            assert!(rule.validate().is_ok(), "/{len} refused");
+        }
     }
 }

@@ -356,7 +356,7 @@ pub struct NptV6RuleConfig {
     /// External (provider) IPv6 prefix, e.g. `2001:db8:1::`.
     pub external_prefix: String,
 
-    /// Prefix length in bits (1-64).
+    /// Prefix length in bits: 16, 32, 48 or 64.
     pub prefix_len: u8,
 
     /// Interface groups this rule applies to. Empty = all (floating).
@@ -377,10 +377,14 @@ impl NptV6RuleConfig {
             });
         }
 
-        if self.prefix_len == 0 || self.prefix_len > 64 {
+        if !matches!(self.prefix_len, 16 | 32 | 48 | 64) {
             return Err(ConfigError::Validation {
                 field: format!("{prefix}.prefix_len"),
-                message: format!("prefix_len must be 1..=64, got {}", self.prefix_len),
+                message: format!(
+                    "prefix_len must be 16, 32, 48 or 64 (the checksum adjustment takes the \
+                     16-bit word after the prefix), got {}",
+                    self.prefix_len
+                ),
             });
         }
 
@@ -1170,6 +1174,13 @@ dnat_rules: []
     fn nptv6_validate_prefix_len_zero() {
         let mut cfg = nptv6_config();
         cfg.prefix_len = 0;
+        assert!(cfg.validate(0).is_err());
+    }
+
+    #[test]
+    fn nptv6_validate_prefix_len_50() {
+        let mut cfg = nptv6_config();
+        cfg.prefix_len = 50;
         assert!(cfg.validate(0).is_err());
     }
 

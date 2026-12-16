@@ -1049,7 +1049,7 @@ pub enum NptV6Command {
         /// External (provider) IPv6 prefix, e.g. `2001:db8:1::`
         #[arg(long)]
         external_prefix: String,
-        /// Prefix length in bits (1-64)
+        /// Prefix length in bits: 16, 32, 48 or 64
         #[arg(long)]
         prefix_len: u8,
     },

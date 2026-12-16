@@ -257,7 +257,7 @@ nat:
   #   enabled         - Whether this rule is active (default: true)
   #   internal_prefix - Site-local IPv6 prefix (e.g. ULA)
   #   external_prefix - Provider-assigned or globally-routable prefix
-  #   prefix_len      - Length of the prefix in bits (1-64)
+  #   prefix_len      - Length of the prefix in bits: 16, 32, 48 or 64
   #   interfaces      - Interface groups the rule applies to (default: all)
 
   nptv6_rules:
