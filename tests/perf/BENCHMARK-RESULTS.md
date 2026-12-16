@@ -7,15 +7,21 @@
 | kernel time per received packet, benchmark configuration, OSS | about **1.5 µs** at 25 kpps, 1.1 µs at 84 kpps (7 eBPF programs on the path) |
 | kernel time per received packet, benchmark configuration, Enterprise | about **1.7 µs** at 25 kpps, 1.3 µs at 84 kpps (7 eBPF programs on the path) |
 | eBPF CPU at 84 kpps on a 4-vCPU node, the highest rate measured | **0.1 core** OSS, 0.11 core Enterprise |
+| flood dropped by 10 000 deny rules, 4 vCPUs | **5.3 to 5.5 Mpps** at 0.39 core per Mpps; nftables set 4.4 to 5.4 at 0.43 to 0.54, iptables 0.02 |
+| flood held to a per-source rate limit, 4 vCPUs | **4.34 Mpps** at 0.53 core per Mpps; nftables 3.24 at 0.85, iptables 2.88 at 0.87 |
+| load balancer against IPVS, nftables DNAT, HAProxy | lowest p99 latency in both runs, rates within 10 to 15 percent of each other, a third of HAProxy's CPU; one stream 1.5 to 1.7 Gbps against IPVS 1.6 to 1.9 |
 | throughput loss, native XDP on a real NIC | within noise |
 | throughput loss, generic XDP | about 23% (why `xdp_mode: auto` picks native) |
 | locked map memory, every feature on | 184 MB on 4 vCPUs, 220 MB on 8 (about 9 MB per CPU) |
 | agent RSS, every feature on | 151 MB, plus 7 MB for the warden |
 | agent container memory, every feature on | 293 MiB steady, 313 MiB peak while loading |
 
-No packet rate above 84 kpps has been measured: that is what one pktgen
-stream over this lane's virtual NIC reached with the agent on. A rate per core above it is derived from the cost per
-packet, never measured, and this file states none.
+No packet rate above 84 kpps has been measured through the benchmark
+configuration: that is what one pktgen stream over this lane's virtual NIC
+reached with the agent on. A rate per core above it is derived from the cost
+per packet, never measured, and this file states none. The saturation runs
+under "Against netfilter, IPVS and HAProxy" go to 5.5 Mpps with one feature
+loaded at a time, and give their own figures.
 
 ## CPU per packet
 
@@ -520,6 +526,60 @@ the memory script replaces these figures.
   agreed within 5 MiB steady and 4 MiB peak.
 - The 8 vCPU run is the same VM, halted and brought up again with
   `AGENT_VM_CPUS=8`.
+
+## Against netfilter, IPVS and HAProxy
+
+Each side is loaded alone on the same 4-vCPU agent VM (kernel 7.0, vmxnet3)
+and timed in the same run; the raw files are in `results/` under
+2026-12-16. The VMs run on a laptop, which moves a lane by up to 20 percent
+between runs, so a comparison is read inside one run, never across two.
+
+**Firewall, a flood the node cannot keep up with** (`17-firewall-saturation.bats`).
+The measure is what the node absorbs and the softirq it spends, as core per
+million packets a second.
+
+| deny rules | agent | nftables set | iptables | nftables list |
+|---:|---|---|---|---|
+| 1 000 | 5.14 Mpps, 0.41 core/Mpps | 4.48 Mpps, 0.52 | 0.23 Mpps | 0.11 Mpps |
+| 10 000 | 5.33 Mpps, 0.39 core/Mpps | 4.37 Mpps, 0.54 | 0.02 Mpps | 0.01 Mpps |
+
+From one source, three rounds in alternating order, the agent absorbs 5.38
+to 5.57 Mpps against 4.47 to 5.41 for the set, and leads five pairs of six.
+A rule list in iptables or nftables walks every rule for every packet; the
+agent and the set look up once, and the agent does it before the kernel
+builds a socket buffer.
+
+**Rate limit, 250 sources each held to 1000 packets a second, flooding
+together** (`18-ratelimit-saturation.bats`).
+
+| side | absorbed | core per Mpps |
+|---|---:|---:|
+| agent | 4.34 Mpps | 0.53 |
+| nftables dynamic set | 3.24 Mpps | 0.85 |
+| iptables `hashlimit` | 2.88 Mpps | 0.87 |
+
+Every side lets the same 4.43 million packets through: the limit holds on
+all three, the agent holds it for less.
+
+**Load balancer, traffic in transit through the agent VM**
+(`16-baseline-loadbalancer.bats`, three VMs, nginx behind, median of three
+windows).
+
+| side | new connections/s (p99) | kept connections, requests/s (p99) | one TCP stream |
+|---|---:|---:|---:|
+| agent | 5231 (28 ms), 1.14 cores | 23 773 (7.2 ms) | 1.47 Gbps |
+| IPVS | 5150 (31 ms), 1.24 cores | 22 069 (10.4 ms) | 1.92 Gbps |
+| nftables DNAT | 4962 (37 ms), 0.98 cores | 24 960 (8.3 ms) | 1.72 Gbps |
+| HAProxy | 5072 (44 ms), 3.20 cores | 20 696 (10.7 ms) | 1.54 Gbps |
+| IPVS, GRO and TSO off | 4335 (34 ms) | 23 817 (152 ms) | 0.42 Gbps |
+
+A second run the same day put the agent first on one stream (1.73 Gbps
+against 1.62 for IPVS) and behind on new connections: the sides trade places
+by 10 to 15 percent between runs. On one stream the node spends 7.7 µs a
+packet, of which every eBPF program together takes under 10 percent; the
+rest is the virtual NIC handing XDP one frame at a time while the kernel
+sides forward GRO aggregates. This lane carries 2.1 Gbps on one stream with
+no balancer at all, so it shows no balancer above that.
 
 ## Throughput on a real NIC
 
