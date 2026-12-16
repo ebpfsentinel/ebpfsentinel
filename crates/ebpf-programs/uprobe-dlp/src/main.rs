@@ -97,6 +97,12 @@ static DLP_UPROBE_ACTIVE: LruHashMap<u64, DlpCapturedRange, 10240> = LruHashMap:
 #[btf_map]
 static KTLS_ITER_OFFSETS: Array<KtlsIterOffsets, 1> = Array::new();
 
+/// A run of zero bytes the excerpts are cleared from. Never written: an
+/// excerpt shorter than its event is zero past its length, never the bytes a
+/// previous event left in the ring buffer.
+#[btf_map]
+static DLP_ZEROES: Array<[u8; DLP_MAX_EXCERPT], 1> = Array::new();
+
 /// Per-CPU DLP counters, one slot per `DLP_METRIC_*` index.
 #[btf_map]
 static DLP_METRICS: PerCpuArray<u64, { DLP_METRIC_COUNT as usize }> = PerCpuArray::new();
@@ -1338,7 +1344,11 @@ fn emit_dlp_small(user_buf: *const u8, data_len: u32, direction: u8, flow: DlpSo
             (*ptr).direction = direction;
             (*ptr)._padding = [0; 3];
             (*ptr).flow = flow;
-            core::ptr::write_bytes((*ptr).data_excerpt.as_mut_ptr(), 0, DLP_SMALL_EXCERPT);
+            if !clear_excerpt((*ptr).data_excerpt.as_mut_ptr(), DLP_SMALL_EXCERPT as u32) {
+                entry.discard(0);
+                increment_metric(DLP_METRIC_ERRORS);
+                return;
+            }
             // Read only the bytes the payload actually holds - never the
             // full excerpt - so we don't capture adjacent process memory past
             // the SSL buffer. This is `#[inline(never)]`, so the caller's
@@ -1354,12 +1364,18 @@ fn emit_dlp_small(user_buf: *const u8, data_len: u32, direction: u8, flow: DlpSo
             } else {
                 data_len
             }) & (DLP_SMALL_EXCERPT as u32 - 1);
-            if copy_len > 0 {
-                let _ = generated::bpf_probe_read_user(
+            if copy_len > 0
+                && generated::bpf_probe_read_user(
                     (*ptr).data_excerpt.as_mut_ptr() as *mut c_void,
                     copy_len,
                     user_buf as *const c_void,
-                );
+                ) != 0
+            {
+                // A page not resident or an address gone: an excerpt of zeros
+                // would read as a clean payload, so the event is not sent.
+                entry.discard(0);
+                increment_metric(DLP_METRIC_ERRORS);
+                return;
             }
         }
         entry.submit(submit_flags(avail_data(&EVENTS)));
@@ -1388,7 +1404,11 @@ fn emit_dlp_full(user_buf: *const u8, data_len: u32, direction: u8, flow: DlpSoc
             (*ptr).direction = direction;
             (*ptr)._padding = [0; 3];
             (*ptr).flow = flow;
-            core::ptr::write_bytes((*ptr).data_excerpt.as_mut_ptr(), 0, DLP_MAX_EXCERPT);
+            if !clear_excerpt((*ptr).data_excerpt.as_mut_ptr(), DLP_MAX_EXCERPT as u32) {
+                entry.discard(0);
+                increment_metric(DLP_METRIC_ERRORS);
+                return;
+            }
             // Clamp the read to the payload length (capped at the excerpt
             // size) so we never copy adjacent process memory past the SSL
             // buffer. The clamp keeps copy_len <= the destination size,
@@ -1398,17 +1418,46 @@ fn emit_dlp_full(user_buf: *const u8, data_len: u32, direction: u8, flow: DlpSoc
             } else {
                 data_len
             };
-            if copy_len > 0 {
-                let _ = generated::bpf_probe_read_user(
+            if copy_len > 0
+                && generated::bpf_probe_read_user(
                     (*ptr).data_excerpt.as_mut_ptr() as *mut c_void,
                     copy_len,
                     user_buf as *const c_void,
-                );
+                ) != 0
+            {
+                // A page not resident or an address gone: an excerpt of zeros
+                // would read as a clean payload, so the event is not sent.
+                entry.discard(0);
+                increment_metric(DLP_METRIC_ERRORS);
+                return;
             }
         }
         entry.submit(submit_flags(avail_data(&EVENTS)));
     } else {
         increment_metric(DLP_METRIC_EVENTS_DROPPED);
+    }
+}
+
+/// Clear `len` bytes at `dst` by copying them from `DLP_ZEROES`.
+///
+/// One helper call rather than a store loop: the verifier walks a loop once
+/// per path that reaches it, and a 4,096-byte excerpt reached from every run
+/// of a vectored kernel TLS call exceeded its instruction budget. Returns
+/// `false` when the copy did not happen, so the caller sends nothing rather
+/// than an excerpt with a stale tail.
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of `len` bytes, `len <= DLP_MAX_EXCERPT`.
+#[inline(always)]
+unsafe fn clear_excerpt(dst: *mut u8, len: u32) -> bool {
+    let Some(zeroes) = DLP_ZEROES.get_ptr(0) else {
+        return false;
+    };
+    // SAFETY: `zeroes` is a map value of `DLP_MAX_EXCERPT` bytes, `dst` is
+    // vouched for by the caller, and the helper bounds the read by `len`.
+    unsafe {
+        generated::bpf_probe_read_kernel(dst.cast::<c_void>(), len, zeroes.cast::<c_void>()) == 0
     }
 }
 

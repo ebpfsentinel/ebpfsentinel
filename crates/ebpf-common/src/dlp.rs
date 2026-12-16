@@ -17,7 +17,8 @@ pub const DLP_DIRECTION_READ: u8 = 1;
 pub const DLP_METRIC_WRITE_EVENTS: u32 = 0;
 /// Metric index: total SSL_read events emitted.
 pub const DLP_METRIC_READ_EVENTS: u32 = 1;
-/// Metric index: probe errors (argument extraction failures, etc.).
+/// Metric index: probe errors (argument extraction failures, a user buffer the
+/// excerpt could not be read from: that event is discarded, not sent empty).
 pub const DLP_METRIC_ERRORS: u32 = 2;
 /// Metric index: events dropped due to RingBuf full.
 pub const DLP_METRIC_EVENTS_DROPPED: u32 = 3;
