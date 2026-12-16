@@ -156,9 +156,9 @@ impl QosWord for MapWord {
 
 /// Next free departure slot of each queue of a shaped pipe, on the
 /// monotonic clock. Index = queue_id (0-255). Shared across CPUs for the same
-/// reason as the buckets: the queue's rate caps every core together. Two
-/// cores reading the same slot at once both leave at it, which overshoots by
-/// one packet and is corrected by the next.
+/// reason as the buckets: the queue's rate caps every core together. A packet
+/// takes its slot through [`pace_shared`], so two cores never leave at the
+/// same one, and a packet dropped past the horizon writes nothing.
 #[btf_map]
 static QOS_QUEUE_EDT: Array<u64, 256> = Array::new();
 
@@ -210,9 +210,9 @@ static QOS_CGROUP_SHAPES: HashMap<u64, QosCgroupShape, { MAX_QOS_CGROUP_SHAPES a
 /// Cgroup v2 id -> earliest departure time of its next byte (monotonic ns).
 ///
 /// Shared by every CPU because the rate is a cap on everything the cgroup
-/// sends: a per-CPU clock would hand each core the full rate. Two CPUs
-/// advancing it at once can lose one packet's worth of time, which is the
-/// precision a rate measured over seconds can afford.
+/// sends: a per-CPU clock would hand each core the full rate. A packet takes
+/// its time through [`pace_shared`], so no core's packet is lost from the
+/// count, and the entry is replaced by no packet once it exists.
 #[btf_map]
 static QOS_CGROUP_EDT: HashMap<u64, u64, { MAX_QOS_CGROUP_SHAPES as usize }> = HashMap::new();
 
@@ -386,24 +386,40 @@ fn shape_cgroup(ctx: &TcContext, traced: bool) -> bool {
     let wire_len = unsafe { (*skb).len };
     let len = u64::from(wire_len);
     let now = unsafe { bpf_ktime_get_ns() };
-    let next = match unsafe { QOS_CGROUP_EDT.get(&cgroup_id) } {
-        Some(&next) => next,
-        None => 0,
-    };
-    let departure = if next > now { next } else { now };
-
-    if departure - now > shape.horizon_ns {
-        if !traced {
-            count_cgroup(cgroup_id, 0, true);
+    let pace = match QOS_CGROUP_EDT.get_ptr_mut(&cgroup_id) {
+        Some(slot) if !traced => {
+            pace_shared(slot, now, 0, wire_len, shape.ps_per_byte, shape.horizon_ns)
         }
-        return true;
-    }
+        Some(slot) => qos_pace(
+            unsafe { core::ptr::read_volatile(slot) },
+            now,
+            0,
+            wire_len,
+            shape.ps_per_byte,
+            shape.horizon_ns,
+        ),
+        None => {
+            let pace = qos_pace(0, now, 0, wire_len, shape.ps_per_byte, shape.horizon_ns);
+            if let (false, QosPace::Leave { next, .. }) = (traced, pace) {
+                // The first packet of a cgroup opens its slot; a CPU that
+                // lost the race to open it leaves at once, as the winner did.
+                let _ = QOS_CGROUP_EDT.insert(&cgroup_id, &next, BPF_NOEXIST);
+            }
+            pace
+        }
+    };
+    let departure = match pace {
+        QosPace::Leave { departure, .. } => departure,
+        QosPace::Drop => {
+            if !traced {
+                count_cgroup(cgroup_id, 0, true);
+            }
+            return true;
+        }
+    };
     if traced {
         return false;
     }
-
-    let spacing = qos_spacing_ns(wire_len, shape.ps_per_byte);
-    let _ = QOS_CGROUP_EDT.insert(&cgroup_id, &departure.saturating_add(spacing), 0);
 
     if departure > now && departure > delivery_time_on_packet(ctx) {
         unsafe {
@@ -478,25 +494,25 @@ fn pace_queue(
     let skb = raw_skb(ctx);
     let wire_len = unsafe { (*skb).len };
     let now = unsafe { bpf_ktime_get_ns() };
-    let next = unsafe { *slot };
-    match qos_pace(
-        next,
-        now,
-        delivery_time_on_packet(ctx),
-        wire_len,
-        ps_per_byte,
-        qos_pipe_horizon_ns(pipe_cfg),
-    ) {
+    let floor = delivery_time_on_packet(ctx);
+    let horizon_ns = qos_pipe_horizon_ns(pipe_cfg);
+    let pace = if traced {
+        // A trace reads the slot as it stands and leaves it so.
+        let next = unsafe { core::ptr::read_volatile(slot) };
+        qos_pace(next, now, floor, wire_len, ps_per_byte, horizon_ns)
+    } else {
+        pace_shared(slot, now, floor, wire_len, ps_per_byte, horizon_ns)
+    };
+    match pace {
         QosPace::Drop => true,
         QosPace::Leave {
             departure,
-            next,
+            next: _,
             congested,
         } => {
             if traced {
                 return false;
             }
-            unsafe { *slot = next };
             if departure > now {
                 unsafe {
                     bpf_skb_set_tstamp(skb, departure, BPF_SKB_TSTAMP_DELIVERY_MONO);
@@ -507,6 +523,57 @@ fn pace_queue(
             }
             false
         }
+    }
+}
+
+/// `BPF_NOEXIST`: insert only when the key is absent.
+const BPF_NOEXIST: u64 = 1;
+
+/// Lost compare-and-swaps after which a packet takes its slot by an add.
+const PACE_RETRIES: u32 = 4;
+
+/// Take one packet's departure from a slot every CPU shares.
+///
+/// The slot moves by compare-and-swap from the value the packet read, so two
+/// CPUs never leave at the same time and the rate holds across every core. A
+/// packet past the horizon writes nothing. After [`PACE_RETRIES`] lost swaps
+/// the packet takes its time by an atomic add, which cannot fail: the slot
+/// only moves forward, so what the add returns is at least the value read.
+#[inline(always)]
+fn pace_shared(
+    slot: *mut u64,
+    now: u64,
+    floor: u64,
+    len: u32,
+    ps_per_byte: u64,
+    horizon_ns: u64,
+) -> QosPace {
+    let mut tries = 0;
+    while tries < PACE_RETRIES {
+        // SAFETY: `slot` points at a value a map lookup returned, live for
+        // the program's run.
+        let next = unsafe { core::ptr::read_volatile(slot) };
+        let pace = qos_pace(next, now, floor, len, ps_per_byte, horizon_ns);
+        let QosPace::Leave { next: moved, .. } = pace else {
+            return pace;
+        };
+        // SAFETY: as above.
+        if unsafe { ebpf_helpers::atomic::compare_exchange(slot, next, moved) } == next {
+            return pace;
+        }
+        tries += 1;
+    }
+    let spacing = qos_spacing_ns(len, ps_per_byte);
+    // SAFETY: as above.
+    let taken = unsafe { ebpf_helpers::atomic::fetch_add(slot, spacing) };
+    let mut departure = if taken > now { taken } else { now };
+    if floor > departure {
+        departure = floor;
+    }
+    QosPace::Leave {
+        departure,
+        next: taken.saturating_add(spacing),
+        congested: departure - now > horizon_ns / 2,
     }
 }
 
