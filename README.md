@@ -8,11 +8,11 @@
 </p>
 
 <p align="center">
-  <b>Network and host security for Linux 6.18+, in one eBPF agent that holds no capability, beside a small broker that keeps the ones the kernel will not delegate.</b><br>
+  <b>Network and host security for Linux 6.18+, in one rootless eBPF agent.</b><br>
   <b>Network</b> · firewall · workload firewall · NetworkPolicy · cluster IP at connect() · DDoS · rate limiting · NAT · load balancing · QoS<br>
   <b>Detection</b> · IDS/IPS with Suricata rules · threat intel · DNS security · DLP inside TLS · host rules · process and file watch · mass encryption kill<br>
   <b>Visibility</b> · service map · TCP health · kernel drop reasons · packet trace · flow export · SBOM · TPM evidence<br>
-  <i>Free and open source. Packets dropped at XDP, before the network stack.</i>
+  <i>Free and open source. Unwanted packets are dropped in the NIC driver, before the kernel builds anything for them.</i>
 </p>
 
 <p align="center">
@@ -30,16 +30,29 @@ from the kernel.
 
 ## Why eBPFsentinel
 
-- **One agent, not a stack.** Firewall, IDS/IPS, DDoS, DLP, threat intel, NAT, QoS and host detection share one kernel pipeline and one configuration, instead of a rack of appliances or a pile of daemons each with its own parser and its own copy of the packet. Less to deploy, less to patch, less attack surface.
-- **The verdict at the driver.** Unwanted traffic dies at XDP, before a socket, a copy or a context switch exists for it. What passes is inspected at TC without leaving the kernel: no sidecar hop, no packet copied to userspace on the fast path. About 1 to 2 µs of kernel time per packet with every feature on ([benchmarks](tests/perf/BENCHMARK-RESULTS.md)).
-- **Network and host, from one vantage point.** One agent per node sees east-west and north-south traffic, and also the process behind each flow, the files it changes and the executables allowed to reach the network. No per-app instrumentation, no sidecar per workload.
-- **Next to your CNI, not instead of it.** Kubernetes `NetworkPolicy` is enforced on the node's pods where Flannel or kubenet leave it unenforced, and the agent is tested beside Cilium and Calico.
-- **Rootless by construction.** The agent loads its programs through a BPF token and holds zero `CAP_BPF` / `CAP_NET_ADMIN`; a small broker, the warden, keeps the few operations the kernel will not delegate. The domain, ports, application and agent crates are `#![forbid(unsafe_code)]`.
+- **One agent instead of a stack.** Firewall, IDS/IPS, DDoS, DLP, threat intel, NAT, QoS and host detection share one kernel pipeline and one configuration file. One thing to deploy, patch and configure.
+- **The verdict at the driver.** Unwanted traffic is dropped at XDP, before the kernel allocates a socket buffer for it. What passes is inspected at TC, still in the kernel, without a sidecar or a copy to userspace. With firewall, IPS, IDS, rate limiting, connection tracking, NAT and threat intelligence loaded, a packet costs about 1.5 µs of kernel time ([benchmarks](tests/perf/BENCHMARK-RESULTS.md)).
+- **Network and host from one place.** One agent per node sees east-west and north-south traffic, the process behind each flow, the files it changes and the executables allowed on the network. Applications need no instrumentation.
+- **Beside your CNI.** Kubernetes `NetworkPolicy` is enforced on the node's pods where Flannel or kubenet leave it unenforced, and the agent is tested next to Cilium and Calico.
+- **Rootless.** The agent loads its programs through a BPF token and holds no `CAP_BPF` or `CAP_NET_ADMIN`. A small broker, the warden, keeps the few operations the kernel will not delegate. The domain, ports, application and agent crates are `#![forbid(unsafe_code)]`.
 - **Free, with its limits stated.** Every engine below is in this repository under AGPL-3.0, on as many hosts as you like. A few stop at a ceiling stated in the [comparison table](#oss-vs-enterprise); the commercial layer lifts them and adds fleet, investigation and compliance on top.
+
+## Performance
+
+Each side loaded alone on the same 4-vCPU VM and flooded through a veth pair until it stops keeping up, all in one run on 2026-12-16:
+
+| | eBPFsentinel | nftables set | iptables |
+|---|---|---|---|
+| Flood against 10 000 deny rules | **5.3 Mpps**, 0.39 core per Mpps | 4.4 Mpps, 0.54 | 0.02 Mpps |
+| 250 sources, each held to its own rate | **4.34 Mpps**, 0.53 core per Mpps | 3.24 Mpps, 0.85 | 2.88 Mpps, 0.87 |
+
+iptables walks its rules one by one, so its cost grows with the rule count; the agent and an nftables set look a rule up in a table. The L4 load balancer runs at parity with IPVS and nftables DNAT, with the lowest p99 latency of the four sides measured and a third of HAProxy's CPU.
+
+Method, every figure, what each costs in memory and what is not measured yet: [`tests/perf/BENCHMARK-RESULTS.md`](tests/perf/BENCHMARK-RESULTS.md).
 
 ## What it does
 
-A snapshot of the capabilities below - see the [Features guide](https://docs.ebpfsentinel.io/features/overview) for the full reference on each engine.
+The engines, grouped by what they are for. The [Features guide](https://docs.ebpfsentinel.io/features/overview) has the full reference on each.
 
 ### Network Security & Control
 
@@ -63,6 +76,7 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | **Interface Groups** | Named groups of interfaces to scope a rule to several NICs at once, floating rules included |
 | **IP/Port Aliases** | Named address and port groups, reusable across firewall, IPS and DDoS rules, filled inline or from a URL |
 | **IPv6 Dual-Stack** | IPv4 and IPv6 at parity in every eBPF program and engine, NDP-aware, with NPTv6 |
+
 
 ### Threat Detection & Response
 
@@ -89,6 +103,7 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | **GeoIP Enforcement** | MaxMind country resolution shared by every engine: DDoS blocks, IPS ranges, rate limit tiers, L7 and IDS matching |
 | **Automated Response** | Time-bounded block and throttle, manual or on up to three policies by severity, each saying whether it took effect |
 
+
 ### Operations
 
 | Feature | Summary |
@@ -112,6 +127,7 @@ A snapshot of the capabilities below - see the [Features guide](https://docs.ebp
 | **CLI** | Forty-eight subcommands reaching every API route, with `--output table\|json` and `--token` auth |
 | **Authentication** | JWT, OIDC and API keys, with three fixed roles (admin, operator, viewer). Custom roles from Professional |
 | **TLS 1.3** | rustls with aws_lc_rs and post-quantum hybrid key exchange (X25519MLKEM768), inbound and outbound |
+
 
 ## Architecture
 
@@ -521,68 +537,58 @@ Linux only, kernel **6.18 or later with BTF**, on x86_64 and aarch64. Ubuntu 26.
 
 Distribution by distribution, managed node images, the BPF LSM, deployment modes and container runtimes: [`COMPATIBILITY.md`](COMPATIBILITY.md).
 
+## Telemetry
+
+A release build sends one anonymous heartbeat every 30 minutes, on by default:
+an installation identifier (a keyed one-way hash of `/etc/machine-id`, random
+where there is none), the agent version and the load state of each eBPF
+program, nothing else. `telemetry.enabled: false` or
+`EBPFSENTINEL_TELEMETRY_DISABLE` set to any value switches it off
+([what is sent](https://docs.ebpfsentinel.io/configuration/telemetry)). Nothing
+in the agent calls a licence server.
+
 ## OSS vs Enterprise
 
 The **open-source agent** is complete on its own: every engine listed above, the
 REST and gRPC APIs, the CLI, authentication and observability, on as many hosts
-as you like, and nothing in it phones a licence server. A release build sends
-one anonymous heartbeat every 30 minutes, on by default: an installation
-identifier (a keyed one-way hash of `/etc/machine-id`, random where there is
-none), the agent version and the load state of each eBPF program, nothing else.
-`telemetry.enabled: false` or `EBPFSENTINEL_TELEMETRY_DISABLE` set to any value
-switches it off ([what is sent](https://docs.ebpfsentinel.io/configuration/telemetry)).
-A few engines stop at a ceiling the agent states when a configuration crosses it:
-three automatic response policies, one alert-triggered capture of at most 60 s,
-DLP in alert mode on its built-in card, national identifier and credential
-patterns, and three fixed roles. The paid tiers lift them, as the table says.
+as you like. A few engines stop at a ceiling the agent states when a
+configuration crosses it: three automatic response policies, one
+alert-triggered capture of at most 60 s, DLP in alert mode on its built-in card,
+national identifier and credential patterns, and three fixed roles. The paid
+tiers lift them.
 
 The **commercial layer** (`ebpfsentinel-enterprise`, the web console and the
 Kubernetes operator) is for running a fleet, investigating across it and proving
-it to an auditor. It comes in three tiers, each containing the one before it:
+it to an auditor. It comes in three tiers, each containing the one before it.
+The lines that set the tiers apart:
 
 | | OSS | Professional | Enterprise | Critical |
 | --- | :---: | :---: | :---: | :---: |
 | *Built for* | *Anyone* | *A platform team on Kubernetes* | *A team running a SOC* | *Regulated estates, providers* |
 | **Every engine of the agent**, unlimited hosts | Yes | Yes | Yes | Yes |
-| Custom roles, DLP custom patterns and block mode (OSS: three fixed roles, alert mode on the built-in patterns) |  | Yes | Yes | Yes |
 | Commercial licence instead of AGPL obligations |  | Yes | Yes | Yes |
+| Custom roles, DLP custom patterns and block mode (OSS: three fixed roles, alert mode on the built-in patterns) |  | Yes | Yes | Yes |
 | Web console: entity pages, process tree, fleet service map, rule replay |  | Yes | Yes | Yes |
 | Kubernetes operator |  | Yes | Yes | Yes |
 | Fleet inventory, drift and exposure across nodes |  | Yes | Yes | Yes |
-| Advanced RBAC, offline licence activation |  | Yes | Yes | Yes |
-| Advanced DLP (Vectorscan, custom patterns, block mode) |  | Yes | Yes | Yes |
-| Application attack detection, per-protocol policies |  | Yes | Yes | Yes |
-| Signed detection content, with a rollback |  | Yes | Yes | Yes |
-| Scanner findings ranked by what the host runs and exposes |  | Yes | Yes | Yes |
 | Compliance reports (PCI-DSS, HIPAA, GDPR, SOC 2, NIS2, DORA, SecNumCloud, HDS) |  | Yes | Yes | Yes |
-| Bare-metal LoadBalancer over ARP or BGP |  | Yes | Yes | Yes |
 | Cases, hunting, false-positive suppressions |  |  | Yes | Yes |
 | SIEM connectors (10) and Sigma rules |  |  | Yes | Yes |
-| TAXII 2.1 and MISP feeds, retroactive matching |  |  | Yes | Yes |
 | ML anomaly detection with a signed base model |  |  | Yes | Yes |
-| TLS intelligence and post-quantum readiness |  |  | Yes | Yes |
-| Extended TLS libraries and L7 parsers |  |  | Yes | Yes |
-| AI, LLM and MCP traffic security |  |  | Yes | Yes |
-| Response orchestration, process response, workload quarantine |  |  | Yes | Yes |
-| Unlimited response policies, concurrent and ring-buffer captures (OSS: three policies, one 60 s capture) |  |  | Yes | Yes |
+| Response orchestration, unlimited response policies, concurrent captures (OSS: three policies, one 60 s capture) |  |  | Yes | Yes |
 | Tamper-protected agent, stopped only by a signed order |  |  | Yes | Yes |
-| Network forensics and incident evidence pack |  |  | Yes | Yes |
 | Multi-cluster federation |  |  | Yes | Yes |
-| NIS2 and DORA notification drafts |  |  |  | Yes |
-| Controls proven continuously, attested nodes, sealed audit record |  |  |  | Yes |
 | High availability, active-active |  |  |  | Yes |
 | Multi-tenancy for providers |  |  |  | Yes |
 | Air-gapped deployment |  |  |  | Yes |
 | FIPS 140-3 build on the AWS-LC FIPS module (certificate #5596 lists its release 4.0.0) |  |  |  | Yes |
 | Four eyes: rule, response and configuration changes approved by a second person, freeze windows |  |  |  | Yes |
-| Signed configuration, refused at start and reload unless its signature verifies |  |  |  | Yes |
-| Signing and evidence keys held in your own key service (OpenBao or Vault Transit, or an HSM over PKCS#11), ML-DSA-65 signing keys included |  |  |  | Yes |
 
-Prices are per node and published, and every paid tier is bought online:
-[ebpfsentinel.io/pricing](https://ebpfsentinel.io/pricing). The row-by-row
-matrix, with the licence feature behind each line, is at
-[ebpfsentinel.io/compare](https://ebpfsentinel.io/compare), and each feature
-has its page under
+Every line, with the licence feature behind it, is in the matrix at
+[ebpfsentinel.io/compare](https://ebpfsentinel.io/compare). Prices are per node
+and published, and every paid tier is bought online:
+[ebpfsentinel.io/pricing](https://ebpfsentinel.io/pricing). Each feature has
+its page under
 [Enterprise Features](https://docs.ebpfsentinel.io/features/enterprise/overview).
 
 ## License
