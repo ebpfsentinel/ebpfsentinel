@@ -288,6 +288,11 @@ suite_profiles:
   "perf/11": nightly
   "perf/12": nightly
   "perf/13": nightly
+  "perf/14": nightly
+  "perf/15": nightly
+  "perf/16": nightly
+  "perf/17": nightly
+  "perf/18": nightly
   # The performance suites (perf/01-06) live in tests/perf/, run via `make test-perf`.
 
 coverage:

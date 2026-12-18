@@ -5,7 +5,7 @@
 #
 # Topology: 3vm transit (client on the attacker VM, balancer on the agent
 # VM, backends on the backend VM). Run through
-# `scripts/run-in-3vm.sh --suite perf/16`. Profile: manual. Kernel >= 6.18.
+# `scripts/run-in-3vm.sh --suite perf/16`. Profile: nightly. Kernel >= 6.18.
 #
 # Sides, one at a time and nothing else loaded on the agent VM:
 #   agent      xdp_loadbalancer, mode dnat, round_robin

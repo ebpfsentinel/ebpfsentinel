@@ -3,7 +3,7 @@
 # nftables on the same node, the same rules and the same traffic.
 #
 # Topology: 2vm (bats on the attacker VM, every side loaded in turn on the
-# agent VM). Profile: manual. Kernel >= 6.18.
+# agent VM). Profile: nightly. Kernel >= 6.18.
 #
 # Sides, one at a time and nothing else loaded:
 #   agent            xdp_firewall, firewall-only, mode block, audit trail off
