@@ -3,7 +3,7 @@
 Dedicated home for the **performance** test suites (throughput overhead, per-feature
 cost, control-plane map-op latency, high-pps). They are kept separate from the
 functional integration suites (`../integration/suites/`) because they are heavier,
-run on the **nightly** CI tier, and assert on latency/throughput/CPU budgets rather
+run on the **weekly** CI tier (Monday), and assert on latency/throughput/CPU budgets rather
 than correctness.
 
 ## Layout
@@ -52,9 +52,8 @@ fixtures live here; there is no separate Vagrant box.
 | `17-firewall-saturation` | the firewall against nftables (a set, a rule per port) and iptables holding the same 1 000 and 10 000 port rules, flooded through a veth pair with four queues until each stops keeping up: packets a second dropped with many sources and with one, softirq and busy shares of the node; every side's verdict read from Udp NoPorts, and a side with nothing loaded as the reference | local (pktgen, veth) |
 | `18-ratelimit-saturation` | the rate limiter against nftables (a dynamic set metering each source) and iptables hashlimit with the same per-source rate and burst, 250 sources flooding through the same veth pair: packets a second the node takes in, and how many each side lets through against the rate it was given; a side with nothing loaded as the reference | local (pktgen, veth) |
 
-Remaining per-feature datapath suites - **L4 LB** (forwarded, 3VM) and **L7**
-(HTTP via `run_http_bench`) - are planned alongside these; they need the 3VM
-transit lane / an HTTP target and are added once calibrated on the agent VM.
+An **L7** datapath suite (HTTP via `run_http_bench`) is still to come; it needs
+an HTTP target and is added once calibrated on the agent VM.
 
 ## Running
 
@@ -529,7 +528,7 @@ as kube-proxy's `nftables` mode writes it; HAProxy `mode tcp`)
 
 ## Notes
 
-- These are **nightly** in CI (heavy); they are not part of the fast PR lane.
+- These run **weekly** in CI, on Mondays (heavy); they are not part of the fast PR lane.
 - 3VM-lane suites (forwarded NAT / LB perf) need the transit topology - see
   `../integration/vagrant/` and the per-suite headers.
 - Numbers are environment-sensitive (vCPU, NIC, nesting). Thresholds are set with
