@@ -216,6 +216,11 @@ env:
   - "suite 178 sends from the agent's machine to another one (2VM lane only)"
   - "suite 180 restarts the agent on its own host (local lane only)"
   - "cannot mount a tmpfs over the minikube node's /sys/fs/bpf"
+  - "no CoreDNS image on the node to serve the UDP Service"
+  - "the agent under test pins nothing under $pins"
+  - "local lane: the namespace end is the one that sends the crafted segments"
+  - "no RST came back for the VLAN 100 frame: the agent NIC filters unregistered VLANs (rx-vlan-filter)"
+  - "the RST came back untagged: the agent NIC strips VLAN tags on receive (rx-vlan-offload)"
 
 
 masking:
@@ -330,3 +335,9 @@ masking:
   - "the host's openssl negotiates nothing below TLS 1.2"
   - "iperf3 is not installed on the agent VM"
   - "the deadline passed before the check"
+  - "no IMA policy measuring executables is in force (the lane's ima-policy provisioner loads one at boot)"
+  - "the host's netfilter tracks no UDP flow toward $1"
+  - "python3 not installed"
+  - "this kernel refused a hand-made kernel TLS socket"
+  - "the client did not get as far as sending"
+  - "this python does not write through SSL_write_ex"
