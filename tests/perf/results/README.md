@@ -9,6 +9,20 @@ Nothing in this directory is a target. A guest with four vCPUs is not a
 production node, and the suite says so in its own output: the bounds it
 asserts are what the lane can hold, not what the product promises.
 
+## `2026-12-19-enterprise-memory-footprint.json`
+
+`tests/perf/measure-footprint.sh --launch enterprise-token` on the agent VM of
+`tests/integration/vagrant`, kernel 7.0.0-44-generic, 4 vCPUs, 3.8 GiB, after
+the load balancer's tables were sized from the configuration. Three starts of
+the every-feature fixture with the perf lane's enterprise block appended, and
+three with the load balancer off, each in a systemd service of its own and read
+30 s after it was ready.
+
+**What to quote.** With every feature enabled the enterprise agent over a BPF
+token settles at 369 MiB and peaks at 437 MiB while it loads its 104 programs;
+its maps lock 182.5 MB. With the load balancer off it settles at 343 MiB and
+peaks at the same 437 MiB.
+
 ## `2026-12-16-firewall-saturation.json`, `2026-12-16-firewall-saturation-one-source-interleaved.json`
 
 `tests/perf/17-firewall-saturation.bats` on the local lane, agent VM kernel
@@ -220,7 +234,8 @@ configuration, the every-feature fixture again and with the load balancer off.
 **What to quote.** With every feature enabled the OSS agent's container sits
 at 293 MiB and peaks at 313 MiB while it loads; the enterprise agent over a
 BPF token was measured at 429 MiB and 450 MiB before the load balancer's
-tables were sized, which took the same 45.5 MB of maps out of both. The maps
+tables were sized, which took the same 45.5 MB of maps out of both; it was
+measured again afterwards, see `2026-12-19-enterprise-memory-footprint.json`. The maps
 lock 184 MB on 4 vCPUs and 220 MB on 8, about 9 MB per CPU, all of the growth
 in per-CPU maps; the
 per-CPU values, about 7.9 MiB per CPU, are charged to no cgroup, so the node

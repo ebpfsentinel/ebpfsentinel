@@ -427,6 +427,14 @@ the load balancer's tables were sized from the configuration, which takes
 | Benchmark configuration | root | 27 | 133.6 MB | 211 MB | 361 MiB | 377 MiB |
 | Every feature enabled | root | 49 | 229.2 MB | 227 MB | 453 MiB | 471 MiB |
 
+Measured again on 2026-12-19 over a BPF token, after the sizing and with the
+programs added since (`results/2026-12-19-enterprise-memory-footprint.json`):
+
+| configuration | launch | programs | map memory | agent RSS | steady cgroup | startup peak |
+|---|---|---:|---:|---:|---:|---:|
+| Every feature enabled | BPF token | 104 | 182.5 MB | 276 MB | 369 MiB | 437 MiB |
+| Every feature, load balancer off | BPF token | 102 | 162.4 MB | 268 MB | 343 MiB | 437 MiB |
+
 </details>
 
 ### Which memory a container limit sees
