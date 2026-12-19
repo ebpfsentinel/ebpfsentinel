@@ -84,7 +84,7 @@ routes_gap_ceiling: 0
 # Rows whose surface is covered but one behaviour of which no suite runs,
 # each in its `gap` field. A new one fails, closing one lowers the ceiling in
 # the same change.
-matrix_gap_ceiling: 1
+matrix_gap_ceiling: 0
 routes:
   GET /api/v1/ebpf/hidden-ports: {suites: ["79"]}
   GET /api/v1/ebpf/hidden-processes: {suites: ["79"]}
@@ -1364,8 +1364,7 @@ coverage:
     topology: none
     kernel_min: "6.18"
     profile: nightly
-    notes: "the capability's state against the warden's executable in the IMA list a quote pages out, in 170"
-    gap: "the capability active, which needs a kernel booted with an IMA policy measuring executables with SHA-256; the agent VM boots without one"
+    notes: "the capability's state against the warden's executable in the IMA list a quote pages out, and the capability active under the policy measuring executables the agent VM loads at boot, in 170"
 
   - kind: capability
     feature: host_refuse
