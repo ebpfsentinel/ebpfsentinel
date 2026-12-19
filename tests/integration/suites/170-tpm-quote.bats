@@ -23,6 +23,8 @@
 #   * `ima_executables` is active exactly when the IMA list the quote pages
 #     out holds the warden's executable with a SHA-256 digest, and a quote
 #     asked from the list's end starts there.
+#   * Under an IMA policy measuring executables, which the lane loads at
+#     boot, the list holds the warden and `ima_executables` is active.
 #
 # The chip comes after boot: the firmware log is absent and IMA never
 # extended into it, so PCRs 0 to 10 are whatever stayed at reset; what this
@@ -266,8 +268,10 @@ capability_active() {
     [ "$stated" = "$logged" ]
 }
 
-@test "ima_executables is active exactly when the IMA list holds the warden's executable" {
-    local nonce from=0 q i list="$BATS_TEST_TMPDIR/ima.bin" digest active held=false
+# page_ima_list <file> - write the whole IMA list the quote pages out to
+# <file>, and print the offset its end stands at.
+page_ima_list() {
+    local list="${1:?usage: page_ima_list <file>}" nonce from=0 q i
     nonce="$(random_nonce)"
     : >"$list"
     for i in $(seq 1 256); do
@@ -277,6 +281,12 @@ capability_active() {
         [ "$(jq -r .ima_log.truncated <<<"$q")" = "true" ] || break
     done
     [ "$(jq -r .ima_log.truncated <<<"$q")" = "false" ]
+    echo "$from"
+}
+
+@test "ima_executables is active exactly when the IMA list holds the warden's executable" {
+    local from q list="$BATS_TEST_TMPDIR/ima.bin" digest active held=false
+    from="$(page_ima_list "$list")"
 
     digest="$(sha256sum "$EBPFSENTINEL_WARDEN_BIN" | cut -d' ' -f1)"
     if ima_holds_sha256 "$list" "$digest"; then
@@ -285,8 +295,19 @@ capability_active() {
     active="$(capability_active ima_executables)"
     [ "$active" = "$held" ]
 
-    q="$(quote "$nonce" "$from")"
+    q="$(quote "$(random_nonce)" "$from")"
     [ "$(jq -r .ima_log.from <<<"$q")" = "$from" ]
+}
+
+@test "under a policy measuring executables the list holds the warden and ima_executables is active" {
+    local list="$BATS_TEST_TMPDIR/ima.bin" digest
+    ima_measures_executables ||
+        soft_skip "no IMA policy measuring executables is in force (the lane's ima-policy provisioner loads one at boot)"
+    page_ima_list "$list" >/dev/null
+
+    digest="$(sha256sum "$EBPFSENTINEL_WARDEN_BIN" | cut -d' ' -f1)"
+    ima_holds_sha256 "$list" "$digest"
+    [ "$(capability_active ima_executables)" = "true" ]
 }
 
 @test "a warden started without its guard object states the guard absent in the quote and the log" {

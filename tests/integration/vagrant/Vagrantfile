@@ -455,6 +455,36 @@ SYSCTL
     SHELL
 
     # ----------------------------------------------------------
+    # Provisioner: ima-policy
+    # An IMA policy measuring every executed file, loaded once per boot by a
+    # unit: the attestation suite reads the warden's executable back from
+    # the measurement list, and the kernel's default policy measures
+    # nothing. A kernel built without CONFIG_IMA_WRITE_POLICY takes one
+    # policy per boot, so the unit stays active and is not run twice.
+    # ----------------------------------------------------------
+    agent.vm.provision "shell", name: "ima-policy", inline: <<-SHELL
+      set -euxo pipefail
+
+      install -d -m 0755 /etc/ebpfsentinel-test
+      echo 'measure func=BPRM_CHECK mask=MAY_EXEC' >/etc/ebpfsentinel-test/ima-policy
+      cat >/etc/systemd/system/ebpfsentinel-test-ima-policy.service <<'UNIT'
+[Unit]
+Description=IMA policy measuring executed files, for the attestation suite
+ConditionPathExists=/sys/kernel/security/ima/policy
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'cat /etc/ebpfsentinel-test/ima-policy >/sys/kernel/security/ima/policy'
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+      systemctl daemon-reload
+      systemctl enable --now ebpfsentinel-test-ima-policy.service
+    SHELL
+
+    # ----------------------------------------------------------
     # Provisioner: kubernetes-tools (kubectl + minikube + helm)
     # The binaries the Kubernetes suites need, pinned in the script, which
     # the enterprise node runs too.

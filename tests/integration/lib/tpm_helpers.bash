@@ -190,6 +190,28 @@ sys.exit(1)
 ' "${1:?usage: ima_holds_sha256 <list-file> <sha256-hex>}" "${2:?usage: ima_holds_sha256 <list-file> <sha256-hex>}"
 }
 
+# ima_measures_executables - is an IMA policy measuring executed files in
+# force? The policy itself is unreadable on a kernel built without
+# CONFIG_IMA_READ_POLICY, so the answer is read off what it does: a file no
+# boot has seen, executed once, shows in the list with its digest.
+ima_measures_executables() {
+    local dir probe digest list=/sys/kernel/security/ima/binary_runtime_measurements
+    [ -r "$list" ] || return 1
+    dir="$(mktemp -d /var/tmp/ebpfsentinel-ima-probe.XXXXXX)"
+    probe="${dir}/probe"
+    printf '#!/bin/sh\n# %s\nexit 0\n' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" >"$probe"
+    chmod 0755 "$probe"
+    "$probe"
+    digest="$(sha256sum "$probe" | cut -d' ' -f1)"
+    cat "$list" >"${dir}/list"
+    if ima_holds_sha256 "${dir}/list" "$digest"; then
+        rm -rf "$dir"
+        return 0
+    fi
+    rm -rf "$dir"
+    return 1
+}
+
 # tpm_credential_parts <makecredential-output> - the credential blob and the
 # encrypted secret `tpm2_makecredential -o` wrote, each base64 without its
 # size prefix, on two lines. The file is a magic, a version, then the two
